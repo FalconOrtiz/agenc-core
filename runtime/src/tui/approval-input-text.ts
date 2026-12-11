@@ -150,7 +150,7 @@ export function approvalInputDisplayText(input: unknown, options: ApprovalInputT
   if (approvalInputIsShell(options.toolName, input) || input === null || typeof input !== 'object') {
     return approvalInputText(input, options);
   }
-  return labelledFields(input).join('\n');
+  return revealUrlHosts(labelledFields(input).join('\n'));
 }
 
 function labelledFields(value: unknown, indent = ''): string[] {
