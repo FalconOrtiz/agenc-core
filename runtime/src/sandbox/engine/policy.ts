@@ -13,7 +13,7 @@ import type { BoundReadOnlyCwdCapability } from "../bound-readonly-cwd.js";
 
 import fs from "node:fs";
 import path from "node:path";
-import { canonicalAuthorityPath, isWithinAuthorityPath } from "../desktop-authority-protection.js";
+import { canonicalAuthorityPath, isWithinAuthorityPath, writeLandingAuthorityPath } from "../desktop-authority-protection.js";
 
 import { PROTECTED_METADATA_PATH_NAMES } from "./constants.js";
 export {
@@ -97,6 +97,14 @@ export interface WritableRoot {
   readonly readOnlySubpaths: readonly string[];
   readonly protectedMetadataNames?: readonly string[];
   readonly reservedReadOnlyPaths?: readonly string[];
+  /**
+   * Real `.git` directories of standalone nested repositories found under this
+   * root when the plan was built (the same bounded scan that produced the
+   * nested carve-outs). The created-path monitor reuses this as its start
+   * baseline so it does not walk the tree a second time at command start; it
+   * walks once more only in stop() to find a repository created during the run.
+   */
+  readonly nestedRepoGitDirs?: readonly string[];
 }
 
 export interface SandboxCommand {
@@ -154,6 +162,19 @@ export interface NetworkProxyConfig {
   readonly allowLocalBinding?: boolean;
   readonly allowUnixSockets?: readonly string[];
   readonly allowAllUnixSockets?: boolean;
+}
+
+/**
+ * Whether a sandbox network config can carry a command's traffic itself: an
+ * environment with entries (a proxy) or allowed Unix sockets. Local binding
+ * only lets a command listen on loopback, so a config with nothing else leaves
+ * outbound traffic as the permission profile sets it: a network-disabled
+ * command is still offline, as the notices that recommend allowLocalBinding
+ * assume.
+ */
+export function networkConfigRoutesTraffic(network: NetworkProxyConfig | undefined): boolean {
+  return network !== undefined && (Object.keys(network.env ?? {}).length > 0 ||
+    (network.allowUnixSockets?.length ?? 0) > 0 || network.allowAllUnixSockets === true);
 }
 
 export class SandboxTransformError extends Error {
@@ -334,13 +355,23 @@ export function resolveSpecialPath(
   }
 }
 
-export function getWritableRootsWithCwd(
+/**
+ * The resolved entries, the writable entries and the deduplicated writable
+ * root paths of `policy` for `cwd`: the part of getWritableRootsWithCwd that
+ * decides which roots are writable, before any per-root carve-out or the
+ * nested-repository scan.
+ */
+function writableRootSelection(
   policy: FileSystemSandboxPolicy,
   cwd: string,
   sessionTempRoot: string,
-): WritableRoot[] {
-  if (policy.kind !== "restricted") return [];
-  if (hasFullDiskWriteAccess(policy)) return [];
+): {
+  readonly resolvedEntries: ResolvedFileSystemEntry[];
+  readonly writableEntries: string[];
+  readonly writableRoots: string[];
+} | null {
+  if (policy.kind !== "restricted") return null;
+  if (hasFullDiskWriteAccess(policy)) return null;
   const resolvedEntries = resolvedEntriesWithCwd(policy, cwd, sessionTempRoot);
   const writableEntries = resolvedEntries
     .filter((entry) => canWriteAccess(entry.access))
@@ -348,7 +379,42 @@ export function getWritableRootsWithCwd(
       canWritePathWithCwd(policy, entry.path, cwd, sessionTempRoot)
     )
     .map((entry) => entry.path);
-  const writableRoots = dedupPaths(writableEntries, true);
+  return { resolvedEntries, writableEntries, writableRoots: dedupPaths(writableEntries, true) };
+}
+
+/**
+ * The root paths getWritableRootsWithCwd returns, in the same order, without
+ * computing their read-only carve-outs. That computation stats each root's
+ * metadata and walks the root for nested repositories, and it runs for every
+ * tool call, so a caller that only asks whether some writable root contains
+ * a path (the AgenC home protection) uses this instead.
+ */
+export function getWritableRootPathsWithCwd(
+  policy: FileSystemSandboxPolicy,
+  cwd: string,
+  sessionTempRoot: string,
+): string[] {
+  return writableRootSelection(policy, cwd, sessionTempRoot)?.writableRoots ?? [];
+}
+
+/**
+ * The writable roots of `policy` for `cwd`, each with its read-only carve-outs.
+ * `nestedRepositoryScan: false` leaves out the scan for nested repositories:
+ * the roots, their default and explicit carve-outs, reservations and protected
+ * metadata names are the same, but no nested repository's surface or nested
+ * `.git` pointer is listed and `nestedRepoGitDirs` is absent. Only the runtime
+ * check's policy kind (compatibilitySandboxPolicyKindForPermissionProfile)
+ * turns it off; a caller that reads the carve-outs must keep the scan.
+ */
+export function getWritableRootsWithCwd(
+  policy: FileSystemSandboxPolicy,
+  cwd: string,
+  sessionTempRoot: string,
+  options: { readonly nestedRepositoryScan?: boolean } = {},
+): WritableRoot[] {
+  const selection = writableRootSelection(policy, cwd, sessionTempRoot);
+  if (selection === null) return [];
+  const { resolvedEntries, writableEntries, writableRoots } = selection;
 
   return writableRoots.map((root) => {
     const reservedReadOnlyPaths = (policy.reservedReadOnlyPaths ?? []).filter(
@@ -385,18 +451,33 @@ export function getWritableRootsWithCwd(
       // `.git` is never narrowed; `.agenc`/`.agents` pass through unchanged.
       .flatMap((candidate) =>
         path.basename(candidate) === GIT_METADATA_DIR_NAME &&
-        isExistingDirectory(candidate)
+        gitDirectoryIsRepository(candidate)
           ? gitNarrowedReadOnlyCarveouts(candidate)
           : [candidate],
       );
+    // A standalone nested repository's `.git` (not a `.git/modules` submodule)
+    // is ordinary writable data; narrow each one's execution surface so the
+    // sandbox refuses a planted hook/config/alternate there too. Missing
+    // carve-outs inside it are watched by the created-path monitor, as for the
+    // top-level narrowed `.git`.
+    const nestedGit = options.nestedRepositoryScan === false
+      ? { repoDirs: [], descentPoints: [], pointerFiles: [] }
+      : nestedGitFindings(root, writableRoots);
+    const nestedRepoGitDirs = nestedGit.descentPoints;
+    const nestedGitCarveouts = nestedGit.repoDirs.flatMap((gitDir) =>
+      gitNarrowedReadOnlyCarveouts(gitDir),
+    );
     const readOnlySubpaths = dedupPaths([
       ...defaultCarveouts,
       ...explicitCarveouts,
+      ...nestedGitCarveouts,
+      ...nestedGit.pointerFiles,
       ...reservedReadOnlyPaths,
     ]);
     return {
       root,
       readOnlySubpaths,
+      ...(nestedRepoGitDirs.length > 0 ? { nestedRepoGitDirs } : {}),
       ...(reservedReadOnlyPaths.length > 0 ? { reservedReadOnlyPaths } : {}),
       protectedMetadataNames: protectedMetadataNamesForWritableRoot(
         policy,
@@ -514,6 +595,118 @@ export function canWriteRuntimeOwnedPathWithCwd(
   return writableRootsAllow(policy, target, cwd, sessionTempRoot);
 }
 
+/**
+ * Where a write to `target` lands once the links on its path are followed,
+ * spelled under the writable root that holds it (the way the policy spells
+ * its entries), so it can be checked as a write naming it would be. A place
+ * outside every writable root keeps its physical spelling.
+ */
+export function physicalWritePathWithCwd(
+  policy: FileSystemSandboxPolicy,
+  target: string,
+  cwd: string,
+  sessionTempRoot: string,
+): string {
+  const physical = writeLandingAuthorityPath(resolvePathAgainstBase(target, cwd));
+  let holder: { readonly root: string; readonly physicalRoot: string } | undefined;
+  for (const entry of resolvedEntriesWithCwd(policy, cwd, sessionTempRoot)) {
+    if (!canWriteAccess(entry.access)) continue;
+    const physicalRoot = canonicalAuthorityPath(entry.path);
+    if (!isWithinAuthorityPath(physical, physicalRoot)) continue;
+    if (holder === undefined || physicalRoot.length > holder.physicalRoot.length) {
+      holder = { root: entry.path, physicalRoot };
+    }
+  }
+  return holder === undefined
+    ? physical
+    : path.join(holder.root, path.relative(holder.physicalRoot, physical));
+}
+
+/** Entries walked when looking for another name of a hard-linked file. */
+const MAX_PROTECTED_LINK_SCAN_ENTRIES = 20_000;
+
+/**
+ * The read-only carve-out or protected metadata of a writable root that a
+ * native write landing at the physical place `landing` changes under another
+ * name, or undefined. A carve-out counts where it really is on disk (a
+ * `.git/hooks` linked to a folder of another name), and a file with other
+ * hard links counts when one of them is inside a carve-out: the bytes it
+ * writes are that file's bytes. A scan that cannot finish counts as reached.
+ */
+export function protectedEntryReachedByWrite(
+  policy: FileSystemSandboxPolicy,
+  landing: string,
+  cwd: string,
+  sessionTempRoot: string,
+): string | undefined {
+  const protectedEntries: { readonly entry: string; readonly physical: string }[] = [];
+  for (const root of getWritableRootsWithCwd(policy, cwd, sessionTempRoot)) {
+    let physicalRoot: string;
+    try {
+      physicalRoot = canonicalAuthorityPath(root.root);
+    } catch {
+      continue;
+    }
+    // Reserved authority paths keep their own checks, by their own spelling.
+    const reserved = new Set(root.reservedReadOnlyPaths ?? []);
+    for (const entry of [
+      ...root.readOnlySubpaths.filter((subpath) => !reserved.has(subpath)),
+      ...(root.protectedMetadataNames ?? []).map((name) => path.join(root.root, name)),
+    ]) {
+      let physical: string;
+      try {
+        physical = canonicalAuthorityPath(entry);
+      } catch {
+        continue;
+      }
+      // An entry that leads to its writable root, or above it, cannot make
+      // that whole root read-only: the root is writable.
+      if (isWithinAuthorityPath(physicalRoot, physical)) continue;
+      protectedEntries.push({ entry, physical });
+    }
+  }
+  for (const { entry, physical } of protectedEntries) {
+    if (isWithinAuthorityPath(landing, physical)) return entry;
+  }
+  let file: fs.Stats;
+  try {
+    file = fs.lstatSync(landing);
+  } catch {
+    return undefined;
+  }
+  if (!file.isFile() || file.nlink < 2) return undefined;
+  const budget = { remaining: MAX_PROTECTED_LINK_SCAN_ENTRIES };
+  for (const { entry, physical } of protectedEntries) {
+    const found = holdsFile(physical, file, budget);
+    if (found !== false) return entry;
+  }
+  return undefined;
+}
+
+/** Whether `entry` is, or holds without following links, the file `file`; "unknown" past the budget. */
+function holdsFile(entry: string, file: fs.Stats, budget: { remaining: number }): boolean | "unknown" {
+  if (--budget.remaining < 0) return "unknown";
+  let stats: fs.Stats;
+  try {
+    stats = fs.lstatSync(entry);
+  } catch {
+    return false;
+  }
+  if (stats.isFile()) return stats.dev === file.dev && stats.ino === file.ino;
+  if (!stats.isDirectory()) return false;
+  let names: string[];
+  try {
+    names = fs.readdirSync(entry);
+  } catch {
+    return "unknown";
+  }
+  for (const name of names) {
+    const found = holdsFile(path.join(entry, name), file, budget);
+    if (found !== false) return found;
+  }
+  return false;
+}
+
 /** Containment in the writable roots, minus reserved read-only paths. */
 function writableRootsAllow(
   policy: FileSystemSandboxPolicy,
@@ -590,7 +783,6 @@ function defaultReadOnlySubpathsForWritableRoot(root: string): string[] {
  * those paths stay read-only, so `refs`, `objects`, the `index`, `HEAD`, the
  * reflogs, the pseudo-refs and the message files are writable in the default
  * sandbox without an escalation. `.agenc` and `.agents` are never narrowed.
- * Threat analysis and git-documentation sources: round4/jobs/gt/REPORT.md.
  */
 const GIT_METADATA_DIR_NAME = ".git";
 
@@ -641,6 +833,30 @@ function isExistingDirectory(target: string): boolean {
 }
 
 /**
+ * Whether `target` is a real git repository directory, not just a `.git`
+ * name. Narrowing (inert `.git` data writable, execution surface read-only)
+ * applies only here. A `.git` that is not a repository -- the empty
+ * placeholder the sandbox mounts for a missing protected-metadata name, or
+ * any non-repository directory -- stays fully read-only, as a whole `.git`
+ * was before the narrowing, so a confined command cannot leave a repository
+ * skeleton (refs, objects, HEAD) in a directory the user never initialized.
+ * `git init` always writes `HEAD` and an `objects` directory, so a real
+ * repository keeps working; an empty `.git` has neither and cannot bootstrap
+ * them while it is fully read-only.
+ */
+function gitDirectoryIsRepository(target: string): boolean {
+  if (!isExistingDirectory(target)) return false;
+  try {
+    return (
+      fs.lstatSync(path.join(target, "HEAD")).isFile() &&
+      fs.lstatSync(path.join(target, "objects")).isDirectory()
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
  * The protected (read-only) carve-outs inside a narrowed `.git` directory.
  * Every one that exists is mounted read-only; every one that is missing is
  * watched by the launcher's created-path monitor (detect, remove, fail the
@@ -654,6 +870,148 @@ function gitNarrowedReadOnlyCarveouts(gitMetadataPath: string): string[] {
   return [...GIT_PROTECTED_TOP_LEVEL_ENTRIES, ...GIT_PROTECTED_NESTED_ENTRIES].map(
     (entry) => path.join(normalized, ...entry.split("/")),
   );
+}
+
+/** Bounds for the nested-`.git` scan, in the spirit of the glob-scan bounds. */
+const NESTED_GIT_SCAN_MAX_DEPTH = 8;
+const NESTED_GIT_SCAN_MAX_DIRS = 4096;
+
+/**
+ * Real `.git` directories of standalone nested repositories under `root`,
+ * excluding the root's own top-level `.git` (handled separately). A later
+ * host-side git command that descends into a gitlinked nested repo runs that
+ * repo's hooks and executable config, unsandboxed, so the nested repo's
+ * execution surface is narrowed read-only the same way the top-level one is.
+ * The scan never follows a symlink and never descends into a `.git`; it is
+ * bounded in depth and in directories visited so it cannot walk a huge tree.
+ */
+/**
+ * Findings of the bounded nested-`.git` scan under `root`, from a single walk:
+ * `repoDirs` are real nested repositories (HEAD + objects) whose execution
+ * surface is narrowed read-only; `descentPoints` are every nested `.git` a
+ * later host-side git could descend through, which is the repositories plus
+ * `.git` pointers (a gitfile, i.e. a regular file, or a symlink). The
+ * created-path monitor uses `descentPoints` as its baseline so a pointer that
+ * already exists (for example a linked worktree's `.git` gitfile) is left
+ * alone while one a command creates during its run is caught.
+ */
+interface NestedGitFindings {
+  readonly repoDirs: string[];
+  readonly descentPoints: string[];
+  /**
+   * Nested gitfile pointers that are descent points (they point at writable
+   * workspace data, or do not resolve). Each is bound read-only so a shell
+   * command cannot rewrite it in place, as the top-level gitfile already is.
+   */
+  readonly pointerFiles: string[];
+}
+/**
+ * Whether a nested `.git` pointer (a gitfile or a symlink) can carry planted
+ * code. Its target is read (the `gitdir:` line of a gitfile, or the link of a
+ * symlink), resolved against the pointer's own directory and then to a
+ * physical path, so an alternate spelling cannot pass as outside. A target
+ * inside a protected git surface of a writable root (`<root>/.git/worktrees/...`
+ * or `<root>/.git/modules/...`, which the sandbox keeps read-only) or outside
+ * every writable root is beyond what a confined command can write, so the
+ * pointer is benign: this is how a linked worktree (including AgenC's own
+ * `.agenc-worktrees/<slug>`) and a submodule record their `.git`, and a host
+ * process may add one while a command runs. Any other target is writable data
+ * a command could fill with a hook or config, so the pointer is a descent
+ * point. An unreadable, malformed or unresolvable pointer is a descent point
+ * (fail closed). Must match the monitor's / the policy's copy exactly.
+ */
+function nestedGitPointerIsDescentPoint(pointer: string, isLink: boolean, roots: readonly string[]): boolean {
+  let target: string;
+  try {
+    if (isLink) {
+      target = path.resolve(path.dirname(pointer), fs.readlinkSync(pointer));
+    } else {
+      const fd = fs.openSync(pointer, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+      try {
+        const buffer = Buffer.alloc(4096);
+        const read = fs.readSync(fd, buffer, 0, buffer.length, 0);
+        const line = buffer.subarray(0, read).toString("utf8").split(/\r?\n/u)[0] ?? "";
+        const match = /^gitdir:\s*(.+?)\s*$/u.exec(line);
+        if (match === null) return true;
+        target = path.resolve(path.dirname(pointer), match[1]!);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+    target = fs.realpathSync(target);
+  } catch {
+    return true;
+  }
+  const within = (child: string, parent: string): boolean =>
+    child === parent || child.startsWith(parent.endsWith(path.sep) ? parent : `${parent}${path.sep}`);
+  let insideAnyRoot = false;
+  for (const root of roots) {
+    let resolvedRoot: string;
+    try {
+      resolvedRoot = fs.realpathSync(root);
+    } catch {
+      resolvedRoot = path.resolve(root);
+    }
+    if (!within(target, resolvedRoot)) continue;
+    insideAnyRoot = true;
+    for (const surface of ["worktrees", "modules"]) {
+      if (within(target, path.join(resolvedRoot, ".git", surface))) return false;
+    }
+  }
+  return insideAnyRoot;
+}
+export function nestedGitFindings(root: string, roots: readonly string[] = [root]): NestedGitFindings {
+  const start = normalizePathForPolicy(root);
+  const topLevelGit = path.join(start, GIT_METADATA_DIR_NAME);
+  const repoDirs: string[] = [];
+  const descentPoints: string[] = [];
+  const pointerFiles: string[] = [];
+  let visited = 0;
+  const walk = (dir: string, depth: number): void => {
+    if (depth > NESTED_GIT_SCAN_MAX_DEPTH || visited >= NESTED_GIT_SCAN_MAX_DIRS) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    visited += 1;
+    for (const entry of entries) {
+      if (visited >= NESTED_GIT_SCAN_MAX_DIRS) return;
+      const isGitEntry = entry.name === GIT_METADATA_DIR_NAME;
+      // Only a `.git` entry or a real directory to descend into matters.
+      // Skip every other entry before building its path: a writable root
+      // (the workspace, /tmp with the compile cache) holds far more files
+      // than directories, and this walk runs for every tool call.
+      if (!isGitEntry && (entry.isSymbolicLink() || !entry.isDirectory())) continue;
+      const child = path.join(dir, entry.name);
+      if (isGitEntry) {
+        // A `.git` that is not the root's own. A real repository directory is
+        // narrowed and never descended into. A `.git` pointer (a gitfile or a
+        // symlink) is a descent redirect, not inert data, so it is a descent
+        // point even though it is not a directory.
+        if (child === topLevelGit) continue;
+        if (entry.isDirectory() && !entry.isSymbolicLink()) {
+          if (gitDirectoryIsRepository(child)) { repoDirs.push(child); descentPoints.push(child); }
+        } else if (entry.isFile() || entry.isSymbolicLink()) {
+          const descent = nestedGitPointerIsDescentPoint(child, entry.isSymbolicLink(), roots);
+          if (descent) descentPoints.push(child);
+          // Bind a gitfile read-only when it is itself a descent point (it points
+          // at writable data, or does not resolve). A benign gitfile (a linked
+          // worktree, including AgenC's own, or an absorbed submodule, pointing
+          // into the protected .git/worktrees or .git/modules) stays writable:
+          // AgenC must still be able to remove its own worktrees, and a rewrite
+          // of one to a writable target makes it a new descent point that the
+          // stop scan removes, failing the command.
+          if (entry.isFile() && descent) pointerFiles.push(child);
+        }
+        continue;
+      }
+      walk(child, depth + 1);
+    }
+  };
+  walk(start, 0);
+  return { repoDirs, descentPoints, pointerFiles };
 }
 
 
@@ -688,7 +1046,7 @@ function gitMetadataDirWriteAllowed(
   target: string,
 ): boolean {
   if (path.basename(gitMetadataPath) !== GIT_METADATA_DIR_NAME) return false;
-  if (!isExistingDirectory(gitMetadataPath)) return false;
+  if (!gitDirectoryIsRepository(gitMetadataPath)) return false;
   const lexicalRoot = normalizePathForPolicy(gitMetadataPath);
   const lexicalTarget = normalizePathForPolicy(target);
   const physicalRoot = canonicalAuthorityPath(gitMetadataPath);
@@ -879,7 +1237,8 @@ function metadataChildOfWritableRoot(
     if (relative.length === 0 || relative.startsWith("..") || path.isAbsolute(relative)) {
       continue;
     }
-    const [firstComponent] = relative.split(path.sep);
+    const components = relative.split(path.sep);
+    const [firstComponent] = components;
     if (
       firstComponent &&
       PROTECTED_METADATA_PATH_NAMES.includes(
@@ -887,6 +1246,18 @@ function metadataChildOfWritableRoot(
       )
     ) {
       return path.join(entry.path, firstComponent);
+    }
+    // A `.git` at any depth below the writable root (a standalone nested
+    // repository, not a registered submodule under `<root>/.git/modules`) is
+    // protected by name, the same way as the top-level `.git`: absent, a
+    // non-repository, a gitfile or a symlink, it is fully protected, so it
+    // cannot be created or assembled into a repository with a planted hook or
+    // config; once it is a real repository it is narrowed, so only its
+    // execution/redirection surface stays read-only and its inert data
+    // (refs, objects, index) remains writable through gitMetadataDirWriteAllowed.
+    const gitIndex = components.indexOf(GIT_METADATA_DIR_NAME);
+    if (gitIndex > 0) {
+      return path.join(entry.path, ...components.slice(0, gitIndex + 1));
     }
   }
   return null;

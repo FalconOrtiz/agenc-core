@@ -15,25 +15,35 @@
  * @module
  */
 
-import { mkdir, open, realpath, writeFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { mkdir, open, readlink, realpath, stat, writeFile } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { randomUUID } from "node:crypto";
 
-import {
-  readProviderFactoryOptions,
-  readProviderIdentity,
-} from "../../llm/provider.js";
+import { readProviderIdentity } from "../../llm/provider.js";
 import {
   resolveProviderApiKeyEnvironment,
   resolveProviderBaseURLEnvironment,
 } from "../../llm/registry/provider-ingress.js";
+import { checkToolPathPermission } from "../../permissions/path-validation.js";
+import { boundTargetFor, observeFileTarget, type ObservedFileTarget } from "../bound-targets.js";
 import type { Tool, ToolResult } from "../types.js";
+import { readInvokingSession } from "../runtimes/context.js";
+import {
+  isManagedProviderRoute,
+  resolveToolCallAuthority,
+  sessionApiKeyRoute,
+  type ToolCallAuthority,
+  toolCallSession,
+  withToolCallTransport,
+} from "./session-provider-authority.js";
 import { preEffectRefusal } from "../results.js";
 import { safeStringify } from "../types.js";
 import { redactSensitiveAPIText } from "../../errors/api.js";
 import {
   cachedVeniceMediaModels,
   loadVeniceMediaModels,
+  type VeniceListAuthority,
   veniceEditPrice,
   veniceUpscalePrice,
   type VeniceMediaModel,
@@ -51,6 +61,8 @@ export interface ImagineEditToolOptions {
 interface EditBackend {
   readonly baseURL: string;
   readonly bearer: string;
+  /** The calling session's authority; its requests use this transport. */
+  readonly authority: ToolCallAuthority;
 }
 
 const DEFAULT_BASE_URL = "https://api.venice.ai/api/v1";
@@ -80,27 +92,46 @@ function stringValue(value: unknown): string | undefined {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
 }
 
-function resolveEditBackend(opts: ImagineEditToolOptions): EditBackend | { readonly error: string } {
-  const env = opts.env ?? process.env;
-  const provider = opts.getSession()?.services?.provider;
+/**
+ * The edit route of the session making the call (`args`; a sub-agent runs
+ * its parent's tool): its own Venice key with its own URL, or, without a
+ * factory key, the canonical Venice key with the canonical URL from its own
+ * environment. Never one session's URL with another's key.
+ */
+function resolveEditBackend(
+  opts: ImagineEditToolOptions,
+  args?: Readonly<Record<string, unknown>>,
+): EditBackend | { readonly error: string } {
+  const call = toolCallSession(readInvokingSession(args), opts.getSession);
+  const session = call.session;
+  const provider = session?.services?.provider;
   if (readProviderIdentity(provider as never) !== "venice" || provider === undefined) {
     return { error: "ImagineEdit edits images only in a Venice session, with that session's own key." };
   }
-  const factory = readProviderFactoryOptions(provider as never);
-  if (factory.extra?.managedGateway === true || factory.extra?.managedCredential === true) {
+  if (isManagedProviderRoute(provider)) {
     return { error: "ImagineEdit is not available on the managed AgenC route." };
   }
-  const bearer = typeof factory.apiKey === "string" && factory.apiKey.trim().length > 0
-    ? factory.apiKey.trim()
-    : resolveProviderApiKeyEnvironment("venice", env)?.value;
+  const authority = resolveToolCallAuthority("ImagineEdit", call, {
+    ...(opts.env !== undefined ? { env: opts.env } : {}),
+  });
+  if ("error" in authority) return authority;
+  const own = sessionApiKeyRoute(provider, DEFAULT_BASE_URL);
+  if (own !== undefined) return { ...own, authority };
+  const env = authority.environment;
+  const bearer = resolveProviderApiKeyEnvironment("venice", env)?.value;
   if (bearer === undefined) return { error: "ImagineEdit needs this Venice session's API key." };
-  const baseURL = factory.baseURL ?? resolveProviderBaseURLEnvironment("venice", env)?.value ?? DEFAULT_BASE_URL;
+  const baseURL = resolveProviderBaseURLEnvironment("venice", env)?.value ?? DEFAULT_BASE_URL;
   try {
     new URL(baseURL);
   } catch {
     return { error: "ImagineEdit endpoint is invalid." };
   }
-  return { baseURL: baseURL.replace(/\/+$/, ""), bearer };
+  return { baseURL: baseURL.replace(/\/+$/, ""), bearer, authority };
+}
+
+/** Whose Venice list a call reads: the session's endpoint, key and transport. */
+function veniceList(backend: EditBackend): VeniceListAuthority {
+  return { baseURL: backend.baseURL, bearer: backend.bearer, transport: backend.authority.transportEnvironment };
 }
 
 /** Whether this session has its own image edit route. */
@@ -139,31 +170,92 @@ function imageType(bytes: Buffer): "image/png" | "image/jpeg" | "image/webp" | u
   return undefined;
 }
 
-/** Read the input image: a regular file inside the workspace, PNG, JPEG or WebP, under 25 MB. */
-async function readWorkspaceImage(
+/**
+ * The file an image reference names, read literally: a relative reference is
+ * taken from the workspace root, and no quote, glob or `~` in it is special.
+ * Permission checks and the reader use this same path.
+ */
+export function imageReferencePath(workspaceRoot: string, ref: string): string {
+  return isAbsolute(ref) ? ref : resolve(workspaceRoot, ref);
+}
+
+/** Where the file a descriptor holds is now, or undefined when unknown. */
+async function openedFilePath(fd: number, opened: { dev: number; ino: number }, path: string): Promise<string | undefined> {
+  if (process.platform === "linux") {
+    try {
+      const location = await readlink(`/proc/self/fd/${fd}`);
+      return location.endsWith(" (deleted)") ? undefined : location;
+    } catch {
+      // Fall back to the path check below.
+    }
+  }
+  try {
+    const canonical = await realpath(path);
+    const current = await stat(canonical);
+    return current.dev === opened.dev && current.ino === opened.ino ? canonical : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Read the input image: a regular file inside the workspace, PNG, JPEG or
+ * WebP, under 25 MB. Every check is about the file the descriptor holds,
+ * which is the file whose bytes are returned: its real path must be inside
+ * the workspace and, when the call was bound to an observation of the file
+ * before its approval (`expected`), it must be that same file.
+ */
+export async function readWorkspaceImage(
   workspaceRoot: string,
   ref: string,
-): Promise<{ readonly bytes: Buffer; readonly path: string } | { readonly error: string }> {
+  expected?: ObservedFileTarget,
+): Promise<
+  | { readonly bytes: Buffer; readonly path: string; readonly type: "image/png" | "image/jpeg" | "image/webp" }
+  | { readonly error: string }
+> {
   let root: string;
-  let path: string;
   try {
     root = await realpath(workspaceRoot);
-    path = await realpath(isAbsolute(ref) ? ref : resolve(workspaceRoot, ref));
   } catch {
     return { error: `image not found: ${ref}` };
   }
-  const inside = relative(root, path);
-  if (inside === "" || inside.startsWith(`..${sep}`) || inside === ".." || isAbsolute(inside)) {
-    return { error: "image must be a file inside the workspace" };
-  }
-  const handle = await open(path, "r");
+  const literal = imageReferencePath(workspaceRoot, ref);
+  let handle;
   try {
-    const stat = await handle.stat();
-    if (!stat.isFile()) return { error: "image must be a regular file" };
-    if (stat.size > MAX_INPUT_BYTES) return { error: "image is larger than Venice's 25 MB limit" };
-    const bytes = await handle.readFile();
-    if (imageType(bytes) === undefined) return { error: "image must be a PNG, JPEG or WebP file" };
-    return { bytes, path };
+    // Non-blocking, so a FIFO cannot hold the call; a regular file reads as usual.
+    handle = await open(literal, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  } catch {
+    return { error: `image not found: ${ref}` };
+  }
+  try {
+    const opened = await handle.stat();
+    if (!opened.isFile()) return { error: "image must be a regular file" };
+    const path = await openedFilePath(handle.fd, opened, literal);
+    if (path === undefined) return { error: `image changed while it was opened: ${ref}` };
+    const inside = relative(root, path);
+    if (inside === "" || inside.startsWith(`..${sep}`) || inside === ".." || isAbsolute(inside)) {
+      return { error: "image must be a file inside the workspace" };
+    }
+    if (expected !== undefined && (expected.canonical !== path || expected.identity !== `${opened.dev}:${opened.ino}`)) {
+      return {
+        error: `image ${ref} is not the file this call was checked against: it changed after the check ` +
+          "(for example a link was pointed elsewhere). It was not sent; run the call again.",
+      };
+    }
+    if (opened.size > MAX_INPUT_BYTES) return { error: "image is larger than the 25 MB limit" };
+    // Read at most one byte past the limit, whatever the file grows to.
+    const buffer = Buffer.alloc(MAX_INPUT_BYTES + 1);
+    let length = 0;
+    for (;;) {
+      const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
+      if (bytesRead === 0) break;
+      length += bytesRead;
+      if (length > MAX_INPUT_BYTES) return { error: "image is larger than the 25 MB limit" };
+    }
+    const bytes = Buffer.from(buffer.subarray(0, length));
+    const type = imageType(bytes);
+    if (type === undefined) return { error: "image must be a PNG, JPEG or WebP file" };
+    return { bytes, path, type };
   } finally {
     await handle.close();
   }
@@ -191,8 +283,9 @@ const EXTENSIONS: Readonly<Record<string, string>> = { "image/png": "png", "imag
 
 export function createImagineEditTool(opts: ImagineEditToolOptions): Tool {
   const advertised = opts.getSession() === null ? undefined : resolveEditBackend(opts);
-  if (advertised !== undefined && !("error" in advertised) && cachedVeniceMediaModels(advertised.baseURL) === undefined) {
-    void loadVeniceMediaModels(advertised.baseURL, advertised.bearer, opts.fetchImpl ?? fetch).catch(() => undefined);
+  if (advertised !== undefined && !("error" in advertised) && cachedVeniceMediaModels(veniceList(advertised)) === undefined) {
+    void loadVeniceMediaModels(veniceList(advertised),
+      withToolCallTransport(opts.fetchImpl ?? fetch, advertised.authority)).catch(() => undefined);
   }
   return {
     name: "ImagineEdit",
@@ -216,12 +309,13 @@ export function createImagineEditTool(opts: ImagineEditToolOptions): Tool {
     timeoutMs: 200_000,
     recoveryCategory: "side-effecting",
     admissionEstimate: (args) => {
-      const backend = resolveEditBackend(opts);
+      const backend = resolveEditBackend(opts, args);
       const scale = upscaleFactor(args.upscale);
       if ("error" in backend || scale === "invalid") return { maxInputTokens: 0, maxOutputTokens: 0, maxCostUsd: null };
-      const listed = cachedVeniceMediaModels(backend.baseURL);
+      const listed = cachedVeniceMediaModels(veniceList(backend));
       if (listed === undefined) {
-        void loadVeniceMediaModels(backend.baseURL, backend.bearer, opts.fetchImpl ?? fetch).catch(() => undefined);
+        void loadVeniceMediaModels(veniceList(backend),
+          withToolCallTransport(opts.fetchImpl ?? fetch, backend.authority)).catch(() => undefined);
       }
       const price = callPrice(listed, stringValue(args.model) ?? DEFAULT_EDIT_MODEL, scale);
       return { maxInputTokens: 0, maxOutputTokens: 0, maxCostUsd: price ?? null };
@@ -242,10 +336,36 @@ export function createImagineEditTool(opts: ImagineEditToolOptions): Tool {
       required: ["image"],
       additionalProperties: false,
     },
+    // The image is read and sent to Venice: the read must pass the same
+    // deny, ask and protected-path rules as FileRead. An allowed read still
+    // waits for this tool's own approval.
+    // The image is checked by the very path the reader opens, literally.
+    checkPermissions(input, context) {
+      const args = input as Record<string, unknown>;
+      const ref = stringValue(args.image);
+      if (ref !== undefined) {
+        const decision = checkToolPathPermission({
+          toolName: "ImagineEdit",
+          input: args,
+          path: imageReferencePath(opts.workspaceRoot, ref),
+          cwd: opts.workspaceRoot,
+          context: context.getAppState().toolPermissionContext,
+          operationType: "read",
+          literal: true,
+        });
+        if (decision.behavior !== "allow") return decision;
+      }
+      return { behavior: "passthrough", message: "ImagineEdit sends a workspace image to Venice." };
+    },
+    // Observed before any approval: the image sent is the one checked.
+    observeTargets(args) {
+      const ref = stringValue(args.image);
+      return ref === undefined ? [] : [observeFileTarget(imageReferencePath(opts.workspaceRoot, ref))];
+    },
     execute: async (args) => {
       const signal = args.__abortSignal instanceof AbortSignal ? args.__abortSignal : undefined;
       signal?.throwIfAborted();
-      const backend = resolveEditBackend(opts);
+      const backend = resolveEditBackend(opts, args);
       if ("error" in backend) return refusal(backend.error);
       const ref = stringValue(args.image);
       if (ref === undefined) return refusal("image is required");
@@ -254,8 +374,9 @@ export function createImagineEditTool(opts: ImagineEditToolOptions): Tool {
       const prompt = stringValue(args.prompt);
       if (scale === undefined && prompt === undefined) return refusal("prompt is required to edit an image");
       const model = scale === undefined ? stringValue(args.model) ?? DEFAULT_EDIT_MODEL : UPSCALE_MODEL;
-      const fetchImpl = opts.fetchImpl ?? fetch;
-      const listed = await loadVeniceMediaModels(backend.baseURL, backend.bearer, fetchImpl, signal);
+      // The calling session's own proxy, client certificate and CA trust.
+      const fetchImpl = withToolCallTransport(opts.fetchImpl ?? fetch, backend.authority);
+      const listed = await loadVeniceMediaModels(veniceList(backend), fetchImpl, signal);
       const price = callPrice(listed, model, scale);
       if (price === undefined) {
         const names = listed === undefined
@@ -265,7 +386,11 @@ export function createImagineEditTool(opts: ImagineEditToolOptions): Tool {
           ? `Venice edit model must be a priced edit model in Venice's list: ${names.join(", ")}`
           : "Venice's upscale price could not be read");
       }
-      const input = await readWorkspaceImage(opts.workspaceRoot, ref);
+      const input = await readWorkspaceImage(
+        opts.workspaceRoot,
+        ref,
+        boundTargetFor(args, imageReferencePath(opts.workspaceRoot, ref)),
+      );
       if ("error" in input) return refusal(input.error);
       const timeout = AbortSignal.timeout(190_000);
       const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;

@@ -156,6 +156,16 @@ export interface ProductHelpAttachment {
 }
 
 /**
+ * The workspace's file names, sent once with the first message of an interactive DeepSeek Light
+ * session (prompts/attachments/workspace-files.ts). Names only; folders end in "/".
+ */
+export interface WorkspaceFilesAttachment {
+  readonly kind: "workspace_files";
+  readonly entries: readonly string[];
+  readonly truncated: boolean;
+}
+
+/**
  * Interactive Light's memory rules and directories, sent with a user message
  * about memory or durable facts when the session's fixed prefix left them out
  * (prompts/attachments/memory-on-request.ts).
@@ -269,6 +279,19 @@ export interface EditedImageFileAttachment {
   readonly content: string;
   /** Image media type, e.g. "image/png". */
   readonly mediaType: string;
+}
+
+/**
+ * A read file that a command of the session changed and named: a short notice
+ * in place of its contents (`prompts/attachments/changed-files.ts`). `lines`
+ * and `linesSinceSeen` are absent for an image.
+ */
+export interface OwnShellChangeNoticeAttachment {
+  readonly kind: "own_shell_change_notice";
+  readonly filename: string;
+  readonly bytes: number;
+  readonly lines?: number;
+  readonly linesSinceSeen?: number;
 }
 
 /**
@@ -394,6 +417,7 @@ export type Attachment =
   | DateChangeAttachment
   | CriticalSystemReminderAttachment
   | ProductHelpAttachment
+  | WorkspaceFilesAttachment
   | MemoryOnRequestAttachment
   | OutputStyleAttachment
   | TokenUsageAttachment
@@ -405,6 +429,7 @@ export type Attachment =
   | McpInstructionsDeltaAttachment
   | EditedTextFileAttachment
   | EditedImageFileAttachment
+  | OwnShellChangeNoticeAttachment
   | AgentMentionAttachment
   | FileMentionContextAttachment
   | ImageMentionContextAttachment

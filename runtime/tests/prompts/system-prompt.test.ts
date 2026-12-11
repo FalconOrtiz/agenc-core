@@ -35,6 +35,7 @@ import { ConfigStore } from "../../src/config/store.js";
 
 import type { TurnContext } from "../session/turn-context.js";
 import type { Session } from "../session/session.js";
+import type { AgentRuntimeOptions } from "../../src/session/runtime-options.js";
 import { clearSystemPromptSections } from "./sections.js";
 import { UNTRUSTED_TOOL_RESULT_BOUNDARY } from "../tools/untrusted-tool-result-framing.js";
 import { DESKTOP_RICH_RENDERER_CLIENT, getClientRenderingSection } from "./client-rendering.js";
@@ -65,11 +66,12 @@ import {
   SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
 } from "./system-prompt.js";
 import { LEAN_SYSTEM_PROMPT_ENV } from "./lean-system-prompt.js";
-import { LIGHT_FINISH, LIGHT_LIMITED_FINISH } from "./light-budget-prompt.js";
+import { LIGHT_ACCEPTANCE_REVIEW, LIGHT_COMPUTE_FROM_DATA, LIGHT_DEEPSEEK_FINISH, LIGHT_FINISH, LIGHT_LIMITED_FINISH, LIGHT_MISSING_CHECK_TOOLS } from "./light-budget-prompt.js";
 import { AGENC_INSTRUCTION_FILE, AGENC_UNDO_GUIDANCE, AGENC_UNDO_PATHS } from "./product-help.js";
 import { LIGHT_LOADED_INSTRUCTIONS_NOTE } from "./live-instructions.js";
 import { LIGHT_TASK_LIMITS_ENV } from "../tools/light-profile.js";
 import { getPermissionsSection } from "./permissions-prompt.js";
+import { setResourceLimitsLineForTesting } from "../utils/resource-limits.js";
 
 // Minimal TurnContext + Session stubs — only the fields the assembler reads.
 function fakeCtx(overrides?: Partial<TurnContext>): TurnContext {
@@ -626,7 +628,7 @@ describe("env info section", () => {
     expect(s).toContain("xai");
     expect(s).toContain("Platform:");
     expect(s).toContain("OS:");
-    expect(s).toContain("Current time (UTC):");
+    expect(s).not.toContain("Current time (UTC):");
     expect(s).toContain("Absolute filesystem paths, including Linux paths under /root");
     expect(s).not.toContain("Do NOT use `/root` as a filesystem path");
   });
@@ -899,6 +901,49 @@ describe("assembleSystemPrompt", () => {
     },
   );
 
+  test.each(["standard", "light"] as const)(
+    "the %s session tail states today's UTC date and stays byte-identical through the day",
+    async (profile) => {
+      const at = (currentDate: string) => assembleSystemPromptSnapshot({
+        profile,
+        session: fakeSession,
+        ctx: fakeCtx({ currentDate }),
+      });
+      const morning = await at("2026-08-28");
+      const evening = await at("2026-08-28");
+      const nextDay = await at("2026-08-29");
+      expect(morning.dynamicSuffix).toContain("Current date (UTC): 2026-08-28");
+      // No time of day anywhere, so a later turn or a resume the same day
+      // repeats the tail byte for byte.
+      expect(morning.text).not.toMatch(/\d{2}:\d{2}:\d{2}/u);
+      expect(evening.dynamicSuffix).toBe(morning.dynamicSuffix);
+      expect(evening.staticPrefix).toBe(morning.staticPrefix);
+      // A new day changes only the date line.
+      expect(nextDay.dynamicSuffix).toBe(
+        morning.dynamicSuffix.replace("Current date (UTC): 2026-08-28", "Current date (UTC): 2026-08-29"),
+      );
+      expect(nextDay.staticPrefix).toBe(morning.staticPrefix);
+    },
+  );
+
+  test.each(["standard", "light"] as const)(
+    "the %s session tail states cgroup CPU and memory limits only when one applies",
+    async (profile) => {
+      const line = "Resource limits (cgroup): 1 CPU, 4 GiB memory; nproc/free can show host totals.";
+      setResourceLimitsLineForTesting(line);
+      const limited = await assembleSystemPromptSnapshot({ profile, session: fakeSession, ctx: fakeCtx() });
+      setResourceLimitsLineForTesting(null);
+      const unlimited = await assembleSystemPromptSnapshot({ profile, session: fakeSession, ctx: fakeCtx() });
+      expect(limited.dynamicSuffix).toContain(line);
+      // One line in the volatile tail; the cached head is unchanged.
+      expect(limited.staticPrefix).toBe(unlimited.staticPrefix);
+      // Light: a section of its own; standard: a bullet of # Environment.
+      const separator = profile === "light" ? "\n\n" : "\n - ";
+      expect(limited.dynamicSuffix.replace(`${separator}${line}`, "")).toBe(unlimited.dynamicSuffix);
+      expect(unlimited.text).not.toContain("Resource limits");
+    },
+  );
+
   test("selects compact and coordinator prompts as explicit snapshots", async () => {
     const compact = await assembleSystemPromptSnapshot({
       profile: "compact",
@@ -1089,7 +1134,10 @@ describe("assembleSystemPrompt", () => {
 
   test("base instructions carry the completion contract only for non-interactive sessions", async () => {
     const registry = { tools: [{ name: "FileRead" }, { name: "exec_command" }] };
-    const assemble = (runtimeOptions: Record<string, unknown>, env?: NodeJS.ProcessEnv) =>
+    const assemble = (
+      runtimeOptions: Partial<AgentRuntimeOptions>,
+      env?: NodeJS.ProcessEnv,
+    ) =>
       assembleBaseInstructionsForModel({
         session: {
           services: {
@@ -1477,13 +1525,15 @@ test.each([undefined, { name: "project-style", prompt: "OUTPUT_STYLE_SENTINEL: e
     const standard = await assembleSystemPromptSnapshot({ ...options, session: { services: { runtimeOptions: { nonInteractive: true } } } as unknown as Session, profile: "standard" });
     expect(light.staticPrefix.length).toBeLessThan(standard.staticPrefix.length);
     // Light abbreviates Environment and the permission section and omits the
-    // generic token-budget tutorial. Print folds Workspace into memory; every
-    // other dynamic section stays exact.
+    // generic token-budget tutorial. Print folds Workspace into memory, and
+    // Light states the date on its own line where standard keeps it inside
+    // # Environment; every other dynamic section stays exact.
     const tailSections = (snapshot: typeof light) => snapshot.sections
       .slice(snapshot.sections.indexOf(SYSTEM_PROMPT_DYNAMIC_BOUNDARY) + 1)
       .map(section => section.replace(`Workspace: ${options.ctx.cwd}. `, ""))
       .filter(section => !section.startsWith("# Environment") &&
         !section.startsWith("Workspace:") &&
+        !section.startsWith("Current date (UTC): ") &&
         !section.startsWith("# Permission Mode: ") &&
         !section.startsWith("Permission mode: ") &&
         !section.startsWith("When the user specifies a token target"));
@@ -1531,17 +1581,20 @@ test.each([undefined, { name: "project-style", prompt: "OUTPUT_STYLE_SENTINEL: e
     expect(light.dynamicSuffix).toContain("/workspace/scratchpad");
     expect(light.text.toLowerCase()).toContain("plan");
     if (outputStyle === undefined) {
-      expect(light.text).toContain("Complete requested files, exports and error cases");
-      expect(light.text).toContain("Run required and change-relevant checks once after final edits");
-      expect(light.text).toContain("Repeat for new edits, failures or unresolved concerns");
-      expect(light.text).toContain("diagnose the first failure and fix its cause before retrying");
-      expect(light.text).toContain("Briefly report results and stop");
-      expect(light.text).toContain("Report unavailable checks instead of rebuilding their tools");
+      expect(light.text).toContain("complete the files, exports and stated error cases");
+      expect(light.text).toContain("Run required checks after the last edit");
+      expect(light.text).toContain("rerun only checks affected by edits, failures or unresolved concerns");
+      expect(light.text).toContain("Diagnose the first failure and fix its cause before retrying");
+      expect(light.text).toContain("report the outcome and passing check in one or two sentences and stop");
+      expect(light.text).toContain(LIGHT_ACCEPTANCE_REVIEW);
+      // The acceptance review carries the unattended missing-tool rule; it is not stated twice.
+      expect(light.text).not.toContain(LIGHT_MISSING_CHECK_TOOLS);
+      expect(light.text).not.toContain("Report unavailable checks instead of rebuilding their tools");
       expect(light.text).toContain("Do not weaken tests or requirements");
     } else {
       expect(light.dynamicSuffix).toContain("OUTPUT_STYLE_SENTINEL");
       expect(light.text).not.toContain("# Doing tasks");
-      expect(light.text).not.toContain("Briefly report results and stop");
+      expect(light.text).not.toContain("report the outcome and passing check in one or two sentences and stop");
       expect(light.text).not.toContain("Run required and change-relevant checks once");
       expect(light.text).not.toContain("Repeat for new edits, failures or unresolved concerns");
     }
@@ -1563,7 +1616,8 @@ describe("Light finish rules per provider", () => {
       "every requested file, export and stated error case",
       "no handling for cases that cannot happen",
       "do not re-verify what already passed",
-      "Report unavailable checks instead of rebuilding their tools",
+      "Install or build tools a check needs if allowed",
+      "report the check unavailable only after that fails or is denied",
       "report the outcome and the check that passed in one or two sentences",
       "Do not weaken tests or requirements, conceal failures or claim unverified work",
     ]) expect(deepseek, rule).toContain(rule);
@@ -1580,7 +1634,7 @@ describe("Light finish rules per provider", () => {
   });
 
   test("the session environment switch overrides the provider default both ways", async () => {
-    expect(await head("deepseek", { [LIGHT_TASK_LIMITS_ENV]: "0" })).toContain(LIGHT_FINISH);
+    expect(await head("deepseek", { [LIGHT_TASK_LIMITS_ENV]: "0" })).toContain(LIGHT_DEEPSEEK_FINISH);
     expect(await head("openai", { [LIGHT_TASK_LIMITS_ENV]: "1" })).toContain(LIGHT_LIMITED_FINISH);
   });
 
@@ -1663,11 +1717,12 @@ describe("Light's model-family tuning follows the model through gateways", () =>
     ["abliteration", "abliterated-model-large-flash"],
   ])("DeepSeek through %s retains the batch-editor head and task limits", async (provider, model) => {
     const prompt = await head(provider, model);
-    expect(prompt).toContain(LIGHT_LIMITED_FINISH);
-    expect(prompt).not.toContain(LIGHT_FINISH);
+    expect(prompt).toContain(LIGHT_ACCEPTANCE_REVIEW);
+    expect(prompt).toContain("Do only the requested work");
+    expect(prompt).not.toContain(LIGHT_COMPUTE_FROM_DATA);
     expect(prompt).toBe(await head("deepseek", "deepseek-v4-pro"));
     expect(prompt).not.toContain("Edit and create files with apply_patch");
-    expect(await head(provider, model, { [LIGHT_TASK_LIMITS_ENV]: "0" })).toContain(LIGHT_FINISH);
+    expect(await head(provider, model, { [LIGHT_TASK_LIMITS_ENV]: "0" })).toContain(LIGHT_COMPUTE_FROM_DATA);
   });
 
   test.each([
@@ -1685,7 +1740,7 @@ describe("Light's model-family tuning follows the model through gateways", () =>
     ["venice", "zai-org-glm-5-2"],
   ])("other models through %s keep the default Light head", async (provider, model) => {
     const prompt = await head(provider, model);
-    expect(prompt).toContain(LIGHT_FINISH);
+    expect(prompt).toContain(LIGHT_COMPUTE_FROM_DATA);
     expect(prompt).not.toContain("Edit and create files with apply_patch; put all hunks of one change in one patch.");
     expect(prompt).toBe(await head("anthropic", "claude-haiku-5-5"));
   });

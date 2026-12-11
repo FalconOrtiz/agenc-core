@@ -1,3 +1,5 @@
+import { resolveLightRequest } from "../session/light-request/settings.js";
+import { leanLightSystemText, leanMinimalSystemText } from "../session/light-request/system-text.js";
 import { resolveWebSearchMode, WEB_SEARCH_ON_INSTRUCTION } from "../tools/web-search-mode.js";
 /**
  * System prompt assembly — AgenC-owned sections, static-then-dynamic,
@@ -43,7 +45,7 @@ import {
   lightBudgetActions,
   LIGHT_BUDGET_DEADLINE,
 } from "./light-budget-prompt.js";
-import { lightEditsWithApplyPatch, lightStatesTaskLimits, lightUsesGlmTuning } from "../tools/light-profile.js";
+import { lightEditsWithApplyPatch, lightStatesTaskLimits, lightUsesGeminiBatching, lightUsesDeepSeekPrompt, lightUsesDeepSeekWorkRules, lightUsesDeepSeekWrite, lightUsesGlmTuning, lightUsesQwenTuning } from "../tools/light-profile.js";
 import { spawnSync } from "node:child_process";
 import { platform as osPlatform, type as osType, release as osRelease } from "node:os";
 
@@ -86,6 +88,7 @@ import {
 import { getClientRenderingSection } from "./client-rendering.js";
 import { isLightPrintRun } from "./light-print.js";
 import { escalationStaysConfined } from "../sandbox/escalation/confinement.js";
+import { resourceLimitsLine } from "../utils/resource-limits.js";
 import {
   getLeanActionsSection,
   getLeanAgentToolSection,
@@ -597,14 +600,23 @@ export interface EnvInfoInputs {
   readonly provider?: string;
   readonly cwd: string;
   readonly sandboxExecutionBroker?: SandboxExecutionBrokerLike;
+  /** UTC calendar date (YYYY-MM-DD); defaults to today. */
+  readonly currentDate?: string;
 }
 
-/** env_info_simple — cwd, model, git branch, time, OS. AgenC-original. */
+/**
+ * Today's UTC date for the session tail. Day granularity keeps the tail
+ * byte-identical through a day, so continued and resumed requests reuse the
+ * cached prefix; it changes once when the date does.
+ */
+export function promptCurrentDateLine(currentDate?: string): string {
+  return `Current date (UTC): ${currentDate ?? new Date().toISOString().slice(0, 10)}`;
+}
+
+/** env_info_simple — cwd, model, git branch, OS, date. AgenC-original. */
 export function buildEnvInfoSection(inputs: EnvInfoInputs): string {
   const { model, provider, cwd } = inputs;
   const branch = readGitBranch(cwd, inputs.sandboxExecutionBroker);
-  // I-82: wall-clock OK here — display only, not a deadline.
-  const now = new Date().toISOString();
   // The first two lines below carry an explicit <cwd>...</cwd> anchor and a
   // disambiguation note. Agent-tree identifiers such as `/root/task1` are
   // not files; absolute Linux paths under `/root` are filesystem paths.
@@ -615,13 +627,16 @@ export function buildEnvInfoSection(inputs: EnvInfoInputs): string {
     `Platform: ${osPlatform()}`,
     `OS: ${osType()} ${osRelease()}`,
     provider ? `Model: ${model} (provider: ${provider})` : `Model: ${model}`,
-    `Current time (UTC): ${now}`,
+    promptCurrentDateLine(inputs.currentDate),
   ];
   if (branch !== null) {
     items.push(`Git branch: ${branch}`);
   } else {
     items.push(`Git branch: <not a git repository>`);
   }
+  // Only when a cgroup limit is stricter than what nproc and free report.
+  const limits = resourceLimitsLine();
+  if (limits !== null) items.push(limits);
   return joinSection("# Environment", items);
 }
 
@@ -1193,9 +1208,11 @@ export async function assembleSystemPrompt(
     ...(session.services?.sandboxExecutionBroker !== undefined
       ? { sandboxExecutionBroker: session.services.sandboxExecutionBroker }
       : {}),
+    ...(ctx.currentDate !== undefined ? { currentDate: ctx.currentDate } : {}),
   };
   // Managed routing is resolved later by the delegated concrete adapter.
-  const responseDetail = envInfoInputs.provider === "openai" || envInfoInputs.provider === "agenc"
+  const lightRequest = resolveLightRequest(session, envInfoInputs.provider);
+  const responseDetail = envInfoInputs.provider === "openai" || envInfoInputs.provider === "agenc" || lightRequest !== undefined
     ? null
     : getResponseDetailSection(ctx.responseDetailOverride);
 
@@ -1251,13 +1268,35 @@ export async function assembleSystemPrompt(
     readConfiguredLeanSystemPrompt(session),
     envInfoInputs.model,
   );
-  const staticSections: Array<string | null> = light
+  const staticSections: Array<string | null> = lightRequest?.short_system_prompt
+    ? [lightRequest.system_text === "minimal"
+        ? leanMinimalSystemText(cwd, lightRequest.tool_result_markers)
+        : leanLightSystemText(),
+        session.services?.runtimeOptions?.nonInteractive === true ? null : getMemoryInstructionsSection(opts.memoryInstructions),
+        typeof session.services?.runtimeOptions?.deadlineAt === "number" ? LIGHT_BUDGET_DEADLINE : null,
+      ]
+    : light
     ? [
         lightBudgetWorkflow(
           opts.outputStyle != null,
           lightEditsWithApplyPatch(envInfoInputs.provider, envInfoInputs.model),
           lightStatesTaskLimits(envInfoInputs.provider, promptEnvironment, envInfoInputs.model),
           lightUsesGlmTuning(envInfoInputs.provider, envInfoInputs.model),
+          session.services?.runtimeOptions?.nonInteractive === true,
+          lightUsesQwenTuning(envInfoInputs.provider, envInfoInputs.model),
+          lightUsesDeepSeekPrompt(envInfoInputs.provider, envInfoInputs.model),
+          lightUsesDeepSeekWorkRules(envInfoInputs.provider, envInfoInputs.model),
+          lightUsesDeepSeekWrite(envInfoInputs.provider, envInfoInputs.model),
+          // A tool policy can remove an editor (disabled_tools or a session
+          // tool policy); the head then does not name it. A child on its
+          // parent's provider and model reuses the parent's head
+          // (agents/run-agent.ts refreshChildBaseInstructions), so only a
+          // child on another model gets a head built from its own tools.
+          {
+            write: opts.enabledToolNames?.has("Write") ?? true,
+            applyPatch: opts.enabledToolNames?.has("apply_patch") ?? true,
+          },
+          lightUsesGeminiBatching(envInfoInputs.provider, envInfoInputs.model),
         ),
         lightBudgetSystem(),
         lightBudgetActions(),
@@ -1350,7 +1389,21 @@ export async function assembleSystemPrompt(
       () => lightPrint && memorySection !== null
         ? null
         : light ? `Workspace: ${cwd}` : buildEnvInfoSection(envInfoInputs),
-      "environment info includes wall-clock time and current branch",
+      "environment info includes the date and current branch",
+    ),
+    DANGEROUS_uncachedSystemPromptSection(
+      "current_date",
+      // Standard states the date inside # Environment; Light has no such
+      // section, so it gets the same line on its own.
+      () => light ? promptCurrentDateLine(envInfoInputs.currentDate) : null,
+      "the date changes once a day",
+    ),
+    DANGEROUS_uncachedSystemPromptSection(
+      "resource_limits",
+      // Standard states cgroup CPU and memory limits inside # Environment;
+      // Light gets the same line on its own, only when a limit applies.
+      () => light ? resourceLimitsLine() : null,
+      "read once per process; absent unless a cgroup limit is stricter than the host",
     ),
     DANGEROUS_uncachedSystemPromptSection(
       "language",
@@ -1403,7 +1456,7 @@ export async function assembleSystemPrompt(
 
   const sections: string[] = [
     ...staticParts,
-    SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
+    ...(lightRequest?.environment_in_system ? [] : [SYSTEM_PROMPT_DYNAMIC_BOUNDARY]),
     ...dynamicParts,
   ];
 

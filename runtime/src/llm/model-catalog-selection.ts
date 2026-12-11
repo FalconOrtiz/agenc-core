@@ -1,12 +1,15 @@
-import { publishedModelCatalogEntries } from "./registry/published-model-catalog.js";
+import { publishedModelCatalogEntries, publishedModelCatalogEntry } from "./registry/published-model-catalog.js";
+import { looksLikeGeminiChatModelId } from "./registry/gemini-live-models.js";
 import { resolveRegisteredModelCatalogEntry } from "./registry/model-catalog.js";
 import type { AgenCConfig } from "../config/schema.js";
 import {
+  BUILT_IN_PROVIDER_DEFINITIONS,
   BUILT_IN_PROVIDER_MODEL_CATALOG,
   providerLocalModelIdFromCatalog,
   type BuiltInProviderSlug,
 } from "./registry/provider-info.js";
 import { listRegisteredModelCatalogEntries } from "./registry/model-catalog.js";
+import { retiredBundledModel } from "./registry/model-retirement.js";
 import { hasDynamicProviderModelCatalog } from "./model-metadata.js";
 
 function editDistance(input: string, candidate: string): number {
@@ -25,13 +28,58 @@ function editDistance(input: string, candidate: string): number {
   return previous[candidate.length]!;
 }
 
+/**
+ * A Gemini chat model Core does not register yet. Google's live model list
+ * decides: a model it lists is accepted. Until this process has read that
+ * list (selection runs before a session's first lookup), an id shaped like a
+ * Gemini chat model id is accepted and the session's lookup or Google's own
+ * answer to the first request settles it; anything else still gets the
+ * did-you-mean error.
+ */
+function acceptsLiveGeminiModel(model: string): boolean {
+  if (publishedModelCatalogEntry("gemini", model) !== undefined) return true;
+  return publishedModelCatalogEntries("gemini") === undefined && looksLikeGeminiChatModelId(model);
+}
+
+/**
+ * What to tell someone whose model the bundled catalog says the provider has
+ * retired: the model, the date, and what to do. Undefined while the model is
+ * not retired, and whenever the provider's live list in this process has it.
+ * `now` is the clock the date is read against.
+ */
+export function retiredModelNotice(
+  provider: BuiltInProviderSlug,
+  model: string,
+  now: Date = new Date(),
+): string | undefined {
+  const retired = retiredBundledModel(provider, model, now);
+  if (retired === undefined) return undefined;
+  const name = BUILT_IN_PROVIDER_DEFINITIONS[provider].name;
+  return `${name} retired '${retired.model}' on ${retired.retiredOn}. Pick another model.`;
+}
+
+/** Refuse a model the bundled catalog says the provider has retired. */
+export function assertModelNotRetired(
+  provider: BuiltInProviderSlug,
+  model: string,
+  now: Date = new Date(),
+): void {
+  const notice = retiredModelNotice(provider, model, now);
+  if (notice !== undefined) throw new Error(notice);
+}
+
 /** Validate resolved intent before an interactive switch or startup mutates state. */
 export function assertModelCatalogSelection(
   config: AgenCConfig,
   provider: BuiltInProviderSlug,
   model: string,
   env: Readonly<Record<string, string | undefined>> = process.env,
+  now: Date = new Date(),
 ): void {
+  // Before any rule below accepts an id: a provider with its own list, an
+  // operator mapping, or OpenRouter's vendor/model shape would otherwise let
+  // a retired bundled model through unverified.
+  assertModelNotRetired(provider, model, now);
   if (provider === "openrouter") {
     const live = publishedModelCatalogEntries(provider);
     if (live?.some(entry => entry.model === model)) return;
@@ -50,6 +98,7 @@ export function assertModelCatalogSelection(
   if (models.includes(model) || listRegisteredModelCatalogEntries(provider).some(
     (entry) => entry.model === model,
   )) return;
+  if (provider === "gemini" && acceptsLiveGeminiModel(model)) return;
 
   let closest: string | undefined;
   let distance = Infinity;

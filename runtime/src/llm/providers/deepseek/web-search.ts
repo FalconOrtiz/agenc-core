@@ -13,8 +13,22 @@
  * @module
  */
 
-import { isEnvDefinedFalsy, isEnvTruthy } from "../../../utils/envBoolean.js";
-import { BUILT_IN_PROVIDER_BASE_URLS } from "../../registry/provider-info.js";
+import { readBodyBounded, type BoundedBody } from "../shared/bounded-body.js";
+import { waitForDeepSeekToolSlot } from "./tool-rate-limit.js";
+import {
+  clip,
+  deepSeekHttpFailureReason,
+  deepSeekRequestFailureReason,
+  deepSeekTimeoutReason,
+  deepSeekToolEndpoint,
+  parseHttpUrl,
+  record,
+  resolveDeepSeekToolSetting,
+  text,
+  type DeepSeekToolSetting,
+} from "./tool-api.js";
+
+export { isOfficialDeepSeekApiHost } from "./tool-api.js";
 
 /** Session environment switch; it wins over `[providers.deepseek] web_search`. */
 export const DEEPSEEK_WEB_SEARCH_ENV = "AGENC_DEEPSEEK_WEB_SEARCH";
@@ -29,57 +43,30 @@ export const DEEPSEEK_SEARCH_MAX_QUERY_CHARS = 128;
 export const DEEPSEEK_SEARCH_SUMMARY_MAX_CHARS = 600;
 
 const DEEPSEEK_SEARCH_TIMEOUT_MS = 30_000;
-const DEEPSEEK_SEARCH_MAX_RESPONSE_CHARS = 2_000_000;
-/** DeepSeek's own API host, taken from the provider registry. */
-const OFFICIAL_DEEPSEEK_API = new URL(BUILT_IN_PROVIDER_BASE_URLS.deepseek);
-const OFFICIAL_DEEPSEEK_SEARCH_URL = `${OFFICIAL_DEEPSEEK_API.origin}/v1/tools/search`;
+const DEEPSEEK_SEARCH_MAX_RESPONSE_BYTES = 2_000_000;
 const MIN_QUERY_CHARS_WITH_DOMAIN_OPERATORS = 24;
-const ERROR_MESSAGE_MAX_CHARS = 160;
 
 /**
  * `auto`: on for a deepseek session on DeepSeek's own API host when no
  * search endpoint is configured; `on`: on for every deepseek session;
  * `off`: never.
  */
-export type DeepSeekWebSearchSetting = "auto" | "on" | "off";
+export type DeepSeekWebSearchSetting = DeepSeekToolSetting;
 
 export function resolveDeepSeekWebSearchSetting(
   environmentValue: string | undefined,
   configured: boolean | undefined,
 ): DeepSeekWebSearchSetting {
-  if (isEnvTruthy(environmentValue)) return "on";
-  if (isEnvDefinedFalsy(environmentValue)) return "off";
-  if (configured === true) return "on";
-  if (configured === false) return "off";
-  return "auto";
-}
-
-function parseHttpUrl(raw: string): URL | undefined {
-  try {
-    const url = new URL(raw);
-    return url.protocol === "https:" || url.protocol === "http:" ? url : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-export function isOfficialDeepSeekApiHost(baseURL: string): boolean {
-  const url = parseHttpUrl(baseURL);
-  return url?.protocol === "https:" && url.hostname.toLowerCase() === OFFICIAL_DEEPSEEK_API.hostname;
+  return resolveDeepSeekToolSetting(environmentValue, configured);
 }
 
 /**
- * The search URL for a DeepSeek chat base URL. The official host always uses
- * the documented endpoint; another host (a proxy the session already sends
- * its key to) keeps its path prefix, so `https://gw.example/deepseek/v1`
- * becomes `https://gw.example/deepseek/v1/tools/search`.
+ * The search URL for a DeepSeek chat base URL (see
+ * {@link deepSeekToolEndpoint}): `https://gw.example/deepseek/v1` becomes
+ * `https://gw.example/deepseek/v1/tools/search`.
  */
 export function deepSeekSearchEndpoint(baseURL: string): string | undefined {
-  const url = parseHttpUrl(baseURL);
-  if (url === undefined) return undefined;
-  if (isOfficialDeepSeekApiHost(baseURL)) return OFFICIAL_DEEPSEEK_SEARCH_URL;
-  const prefix = url.pathname.replace(/\/+$/u, "").replace(/\/v1$/u, "");
-  return `${url.origin}${prefix}/v1/tools/search`;
+  return deepSeekToolEndpoint(baseURL, "search");
 }
 
 function codePoints(text: string): string[] {
@@ -148,26 +135,12 @@ export type DeepSeekSearchOutcome =
       readonly billed: true;
     }
   | { readonly kind: "empty"; readonly billed: false }
-  | { readonly kind: "failed"; readonly reason: string; readonly billed: false };
-
-function record(value: unknown): Record<string, unknown> | undefined {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
-
-function text(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const collapsed = value.replace(/\s+/gu, " ").trim();
-  return collapsed.length > 0 ? collapsed : undefined;
-}
-
-function clip(value: string, max: number): string {
-  if (value.length <= max) return value;
-  const head = value.slice(0, max);
-  const lastSpace = head.lastIndexOf(" ");
-  return `${(lastSpace >= max / 2 ? head.slice(0, lastSpace) : head).trimEnd()}…`;
-}
+  | {
+      readonly kind: "failed";
+      readonly reason: string;
+      /** Null after an unreadable HTTP 200. */
+      readonly billed: false | null;
+    };
 
 /** Summaries are page extracts in Markdown; heading marks only cost tokens. */
 function summaryText(value: unknown): string | undefined {
@@ -216,25 +189,6 @@ export function parseDeepSeekSearchResults(body: unknown): {
   return { hits, resultCount: results.length };
 }
 
-function redact(value: string, secret: string): string {
-  return secret.length > 0 ? value.split(secret).join("[redacted]") : value;
-}
-
-/** A short reason for the fallback note: status plus DeepSeek's own message. */
-function failureReason(status: number, body: string, apiKey: string): string {
-  let message: string | undefined;
-  try {
-    message = text(record(record(JSON.parse(body))?.error)?.message);
-  } catch {
-    message = undefined;
-  }
-  const cleaned = message
-    ?.replace(/\s*\(request_id:[^)]*\)\s*$/u, "")
-    .trim();
-  const detail = cleaned ? `: ${clip(redact(cleaned, apiKey), ERROR_MESSAGE_MAX_CHARS)}` : "";
-  return `HTTP ${status}${detail}`;
-}
-
 export interface DeepSeekSearchRequest {
   /** From {@link deepSeekSearchEndpoint}. */
   readonly endpoint: string;
@@ -249,6 +203,8 @@ export interface DeepSeekSearchRequest {
   readonly timeoutMs?: number;
   /** Proxy/TLS options for the session environment (`getProxyFetchOptions`). */
   readonly fetchOptions?: Readonly<Record<string, unknown>>;
+  /** Standalone tools share a process-wide account rate budget. */
+  readonly rateLimit?: boolean;
 }
 
 /**
@@ -264,14 +220,15 @@ export async function runDeepSeekSearch(
   const signal = request.signal
     ? AbortSignal.any([request.signal, timeout])
     : timeout;
-  const failed = (reason: string): DeepSeekSearchOutcome => ({
+  const failed = (reason: string, billed: false | null = false): DeepSeekSearchOutcome => ({
     kind: "failed",
     reason,
-    billed: false,
+    billed,
   });
-  let status: number;
-  let body: string;
+  let status: number | undefined;
+  let body: BoundedBody;
   try {
+    if (request.rateLimit) await waitForDeepSeekToolSlot("search", signal);
     const response = await fetch(request.endpoint, {
       ...(request.fetchOptions ?? {}),
       method: "POST",
@@ -290,26 +247,23 @@ export async function runDeepSeekSearch(
       }),
     } as RequestInit);
     status = response.status;
-    body = await response.text();
+    body = await readBodyBounded(response, DEEPSEEK_SEARCH_MAX_RESPONSE_BYTES, signal);
   } catch (error) {
     request.signal?.throwIfAborted();
-    if (timeout.aborted) {
-      return failed(`timed out after ${timeoutMs >= 1_000 ? `${Math.round(timeoutMs / 1_000)}s` : `${timeoutMs}ms`}`);
-    }
-    const message = error instanceof Error ? error.message : String(error);
-    return failed(`request failed: ${clip(redact(message, request.apiKey), ERROR_MESSAGE_MAX_CHARS)}`);
+    const billed = status === 200 ? null : false;
+    if (timeout.aborted) return failed(deepSeekTimeoutReason(timeoutMs), billed);
+    return failed(deepSeekRequestFailureReason(error, request.apiKey), billed);
   }
-  if (status !== 200) return failed(failureReason(status, body, request.apiKey));
-  if (body.length > DEEPSEEK_SEARCH_MAX_RESPONSE_CHARS) {
-    return failed("response too large");
-  }
+  if (status !== 200) return failed(deepSeekHttpFailureReason(status, body.text, request.apiKey));
+  // A successful response may already be billed even if its body is unusable locally.
+  if (body.overflow) return failed("response too large", null);
   let parsed: ReturnType<typeof parseDeepSeekSearchResults>;
   try {
-    parsed = parseDeepSeekSearchResults(JSON.parse(body));
+    parsed = parseDeepSeekSearchResults(JSON.parse(body.text));
   } catch {
     parsed = undefined;
   }
-  if (parsed === undefined) return failed("malformed response");
+  if (parsed === undefined) return failed("malformed response", null);
   if (parsed.resultCount === 0) return { kind: "empty", billed: false };
   return { kind: "results", hits: parsed.hits, billed: true };
 }

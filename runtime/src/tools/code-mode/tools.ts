@@ -1,6 +1,7 @@
 import type { FunctionCallOutputContentItem } from "../context.js";
 import type { Tool, ToolExecutionInjectedArgs, ToolResult } from "../types.js";
 import { validationErrorToolResult } from "../results.js";
+import { readToolRuntimeContext } from "../runtimes/context.js";
 import {
   buildExecToolDescription,
   buildWaitToolDescription,
@@ -178,6 +179,8 @@ async function executeCodeMode(
       error instanceof Error ? error.message : String(error),
     );
   }
+  // The session whose tool call runs exec owns the cell (see service.ts).
+  const owner = readToolRuntimeContext(args)?.invocation.session;
   const response = await service.execute({
     cellId: service.allocateCellId(),
     toolCallId: callId(args),
@@ -188,6 +191,7 @@ async function executeCodeMode(
     storedValues: await service.storedValues(),
     yieldTimeMs: parsed.yieldTimeMs ?? DEFAULT_EXEC_YIELD_TIME_MS,
     maxOutputTokens: parsed.maxOutputTokens,
+    ...(owner !== undefined ? { owner } : {}),
   });
   return codeModeRuntimeResponseToToolResult(response, {
     maxOutputTokens: parsed.maxOutputTokens,
@@ -221,12 +225,16 @@ export function createCodeModeTools(
 ): readonly Tool[] {
   const execTool: Tool = {
     name: CODE_MODE_EXEC_TOOL_NAME,
-    description: buildExecToolDescription(
-      codeModeToolDefinitionsFromTools(
-        opts.descriptionTools ?? opts.getEnabledTools(),
-        { stringArgumentFields: opts.stringArgumentFields },
-      ),
-    ),
+    // Built when read: a nested tool's description can follow the session
+    // (exec_command's hard-timeout switch, spawn_agent's live pairs).
+    get description(): string {
+      return buildExecToolDescription(
+        codeModeToolDefinitionsFromTools(
+          opts.descriptionTools ?? opts.getEnabledTools(),
+          { stringArgumentFields: opts.stringArgumentFields },
+        ),
+      );
+    },
     inputSchema: {
       type: "object",
       additionalProperties: false,

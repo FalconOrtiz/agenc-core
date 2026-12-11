@@ -47,6 +47,8 @@ import { lspDiagnosticsProducer } from "./lsp-diagnostics.js";
 import { mcpResourcesProducer } from "./mcp-resources.js";
 import { relevantMemoriesProducer } from "./relevant-memories.js";
 import { skillListingProducer } from "./skill-listing.js";
+import { delegationRequestProducer } from "./delegation-request.js";
+import { workspaceFilesProducer } from "./workspace-files.js";
 import type { Attachment } from "./types.js";
 import type { SandboxExecutionBrokerLike } from "../../sandbox/execution-broker.js";
 import type { AdmittedMemorySelector } from "../../memory/recall-contract.js";
@@ -101,6 +103,11 @@ export interface GetAttachmentsOptions {
    */
   readonly lightInstructionFilesLoaded?: boolean;
   /**
+   * Interactive DeepSeek Light: the first message of the conversation carries the workspace's file
+   * names (prompts/attachments/workspace-files.ts, tools/light-profile.ts lightUsesDeepSeekWorkRules).
+   */
+  readonly lightWorkspaceFiles?: boolean;
+  /**
    * Exact turn identity plus the authoritative root-human turn currently
    * bound to the session. The root turn can be absent or belong to another
    * turn during synthetic/internal follow-ups; provenance-sensitive
@@ -132,14 +139,22 @@ export interface GetAttachmentsOptions {
    */
   readonly loadedTools: readonly LLMTool[];
   /**
-   * Names of deferred tools that have been discovered (loaded into the
-   * visible catalog) via `system.searchTools` so far this session. Drives
-   * the deferred-tools delta producer's diff. Optional — when omitted,
-   * the producer treats the discovered set as empty (matches AgenC
-   * bootstraps with no discovery tool registered).
+   * Whether the session's tool catalog holds a tool, loaded or not: a tool
+   * this request does not carry that system.searchTools can load. Lazy, so
+   * a producer asks only on the turns that need it. Absent: unknown.
+   */
+  readonly catalogIncludes?: (toolName: string) => boolean;
+  /**
+   * Names of discovered tools (through `system.searchTools`, an exec yield
+   * or an escalation) that this request carries only because they were
+   * discovered. The deferred-tools delta producer announces these as added;
+   * it reports a tool as removed only when `loadedTools` no longer carries
+   * it. Optional: when omitted, the producer treats the set as empty
+   * (matches AgenC bootstraps with no discovery tool registered).
    *
    * Sourced at the call site from
-   * `session.services.registry.getDiscoveredToolNames?.() ?? new Set()`.
+   * `session.services.registry.getLoadedDeferredToolNames?.()`, then
+   * `getDiscoveredToolNames?.()`, then an empty set.
    */
   readonly discoveredToolNames?: ReadonlySet<string>;
   /**
@@ -188,6 +203,9 @@ export interface GetAttachmentsOptions {
       }>;
     }>;
   };
+  /** Load the Skill schema through the registry's policy-filtered discovery
+   * path when installed skills exist. Returns whether it is now callable. */
+  readonly ensureSkillTool?: () => boolean;
   /**
    * The session's fixed tool policy, when it has one (`agent.create`
    * `toolPolicy`). Decides which bundled skills the skill listing may name.
@@ -236,6 +254,7 @@ const PRODUCERS: readonly AttachmentProducer[] = [
   instructionUpdateProducer,
   criticalReminderProducer,
   productHelpProducer,
+  workspaceFilesProducer,
   memoryOnRequestProducer,
   outputStyleProducer,
   //
@@ -247,6 +266,9 @@ const PRODUCERS: readonly AttachmentProducer[] = [
   mcpResourcesProducer,
   fileMentionsProducer,
   skillListingProducer,
+  // Last, so on a session's first turn it follows the setup reminders that
+  // sessions share in the provider's prompt cache.
+  delegationRequestProducer,
 ];
 
 /**

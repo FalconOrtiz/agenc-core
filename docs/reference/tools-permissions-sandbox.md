@@ -179,6 +179,11 @@ Legacy `system.*` utilities (not the primary edit surface):
 | `system.delete` |
 | `system.move` |
 
+`system.move` refuses a destination that already exists unless `overwrite`
+is `true`. That holds for a file and for an empty directory. A directory
+that is not empty is never replaced, and neither is a directory by a file
+or a file by a directory.
+
 ### Shell / process
 
 | Name | Notes |
@@ -191,7 +196,7 @@ Legacy `system.*` utilities (not the primary edit surface):
 | `PowerShell` | Registered only when `pwsh`/`powershell` is on `PATH` **and** a unified-exec manager is available; **deferred** |
 
 Background processes and services. `exec_command` stops every process a
-command leaves behind when the command returns (a trailing `&`, `nohup`,
+command leaves behind when the command returns (a background job, `nohup`,
 `setsid`, a daemon that forks) and says so in the result, on a line after the
 footer: `[note: this command left processes running ... detach: true]`. The
 first such note of a session also says that nothing is left to stop and how to
@@ -223,6 +228,89 @@ with `yield_time_ms`. It cannot be combined with `tty`, and
 A detached service is not a managed session handle: it does not appear in
 `list_processes`, and `kill_process all: true` does not reach it.
 
+Long jobs. A command that is a flat list of simple commands (no subshell,
+brace group, `case`, `if`, loop, function, or command or process substitution
+anywhere; a backgrounded pipeline is fine) is refused before anything runs,
+and the refusal names `background: true`, when its last command doing real
+work is a background job followed by nothing but `echo`, `printf`, `true`,
+`:`, `sleep` or `disown`: written as `nohup cmd &`, `setsid cmd &`,
+`cmd & disown` or a trailing `cmd &`, that job would only be stopped by the
+cleanup above a moment after it starts. Everything else runs as before: a job
+followed by real work (`server & sleep 1; curl ...`, a test run, a `wait`)
+serves it, and nested forms are not judged even when their job trails; the
+cleanup stops what is left and the result says so. Commands with redirections after the job are treated as potentially useful work, including
+redirected builtins that feed a FIFO or socket. Only POSIX shells are
+scanned; quoted text, comments, here-document bodies and here-strings are
+skipped, and a command the scan cannot parse runs as before.
+`background: true` starts the command as a tracked session: the call returns
+after about a second with its `session_id`, `write_stdin` polls it,
+`kill_process` stops it, and session end stops it. It works inside the
+sandbox and cannot be combined with `detach`. Linux sandbox commands have
+private network namespaces: a server started with `background: true` is not
+reachable over loopback from later commands, even in the same conversation.
+For server checks, start the server with `&`, poll readiness in a bounded loop,
+run its clients, then stop it in the same command. Background sessions remain
+useful for builds and other long jobs whose results are files or output.
+Every live session of a
+conversation counts toward a ceiling of 8, ordinary yields included, and the
+ceiling acts at two points only: a `background: true` start is refused before
+it spawns, and a command that reaches its `timeoutMs` is stopped as before.
+An ordinary yield is never refused or stopped by it; as before, the manager's
+cap of 64 live processes bounds those. When a command reaches its `timeoutMs`
+it is not stopped:
+the call (or a `write_stdin` poll in progress) returns with its `session_id`
+and the note `[note: timeoutMs=N passed and the command is still running ...]`,
+and it stays a tracked session. Only an interrupt, a run deadline,
+`kill_process`, session end, or the 8-session limit stop it (at the limit the
+timeout stops it as before and the result says why). config.toml
+`exec_hard_timeout = true`, or `AGENC_EXEC_HARD_TIMEOUT=1` in the session
+environment, restores the hard timeout for exec_command (off by default; the
+schema then calls timeoutMs a hard timeout). Other callers of the manager
+(Monitor, PowerShell) keep the hard timeout. A background session that ends on
+its own while nothing shows it adds one line to the next `exec_command`,
+`write_stdin`, `kill_process` or `list_processes` result of its conversation:
+`[session N ended after 6m21s: exit 1 (...). write_stdin session_id=N returns
+its remaining output.]`, with the signal, and on Linux a likely out-of-memory
+kill when the cgroup `oom_kill` counter rose while it ran. When the turn ended,
+or the model kept to other tools, before any such result, the next turn of the
+conversation starts with the same lines as a runtime-only reminder; an idle
+session is never woken for it. A session the model or the user stopped gets no
+such line. A poll of a session
+that has printed nothing for a minute adds one line with its processes' state
+and CPU time, the CPU used since the previous check and the members that
+exited since then (Linux `/proc`, macOS `ps`; nothing on Windows). The line
+names the command's own processes only: AgenC's process broker, bubblewrap
+and session sandbox executor around the command are left out. In Light
+sessions a wait does not end at its yield while the command is clearly still
+working: when an `exec_command` yield passes (the default 30 s or a longer
+explicit `yield_time_ms`; not `background: true`, `tty` or `detach`), or the
+yield of an empty `write_stdin` poll passes (no yield or one of at least 30 s,
+of a session not started with `background: true`), and the command's own processes
+used at least a quarter of a CPU core since the previous check, the call keeps
+waiting, checking every 5 s, until the command exits, stops using CPU (a
+server waiting for requests, a `sleep`, a stalled script), its `timeoutMs`
+passes, or 240 s have passed since the call started. The result is then the
+command's exit with all its output instead of a `session_id` the model would
+poll with another model call. A prompt queued for the conversation, which the
+turn gives the model after the tool phase, ends the wait at once, with the
+command still running as a session, and so does the start of the deadline
+reserve of a run started with `--deadline`. An interrupt stops the wait as it
+stops a yield.
+Platforms without a process reader (Windows) keep the yield. A check that
+finds no process of the command left (its root gone, or in the persistent
+sandbox and the reusable command server only their executor) waits up to a
+second for its exit, so the result is the exit rather than a session that has
+ended. With
+`AGENC_DIAGNOSTICS_FILE` set, every wait that went past its yield writes one
+`exec_busy_wait` line: how it ended, how long it held the call, and the CPU
+share measured at each check.
+`AGENC_EXEC_WAIT_WHILE_BUSY=0` in the session environment turns this off;
+Standard sessions never wait past the yield. On Linux
+the environment note of the system prompt adds one line with the cgroup CPU
+quota and memory limit (cgroup v2 `cpu.max` and `memory.max` on the process's
+cgroup path, or the v1 controllers) when one is stricter than what `nproc` and
+`free` report; macOS and Windows get no line.
+
 Linux shell commands normally reuse a sandbox within their owning session.
 Each command has separate process state, cwd, environment, and output pipes;
 its remaining descendants are stopped before the next command starts. Stop,
@@ -234,6 +322,13 @@ continue to use that launcher. A failed session-sandbox startup is logged once
 and keeps that session on the per-command launcher without repeated retries.
 Set `sandbox.persistent_session = false` to use
 it for every command.
+
+Two tool defaults change for sandboxed commands that cannot write their usual
+cache directories. Go's build cache moves to the session temp root when
+`GOCACHE` (or its default) is not writable. npm's update check is turned off
+(`npm_config_update_notifier=false`) when npm cannot record it in its cache
+directory, because otherwise every `npm` and `npx` run would repeat it. An
+explicit `GOCACHE` or update-notifier setting in the environment is kept.
 
 #### Recovering background work
 
@@ -294,6 +389,32 @@ process containment broker exited without cleanup proof` / `could not verify
 descendant process cleanup`) and closes execution authority; that error is
 deliberately never suppressed or reported as a successful cleanup.
 
+**Paused shell commands.** When a command is stopped, its settlement waits
+500 ms after SIGTERM and then up to 10 s after SIGKILL for every process of
+its tree to exit. A process blocked in uninterruptible disk I/O (an external
+hard disk waking up, a slow read over USB) accepts SIGKILL but exits only when
+that I/O returns, so it can need the full wait. If a process is still alive
+after it, cleanup is unproven and the session's shell tools (`exec_command`,
+`write_stdin`, `Monitor`, `kill_process`, `list_processes`) are refused with
+`exec_unavailable`. The first refused call ends the turn with the bounded stop
+`exec_unavailable`; its message names the command, its session id and the
+pid still running, and says what to do. A call from a code-mode script ends
+the turn the same way, even when the script catches the error or runs on
+after `exec` yielded. That stop also outranks the task budget, the iteration
+limit, and a model call that fails or runs out of output recovery: a refusal
+that lands while the answer that reaches the task allocation is sampled, while
+such a call runs, or while a subagent's step-limit summary is written (when
+code mode can run nested tools) ends the turn with `exec_unavailable` instead
+of `task_budget`, `max_turns` or the error, after any summary already written.
+A user stop or an expired run deadline still comes first. A Stop hook that asks
+for more work does not override
+that stop. Before the next shell command AgenC
+runs the same cleanup proof again; once every recorded process is gone,
+commands run again and the transcript says so. It never resumes while a
+recorded process may still be alive. A failure no later proof can clear (a
+sandbox teardown, a lost process-table snapshot, Windows) keeps shell tools
+disabled for the rest of the session; start a new session then.
+
 ### Search / discovery / code intel
 
 | Name | Notes |
@@ -315,7 +436,54 @@ deliberately never suppressed or reported as a successful cleanup.
 | `LSP` | Language-server diagnostics / definition / references / symbols |
 | `WebSearch` | Web search (provider-native Grok path when available; in a DeepSeek session DeepSeek's Search API, see [deepseek-direct.md](../providers/deepseek-direct.md#web-search); else configured endpoint / DuckDuckGo) |
 | `XSearch` | Live X/Twitter search through an independent direct-xAI backend. Any tool-capable reasoning provider may invoke it when xAI credentials exist and `[providers.grok] x_search = true` |
-| `web_fetch` | Fetch URL → text/markdown |
+| `web_fetch` | Fetch URL → text/markdown (in a DeepSeek or direct Ollama Cloud session that never asks and has no `web_fetch` rule in effect, the provider's own fetch gets public pages after the same checks on the starting URL; both follow redirects on their servers, see [deepseek-direct.md](../providers/deepseek-direct.md#web-fetch) and [providers.md](providers.md#ollama-cloud); else a direct fetch that checks each redirect) |
+
+When a sub-agent calls `WebSearch`, `XSearch`, `web_fetch` or a media tool
+(`ImagineImage`, `ImagineVideo`, `ImagineSpeech`, `ImagineEdit`), the tool
+works from the sub-agent's own session, and one session's authority covers
+the whole call: endpoint, credential, auth mode (API key or sign-in),
+credential home and connection settings resolve together.
+
+- A tool on the session's own provider route (Grok's native search,
+  `web_fetch`'s `prompt` extraction, `XSearch` in a Grok session, the
+  session's own media route) uses the key or sign-in, base URL and auth
+  selection that session's model calls use. An explicit API-key selection
+  stays on its key even while a sign-in is stored. A ChatGPT sign-in does not
+  authorize OpenAI's image or video APIs, so an OpenAI session on one uses
+  `OPENAI_API_KEY` with `OPENAI_BASE_URL` (or OpenAI's URL) instead.
+- A separate backend (`XSearch` or xAI media from another provider's
+  session, a canonical media key, a configured search endpoint or search
+  provider key) resolves from that session's own environment and credential
+  home, honoring its `GROK_AUTH_MODE`, with each key and its URL taken as one
+  pair.
+- Requests a tool sends itself, or through a provider instance it builds or
+  rebuilds for the call, use the calling session's transport, including that
+  provider's sign-in refresh and discovery. Requests a tool makes through the
+  session's own provider instance (`web_fetch` prompt extraction, token
+  counting) use exactly the connection that session's model calls use.
+  Native token-count caches and in-flight counts stay within one provider
+  instance. A child with its own provider, a different transport, or a
+  replacement provider after key rotation gets a fresh count.
+  The transport is the session's own proxy (`HTTPS_PROXY`, `NO_PROXY`), client
+  certificate and key (`AGENC_CLIENT_CERT`, `AGENC_CLIENT_KEY`) and CA trust,
+  from the same environment its endpoint and key come from; it carries the
+  tool's fetches, searches, media requests and their downloads, model lists,
+  and the requests of a provider rebuilt for native search or `XSearch`.
+
+A session gets its provider environment and credential home when it is
+created: the root session from its client's environment and AgenC home, and
+each sub-agent (one `spawn_agent` starts, a task worker, an in-process
+teammate, a review delegate) its own copy of its parent's current ones. They
+seed the session's own provider state, the state its model calls use, and
+its tools read that state when they run: a key added or rotated in the
+session applies to its next tool call, and after creation a change in one
+session never reaches another. A sub-agent without its own provider state
+fails the call with an error rather than using its parent's.
+The session's permission mode and rules govern a provider fetch,
+and the model calls a tool makes are admitted on its own budget and run. A
+parent's key, sign-in, endpoint, connection settings or model is never used
+for a sub-agent's call, and a call with no usable credential fails with an
+error.
 
 There is **no** separate LIVE tool named `web_search`; that string is only a
 provider-native server-side tool id used internally by the Grok web-search
@@ -471,7 +639,7 @@ prefix once instead of the tool catalog of every request.
 | Name | Notes |
 | --- | --- |
 | `StructuredOutput` | Schema-bound when session has `outputSchema`; otherwise deferred passthrough |
-| `exec` | Code-mode JS exec. Registered only when `AGENC_CODE_MODE` is `1`/`true`/`on` **and** `quickjs-emscripten` loads. Then advertised. Not deferred-discoverable when off. REPL is gone. |
+| `exec` | Code-mode JS exec. Registered only when `AGENC_CODE_MODE` is `1`/`true`/`on` **and** `quickjs-emscripten` loads (from the runtime install, whatever the daemon's working directory). Then advertised. Not deferred-discoverable when off. REPL is gone. A script's nested tool calls run in the session and turn that started it, never in another session's turn (a parent and its sub-agents share the code-mode runtime), and are refused once that turn has ended; one still running then is cancelled, and a result it returns anyway is dropped (nothing shown, the script gets the refusal). Sub-agent scripts can call their permitted read-only, idempotent tools with object arguments, through the child's own permissions, sandbox restrictions and budget admission. Nested calls requiring approval or side effects remain refused. |
 | `wait` | Code-mode wait (same enablement as `exec`) |
 
 ### Default-visible vs deferred (high level)
@@ -540,7 +708,17 @@ without starting a model turn. Use `--persist user` to retain a rule in
 `config.toml` for new sessions; `/permissions export` displays the current
 rules. Persisted add/remove operations also refresh the live rule sources before
 reporting success, without selecting a different model or effort. A matching
-deny wins over allow rules in every mode, including bypass.
+deny wins over allow rules in every mode, including bypass. A whole-tool ask
+rule (for example `ImagineEdit`), and a PreToolUse hook that answers ask, still
+ask about every call in a mode that asks, but the tool's own check runs first on
+every path: a deny it reaches, such as a `FileRead` deny on the image the tool
+would send, is returned as a deny, and a safety check (a protected path) keeps
+its reason, so its card offers that one call only whether the ask came from the
+rule, the hook, or both. Because the tool's own check (which includes the
+permission mode) runs first, a hook that answers ask is refused in a mode that
+never asks: in `dontAsk` a hook ask ends as a deny rather than a card (default
+and `acceptEdits` still ask). In `auto` mode the safety classifier runs before a
+hook's card, so a classifier deny refuses the call before any card appears.
 Shell deny and ask rules with command content are checked before any approval
 prompt, including exact commands, wildcard/prefix patterns, compound commands
 and shell wrappers. Transparent launchers such as `env`, `command`, `nice`,
@@ -614,7 +792,9 @@ The shell write policy permits workspace content writes in `bypassPermissions`,
 `acceptEdits` and `auto`, and after approval otherwise. Default mode presents
 an approval card for a shell edit rather than rejecting an edit the user can
 approve. Literal shell mutation targets are tracked for file-history restore,
-including newly created files; dynamic targets may not be fully tracked.
+including newly created files; dynamic targets may not be fully tracked. The
+source and destination of `system.move` and the path of `system.delete` are
+tracked as well, when they are regular files or do not exist.
 Read operands, globs, pipes and redirects to `/dev/null` do not count as writes.
 Read-only substitutions such as `$(pwd)` run without a write approval. Embedded
 literal writes are classified, including protected targets. Opaque substitutions
@@ -625,9 +805,62 @@ continues to enforce outside-workspace boundaries in restricted modes.
 Protected writes and removals remain refused, including `.git`, `.agenc`,
 `.agents`, the AgenC home, shell and git config files and dangerous root
 removals. Outside-workspace deletion guards and the sandbox remain unchanged.
+Under `workspace-write` a native file write (Write, Edit, MultiEdit,
+apply_patch) is checked where it lands: through every link on its path,
+dangling links included, against each protected entry where it really is on
+disk (a `.git/hooks` linked to another folder), and for a file with other
+hard links, against those links too. A write that reaches a protected entry
+this way gets the same refusal and run-without-sandbox question as a write
+naming it. A standalone nested repository (`sub/.git`, not a `.git/modules`
+submodule) is protected the same way: its execution and redirection surface is
+read-only so a later host-side git descending into it through a gitlink cannot
+run a planted hook, config key or alternates redirect. Narrowing applies only to
+a real repository (a `.git` with `HEAD` and an `objects` directory); a `.git`
+that is not a repository stays fully read-only, so a confined command cannot
+leave a repository skeleton under a `.git` the workspace never initialized.
+A nested repository that appears while a command runs is moved aside, not
+deleted: when the command ends, its `.git` is renamed in place to
+`.git.agenc-moved-<time>-<id>`, a name git does not use, so the folder is no longer
+a repository and no later git command runs its hooks or config, while every file
+is kept. Only if it cannot be moved is its `.git` removed instead, and if it can be
+neither moved nor removed it is left in place. In every case the command fails and
+its output says which happened and where. AgenC cannot tell who made such a
+repository: if you made it yourself, check its hooks and config before renaming it
+back to `.git`.
+AgenC's own git status refresh in the footer no longer descends into submodules,
+so a submodule's own state is not shown there and its hooks never run from the
+refresh. A nested `.git` that is a pointer (a gitfile or a symlink), not a
+directory, is a descent redirect in the same way. The file tools refuse
+creating or rewriting one. On the Linux shell path, an existing gitfile pointer
+that points at writable workspace data, or that does not resolve, is bound
+read-only. A benign one, such as a linked worktree's or an absorbed submodule's
+`.git`, which points into the protected `.git/worktrees` or `.git/modules`, stays
+writable so the worktree can still be removed. A pointer that a command creates,
+rewrites or replaces during its run so that it points at writable data is moved
+aside like a nested repository (removed only if it cannot be moved), and the
+command fails; an existing pointer left unchanged is kept. On macOS the sandbox
+profile refuses, at any depth below a writable root, writes to a nested `.git`
+entry itself and to its execution surface: a command cannot create a nested
+`.git`, rename a directory onto one, create a gitfile or symlink pointer there,
+or write a nested hook or config, while inert writes inside an existing nested
+repository (refs, objects, HEAD) still work. macOS has no run-time monitor, so it
+refuses these up front where Linux moves them aside after the command. Each
+file tool call is also bound to the files it was checked
+against before any approval prompt: if a link on its path is pointed
+elsewhere before it runs, the tool changes, reads or sends nothing and says
+to run the call again.
 Only the combined approvals-and-sandbox bypass lifts the existing guards for
 undeterminable targets and outside removals. `exec_command`'s `workdir` keeps
 its existing workspace/additional-directory checks.
+
+Under that combined bypass, the shell policy also permits moving an existing
+whole `.git` directory to an absent `.git` path inside the same workspace.
+This lets an application directory replacement restore its repository metadata
+from the backup directory. Both paths must be concrete and resolve without
+symlinks, and neither may sit under another protected directory or explicit
+protected root. Existing destinations, worktree pointer files, deletion of
+`.git`, and direct writes to its contents remain protected. Approval bypass
+with an active sandbox does not enable this exception.
 
 Calls in a model tool batch settle independently. A failed shell call does not
 cancel other calls; the model receives every result before deciding what to do
@@ -817,6 +1050,16 @@ protected with the sandbox off. The model's explicit way out is unchanged:
 one card before the call runs, or granted without a card under
 `bypassPermissions`.
 
+`sandbox_permissions` takes `"default"`, `"require_escalated"` or
+`"with_additional_permissions"`. On `exec_command` and `write_stdin`, a value
+that can only mean the default sandbox (`"use_default"`, `"none"`, an empty
+string or `null`, in any letter case, with a space or hyphen for the
+underscore) is read as `"default"` before any hook, rule or approval sees the
+call; no value is ever read as an escalation. Any other value refuses the call
+with a message that names the value and the three modes
+(`runtime/src/tools/system/sandbox-permission-values.ts`,
+`runtime/src/tools/schema-errors.ts`).
+
 ### Mobile session-wide approval
 
 Remote clients may settle the currently pending request with
@@ -946,10 +1189,14 @@ cookies, or plugin storage writable to a confined child.
 
 `protectAgencHomeUnderWritableRoot`
 (`runtime/src/sandbox/agenc-home-protection.ts`) adds the canonical home to
-`reservedReadOnlyPaths` through `protectDesktopAuthority`. Detection walks
-`getWritableRootsWithCwd` on the **granted** profile (`grantedProfile`), so a
+`reservedReadOnlyPaths` through `protectDesktopAuthority`. Detection checks
+the writable roots of the **granted** profile (`grantedProfile`), so a
 per-command extra write root that contains home still reserves it without
-widening the base profile. `sandboxAgencHome` canonicalizes the bound
+widening the base profile. It reads only the root paths
+(`getWritableRootPathsWithCwd`, the same roots `getWritableRootsWithCwd`
+lists): their read-only carve-outs and the nested-repository scan are
+computed where a sandbox is built, not again for this check on every tool
+call. `sandboxAgencHome` canonicalizes the bound
 session home (`configStore.homeContext.path`) and prefers it over the
 environment, including symlink aliases.
 

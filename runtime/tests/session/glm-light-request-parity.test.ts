@@ -153,8 +153,6 @@ test.each([
 });
 
 test.each([
-  ["deepseek", "deepseek-v4-pro"],
-  ["deepseek", "deepseek-flash"],
   ["openai", "gpt-6-luna"],
 ] as const)("Light request after exec yield adds only kill_process: %s %s", async (provider, model) => {
   const configStore = createTestConfigStore();
@@ -203,12 +201,45 @@ test.each([
   expect(JSON.stringify(withoutKill)).toBe(JSON.stringify({ ...baseline, options: baselineOptions }));
 });
 
+// Native DeepSeek Light publishes write_stdin and kill_process with its first
+// request (stable core catalog), so an exec yield loads nothing new. Neither
+// path changes a tool schema, and neither announces the companions as newly
+// available: the request after the yield only appends the call and its result.
+test.each([
+  ["deepseek", "deepseek-v4-pro"],
+  ["deepseek", "deepseek-flash"],
+] as const)("DeepSeek Light request after exec yield keeps the published core catalog: %s %s", async (provider, model) => {
+  const configStore = createTestConfigStore();
+  const before = await captureRequests(provider, model, false, configStore, true);
+  const after = await captureRequests(provider, model, true, configStore, true);
+  expect(after[0]).toBe(before[0]);
+  expect(after[1]).toBe(before[1]);
+
+  const first = JSON.parse(after[0]!) as { messages: LLMMessage[]; options: LLMChatOptions };
+  const current = JSON.parse(after[1]!) as typeof first;
+  const firstNames = first.options.tools!.map(tool => tool.function.name);
+  expect(firstNames).toContain("write_stdin");
+  expect(firstNames).toContain("kill_process");
+  expect(JSON.stringify(current.options.tools)).toBe(JSON.stringify(first.options.tools));
+  expect(JSON.stringify(current.messages)).not.toContain("deferred tools are now available");
+  expect(JSON.stringify(current.messages.slice(0, first.messages.length))).toBe(JSON.stringify(first.messages));
+  const appended = current.messages.slice(first.messages.length);
+  expect(appended.map(message => message.role)).toEqual(["assistant", "tool"]);
+  expect(typeof appended[1]!.content === "string" && appended[1]!.content.includes("session_id=71")).toBe(true);
+});
+
 // The Luna lane: the production OpenAI API provider and the Responses request
 // bodies it sends, beside the provider-neutral requests above.
+interface ResponsesTool {
+  readonly name: string;
+  readonly description?: string;
+}
+
 interface ResponsesBody {
   readonly input: ReadonlyArray<{ readonly type: string; readonly output?: string;
+    readonly role?: string; readonly tools?: ReadonlyArray<ResponsesTool>;
     readonly content?: ReadonlyArray<{ readonly type: string; readonly text: string }> }>;
-  readonly tools: ReadonlyArray<{ readonly name: string; readonly description?: string }>;
+  readonly tools: ReadonlyArray<ResponsesTool>;
 }
 
 test("first Light Responses request parity on the OpenAI API: openai gpt-6-luna", async () => {
@@ -225,25 +256,41 @@ test("Light Responses request after exec yield adds only kill_process: openai gp
   const after = await captureRequests("openai", "gpt-6-luna", true, configStore, true, "responses");
   expect(after[0]).toBe(before[0]);
 
+  const first = JSON.parse(before[0]!) as ResponsesBody;
   const baseline = JSON.parse(before[1]!) as ResponsesBody;
   const current = JSON.parse(after[1]!) as ResponsesBody;
-  expect(baseline.tools.map(tool => tool.name)).toContain("write_stdin");
-  expect(baseline.tools.map(tool => tool.name)).not.toContain("kill_process");
-  const addedTools = current.tools.filter(tool => tool.name === "kill_process");
+  // Cache-preserving Responses requests retain the initial top-level tools.
+  // Both yield callbacks load write_stdin; only the current one adds kill_process.
+  expect(baseline.tools).toEqual(first.tools);
+  expect(current.tools).toEqual(first.tools);
+  expect(first.tools.map(tool => tool.name)).not.toContain("write_stdin");
+  expect(first.tools.map(tool => tool.name)).not.toContain("kill_process");
+  expect(first.input.filter(item => item.type === "additional_tools")).toEqual([]);
+  const baselineAddition = baseline.input.at(-1)!;
+  const currentAddition = current.input.at(-1)!;
+  expect(baselineAddition.type).toBe("additional_tools");
+  expect(currentAddition.type).toBe("additional_tools");
+  expect(baseline.input.filter(item => item.type === "additional_tools")).toEqual([baselineAddition]);
+  expect(current.input.filter(item => item.type === "additional_tools")).toEqual([currentAddition]);
+  expect(baselineAddition.role).toBe("developer");
+  expect(currentAddition.role).toBe("developer");
+  expect(baselineAddition.tools!.map(tool => tool.name)).toEqual(["write_stdin"]);
+  expect(currentAddition.tools!.map(tool => tool.name).sort()).toEqual(["kill_process", "write_stdin"]);
+  const addedTools = currentAddition.tools!.filter(tool => tool.name === "kill_process");
   expect(addedTools).toHaveLength(1);
   expect(current.input.some(item => item.type === "function_call_output" && item.output?.includes("session_id=71"))).toBe(true);
 
   // The discovery notice gains exactly the new tool's line.
-  const baselineNotice = baseline.input.at(-1)!;
+  const baselineNotice = baseline.input.at(-2)!;
   const noticeLines = baselineNotice.content![0]!.text.split("\n");
   const pollingLine = noticeLines.findIndex(line => line.startsWith("write_stdin: "));
   expect(pollingLine).toBeGreaterThan(0);
   noticeLines.splice(pollingLine, 0, `kill_process: ${addedTools[0]!.description}`);
-  expect(current.input.at(-1)).toEqual({ ...baselineNotice,
+  expect(current.input.at(-2)).toEqual({ ...baselineNotice,
     content: [{ ...baselineNotice.content![0]!, text: noticeLines.join("\n") }] });
 
   // Every other byte of the Responses body is unchanged.
-  const withoutKill = { ...current, input: [...current.input.slice(0, -1), baselineNotice],
-    tools: current.tools.filter(tool => tool.name !== "kill_process") };
+  const withoutKill = { ...current, input: [...current.input.slice(0, -2), baselineNotice,
+    { ...currentAddition, tools: currentAddition.tools!.filter(tool => tool.name !== "kill_process") }] };
   expect(JSON.stringify(withoutKill)).toBe(before[1]);
 });

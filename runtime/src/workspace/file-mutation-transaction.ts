@@ -1,5 +1,5 @@
-import { WorkspaceFileMutationPreEffectConflictError, WorkspaceBoundReadFileTooLargeError, markWorkspaceMutationNoEffect } from "./file-mutation-evidence.js";
-export { WorkspaceFileMutationPreEffectConflictError, WorkspaceBoundReadFileTooLargeError, type WorkspaceMutationNoEffectEvidence, markWorkspaceMutationNoEffect, workspaceMutationNoEffectEvidence, describeWorkspaceMutationNoEffect } from "./file-mutation-evidence.js";
+import { WorkspacePathIdentityChangedError, WorkspaceFileMutationPreEffectConflictError, WorkspaceBoundReadFileTooLargeError, WorkspaceTargetChangedSinceCheckError, markWorkspaceMutationNoEffect } from "./file-mutation-evidence.js";
+export { WorkspaceFileMutationPreEffectConflictError, WorkspaceBoundReadFileTooLargeError, WorkspaceTargetChangedSinceCheckError, type WorkspaceMutationNoEffectEvidence, markWorkspaceMutationNoEffect, workspaceMutationNoEffectEvidence, describeWorkspaceMutationNoEffect } from "./file-mutation-evidence.js";
 import { constants } from "node:fs";
 import type { BigIntStats, Stats } from "node:fs";
 import { open, readFile, realpath, stat } from "node:fs/promises";
@@ -19,6 +19,7 @@ import {
 } from "node:path";
 
 import { WorkspaceMutationError } from "./mutation-error.js";
+import { LinuxBoundFileCreate } from "./linux-bound-file-create.js";
 import { windowsCommandLineUtf16CodeUnits } from "../utils/supervisedProcess.js";
 import { issueBoundReadOnlyCwdCapability, type BoundReadOnlyCwdCapability } from "../sandbox/bound-readonly-cwd.js";
 import { boundReadOnlyBwrapFailedToStart, prepareBoundReadOnlyBwrapLaunch, type BoundReadOnlyBwrapLaunch } from "../sandbox/linux-launcher/bound-bwrap.js";
@@ -61,6 +62,8 @@ export type WorkspaceFilePathObservedState =
 export interface WorkspaceFilePathTransactionGuard {
   readonly path: string;
   readonly targetExisted: boolean;
+  /** `dev:ino` of the target the guard bound when it existed, else null. */
+  readonly targetIdentity: string | null;
   readonly backupContent?: Buffer;
   readonly assertOriginalState: () => Promise<void>;
   readonly assertState: (
@@ -91,15 +94,6 @@ export interface WorkspaceFilePathTransactionGuard {
   readonly dispose: () => Promise<void>;
 }
 
-class WorkspacePathIdentityChangedError extends WorkspaceMutationError {
-  constructor(path: string) {
-    super(
-      "PATH_IDENTITY_CHANGED",
-      `Workspace path identity changed or its content no longer matches before the write to ${path}; no filesystem mutation was authorized.`,
-    );
-    this.name = "WorkspacePathIdentityChangedError";
-  }
-}
 
 export class WorkspaceFileMutationPathBindingUnavailableError extends WorkspaceMutationError {
   constructor(path: string, cause?: unknown) {
@@ -200,6 +194,7 @@ export interface WorkspaceBoundTextWindow {
   readonly startLine: number;
   readonly endLine: number;
   readonly totalLines: number;
+  readonly totalLinesIsLowerBound?: true;
   readonly numLines: number;
   readonly isPartial: true;
   readonly stats: WorkspaceBoundReadFileStats;
@@ -285,6 +280,7 @@ export interface WorkspaceBoundFileReadCapability extends WorkspaceBoundReadCapa
     offset: number,
     limit: number,
     maxBytes: number,
+    completeLineCount?: boolean,
   ) => Promise<WorkspaceBoundTextWindow>;
 }
 
@@ -359,6 +355,7 @@ interface BoundHelperMessage {
   readonly startLine?: number;
   readonly endLine?: number;
   readonly totalLines?: number;
+  readonly totalLinesIsLowerBound?: true;
   readonly numLines?: number;
   readonly stdoutBase64?: string;
   readonly stderrBase64?: string;
@@ -1419,7 +1416,6 @@ const BOUND_READ_WORKER_SOURCE = String.raw`
 import { spawn } from "node:child_process";
 import { constants } from "node:fs";
 import { lstat, open, stat } from "node:fs/promises";
-import { createInterface } from "node:readline";
 
 const send = (value) => process.stdout.write(JSON.stringify(value) + "\n");
 const identity = (value) => ({
@@ -1725,23 +1721,75 @@ try {
       const selected = [];
       let totalLines = 0;
       const input = opened.handle.createReadStream({
-        encoding: "utf8",
-        autoClose: false,
-        start: 0,
+        encoding: "utf8", highWaterMark: 64 * 1024, autoClose: false, start: 0,
       });
-      const reader = createInterface({ input, crlfDelay: Infinity });
-      try {
-        for await (const line of reader) {
-          totalLines += 1;
-          if (totalLines >= offset && selected.length < limit) {
-            selected.push(line);
+      let countedBytes = 0;
+      let totalLinesIsLowerBound;
+      let selectedBytes = 0;
+      let windowFull = false;
+      let line = "";
+      let lineBytes = 0;
+      let hasLineContent = false;
+      let skipLF = false;
+      // Readline buffers an entire line even outside the requested window. Scan
+      // fixed-size chunks instead, retaining only complete lines that fit the cap.
+      // Keep this scanner in sync with sliceTextFileByLineStream in file-read.ts.
+      const append = (part) => {
+        hasLineContent ||= part.length > 0;
+        if (totalLines + 1 < offset || selected.length >= limit || windowFull) return;
+        const bytes = Buffer.byteLength(part, "utf8");
+        if (selectedBytes + lineBytes + bytes + (selected.length > 0 ? 1 : 0) > maxBytes) {
+          if (!command.completeLineCount || selected.length === 0) {
+            throw Object.assign(new Error(
+              "bound text window exceeds the requested byte limit",
+            ), { code: "FILE_TOO_LARGE" });
           }
-          if (selected.length >= limit) break;
+          windowFull = true;
+          line = "";
+          lineBytes = 0;
+          return;
         }
+        line += part;
+        lineBytes += bytes;
+      };
+      const finishLine = () => {
+        totalLines += 1;
+        if (totalLines >= offset && selected.length < limit && !windowFull) {
+          selectedBytes += lineBytes + (selected.length > 0 ? 1 : 0);
+          selected.push(line);
+        }
+        line = "";
+        lineBytes = 0;
+        hasLineContent = false;
+      };
+      try {
+        chunks: for await (const chunk of input) {
+          // Match the ordinary reader: exact window, bounded optional count.
+          if (command.completeLineCount && countedBytes >= 1024 * 1024 &&
+              (selected.length >= limit || windowFull)) {
+            totalLinesIsLowerBound = true;
+            break;
+          }
+          countedBytes += Buffer.byteLength(chunk, "utf8");
+          let start = skipLF && chunk.startsWith("\n") ? 1 : 0;
+          skipLF = false;
+          const breaks = /\r\n|\r|\n/g;
+          breaks.lastIndex = start;
+          let match;
+          while ((match = breaks.exec(chunk)) !== null) {
+            append(chunk.slice(start, match.index));
+            finishLine();
+            start = match.index + match[0].length;
+            skipLF = start === chunk.length && match[0] === "\r";
+            if (!command.completeLineCount && selected.length >= limit) break chunks;
+          }
+          append(chunk.slice(start));
+        }
+        if (hasLineContent) finishLine();
       } finally {
-        reader.close();
         input.destroy();
       }
+
       const content = selected.join("\n");
       if (Buffer.byteLength(content, "utf8") > maxBytes) {
         send({
@@ -1767,6 +1815,7 @@ try {
           startLine: offset,
           endLine,
           totalLines,
+          totalLinesIsLowerBound,
           numLines: selected.length,
         });
       }
@@ -3557,6 +3606,7 @@ class BoundDirectoryHelper {
     readonly offset: number;
     readonly limit: number;
     readonly maxBytes: number;
+    readonly completeLineCount?: boolean;
   }): Promise<WorkspaceBoundTextWindow> {
     const relativeSegments = this.#relativeSegments(input.relativePath);
     const expectedPath = resolve(this.#readRootPath, ...relativeSegments);
@@ -3564,6 +3614,7 @@ class BoundDirectoryHelper {
       {
         type: "mutate",
         operation: "read_text_window",
+        completeLineCount: input.completeLineCount,
         name: relativeSegments.at(-1),
         parentSegments: [],
         expectedKind: "file",
@@ -3593,6 +3644,7 @@ class BoundDirectoryHelper {
       startLine: message.startLine,
       endLine: message.endLine,
       totalLines: message.totalLines,
+      ...(message.totalLinesIsLowerBound ? { totalLinesIsLowerBound: true as const } : {}),
       numLines: message.numLines,
       isPartial: true,
       stats: message.stats,
@@ -4412,8 +4464,9 @@ export async function bindWorkspaceFileReadCapability(
           expectedIdentity: exactFile.identity,
           maxBytes,
         }),
-      readTextWindow: (offset, limit, maxBytes) =>
+      readTextWindow: (offset, limit, maxBytes, completeLineCount) =>
         lease.use().readTextWindow({
+          completeLineCount,
           relativePath,
           expectedIdentity: exactFile.identity,
           offset,
@@ -4655,8 +4708,25 @@ export async function captureWorkspaceFilePathTransactionGuard(
       }
     : null;
   let directoryHelper: BoundDirectoryHelper | undefined;
+  let fileCreateBinding: Promise<LinuxBoundFileCreate | undefined> | undefined;
+  let disposed = false;
+
+  const assertActive = (): void => {
+    if (disposed) throw new Error("workspace file transaction guard is disposed");
+  };
+  const bindFileCreate = (): Promise<LinuxBoundFileCreate | undefined> => {
+    assertActive();
+    // Missing ancestors still need the helper's checked directory walk.
+    if (!parentIdentity.targetExisted) return Promise.resolve(undefined);
+    return fileCreateBinding ??= LinuxBoundFileCreate.bind(parentIdentity.expectedPath, {
+      dev: parentIdentity.anchorDev,
+      ino: parentIdentity.anchorIno,
+      mode: parentIdentity.anchorMode,
+    });
+  };
 
   const ensureDirectoryHelper = async (): Promise<BoundDirectoryHelper> => {
+    assertActive();
     if (directoryHelper !== undefined) return directoryHelper;
     try {
       // Successful startup is also the platform capability probe: the child
@@ -4677,7 +4747,9 @@ export async function captureWorkspaceFilePathTransactionGuard(
     expected: WorkspaceFilePathExpectedState,
     operation: "write" | "remove",
   ): Promise<void> => {
+    assertActive();
     if (operation === "write" && expected.kind === "content") return;
+    if (operation === "write" && await bindFileCreate() !== undefined) return;
     await ensureDirectoryHelper();
   };
 
@@ -4686,7 +4758,13 @@ export async function captureWorkspaceFilePathTransactionGuard(
     content: Buffer,
     onEffectStart?: () => void,
   ): Promise<void> => {
+    assertActive();
     if (expected.kind === "missing") {
+      const binding = await bindFileCreate();
+      if (binding !== undefined) {
+        currentTargetIdentity = await binding.create(identity.expectedPath, content, onEffectStart);
+        return;
+      }
       const helper = await ensureDirectoryHelper();
       const createdIdentity = await helper.mutate({
         pathIdentity: identity,
@@ -4736,6 +4814,7 @@ export async function captureWorkspaceFilePathTransactionGuard(
     expected: WorkspaceFilePathExpectedState,
     onEffectStart?: () => void,
   ): Promise<void> => {
+    assertActive();
     if (expected.kind !== "content" || currentTargetIdentity === null) {
       throw new WorkspacePathIdentityChangedError(identity.expectedPath);
     }
@@ -4807,6 +4886,7 @@ export async function captureWorkspaceFilePathTransactionGuard(
   return {
     path: identity.expectedPath,
     targetExisted: backup.existed,
+    targetIdentity: identity.targetExisted ? `${identity.anchorDev}:${identity.anchorIno}` : null,
     ...(backup.content !== undefined
       ? { backupContent: Buffer.from(backup.content) }
       : {}),
@@ -4817,6 +4897,8 @@ export async function captureWorkspaceFilePathTransactionGuard(
     writeBoundContent,
     removeBoundEntry,
     dispose: async () => {
+      disposed = true;
+      await (await fileCreateBinding)?.dispose();
       await directoryHelper?.dispose();
     },
   };
@@ -4860,6 +4942,12 @@ export async function executeWorkspaceFileMutation(input: {
   readonly writeUsesBoundMutation?: boolean;
   /** Decodes the observed post-write bytes before comparing to afterText. */
   readonly decodeObserved?: (content: Buffer) => string;
+  /**
+   * The target this call was checked against (tools/bound-targets.ts): its
+   * canonical path and `dev:ino`, or null when it did not exist. A target the
+   * guard binds that is not this file refuses the write before any effect.
+   */
+  readonly expectedTarget?: { readonly canonical: string; readonly identity: string | null };
   readonly testHooks?: WorkspaceFileMutationTestHooks;
 }): Promise<void> {
   let guard: WorkspaceFilePathTransactionGuard;
@@ -4868,6 +4956,13 @@ export async function executeWorkspaceFileMutation(input: {
   } catch (error) {
     // No target syscall has run, so this remains a true pre-effect failure.
     throw markWorkspaceMutationNoEffect(error, "pre_effect");
+  }
+  if (
+    input.expectedTarget !== undefined &&
+    (guard.path !== input.expectedTarget.canonical || guard.targetIdentity !== input.expectedTarget.identity)
+  ) {
+    await guard.dispose();
+    throw markWorkspaceMutationNoEffect(new WorkspaceTargetChangedSinceCheckError(input.path), "pre_effect");
   }
 
   try {
