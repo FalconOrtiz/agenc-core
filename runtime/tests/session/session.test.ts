@@ -18,6 +18,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -77,7 +78,6 @@ import {
   readProviderIdentity,
 } from "../../src/llm/provider.js";
 import { createGeminiEndpointPlan } from "../../src/llm/providers/gemini/endpoint-plan.js";
-import type { AuthBackend } from "../../src/auth/backend.js";
 import { clearSession } from "../../src/commands/clear.js";
 import {
   createCsvAgentInvocationEnvelope,
@@ -321,13 +321,7 @@ function buildSession(
       ...(overrides.readSavedApiKey !== undefined
         ? { readSavedApiKey: overrides.readSavedApiKey }
         : {}),
-      ...(services.authBackend !== undefined
-        ? { authBackend: services.authBackend }
-        : {}),
       sessionId: "conv-test",
-      ...(services.authSubscriptionTier !== undefined
-        ? { subscriptionTier: services.authSubscriptionTier }
-        : {}),
       resolvePreparationRequest: (selection) => {
         const currentConfig = configStore.current();
         const runtimeRequest = resolveProviderRuntimeRequest({
@@ -1389,10 +1383,22 @@ describe("Session.consumePendingProviderSwitch", () => {
       model: "gpt-5-mini",
     });
 
+    const releaseSpy = vi.spyOn(ProviderHttpClient.prototype, "releaseTransports");
+    const retired = (session.provider as unknown as { client: ProviderHttpClient }).client;
+
     await consumePendingProviderSwitch(session);
 
     expect(resetSpy).toHaveBeenCalled();
     expect(bindSpy).toHaveBeenCalledWith("conv-test");
+    // The provider that was switched away from closes what it kept open.
+    expect(releaseSpy.mock.contexts).toEqual([retired]);
+
+    // And the session's shutdown does the same for the provider it ends with.
+    const current = (session.provider as unknown as { client: ProviderHttpClient }).client;
+    expect(current).not.toBe(retired);
+    releaseSpy.mockClear();
+    await session.shutdown();
+    expect(releaseSpy.mock.contexts).toEqual([current]);
   });
 
   it("plans a switched session with its bound provider's model info, not a slug-only lookup", async () => {
@@ -1577,21 +1583,6 @@ describe("Session.consumePendingProviderSwitch", () => {
         OPENAI_API_KEY: undefined,
       },
       async () => {
-        const vendKey = vi.fn(() => {
-          throw new Error("managed key vending should not run for BYOK");
-        });
-        const authBackend: AuthBackend = {
-          kind: "remote",
-          login: () => ({ authenticated: true, provider: "remote" }),
-          logout: () => ({ authenticated: false }),
-          whoami: () => ({ authenticated: true, provider: "remote" }),
-          vendKey,
-          inferAgencModel: () => ({
-            provider: "openai",
-            model: "gpt-5",
-          }),
-          getSubscriptionTier: () => "free",
-        };
         const session = buildSession({
           services: {
             provider: createProvider("grok", {
@@ -1601,8 +1592,6 @@ describe("Session.consumePendingProviderSwitch", () => {
             providerEnvironment: {
               OPENAI_API_KEY: "openai-target",
             },
-            authBackend,
-            authSubscriptionTier: "free",
             configStore: {
               current: () => ({
                 providers: {
@@ -1646,7 +1635,6 @@ describe("Session.consumePendingProviderSwitch", () => {
             },
           },
         });
-        expect(vendKey).not.toHaveBeenCalled();
       },
     );
   });
@@ -1721,40 +1709,21 @@ describe("Session.consumePendingProviderSwitch", () => {
     ).toBeUndefined();
   });
 
-  it("does not vend managed keys for local LM Studio switches", async () => {
+  it("switches to local LM Studio without a key", async () => {
     await withEnv(
       {
         LMSTUDIO_API_KEY: undefined,
         OPENAI_API_KEY: undefined,
       },
       async () => {
-        const vendKey = vi.fn(() => {
-          throw new Error("vendKey should not run for local providers");
-        });
-        const authBackend: AuthBackend = {
-          kind: "remote",
-          login: () => ({ authenticated: true, provider: "remote" }),
-          logout: () => ({ authenticated: false }),
-          whoami: () => ({ authenticated: true, provider: "remote" }),
-          vendKey,
-          inferAgencModel: () => ({
-            provider: "grok",
-            model: "grok-4.3",
-          }),
-          getSubscriptionTier: () => "team",
-        };
         const session = buildSession({
           services: {
             provider: createProvider("grok", {
               apiKey: "test-key",
               model: "grok-4.3",
             }),
-            authBackend,
-            authSubscriptionTier: "team",
             configStore: {
-              current: () => ({
-                auth: { managedKeys: { enabled: true } },
-              }),
+              current: () => ({}),
             },
           },
         });
@@ -1770,7 +1739,6 @@ describe("Session.consumePendingProviderSwitch", () => {
           provider: "lmstudio",
           model: "gpt-4o-mini",
         });
-        expect(vendKey).not.toHaveBeenCalled();
         expect(
           readProviderFactoryOptions(session.services.provider),
         ).toMatchObject({
@@ -1783,30 +1751,12 @@ describe("Session.consumePendingProviderSwitch", () => {
     );
   });
 
-  it("rejects free remote managed-key switches before vending", async () => {
+  it("rejects an OpenRouter switch without credentials", async () => {
     await withEnv(
       {
         OPENROUTER_API_KEY: undefined,
       },
       async () => {
-        const vendKey = vi.fn(() => ({
-          kind: "api-key" as const,
-          provider: "openrouter",
-          sessionId: "conv-test",
-          apiKey: "managed-openrouter-key",
-        }));
-        const authBackend: AuthBackend = {
-          kind: "remote",
-          login: () => ({ authenticated: true, provider: "remote" }),
-          logout: () => ({ authenticated: false }),
-          whoami: () => ({ authenticated: true, provider: "remote" }),
-          vendKey,
-          inferAgencModel: () => ({
-            provider: "openrouter",
-            model: "openai/gpt-5-nano",
-          }),
-          getSubscriptionTier: () => "free",
-        };
         const startingProvider = createProvider("openai", {
           apiKey: "test-key",
           model: "gpt-5",
@@ -1814,12 +1764,8 @@ describe("Session.consumePendingProviderSwitch", () => {
         const session = buildSession({
           services: {
             provider: startingProvider,
-            authBackend,
-            authSubscriptionTier: "free",
             configStore: {
-              current: () => ({
-                auth: { managedKeys: { enabled: true } },
-              }),
+              current: () => ({}),
             },
           },
         });
@@ -1832,32 +1778,13 @@ describe("Session.consumePendingProviderSwitch", () => {
 
         expect(applied.applied).toBe(false);
         expect(applied.reason).toMatch(/openrouter provider requires credentials/);
-        expect(vendKey).not.toHaveBeenCalled();
         expect(session.services.provider).toBe(startingProvider);
         expect(session.pendingProviderSwitch).toBeNull();
       },
     );
   });
 
-  it("rejects free remote hosted AgenC model routing during provider switches", async () => {
-    const vendKey = vi.fn(() => ({
-      kind: "api-key" as const,
-      provider: "grok",
-      sessionId: "conv-test",
-      apiKey: "managed-grok-key",
-    }));
-    const authBackend: AuthBackend = {
-      kind: "remote",
-      login: () => ({ authenticated: true, provider: "remote" }),
-      logout: () => ({ authenticated: false }),
-      whoami: () => ({ authenticated: true, provider: "remote" }),
-      vendKey,
-      inferAgencModel: () => ({
-        provider: "grok",
-        model: "grok-4.3",
-      }),
-      getSubscriptionTier: () => "free",
-    };
+  it("rejects a switch to the retired AgenC account provider", async () => {
     const startingProvider = createProvider("grok", {
       apiKey: "test-key",
       model: "grok-4",
@@ -1865,8 +1792,6 @@ describe("Session.consumePendingProviderSwitch", () => {
     const session = buildSession({
       services: {
         provider: startingProvider,
-        authBackend,
-        authSubscriptionTier: "free",
       },
     });
     session.setPendingProviderSwitch({
@@ -1877,8 +1802,7 @@ describe("Session.consumePendingProviderSwitch", () => {
     const applied = await consumePendingProviderSwitch(session);
 
     expect(applied.applied).toBe(false);
-    expect(applied.reason).toMatch(/AgenC accounts no longer provide models/);
-    expect(vendKey).not.toHaveBeenCalled();
+    expect(applied.reason).toMatch(/unknown provider 'agenc'/);
     expect(session.services.provider).toBe(startingProvider);
   });
 
@@ -3110,20 +3034,25 @@ describe("Session file rewind (previewFileRewind / rewindFilesToMessage)", () =>
     }
   });
 
-  async function buildFileRewindFixture(): Promise<{
+  async function buildFileRewindFixture(otherFiles = 0): Promise<{
     session: Session;
     file: string;
+    others: string[];
   }> {
     const { FileHistory } = await import("../../src/session/file-history.js");
     project = mkdtempSync(join(tmpdir(), "agenc-session-rewind-"));
     const file = join(project, "tracked.txt");
+    const others = Array.from({ length: otherFiles }, (_, index) =>
+      join(project, `other-${index}.txt`));
     writeFileSync(file, "original", "utf8");
+    for (const other of others) writeFileSync(other, "original", "utf8");
     const hist = new FileHistory({ projectDir: project });
     // Barrier snapshot the sidecar would take when the user message
     // with id "user-msg-1" arrived, followed by an edit.
-    await hist.trackEdit(file, "user-msg-1");
+    await hist.trackEdits([file, ...others], "user-msg-1");
     await hist.makeSnapshot("user-msg-1");
     writeFileSync(file, "modified-by-turn", "utf8");
+    for (const other of others) writeFileSync(other, "modified-by-turn", "utf8");
     await hist.makeSnapshot("post-edit");
 
     const session = buildSession();
@@ -3138,8 +3067,37 @@ describe("Session file rewind (previewFileRewind / rewindFilesToMessage)", () =>
         { role: "assistant", content: "edited your file" },
       ];
     });
-    return { session, file };
+    return { session, file, others };
   }
+
+  it.each([
+    [0, "No file was restored."],
+    [1, "Restored 1 file."],
+    [2, "Restored 2 files."],
+  ])("rewindFilesToMessage fails when a file cannot be put back, with %i other files restored", async (otherFiles, restored) => {
+    const { session, file, others } = await buildFileRewindFixture(otherFiles);
+    const created = join(project, "created-by-turn.txt");
+    // A directory took the tracked file's name, and the turn created a file.
+    rmSync(file);
+    mkdirSync(file);
+    await session["attachedFileHistory"]!.trackEdit(created, "post-edit-call");
+    writeFileSync(created, "new", "utf8");
+
+    const result = await session.rewindFilesToMessage({ messageOrdinal: 0 });
+
+    // Not `ok`: the TUI shows a message only for a failed restore.
+    expect(result).toEqual({
+      ok: false,
+      sessionId: session.conversationId,
+      code: "RESTORE_INCOMPLETE",
+      message:
+        `${restored} Could not restore ${file} (the path is not a regular file any more). ` +
+        `Nothing was removed, so that no content is lost: ${created} is still there. ` +
+        "Fix the cause and restore again.",
+    });
+    for (const other of others) expect(readFileSync(other, "utf8")).toBe("original");
+    expect(readFileSync(created, "utf8")).toBe("new");
+  });
 
   it("previews and restores a durable checkpoint after its prompt leaves compacted history", async () => {
     const { session, file } = await buildFileRewindFixture();
@@ -3218,5 +3176,93 @@ describe("Session file rewind (previewFileRewind / rewindFilesToMessage)", () =>
     expect(preview.ok).toBe(true);
     if (!preview.ok) throw new Error(preview.message);
     expect(preview.canRestoreFiles).toBe(false);
+  });
+});
+
+describe("Session file-state capture before a tool call (#3436)", () => {
+  let project = "";
+
+  afterEach(() => {
+    if (project) {
+      rmSync(project, { recursive: true, force: true });
+      project = "";
+    }
+  });
+
+  async function buildCaptureFixture() {
+    const { FileHistory, FileHistorySidecar } = await import("../../src/session/file-history.js");
+    project = mkdtempSync(join(tmpdir(), "agenc-session-capture-"));
+    const fileHistory = new FileHistory({ projectDir: project, sessionId: "capture" });
+    const sidecar = new FileHistorySidecar({ fileHistory, workspaceRoot: project });
+    return { fileHistory, sidecar, file: join(project, "edited.txt") };
+  }
+
+  it("returns undefined while no file history is attached", () => {
+    const session = buildSession();
+    expect(
+      session.captureFileStateBeforeToolCall("Write", { file_path: "a.txt", content: "a" }),
+    ).toBeUndefined();
+  });
+
+  it("returns undefined on a session that was built without the constructor", () => {
+    const session = Object.create(Session.prototype) as Session;
+    expect(
+      session.captureFileStateBeforeToolCall("Write", { file_path: "a.txt", content: "a" }),
+    ).toBeUndefined();
+  });
+
+  it("returns undefined when only the engine is attached", async () => {
+    const { fileHistory, file } = await buildCaptureFixture();
+    const session = buildSession();
+    try {
+      session.attachFileHistory(fileHistory);
+      expect(
+        session.captureFileStateBeforeToolCall("Write", { file_path: file, content: "a" }),
+      ).toBeUndefined();
+      await fileHistory.flush();
+      expect(fileHistory.getState().trackedFiles.size).toBe(0);
+    } finally {
+      fileHistory.stop();
+    }
+  });
+
+  it("asks the attached sidecar, which backs the file up before the promise resolves", async () => {
+    const { fileHistory, sidecar, file } = await buildCaptureFixture();
+    writeFileSync(file, "before the tool\n", "utf8");
+    const session = buildSession();
+    const capture = vi.spyOn(sidecar, "captureBeforeToolCall");
+    try {
+      session.attachFileHistory(fileHistory, sidecar);
+      const signal = new AbortController().signal;
+      const args = { file_path: file, content: "after the tool\n" };
+
+      const pending = session.captureFileStateBeforeToolCall("Write", args, signal);
+
+      expect(capture).toHaveBeenCalledExactlyOnceWith("Write", args, signal);
+      expect(pending).toBeInstanceOf(Promise);
+      await expect(pending).resolves.toBeUndefined();
+      const origin = fileHistory.getState().snapshots[0]!.trackedFileBackups[file]!;
+      expect(readFileSync(origin.backupFileName!, "utf8")).toBe("before the tool\n");
+      // The sidecar's answer is passed on as it is, "nothing to wait for" included.
+      expect(session.captureFileStateBeforeToolCall("FileRead", { file_path: file })).toBeUndefined();
+      // The rewind surface still works off the same engine.
+      expect(fileHistory.hasSnapshotFor(fileHistory.getState().snapshots[0]!.messageId)).toBe(true);
+    } finally {
+      fileHistory.stop();
+    }
+  });
+
+  it("drops the sidecar again when the engine is re-attached without one", async () => {
+    const { fileHistory, sidecar, file } = await buildCaptureFixture();
+    const session = buildSession();
+    try {
+      session.attachFileHistory(fileHistory, sidecar);
+      session.attachFileHistory(fileHistory);
+      expect(
+        session.captureFileStateBeforeToolCall("Write", { file_path: file, content: "a" }),
+      ).toBeUndefined();
+    } finally {
+      fileHistory.stop();
+    }
   });
 });

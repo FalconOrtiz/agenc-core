@@ -57,10 +57,61 @@ export interface BwrapCommandArgs {
   readonly args: readonly string[];
   readonly usesBubblewrap: boolean;
   readonly protectedCreateTargets: readonly string[];
+  /**
+   * Physical paths of the restricted writable roots. The created-path monitor
+   * scans them for a nested repository (`sub/.git`) that appears or is
+   * promoted to a real repository during the run, which the fixed plan cannot
+   * carve out ahead of time. Empty for a full-disk-write policy.
+   */
+  readonly nestedGitScanRoots: readonly string[];
+  /**
+   * The real nested repositories present under the writable roots when the
+   * plan was built. The created-path monitor uses this as its start baseline,
+   * so the per-command walk happens once here (in the plan) and once in the
+   * monitor's stop(), not four times.
+   */
+  readonly nestedGitBaseline: readonly string[];
 }
 
 const MAX_UNREADABLE_GLOB_MATCHES = 4096;
 const MAX_UNREADABLE_GLOB_VISITS = 20000;
+
+/**
+ * Identity of a nested `.git` descent point at one moment: its type, its
+ * dev:ino and, for a pointer, what it points at (a gitfile's first 4 KiB, a
+ * symlink's target). A real repository directory is identified by dev:ino
+ * only, since its contents change legitimately. The baseline records this at
+ * command start and the stop scan recomputes it, so a pointer rewritten in
+ * place, or a `.git` replaced by another, is caught even though its path did
+ * not change. Must match the monitor's descentPointIdentity exactly.
+ */
+function descentPointIdentity(entry: string): string {
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(entry);
+  } catch {
+    return "missing";
+  }
+  const kind = stat.isSymbolicLink() ? "link" : stat.isDirectory() ? "dir" : stat.isFile() ? "file" : "other";
+  let data = "";
+  try {
+    if (kind === "link") {
+      data = fs.readlinkSync(entry);
+    } else if (kind === "file") {
+      const fd = fs.openSync(entry, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+      try {
+        const buffer = Buffer.alloc(4096);
+        const read = fs.readSync(fd, buffer, 0, buffer.length, 0);
+        data = buffer.subarray(0, read).toString("hex");
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+  } catch {
+    data = "unreadable";
+  }
+  return `${kind}:${stat.dev}:${stat.ino}:${data}`;
+}
 
 export function createBwrapCommandArgs(
   command: readonly string[],
@@ -114,10 +165,23 @@ export function createBwrapCommandArgs(
     }
   }
   if (fullWrite && options.networkMode === "full-access" && options.seccompFd === undefined) {
-    return { args: [...command], usesBubblewrap: false, protectedCreateTargets: [] };
+    return { args: [...command], usesBubblewrap: false, protectedCreateTargets: [], nestedGitScanRoots: [], nestedGitBaseline: [] };
   }
   const protectedCreateTargets: string[] = [];
 
+  // One writable-roots computation per command (its bounded nested-repository
+  // scan is the single walk "at start"): reused for the filesystem mounts, the
+  // monitor's scan roots, and the monitor's start baseline.
+  const writableRoots = fullWrite
+    ? []
+    : getWritableRootsWithCwd(fileSystemSandboxPolicy, sandboxPolicyCwd, options.sessionTempRoot);
+  const canonical = (target: string): string => {
+    try {
+      return canonicalAuthorityPath(target);
+    } catch {
+      return target;
+    }
+  };
   const args = fullWrite
     ? createBwrapFlagsFullFilesystem(command, commandCwd, options)
     : createBwrapFlags(
@@ -127,11 +191,27 @@ export function createBwrapCommandArgs(
         commandCwd,
         options,
         protectedCreateTargets,
+        writableRoots,
       );
   return {
     args,
     usesBubblewrap: true,
     protectedCreateTargets,
+    nestedGitScanRoots: writableRoots.map((root) => canonical(root.root)),
+    // Spell each descent point as the `.git` entry's own path with only its
+    // parent resolved. Resolving the entry itself would follow a `.git`
+    // symlink to its target, which never matches the monitor's stop scan
+    // (that reports the link's own path), so an unchanged symlink pointer
+    // would be treated as created during the run and removed.
+    // Each baseline entry is `<own path>\u0000<identity>` (a path cannot hold
+    // NUL), so the monitor can tell a pointer rewritten or a `.git` replaced
+    // during the run from one left alone.
+    nestedGitBaseline: writableRoots.flatMap((root) =>
+      (root.nestedRepoGitDirs ?? []).map((entry) => {
+        const own = path.join(canonical(path.dirname(entry)), path.basename(entry));
+        return `${own}\u0000${descentPointIdentity(own)}`;
+      }),
+    ),
   };
 }
 
@@ -184,6 +264,7 @@ function createBwrapFlags(
   commandCwd: string,
   options: BwrapOptions,
   protectedCreateTargets: string[],
+  writableRoots: readonly WritableRoot[],
 ): string[] {
   const filesystem = createFilesystemArgs(
     fileSystemSandboxPolicy,
@@ -191,6 +272,7 @@ function createBwrapFlags(
     commandCwd,
     options,
     protectedCreateTargets,
+    writableRoots,
   );
   const args = [
     "--new-session",
@@ -245,13 +327,9 @@ function createFilesystemArgs(
   commandCwd: string,
   options: BwrapOptions,
   protectedCreateTargets: string[],
+  writableRoots: readonly WritableRoot[],
 ): { readonly args: string[]; readonly commandCwd: string } {
   const args: string[] = [];
-  const writableRoots = getWritableRootsWithCwd(
-    policy,
-    sandboxPolicyCwd,
-    options.sessionTempRoot,
-  );
   assertAliasedCarveouts(policy, writableRoots, sandboxPolicyCwd, options.sessionTempRoot);
   if (
     options.inheritedReadOnlyCwd === true &&
@@ -612,6 +690,16 @@ function appendWritableRoot(
       if (coveredByReadOnlyDirectory(ancestor)) continue;
       if (!fs.existsSync(ancestor)) throw new Error(`cannot enforce missing reserved authority ancestor: ${ancestor}`);
       anchors.add(ancestor);
+    }
+  }
+  // A narrowed `.git` is a writable directory holding read-only carve-outs.
+  // Anchor it (and `objects` above `objects/info`) the same way, so the
+  // command cannot move it aside and recreate it with its own config/hooks.
+  for (const subpath of root.readOnlySubpaths) {
+    for (let ancestor = path.dirname(subpath);
+      isWithinDotGit(root.root, ancestor);
+      ancestor = path.dirname(ancestor)) {
+      if (!coveredByReadOnlyDirectory(ancestor) && fs.existsSync(ancestor)) anchors.add(ancestor);
     }
   }
   for (const ancestor of [...anchors].sort((a, b) => a.length - b.length)) appendBindIfExists(args, ancestor);

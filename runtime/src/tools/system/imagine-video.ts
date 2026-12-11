@@ -33,15 +33,12 @@
  * @module
  */
 
-import { writeFile, mkdir, readFile } from "node:fs/promises";
-import { join, isAbsolute } from "node:path";
+import { writeFile, mkdir } from "node:fs/promises";
+import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 
-import {
-  readProviderFactoryOptions,
-  readProviderIdentity,
-} from "../../llm/provider.js";
+import { readProviderIdentity } from "../../llm/provider.js";
 import {
   isDirectXaiInferenceHost,
   tryResolveXaiBearerTokenForBaseUrl,
@@ -50,8 +47,22 @@ import {
   resolveProviderApiKeyEnvironment,
   resolveProviderBaseURLEnvironment,
 } from "../../llm/registry/provider-ingress.js";
+import { checkToolPathPermission } from "../../permissions/path-validation.js";
+import type { PermissionResult } from "../../permissions/types.js";
 import type { Tool, ToolResult } from "../types.js";
+import { readInvokingSession } from "../runtimes/context.js";
+import {
+  isManagedProviderRoute,
+  resolveToolCallAuthority,
+  sessionApiKeyRoute,
+  sessionXaiRoute,
+  type ToolCallAuthority,
+  toolCallSession,
+  withToolCallTransport,
+} from "./session-provider-authority.js";
 import { preEffectRefusal } from "../results.js";
+import { imageReferencePath, readWorkspaceImage } from "./imagine-edit.js";
+import { boundTargetFor, observeFileTarget } from "../bound-targets.js";
 import { safeStringify } from "../types.js";
 import type { HomeContext } from "../../config/home.js";
 import {
@@ -386,20 +397,23 @@ const VIDEO_DOWNLOAD_POLICY: Readonly<
 });
 
 type VideoBackendResolution =
-  | { readonly backend: VideoBackend }
+  | { readonly backend: VideoBackend; readonly authority: ToolCallAuthority }
   | { readonly error: string };
 
+/**
+ * A canonical media key with its own URL (or the provider's default), one
+ * pair from one environment; never paired with a session's endpoint.
+ */
 function environmentVideoBackend(
   kind: "openai" | "minimax",
   env: NodeJS.ProcessEnv,
-  sessionBaseURL?: string,
 ): VideoBackend | undefined {
   const credential = resolveProviderApiKeyEnvironment(kind, env);
   if (credential === undefined) return undefined;
   const environmentBaseURL = resolveProviderBaseURLEnvironment(kind, env)?.value;
   const baseURL = kind === "openai"
-    ? environmentBaseURL ?? sessionBaseURL ?? DEFAULT_OPENAI_BASE_URL
-    : environmentBaseURL ?? sessionBaseURL ?? DEFAULT_MINIMAX_BASE_URL;
+    ? environmentBaseURL ?? DEFAULT_OPENAI_BASE_URL
+    : environmentBaseURL ?? DEFAULT_MINIMAX_BASE_URL;
   try {
     new URL(baseURL);
   } catch {
@@ -423,41 +437,65 @@ function environmentVideoBackend(
  * only their canonical API-key ingress.
  */
 /**
- * An OpenRouter or Venice session's own video route: its own key (factory
- * or canonical environment) and base URL. The managed AgenC route lends no
- * credential to media.
+ * An OpenRouter or Venice session's own video route: its own factory key
+ * with its own base URL, or, for a session without a factory key, that
+ * provider's canonical key with its canonical URL from the session's
+ * environment. The managed AgenC route lends no credential to media.
  */
 function gatewayVideoBackend(
   kind: "openrouter" | "venice",
   provider: unknown,
   env: NodeJS.ProcessEnv,
 ): VideoBackend | undefined {
-  const factory = readProviderFactoryOptions(provider as never);
-  if (factory.extra?.managedGateway === true || factory.extra?.managedCredential === true) {
-    return undefined;
-  }
-  const bearer =
-    typeof factory.apiKey === "string" && factory.apiKey.trim().length > 0
-      ? factory.apiKey.trim()
-      : resolveProviderApiKeyEnvironment(kind, env)?.value;
-  if (bearer === undefined) return undefined;
-  const baseURL =
-    factory.baseURL ??
-    resolveProviderBaseURLEnvironment(kind, env)?.value ??
-    (kind === "openrouter" ? DEFAULT_OPENROUTER_BASE_URL : DEFAULT_VENICE_BASE_URL);
+  if (isManagedProviderRoute(provider)) return undefined;
+  const defaultBaseURL = kind === "openrouter" ? DEFAULT_OPENROUTER_BASE_URL : DEFAULT_VENICE_BASE_URL;
+  const own = sessionApiKeyRoute(provider, defaultBaseURL);
+  if (own !== undefined) return { kind, ...own };
+  const credential = resolveProviderApiKeyEnvironment(kind, env);
+  if (credential === undefined) return undefined;
+  const baseURL = resolveProviderBaseURLEnvironment(kind, env)?.value ?? defaultBaseURL;
   try {
     new URL(baseURL);
   } catch {
     return undefined;
   }
-  return { kind, baseURL: baseURL.replace(/\/$/, ""), bearer };
+  return { kind, baseURL: baseURL.replace(/\/$/, ""), bearer: credential.value };
 }
 
+/**
+ * The backend for a call, all of it from the session that made it (`args`;
+ * a sub-agent runs its parent's tool): its own provider's key and endpoint
+ * as its model calls use them, or a separate backend's key and URL from its
+ * own environment and credential home (session-provider-authority.ts). It
+ * never pairs that session's endpoint with another session's credential and
+ * never falls back to the parent's.
+ */
 function resolveVideoBackend(
   opts: ImagineVideoToolOptions,
+  args?: Readonly<Record<string, unknown>>,
 ): VideoBackendResolution {
-  const env = opts.env ?? process.env;
-  const provider = opts.getSession()?.services?.provider;
+  const call = toolCallSession(readInvokingSession(args), opts.getSession);
+  const session = call.session;
+  const authority = resolveToolCallAuthority(
+    "ImagineVideo", call, { env: opts.env, home: opts.home }, true,
+  );
+  if ("error" in authority) return authority;
+  // Present whenever the authority resolved (it was required above).
+  if (authority.credentialHome === undefined) {
+    return { error: "ImagineVideo cannot run: this session has no credential home of its own." };
+  }
+  const resolution = resolveVideoBackendWith(
+    authority, session?.services?.provider, authority.credentialHome,
+  );
+  return "backend" in resolution ? { backend: resolution.backend, authority } : resolution;
+}
+
+function resolveVideoBackendWith(
+  authority: ToolCallAuthority,
+  provider: unknown,
+  home: HomeContext,
+): { readonly backend: VideoBackend } | { readonly error: string } {
+  const env = authority.environment;
   const providerIdentity = readProviderIdentity(provider as never);
   let oauthBaseUrlError: string | undefined;
 
@@ -471,45 +509,41 @@ function resolveVideoBackend(
     if (backend !== undefined) return { backend };
   }
 
-  if (providerIdentity === "openai" || providerIdentity === "minimax") {
-    const backend = environmentVideoBackend(
-      providerIdentity,
-      env,
-      provider === undefined
-        ? undefined
-        : readProviderFactoryOptions(provider as never).baseURL,
+  // An OpenAI or MiniMax session generates with its own API key and URL. A
+  // ChatGPT sign-in does not authorize /videos, so a session on that grant
+  // uses the canonical key with its canonical URL instead.
+  if ((providerIdentity === "openai" || providerIdentity === "minimax") && provider !== undefined) {
+    const own = sessionApiKeyRoute(
+      provider,
+      providerIdentity === "openai" ? DEFAULT_OPENAI_BASE_URL : DEFAULT_MINIMAX_BASE_URL,
     );
+    const backend: VideoBackend | undefined = own !== undefined
+      ? { kind: providerIdentity, ...own }
+      : environmentVideoBackend(providerIdentity, env);
     if (backend !== undefined) return { backend };
   }
 
-  if (providerIdentity === "grok" && provider !== undefined) {
-    const factory = readProviderFactoryOptions(provider as never);
-    const sessionKey =
-      typeof factory.apiKey === "string" ? factory.apiKey : undefined;
-    const xaiResolution = tryResolveXaiBearerTokenForBaseUrl(
-      opts.home, env, factory.baseURL ?? DEFAULT_XAI_BASE_URL, sessionKey,
-    );
-    oauthBaseUrlError = xaiResolution.oauthBaseUrlError;
-    const bearer = xaiResolution.bearer;
-    if (bearer !== undefined) {
-      return {
-        backend: {
-          kind: "xai",
-          baseURL: (factory.baseURL ?? DEFAULT_XAI_BASE_URL).replace(
-            /\/$/,
-            "",
-          ),
-          bearer,
-        },
-      };
+  // A Grok session's xAI authority is its own (the sign-in or key its model
+  // calls use, with its own URL and selection); it never takes the
+  // independent xAI backend below.
+  const grokSession = providerIdentity === "grok" && provider !== undefined;
+  if (grokSession) {
+    const own = sessionXaiRoute(provider, DEFAULT_XAI_BASE_URL);
+    if (own !== undefined && "error" in own) {
+      oauthBaseUrlError = own.error;
+    } else if (own !== undefined) {
+      return { backend: { kind: "xai", baseURL: own.baseURL, bearer: own.bearer } };
     }
   }
 
-  // Without a usable Grok session key, use only independent xAI authority.
-  const xaiResolution = tryResolveXaiBearerTokenForBaseUrl(
-    opts.home, env,
-    resolveProviderBaseURLEnvironment("grok", env)?.value ?? DEFAULT_XAI_BASE_URL,
-  );
+  // Another provider's session uses only independent xAI authority, resolved
+  // from its own environment and credential home.
+  const xaiResolution: { readonly bearer?: string; readonly oauthBaseUrlError?: string } = grokSession
+    ? {}
+    : tryResolveXaiBearerTokenForBaseUrl(
+      home, env,
+      resolveProviderBaseURLEnvironment("grok", env)?.value ?? DEFAULT_XAI_BASE_URL,
+    );
   oauthBaseUrlError ??= xaiResolution.oauthBaseUrlError;
   const bearer = xaiResolution.bearer;
   if (bearer !== undefined) {
@@ -634,31 +668,36 @@ async function readCappedBody(response: Response): Promise<Buffer> {
   return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk)), total);
 }
 
-async function imageRefToUrl(
-  value: string,
-  workspaceRoot: string,
-  signal?: AbortSignal,
-): Promise<string | undefined> {
-  const ref = value.trim();
-  if (!ref) return undefined;
+/** A reference read from disk: anything but an http(s) or data:image URL. */
+function isLocalImageRef(ref: string): boolean {
   const lower = ref.toLowerCase();
-  if (
+  return !(
     lower.startsWith("http://") ||
     lower.startsWith("https://") ||
     lower.startsWith("data:image/")
-  ) {
-    return ref;
-  }
-  const path = isAbsolute(ref) ? ref : join(workspaceRoot, ref);
+  );
+}
+
+/**
+ * A URL as given, or a local image as a data URL. A local image must be a
+ * PNG, JPEG or WebP file inside the workspace, like ImagineEdit's input.
+ */
+async function imageRefToUrl(
+  value: string,
+  workspaceRoot: string,
+  args: Readonly<Record<string, unknown>>,
+  signal?: AbortSignal,
+): Promise<string | { readonly error: string } | undefined> {
+  const ref = value.trim();
+  if (!ref) return undefined;
+  if (!isLocalImageRef(ref)) return ref;
+  const path = imageReferencePath(workspaceRoot, ref);
   if (!existsSync(path)) return undefined;
-  const bytes = await readFile(path, { signal });
-  const ext = path.toLowerCase();
-  const mime = ext.endsWith(".png")
-    ? "image/png"
-    : ext.endsWith(".webp")
-      ? "image/webp"
-      : "image/jpeg";
-  return `data:${mime};base64,${bytes.toString("base64")}`;
+  signal?.throwIfAborted();
+  // The bytes sent are those of the file checked before the approval.
+  const image = await readWorkspaceImage(workspaceRoot, ref, boundTargetFor(args, path));
+  if ("error" in image) return image;
+  return `data:${image.type};base64,${image.bytes.toString("base64")}`;
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -768,6 +807,8 @@ async function saveVideoBytes(
 interface VideoRunContext {
   readonly opts: ImagineVideoToolOptions;
   readonly backend: VideoBackend;
+  /** The calling session's authority; `fetchImpl` sends through its transport. */
+  readonly authority: ToolCallAuthority;
   readonly fetchImpl: typeof fetch;
   readonly signal: AbortSignal | undefined;
   readonly args: Record<string, unknown>;
@@ -1502,7 +1543,9 @@ async function runVeniceVideo(ctx: VideoRunContext): Promise<ToolResult> {
   }
   const listed = VENICE_VIDEO_MODELS.has(stringValue(args.model) ?? VENICE_DEFAULT_VIDEO_MODEL)
     ? undefined
-    : await loadVeniceMediaModels(backend.baseURL, backend.bearer, fetchImpl, signal);
+    : await loadVeniceMediaModels(
+      { baseURL: backend.baseURL, bearer: backend.bearer, transport: ctx.authority.transportEnvironment },
+      fetchImpl, signal);
   const plan = planGatewayVideo("venice", args, listed);
   if ("error" in plan) return refusal({ error: plan.error });
   const shape = {
@@ -1827,10 +1870,14 @@ export function createImagineVideoTool(opts: ImagineVideoToolOptions): Tool {
     recoveryCategory: "side-effecting",
     admissionEstimate: (args) => {
       // OpenRouter and Venice clips have a reviewed per-second ceiling.
-      const resolution = resolveVideoBackend(opts);
+      const resolution = resolveVideoBackend(opts, args);
       const kind = "backend" in resolution ? resolution.backend.kind : undefined;
       const listed = "backend" in resolution && kind === "venice"
-        ? cachedVeniceMediaModels(resolution.backend.baseURL)
+        ? cachedVeniceMediaModels({
+          baseURL: resolution.backend.baseURL,
+          bearer: resolution.backend.bearer,
+          transport: resolution.authority.transportEnvironment,
+        })
         : undefined;
       const plan = kind === "openrouter" || kind === "venice" ? planGatewayVideo(kind, args, listed) : undefined;
       // A Venice model AgenC has not reviewed is bounded by the call's max_usd
@@ -1846,10 +1893,45 @@ export function createImagineVideoTool(opts: ImagineVideoToolOptions): Tool {
       };
     },
     inputSchema: imagineVideoInputSchema(advertisedKind),
+    // Local image_url and reference_image_urls files are read and sent to
+    // the video provider: each read must pass the same deny, ask and
+    // protected-path rules as FileRead. Allowed reads still wait for this
+    // tool's own approval.
+    checkPermissions(input, context) {
+      const args = input as Record<string, unknown>;
+      const refs = [
+        args.image_url,
+        ...(Array.isArray(args.reference_image_urls) ? args.reference_image_urls : []),
+      ].map(stringValue).filter((ref): ref is string => ref !== undefined && isLocalImageRef(ref));
+      let ask: PermissionResult | undefined;
+      for (const ref of refs) {
+        const decision = checkToolPathPermission({
+          toolName: "ImagineVideo",
+          input: args,
+          path: imageReferencePath(opts.workspaceRoot, ref),
+          cwd: opts.workspaceRoot,
+          context: context.getAppState().toolPermissionContext,
+          operationType: "read",
+          literal: true,
+        });
+        if (decision.behavior === "deny") return decision;
+        if (decision.behavior !== "allow") ask ??= decision;
+      }
+      return ask ?? { behavior: "passthrough", message: "ImagineVideo sends its local images to the video provider." };
+    },
+    // Observed before any approval: the images sent are the ones checked.
+    observeTargets(args) {
+      return [
+        args.image_url,
+        ...(Array.isArray(args.reference_image_urls) ? args.reference_image_urls : []),
+      ].map(stringValue)
+        .filter((ref): ref is string => ref !== undefined && isLocalImageRef(ref))
+        .map((ref) => observeFileTarget(imageReferencePath(opts.workspaceRoot, ref)));
+    },
     execute: async (args) => {
       const admittedSignal = abortSignalFromArgs(args);
       admittedSignal?.throwIfAborted();
-      const backendResolution = resolveVideoBackend(opts);
+      const backendResolution = resolveVideoBackend(opts, args);
       if ("error" in backendResolution) {
         return refusal({ error: backendResolution.error });
       }
@@ -1860,8 +1942,11 @@ export function createImagineVideoTool(opts: ImagineVideoToolOptions): Tool {
 
       const imageUrlRaw = stringValue(args.image_url);
       const imageUrl = imageUrlRaw
-        ? await imageRefToUrl(imageUrlRaw, opts.workspaceRoot, admittedSignal)
+        ? await imageRefToUrl(imageUrlRaw, opts.workspaceRoot, args, admittedSignal)
         : undefined;
+      if (typeof imageUrl === "object") {
+        return refusal({ error: `image_url: ${imageUrl.error}` });
+      }
 
       const refRaw = Array.isArray(args.reference_image_urls)
         ? args.reference_image_urls.filter(
@@ -1880,14 +1965,20 @@ export function createImagineVideoTool(opts: ImagineVideoToolOptions): Tool {
       }
       const referenceImages: { url: string }[] = [];
       for (const r of refRaw) {
-        const url = await imageRefToUrl(r, opts.workspaceRoot, admittedSignal);
+        const url = await imageRefToUrl(r, opts.workspaceRoot, args, admittedSignal);
+        if (typeof url === "object") {
+          return refusal({ error: `reference_image_urls: ${url.error}` });
+        }
         if (url) referenceImages.push({ url });
       }
 
       const ctx: VideoRunContext = {
         opts,
         backend,
-        fetchImpl: opts.fetchImpl ?? fetch,
+        authority: backendResolution.authority,
+        // Every request goes out through the calling session's own proxy,
+        // client certificate and CA trust.
+        fetchImpl: withToolCallTransport(opts.fetchImpl ?? fetch, backendResolution.authority),
         signal: admittedSignal,
         args,
         prompt,

@@ -28,6 +28,7 @@ vi.mock("../../../src/utils/config.js", () => ({
 vi.mock("../../../src/utils/terminalBackground.js", () => ({
   getTerminalBackground: () => "dark",
   resolveThemeSetting: () => "dark",
+  autoThemeForBackground: () => "dark",
 }));
 
 vi.mock("../../../src/tui/components/PromptInput/ShimmeredInput.js", async () => {

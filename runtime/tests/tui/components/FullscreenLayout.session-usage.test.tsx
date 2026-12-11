@@ -2,6 +2,7 @@ import React from "react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { FullscreenLayout } from "../../../src/tui/components/FullscreenLayout.js";
 import { FullscreenModeProvider } from "../../../src/tui/context/fullscreenModeContext.js";
+import { StatusContextUsageContext, StatusPromptCacheContext } from "../../../src/tui/context/statusEffortContext.js";
 import { SessionUsageContext } from "../../../src/tui/context/sessionUsageContext.js";
 import { AppStateProvider, getDefaultAppState } from "../../../src/tui/state/AppState.js";
 import { Text } from "../../../src/tui/ink.js";
@@ -10,7 +11,7 @@ import { renderToString } from "../../../src/utils/staticRender.js";
 const mocks = vi.hoisted(() => ({ getTotalCost: vi.fn(() => 9) }));
 
 vi.mock("../../../src/cost/tracker.js", async (importOriginal) => ({
-  ...await importOriginal<typeof import("../../../src/cost/tracker.js")>(),
+  ...await importOriginal<typeof import("../../cost/tracker.js")>(),
   getTotalCost: mocks.getTotalCost,
 }));
 
@@ -64,4 +65,29 @@ describe("alternate fullscreen canonical spend", () => {
     expect(output).toContain("$9.00");
     expect(mocks.getTotalCost).toHaveBeenCalled();
   });
+});
+
+
+test.each([80, 120])("scopes context, cache and mixed billed/plan spend at %s columns", async columns => {
+  const output = await renderToString(
+    <AppStateProvider initialState={getDefaultAppState()}>
+      <SessionUsageContext value={{ costUsd: 2.24, billedEstimateUsd: 1.12, hasUnknownCost: false,
+        planCalls: 1, meteredCalls: 6, includesSubagents: true, hasOffPeakDiscount: true,
+        cachedInputTokens: 970, cacheInputTokens: 1000, cacheUnreportedCalls: 0,
+        models: [{ provider: 'openai', planCalls: 1 }] }}>
+        <StatusContextUsageContext value={33}>
+          <StatusPromptCacheContext value={50}>
+            <FullscreenModeProvider enabled>
+              <FullscreenLayout scrollable={<Text>ready</Text>} bottom={<Text>prompt</Text>} />
+            </FullscreenModeProvider>
+          </StatusPromptCacheContext>
+        </StatusContextUsageContext>
+      </SessionUsageContext>
+    </AppStateProvider>, { columns, rows: 24 });
+  expect(output).toContain('ctx lead 33%');
+  // Whole words at both widths: the money facts take a third row before anything is abbreviated.
+  expect(output).toContain('swarm cache 97%');
+  expect(output).toContain('swarm $1.12 billed off-peak');
+  expect(output).toContain('ChatGPT plan');
+  expect(output).not.toContain('50%');
 });

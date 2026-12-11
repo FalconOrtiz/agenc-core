@@ -722,6 +722,7 @@ vi.mock('../../../src/tui/components/PromptInput/PromptInputModeIndicator.js', (
 
 vi.mock('../../../src/tui/components/PromptInput/PromptInputQueuedCommands.js', () => ({
   PromptInputQueuedCommands: () => null,
+  PromptBandQueuedInputs: () => null,
 }))
 
 vi.mock('../../../src/tui/components/PromptInput/PromptInputStashNotice.js', () => ({

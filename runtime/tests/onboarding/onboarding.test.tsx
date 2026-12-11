@@ -4,9 +4,7 @@ import { join, resolve } from "node:path";
 import { describe, expect, test, vi } from "vitest";
 
 import { defaultConfig } from "../../src/config/schema.js";
-import { LocalAuthBackend } from "../../src/auth/backends/local.js";
-import { RemoteAuthBackend } from "../../src/auth/backends/remote.js";
-import type { RemoteAuthSessionReadContext } from "../../src/auth/session-state.js";
+import { readProviderKey, saveProviderKey } from "../../src/auth/provider-keys.js";
 import {
   listBuiltInProviderInfo,
   providerCredentialEnvironmentLabel,
@@ -23,7 +21,7 @@ const nativeByokReadOverride = vi.hoisted(() => ({
 
 vi.mock("../../src/auth/native-credentials.js", async (importOriginal) => {
   const actual = await importOriginal<
-    typeof import("../../src/auth/native-credentials.js")
+    typeof import("../auth/native-credentials.js")
   >();
   return {
     ...actual,
@@ -82,47 +80,9 @@ function withTempDir<T>(prefix: string, run: (path: string) => T): T {
   }
 }
 
-async function withRemoteAuthSession<T>(
-  prefix: string,
-  subscriptionTier: "free" | "pro",
-  run: (fixture: {
-    readonly agencHome: string;
-    readonly env: RemoteAuthSessionReadContext["environment"];
-    readonly remoteAuthSessionContext: RemoteAuthSessionReadContext;
-  }) => T | Promise<T>,
-): Promise<T> {
-  const agencHome = mkdtempSync(join(tmpdir(), prefix));
-  const env = Object.freeze({ AGENC_HOME: agencHome });
-  const ingress = captureSecureStorageIngress(env, agencHome);
-  const remoteAuthSessionContext = Object.freeze({
-    home: ingress.home,
-    environment: ingress.environment,
-  });
-  const backend = new RemoteAuthBackend({
-    agencHome: ingress.home.path,
-    env: ingress.environment,
-    loginFlow: () => ({
-      token: "remote-session-token",
-      subscriptionTier,
-    }),
-    now: () => new Date("2026-08-24T00:00:00.000Z"),
-  });
-  let signedIn = false;
-  try {
-    await backend.login();
-    signedIn = true;
-    return await run({
-      agencHome,
-      env: ingress.environment,
-      remoteAuthSessionContext,
-    });
-  } finally {
-    try {
-      if (signedIn) await backend.logout();
-    } finally {
-      rmSync(agencHome, { recursive: true, force: true });
-    }
-  }
+/** The key saved for a provider, read the way first-run setup saved it. */
+function savedProviderKey(agencHome: string, provider: string): string | undefined {
+  return readProviderKey(captureSecureStorageIngress({}, agencHome).home, provider);
 }
 
 describe("first-run onboarding state", () => {
@@ -285,7 +245,7 @@ describe("first-run onboarding wizard", () => {
     let state = createInitialFirstRunOnboardingState(context);
 
     expect(firstRunOnboardingInputPresentation(state)).toMatchObject({
-      placeholder: "Enter keeps olive",
+      placeholder: "Enter keeps auto",
       allowEmptySubmit: true,
     });
     state = (await submitFirstRunOnboardingInput(state, "", context)).state;
@@ -678,10 +638,7 @@ describe("first-run onboarding wizard", () => {
       new Response("{}", { status: 200 }),
     );
     try {
-      await new LocalAuthBackend({ agencHome, env }).saveByokKey({
-        provider: "gemini",
-        apiKey: "saved-gemini-key",
-      });
+      saveProviderKey(captureSecureStorageIngress(env, agencHome).home, "gemini", "saved-gemini-key");
 
       await expect(
         checkOnboardingProviderConnection(
@@ -1330,9 +1287,7 @@ describe("first-run onboarding wizard", () => {
         credentialLabel: "XAI_API_KEY or GROK_API_KEY",
         credentialProvenance: { kind: "verified-input" },
       });
-      await expect(
-        new LocalAuthBackend({ agencHome }).readByokKey("grok"),
-      ).resolves.toBe("xai-approved-key");
+      expect(savedProviderKey(agencHome, "grok")).toBe("xai-approved-key");
       state = (await submitFirstRunOnboardingInput(state, "", context)).state;
       expect(state.currentStepId).toBe("ready");
       expect(state.selectedModel).toBe("grok-4.6");
@@ -1387,9 +1342,7 @@ describe("first-run onboarding wizard", () => {
       ).state;
       expect(["models", "result"]).toContain(state.modelAccessInput);
       expect(state.connection?.ok).toBe(true);
-      await expect(
-        new LocalAuthBackend({ agencHome }).readByokKey(provider),
-      ).resolves.toBe(`${provider}-approved-key`);
+      expect(savedProviderKey(agencHome, provider)).toBe(`${provider}-approved-key`);
     } finally {
       rmSync(agencHome, { recursive: true, force: true });
     }
@@ -1420,9 +1373,7 @@ describe("first-run onboarding wizard", () => {
       expect(result.state.modelAccessInput).toBe("menu");
       expect(result.state.error).toContain("Provider rejected");
       expect(result.state.error).toContain("Paste another key");
-      await expect(
-        new LocalAuthBackend({ agencHome }).readByokKey("grok"),
-      ).resolves.toBeUndefined();
+      expect(savedProviderKey(agencHome, "grok")).toBeUndefined();
     } finally {
       rmSync(agencHome, { recursive: true, force: true });
     }
@@ -1610,10 +1561,8 @@ describe("first-run onboarding wizard", () => {
         fetchImpl: vi.fn<typeof fetch>().mockResolvedValue(
           new Response(JSON.stringify({ data: [] }), { status: 200 }),
         ),
-        authBackend: {
-          saveByokKey: () => {
-            throw new Error("disk unavailable");
-          },
+        saveProviderKey: () => {
+          throw new Error("disk unavailable");
         },
       };
       const longKey = "z".repeat(MAX_ONBOARDING_INPUT_LENGTH + 10);
@@ -2058,18 +2007,18 @@ describe("account sign-in from the model-access step", () => {
     const state = {
       ...(await advanceToGrokModelAccess(context)),
       authPrompt: {
-        heading: "Sign in or create an AgenC account",
+        heading: "Sign in with X / xAI",
         detail: "Finish the browser sign-in.",
-        url: "https://id.agenc.ag/activate",
+        url: "https://accounts.x.ai/activate",
         userCode: "ABCD-EFGH",
       },
     };
 
     expect(detailLinesForStep(state, context)).toEqual([
-      "Sign in or create an AgenC account",
+      "Sign in with X / xAI",
       "Finish the browser sign-in.",
       "Code: ABCD-EFGH",
-      "URL: https://id.agenc.ag/activate",
+      "URL: https://accounts.x.ai/activate",
       "Finish sign-in in your browser. AgenC continues on its own.",
     ]);
   });
@@ -2121,6 +2070,53 @@ describe("model access checks in place", () => {
     expect(detailLinesForStep(state, context)).toContain(
       "Access: XAI_API_KEY, checked",
     );
+  });
+
+  test("a bundled model past its retirement date is not offered", async () => {
+    // OpenRouter's bundled rows (issue #3447): two retire on 2026-12-31, seven earlier.
+    const retiring = ["dots-studio/dots-3-note-preview:free", "z-ai/glm-4.5"];
+    const retired = ["poolside/laguna-s-2.1", "bytedance-seed/seed-1.6", "bytedance-seed/seed-2.0-code"];
+    const context = {
+      config: defaultConfig(),
+      env: { OPENROUTER_API_KEY: "sk-or-fixture-key" },
+      checkLocalProviders: false,
+      fetchImpl: okFetch(),
+    };
+    const offeredOn = async (
+      day: string,
+      config: typeof context.config = context.config,
+    ): Promise<FirstRunOnboardingState> => {
+      vi.setSystemTime(new Date(`${day}T12:00:00Z`));
+      const picking: FirstRunOnboardingState = {
+        ...createInitialFirstRunOnboardingState({ ...context, config }),
+        currentStepId: "provider",
+      };
+      return (await submitFirstRunOnboardingInput(picking, "openrouter", { ...context, config })).state;
+    };
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const whole = await offeredOn("2026-10-20");
+      expect(whole).toMatchObject({ currentStepId: "model-access", modelAccessInput: "models" });
+      expect(whole.modelChoices).toEqual(expect.arrayContaining([...retiring, ...retired]));
+
+      const today = await offeredOn("2026-11-12");
+      expect(today.modelChoices).toEqual(expect.arrayContaining(retiring));
+      for (const model of retired) expect(today.modelChoices, model).not.toContain(model);
+      expect(today.modelChoices).toHaveLength(whole.modelChoices.length - 7);
+
+      const nextYear = await offeredOn("2027-01-01");
+      for (const model of [...retiring, ...retired]) expect(nextYear.modelChoices, model).not.toContain(model);
+      expect(nextYear.modelChoices).toHaveLength(whole.modelChoices.length - 9);
+
+      // The configured model leads the list while it is offered at all.
+      const configured = { ...context.config, model_provider: "openrouter" as const, model: "z-ai/glm-4.5" };
+      expect((await offeredOn("2026-11-12", configured)).modelChoices[0]).toBe("z-ai/glm-4.5");
+      const afterItsDate = await offeredOn("2027-01-01", configured);
+      expect(afterItsDate.modelChoices).not.toContain("z-ai/glm-4.5");
+      expect(afterItsDate.modelChoices[0]).toBe("x-ai/grok-4.5");
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   test("a local runtime that does not answer offers choose again or continue, never paste", async () => {
@@ -2243,7 +2239,7 @@ describe("model access checks in place", () => {
     };
     expect(detailLinesForStep(state, context)).toEqual([
       "AgenC is set up for this machine.",
-      "Theme: olive",
+      "Theme: auto",
       "Model: grok / grok-4.6",
       "Access: not set up yet",
       "Mode: default, asks before tools that need it",
@@ -2271,7 +2267,7 @@ describe("model access checks in place", () => {
     const states = [
       base,
       { ...base, currentStepId: "provider" as const, detectedLocalProviders: ["ollama" as const] },
-      ...(["grok", "deepseek", "ollama", "amazon-bedrock", "gemini", "agenc"] as const).map(
+      ...(["grok", "deepseek", "ollama", "amazon-bedrock", "gemini"] as const).map(
         (selectedProvider) => ({
           ...base,
           currentStepId: "model-access" as const,

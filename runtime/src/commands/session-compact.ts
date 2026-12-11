@@ -7,7 +7,7 @@ import {
 import React from "react";
 import type { LLMMessage, LLMProvider, LLMTool } from "../llm/types.js";
 import { createChildAbortController } from "../utils/abortController.js";
-import { cloneLlmContent as cloneContent } from "../llm/content-conversion.js";
+import { cloneLlmContent as cloneContent, restoreOmittedBinaryCarriers } from "../llm/content-conversion.js";
 import type {
   CompactCleanupDeps,
   CompactionResult,
@@ -725,7 +725,9 @@ async function runManualCompact(params: {
       );
   const applyProjection = async (): Promise<void> => {
     await params.session.state.with((sessionState) => {
-      sessionState.history = compacted.map(cloneLLMMessage);
+      // The kept tail keeps its screenshots in memory where the durable
+      // replacement could only store an omission note.
+      sessionState.history = restoreOmittedBinaryCarriers(compacted, sessionState.history).map(cloneLLMMessage);
     });
   };
   const cleanup = async (): Promise<void> => {
@@ -961,7 +963,11 @@ async function buildSyntheticSystemMessage(opts: {
     const outputStyle = await getOutputStyleConfig();
     // Mirror `prepareTurnRuntimeInputs`: the memory instructions and the
     // directory block are part of every turn's prompt when auto memory is
-    // enabled, so /context must count them too.
+    // enabled, so /context must count them too. An interactive session whose
+    // memory was empty when its prompt was assembled carries them instead as
+    // a reminder from its first message about memory on
+    // (prompts/attachments/memory-on-request.ts); /context counts that block
+    // as well, so the memory a session can load never drops out of the count.
     const memory = await resolveMemoryPromptInputs(opts.session, opts.ctx.cwd);
     const assembled = await assembleSystemPrompt({
       ...buildAssembleSystemPromptOpts({
@@ -987,6 +993,7 @@ async function buildSyntheticSystemMessage(opts: {
       ...(permissionContext === null ? [] : [
         getSessionPermissionInstructions(opts.session, opts.ctx, permissionContext),
       ]),
+      memory.memoryOnRequest ?? "",
     ].filter((section) => section.length > 0).join("\n\n");
     return {
       role: "system",

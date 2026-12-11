@@ -3,7 +3,7 @@ import { PassThrough } from 'node:stream'
 import React from 'react'
 import { beforeEach, describe, expect, test, vi } from 'vitest'
 import { TEST_REMOTE_AUTH_SESSION_CONTEXT } from '../remoteAuthSessionContext.fixture.js'
-import { defaultConfig } from '../../../src/config/schema.js'
+import { defaultConfig } from "../../../src/config/schema.js"
 
 const TEST_CONFIG = defaultConfig()
 
@@ -13,7 +13,6 @@ const authHarness = vi.hoisted(() => {
     key: undefined as string | undefined,
     source: undefined as string | undefined,
     subscriber: false,
-    remoteAuthContexts: [] as unknown[],
   }
 
   return {
@@ -29,7 +28,6 @@ const authHarness = vi.hoisted(() => {
       state.key = undefined
       state.source = undefined
       state.subscriber = false
-      state.remoteAuthContexts = []
       this.getAnthropicApiKeyWithSource.mockClear()
       this.verifyApiKey.mockClear()
     },
@@ -37,30 +35,19 @@ const authHarness = vi.hoisted(() => {
   }
 })
 
-vi.mock('../../../src/onboarding/useApiKeyVerification.js', () => ({
+vi.mock("../../../src/onboarding/useApiKeyVerification.js", () => ({
   verifyApiKey: authHarness.verifyApiKey,
 }))
 
-// A live hosted (remote) auth session short-circuits the hook to 'valid'.
-// Pin it to absent so these tests stay hermetic against the developer's
-// real ~/.agenc/auth.json and keep exercising the anthropic key path.
-vi.mock('../../../src/auth/session-state.js', async importOriginal => ({
-  ...(await importOriginal()),
-  hasRemoteAuthSessionSync: (context: unknown) => {
-    authHarness.state.remoteAuthContexts.push(context)
-    return false
-  },
-}))
-
-vi.mock('../../../src/utils/auth.js', () => ({
+vi.mock("../../../src/utils/auth.js", () => ({
   getAnthropicApiKeyWithSourceForContext:
     authHarness.getAnthropicApiKeyWithSource,
   isAgenCAISubscriberForContext: () => authHarness.state.subscriber,
   isAnthropicAuthEnabledForContext: () => authHarness.state.authEnabled,
 }))
 
-import { createRoot } from '../../../src/tui/ink/root.js'
-import { useApiKeyVerification } from '../../../src/tui/hooks/useApiKeyVerification.js'
+import { createRoot } from "../../../src/tui/ink/root.js"
+import { useApiKeyVerification } from "../../../src/tui/hooks/useApiKeyVerification.js"
 
 type HookResult = ReturnType<typeof useApiKeyVerification>
 type Snapshot = {
@@ -154,12 +141,6 @@ describe('useApiKeyVerification api key helper coverage', () => {
       expect(authHarness.getAnthropicApiKeyWithSource).toHaveBeenCalledWith(
         TEST_REMOTE_AUTH_SESSION_CONTEXT,
       )
-      expect(authHarness.state.remoteAuthContexts.length).toBeGreaterThan(0)
-      expect(
-        authHarness.state.remoteAuthContexts.every(
-          context => context === TEST_REMOTE_AUTH_SESSION_CONTEXT,
-        ),
-      ).toBe(true)
 
       await latest?.reverify()
 

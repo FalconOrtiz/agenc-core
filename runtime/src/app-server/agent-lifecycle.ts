@@ -1,3 +1,4 @@
+import { hasRuntimeHistoryWrapper, userFacingHistoryText } from "../session/user-facing-history-text.js";
 import { promoteOneShotRun, selectRelaxedOneShot } from "../durability/one-shot-durability.js";
 /**
  * In-memory daemon lifecycle for user-started background agents.
@@ -101,12 +102,15 @@ import type {
   AgentStatus,
   AgentSummary,
   AgentToolOutputLog,
+  ElicitationPendingParams,
+  ElicitationPendingResult,
   ElicitationRespondParams,
   ElicitationRespondResult,
   ExitPlanApprovalPayload,
   JsonObject,
   JsonValue,
   MessageContent,
+  MessageSkillInvocation,
   PermissionListParams,
   PermissionListResult,
   RunCancelParams,
@@ -3489,6 +3493,7 @@ export class AgenCDaemonAgentManager {
         ? { serverName: params.serverName }
         : {}),
       response: params.response,
+      ...(params.requestEventId !== undefined ? { requestEventId: params.requestEventId } : {}),
     });
     if (!resolved) {
       throw new AgenCDaemonAgentLifecycleError(
@@ -3497,6 +3502,27 @@ export class AgenCDaemonAgentManager {
       );
     }
     return { requestId: params.requestId, resolved };
+  }
+
+  async pendingElicitations(
+    params: ElicitationPendingParams,
+  ): Promise<ElicitationPendingResult> {
+    const agentId = await this.#resolveActiveAgentIdForSession(
+      params.sessionId,
+      { allowElicitationResponse: true },
+    );
+    const snapshot = await this.#runner!.pendingElicitations?.(agentId);
+    if (snapshot === undefined || snapshot === null) {
+      throw new AgenCDaemonAgentLifecycleError(
+        "AGENT_NOT_FOUND",
+        `AgenC daemon session has no live runtime: ${params.sessionId}`,
+      );
+    }
+    return {
+      sessionId: params.sessionId,
+      asOfSequence: snapshot.asOfSequence,
+      pending: snapshot.pending,
+    };
   }
 
   async clearSessionHistory(
@@ -4424,6 +4450,8 @@ export class AgenCDaemonAgentManager {
 
   async streamAgentMessage(params: {
     readonly exactOutput?: boolean;
+    /** Settings of the skill the user started this turn with. */
+    readonly skillInvocation?: MessageSkillInvocation;
     readonly sessionId: string;
     readonly content: MessageContent;
     readonly messageId: string;
@@ -4498,6 +4526,9 @@ export class AgenCDaemonAgentManager {
         content: params.content,
         originalContent: params.content,
         ...(params.exactOutput !== undefined ? { exactOutput: params.exactOutput } : {}),
+        ...(params.skillInvocation !== undefined
+          ? { skillInvocation: params.skillInvocation }
+          : {}),
         ...(params.localMcpAccess !== undefined ? { localMcpAccess: params.localMcpAccess } : {}),
         ...(params.userPromptText !== undefined ? { userPromptText: params.userPromptText } : {}),
         ...(params.displayUserMessage !== undefined
@@ -6791,7 +6822,12 @@ function transcriptMessagesFromRolloutItems(
     }
   }
   const messages: { role: string; text: string }[] = [];
-  const push = (role: string, text: string): void => {
+  const push = (role: string, rawText: string): void => {
+    // A user-role history item can be a prompt wrapped in <system-reminder>
+    // or a runtime-written message; show the user's own words only.
+    const text = role === "user" && hasRuntimeHistoryWrapper(rawText)
+      ? userFacingHistoryText(rawText)
+      : rawText;
     if ((role === "user" || role === "assistant") && text.length > 0) {
       messages.push({ role, text });
     }

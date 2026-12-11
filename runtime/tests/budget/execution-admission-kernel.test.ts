@@ -164,6 +164,23 @@ function waitForAbort(signal: AbortSignal): Promise<unknown> {
 }
 
 describe("state-only admission storage", () => {
+  it("discovers idle projects without opening them and recovers before their first admission", async () => {
+    const first = kernel("lazy-original");
+    const client = bind(first, "lazy-run");
+    const lease = await acquire(client);
+    client.reconcile(lease.reservation.reservationId, { inputTokens: 3, outputTokens: 4, costUsd: 0 });
+    client.release?.();
+    first.close();
+    vi.mocked(openStateDatabasePaths).mockClear();
+    const restarted = kernel("lazy-restarted");
+    restarted.deferExistingState();
+    expect(openStateDatabasePaths).not.toHaveBeenCalled();
+    const resumed = bind(restarted, "lazy-run");
+    expect(openStateDatabasePaths).toHaveBeenCalledTimes(1);
+    expect(restarted.sumReconciledUsageByRunId("lazy-run").totalTokens).toBe(7);
+    resumed.release?.();
+  });
+
   it("keeps FULL state recovery/admission without opening independent logs", async () => {
     const paths = resolveStateDatabasePaths({ cwd, agencHome: home });
     const value = kernel("state-only-admission");
@@ -591,11 +608,12 @@ describe("ExecutionAdmissionKernel recovery", () => {
     expect(second.scope.runId).toBe("root-run-id");
     expect(firstLease.request.step).toMatchObject({
       runId: "root-run-id",
-      stepId: "session:review-a:same-logical-step",
+      // The session id is one JSON string, so a colon in it stays in it.
+      stepId: 'session:"review-a":same-logical-step',
     });
     expect(secondLease.request.step).toMatchObject({
       runId: "root-run-id",
-      stepId: "session:review-b:same-logical-step",
+      stepId: 'session:"review-b":same-logical-step',
     });
     first.reconcile(firstLease.reservation.reservationId, {
       inputTokens: 0,
@@ -1820,5 +1838,17 @@ describe("observation capacity without durable admission", () => {
     expect(closed.signal.aborted).toBe(true);
     closed.release();
     expect(() => client.tryAcquireObservation!(observationInput)).toThrow();
+  });
+  it("rejects invalid per-call deadlines the same way acquire does", () => {
+    const value = kernel("observation-deadline");
+    const client = bind(value, "reader");
+    const invalid = { ...observationInput, deadlineAt: "not-a-timestamp" };
+    expect(() => client.acquire({ ...invalid, stepId: "write-1" })).toThrow(
+      "request.deadlineAt must be an ISO timestamp",
+    );
+    expect(() => client.tryAcquireObservation!(invalid)).toThrow(
+      "request.deadlineAt must be an ISO timestamp",
+    );
+    expect(value.activeCount).toBe(0);
   });
 });

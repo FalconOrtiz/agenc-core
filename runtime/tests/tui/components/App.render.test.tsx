@@ -48,8 +48,8 @@ if (process.versions.bun !== undefined) {
 
 let createRoot: any;
 let defaultConfig: any;
-let ConfigStoreClass: typeof import("../../../src/config/store.js").ConfigStore;
-let testConfigStore: import("../../../src/config/store.js").ConfigStore;
+let ConfigStoreClass: typeof import("../../config/store.js").ConfigStore;
+let testConfigStore: import("../../config/store.js").ConfigStore;
 let markFirstRunOnboardingComplete: any;
 let readOnboardingState: any;
 let mockTotalCost = 0;
@@ -130,6 +130,14 @@ const providerProbe = {
     ) => Promise<void>
   >,
   promptProps: [] as Array<Record<string, unknown>>,
+  // Mounted useInput listeners in mount order, as Ink dispatches them.
+  inputListeners: [] as Array<
+    (
+      input: string,
+      key: Record<string, boolean>,
+      event: { stopImmediatePropagation(): void },
+    ) => void
+  >,
   defaultStateProviderEnvironments: [] as unknown[],
   processBashCommand:
     typeof vi.fn === "function"
@@ -235,7 +243,7 @@ vi.mock("../../../src/tui/state/onChangeAppState.js", () => ({
 }));
 
 vi.mock("../../../src/tui/components/AskUserQuestionOverlay.js", async (importOriginal) => {
-  const original = await importOriginal<typeof import("../../../src/tui/components/AskUserQuestionOverlay.js")>();
+  const original = await importOriginal<typeof import("./AskUserQuestionOverlay.js")>();
   return {
     ...original,
     AskUserQuestionOverlay: (props: React.ComponentProps<typeof original.AskUserQuestionOverlay>) => {
@@ -253,7 +261,27 @@ vi.mock("../../../src/tui/ink.js", async () => {
     Text: ({ children }: { children?: React.ReactNode }) =>
       React.createElement("ink-text", null, children),
     useApp: () => ({ exit: providerProbe.inkExit }),
-    useInput: () => {},
+    // Record each mounted listener so a test can type into the shell.
+    useInput: (
+      handler: (typeof providerProbe.inputListeners)[number],
+      options: { readonly isActive?: boolean } = {},
+    ) => {
+      const latest = React.useRef({ handler, options });
+      latest.current = { handler, options };
+      React.useEffect(() => {
+        const listener: (typeof providerProbe.inputListeners)[number] = (
+          ...args
+        ) => {
+          if (latest.current.options.isActive === false) return;
+          latest.current.handler(...args);
+        };
+        providerProbe.inputListeners.push(listener);
+        return () => {
+          const index = providerProbe.inputListeners.indexOf(listener);
+          if (index >= 0) providerProbe.inputListeners.splice(index, 1);
+        };
+      }, []);
+    },
     useTerminalFocus: () => true,
     useTerminalTitle: () => {},
     useAnimationFrame: () => [{ current: null }, 0],
@@ -287,7 +315,7 @@ vi.mock("../../../src/services/PromptSuggestion/promptSuggestion.js", () => ({
 
 vi.mock("../../../src/services/Ledger/ledgerStatus.js", async (importOriginal) => ({
   ...(await importOriginal<
-    typeof import("../../../src/services/Ledger/ledgerStatus.js")
+    typeof import("../../services/Ledger/ledgerStatus.js")
   >()),
   refreshLedgerStatus: ledgerStatusProbe.refresh,
 }));
@@ -642,6 +670,11 @@ vi.mock("../../../src/tui/components/dialogs/CostThresholdDialog.js", async () =
 vi.mock("../../../src/tui/components/PromptInput/PromptInput.js", async () => {
   const React = await import("react");
   const { parseLocalControlCommand } = await import("../../../src/commands/local-control.js");
+  // Queued inputs wait inside the prompt band: the stand-in prompt draws the
+  // real band block, so what the user sees of the queue stays checked here.
+  const { PromptBandQueuedInputs } = await import(
+    "../../../src/tui/components/PromptInput/PromptInputQueuedCommands.js"
+  );
   return {
     default: ({
       input,
@@ -667,6 +700,8 @@ vi.mock("../../../src/tui/components/PromptInput/PromptInput.js", async () => {
       onboardingInput,
       onBashSubmit,
       draftRestoreRevision,
+      queueOwner,
+      listAllQueuedInputs,
     }: {
       input: string;
       onSubmit: (
@@ -697,6 +732,8 @@ vi.mock("../../../src/tui/components/PromptInput/PromptInput.js", async () => {
       onOpenModelMenu?: () => Promise<void> | void;
       onboardingInput?: unknown;
       draftRestoreRevision?: number;
+      queueOwner?: unknown;
+      listAllQueuedInputs?: boolean;
       onBashSubmit?: (
         command: string,
         admittedCwd?: string,
@@ -738,8 +775,18 @@ vi.mock("../../../src/tui/components/PromptInput/PromptInput.js", async () => {
         onboardingInput,
         onBashSubmit,
         draftRestoreRevision,
+        listAllQueuedInputs,
       });
-      return React.createElement("ink-text", null, `prompt:${input}`);
+      return React.createElement(
+        React.Fragment,
+        null,
+        React.createElement(PromptBandQueuedInputs, {
+          queueOwner: queueOwner as never,
+          listAll: listAllQueuedInputs === true,
+          width: 94,
+        }),
+        React.createElement("ink-text", null, `prompt:${input}`),
+      );
     },
   };
 });
@@ -823,6 +870,32 @@ function createTestStreams(): {
   return { stdout, stdin, output: () => rendered };
 }
 
+const NO_KEY = Object.freeze({
+  upArrow: false, downArrow: false, leftArrow: false, rightArrow: false,
+  pageDown: false, pageUp: false, wheelUp: false, wheelDown: false,
+  home: false, end: false, return: false, escape: false, ctrl: false,
+  shift: false, fn: false, tab: false, backspace: false, delete: false,
+  meta: false, super: false,
+});
+
+/** Dispatch one key to the mounted useInput listeners, as Ink does. */
+async function pressKey(
+  input: string,
+  key: Partial<Record<keyof typeof NO_KEY, boolean>> = {},
+): Promise<void> {
+  let stopped = false;
+  const event = { stopImmediatePropagation: () => { stopped = true; } };
+  for (const listener of [...providerProbe.inputListeners]) {
+    listener(input, { ...NO_KEY, ...key }, event);
+    if (stopped) break;
+  }
+  await new Promise((resolve) => setTimeout(resolve, 5));
+}
+
+async function typeText(text: string): Promise<void> {
+  for (const char of text) await pressKey(char);
+}
+
 function resetShellSurfaceProbe(): void {
   apiKeyVerificationProbe.contexts.length = 0;
   providerProbe.costSummaryGetters.length = 0;
@@ -904,9 +977,9 @@ beforeAll(async () => {
 }, 30_000);
 
 function createAppConfigStore(
-  config: import("../../../src/config/schema.js").AgenCConfig = defaultConfig(),
+  config: import("../../config/schema.js").AgenCConfig = defaultConfig(),
   agencHome = TEST_REMOTE_AUTH_SESSION_CONTEXT.home.path,
-): import("../../../src/config/store.js").ConfigStore {
+): import("../../config/store.js").ConfigStore {
   return new ConfigStoreClass({
     base: config,
     cwd: process.cwd(),
@@ -988,8 +1061,7 @@ function createSession(
     readonly roleWorkspaceCwd?: string;
     readonly agentDefinitions?: AgenCBridgeSession["agentDefinitions"];
     readonly enqueueIdleInputBatch?: AgenCBridgeSession["enqueueIdleInputBatch"];
-    readonly authBackend?: AgenCBridgeSession["services"]["authBackend"];
-    readonly configStore?: import("../../../src/config/store.js").ConfigStore;
+    readonly configStore?: import("../../config/store.js").ConfigStore;
     readonly executeShellCommand?: AgenCBridgeSession["executeShellCommand"];
     readonly localExecutionCapable?: boolean;
     readonly runtimeOptions?: AgenCBridgeSession["services"]["runtimeOptions"];
@@ -1044,9 +1116,6 @@ function createSession(
           };
         },
       },
-      ...(opts.authBackend !== undefined
-        ? { authBackend: opts.authBackend }
-        : {}),
       ...(opts.localExecutionCapable === true
         ? { executionAdmission: {} as never }
         : {}),
@@ -2149,7 +2218,7 @@ describeWithVitestMocks("AgenCTuiApp render smoke", () => {
           containsElementNamed(layoutProps?.overlay, "AgenCPermissionOverlay"),
         ).toBe(true);
         expect(
-          containsElementNamed(layoutProps?.overlay, "ElicitationOverlay"),
+          containsElementNamed(layoutProps?.overlay, "ElicitationRequestOverlay"),
         ).toBe(false);
 
         permissionAbort.abort();
@@ -2285,8 +2354,14 @@ describeWithVitestMocks("AgenCTuiApp render smoke", () => {
       for (const prompt of ["OPEN IT IN CHROME", "run", "runeun", "so"]) {
         await (providerProbe.promptProps.at(-1)!.onSubmit as (value: string, helpers: typeof helpers) => Promise<void>)(prompt, helpers);
       }
-      await vi.waitFor(() => expect(stripAnsi(output()).replace(/\s/gu, "")).toContain('"text":"so"'));
-      expect(stripAnsi(output()).replace(/\s/gu, "")).toContain("OPENITINCHROME");
+      // The queued prompts are listed by number in the prompt band, every one
+      // of them, in order: the band lists them all while review blocks them.
+      await vi.waitFor(() => expect(stripAnsi(output()).replace(/\s/gu, "")).toContain("4so"));
+      expect(providerProbe.promptProps.at(-1)!.listAllQueuedInputs).toBe(true);
+      // The output is the stream of repaints, so each entry is checked on its own.
+      for (const entry of ["OPENITINCHROME", "2run", "3runeun", "4so", "dropsthelast"]) {
+        expect(stripAnsi(output()).replace(/\s/gu, "")).toContain(entry);
+      }
       expect(stripAnsi(output()).replace(/\s/gu, "")).toContain("reviewneeded·promptswaitfortooloutcomereview");
       expect(session.submit).not.toHaveBeenCalled();
       publish({ type: "effect_review_resolved", payload: { callId: "call-browser", resolution: { workflowStatus: "pending", disposition: "remains_unknown" } } });
@@ -2324,7 +2399,7 @@ describeWithVitestMocks("AgenCTuiApp render smoke", () => {
     const helpers = { clearBuffer: vi.fn(), resetHistory: vi.fn(), setCursorOffset: vi.fn() };
     try { await withRenderedApp(<AgenCTuiApp session={session} isInteractive={false} />, async ({ output }) => {
       await (providerProbe.promptProps.at(-1)!.onSubmit as (value: string, helpers: typeof helpers) => Promise<void>)("keep this prompt", helpers);
-      await vi.waitFor(() => expect(stripAnsi(output()).replace(/\s/gu, "")).toContain('"text":"keepthisprompt"'));
+      await vi.waitFor(() => expect(stripAnsi(output()).replace(/\s/gu, "")).toContain("1keepthisprompt"));
       expect(session.submit).toHaveBeenCalledTimes(1);
       publish(eventDelivered
         ? { type: "effect_review_resolved", payload: { callId: "call-race", resolution: { workflowStatus: "resolved" } } }
@@ -2695,8 +2770,8 @@ describeWithVitestMocks("AgenCTuiApp render smoke", () => {
             expect(session.enqueueIdleInputBatchOwned).toHaveBeenCalledWith(
               [
                 expect.objectContaining({ content: expect.any(Array) }),
-                expect.stringContaining("<command-name>$reviewer</command-name>"),
-                { content: [{ type: "text", text: "expanded reviewer prompt" }] },
+                { role: "user", content: expect.stringContaining("<command-name>$reviewer</command-name>") },
+                { role: "user", content: "expanded reviewer prompt" },
               ],
               { workspaceView: "agent" },
             );
@@ -2823,6 +2898,102 @@ describeWithVitestMocks("AgenCTuiApp render smoke", () => {
     );
   });
 
+  describe.each(["/", "$"])("%s skill frontmatter settings", (prefix) => {
+    test("carry a user skill's model, effort and grants on its own turn only", async () => {
+      const { AgenCTuiApp } = await import("../../../src/tui/components/App.js");
+      resetShellSurfaceProbe();
+      const skill = (name: string, source: string) => ({
+        name,
+        type: "prompt",
+        loadedFrom: "skills",
+        source,
+        progressMessage: `Loading ${name}`,
+        contentLength: 1,
+        model: "deepseek-v4-pro",
+        effort: "low",
+        // This file mocks rule-string splitting; the loader test covers it.
+        allowedTools: ["Write", "exec_command(git status:*)"],
+        getPromptForCommand: vi.fn(async () => [
+          { type: "text", text: `${name} body` },
+        ]),
+      });
+      mockTuiCommandList.push(
+        skill("deep-review", "userSettings"),
+        skill("repo-review", "projectSettings"),
+      );
+      const subscribers = new Set<(event: unknown) => void>();
+      let turn = 0;
+      const completeTurn = () => {
+        turn += 1;
+        for (const subscriber of subscribers) {
+          subscriber({ type: "turn_started", payload: { turnId: `skill-turn-${turn}` } });
+          subscriber({
+            type: "turn_complete",
+            payload: { turnId: `skill-turn-${turn}`, lastAgentMessage: "Done" },
+          });
+        }
+      };
+      const session = {
+        ...createSession(),
+        enqueueIdleInput: vi.fn(() => 1),
+        submit: vi.fn(async () => {}),
+        subscribeToEvents: (subscriber: (event: unknown) => void) => {
+          subscribers.add(subscriber);
+          return () => {
+            subscribers.delete(subscriber);
+          };
+        },
+      } satisfies AgenCBridgeSession;
+      const helpers = {
+        clearBuffer: vi.fn(),
+        resetHistory: vi.fn(),
+        setCursorOffset: vi.fn(),
+      };
+      await withRenderedApp(
+        <AgenCTuiApp session={session} isInteractive={false} />,
+        async () => {
+          const submitText = async (text: string, calls: number) => {
+            const onSubmit = providerProbe.promptProps.at(-1)?.onSubmit as (
+              input: string,
+              submitHelpers: typeof helpers,
+            ) => Promise<void>;
+            await onSubmit(text, helpers);
+            await vi.waitFor(() => {
+              expect(session.submit).toHaveBeenCalledTimes(calls);
+            });
+            completeTurn();
+            await vi.waitFor(() => {
+              expect(providerProbe.promptProps.at(-1)?.isLoading).toBe(false);
+            });
+          };
+
+          await submitText(`${prefix}deep-review check the diff`, 1);
+          await submitText("a plain follow-up", 2);
+          await submitText(`${prefix}repo-review check the diff`, 3);
+
+          expect(session.submit.mock.calls[0]).toEqual([
+            "",
+            {
+              source: "user",
+              clientMessageId: expect.any(String),
+              displayUserMessage: `${prefix}deep-review check the diff`,
+              skillInvocation: {
+                name: "deep-review",
+                source: "userSettings",
+                model: "deepseek-v4-pro",
+                effort: "low",
+                allowedTools: ["Write", "exec_command(git status:*)"],
+              },
+            },
+          ]);
+          // The next turn and a repository skill's turn carry nothing.
+          expect(session.submit.mock.calls[1]?.[1]).not.toHaveProperty("skillInvocation");
+          expect(session.submit.mock.calls[2]?.[1]).not.toHaveProperty("skillInvocation");
+        },
+      );
+    });
+  });
+
   test("passes current transcript messages to dollar skill commands", async () => {
     const { AgenCTuiApp } = await import("../../../src/tui/components/App.js");
     resetShellSurfaceProbe();
@@ -2830,7 +3001,10 @@ describeWithVitestMocks("AgenCTuiApp render smoke", () => {
       async (_args: string, context: unknown) => {
         const messages =
           (context as { messages?: readonly unknown[] }).messages ?? [];
-        return [{ type: "text", text: `message-count:${messages.length}` }];
+        return [
+          { type: "text", text: `message-count:${messages.length}` },
+          { type: "image", source: { type: "base64", media_type: "image/png", data: "aGVsbG8=" } },
+        ];
       },
     );
     mockTuiCommandList.push({
@@ -2896,6 +3070,13 @@ describeWithVitestMocks("AgenCTuiApp render smoke", () => {
           ]),
         }),
       );
+      expect(session.enqueueIdleInput.mock.calls.map(call => call[0])).toEqual([
+        { role: "user", content: expect.stringContaining("<command-name>$reviewer</command-name>") },
+        { role: "user", content: [
+          { type: "text", text: "message-count:1" },
+          { type: "image_url", image_url: { url: "data:image/png;base64,aGVsbG8=" } },
+        ] },
+      ]);
       expect(session.submit).toHaveBeenCalledWith("", {
         source: "user",
         clientMessageId: expect.any(String),
@@ -2938,6 +3119,32 @@ describeWithVitestMocks("AgenCTuiApp render smoke", () => {
         expect(output()).toContain("/skills");
       },
     );
+  });
+
+  test("passes turn usage to the activity row without another snapshot read", async () => {
+    const { AgenCTuiApp } = await import("../../../src/tui/components/App.js");
+    const getDaemonSessionSnapshot = vi.fn(async () => ({
+      sessionId: "conversation-app-smoke",
+      contextBreakdown: {
+        model: "gpt-4o", windowTokens: 100_000, effectiveWindowTokens: 100_000,
+        compactionWindowTokens: 100_000, compactionInputTokens: 60_000, compactionThresholdTokens: 80_000,
+        messageTokens: 10, systemPromptTokens: 10, systemToolTokens: 0, mcpToolTokens: 0, memoryFileTokens: 0,
+      },
+    }));
+    const session = {
+      ...createSession(), getDaemonSessionSnapshot,
+      getInitialTranscriptEvents: () => [
+        { id: "start", type: "turn_started", payload: { turnId: "efficiency-turn" } },
+        { id: "dispatch", type: "execution_admission", payload: { event: "dispatched", kind: "model_turn" } },
+        { id: "usage", type: "token_count", payload: { provider: "openai", promptTokens: 128_000, completionTokens: 2_100, cachedInputTokens: 124_160 } },
+      ],
+    } as unknown as AgenCBridgeSession;
+    resetShellSurfaceProbe();
+    await renderApp(<AgenCTuiApp session={session} isInteractive={false} />);
+    expect(providerProbe.spinnerProps.at(-1)).toMatchObject({
+      turnEfficiency: { modelCalls: 1, lastRequest: { inputTokens: 128_000, cachedInputTokens: 124_160, outputTokens: 2_100 } },
+    });
+    expect(getDaemonSessionSnapshot).toHaveBeenCalledTimes(1);
   });
 
   test("shows spinner while a tool runs after buffered assistant text", async () => {
@@ -4056,7 +4263,7 @@ describeWithVitestMocks("AgenCTuiApp render smoke", () => {
         expect.objectContaining({
           apiKeyStatus: "valid",
           onboardingInput: expect.objectContaining({
-            placeholder: "Enter keeps olive",
+            placeholder: "Enter keeps auto",
             allowEmptySubmit: true,
           }),
         }),
@@ -4794,6 +5001,60 @@ describeWithVitestMocks("AgenCTuiApp render smoke", () => {
     );
   });
 
+  test("colors successful recovered submissions with the informational accent", async () => {
+    const { AgenCTuiApp } = await import("../../../src/tui/components/App.js");
+    const subscribers = new Set<(event: unknown) => void>();
+    const session = {
+      ...createSession(),
+      subscribeToEvents: (cb: (event: unknown) => void) => {
+        subscribers.add(cb);
+        return () => { subscribers.delete(cb); };
+      },
+    };
+    await withRenderedApp(<AgenCTuiApp session={session} isInteractive={false} />, async () => {
+      for (const cb of subscribers) cb({ type: "message_submission_recovered", payload: { clientMessageId: "recovered", code: 0 } });
+      await vi.waitFor(() => expect(providerProbe.currentAppState?.notifications).toMatchObject({
+        current: { color: "accent", text: expect.stringContaining("previous submission completed") },
+      }));
+    });
+  });
+
+  test("answers a free-text elicitation by typing into the shell and pressing Enter", async () => {
+    const { AgenCTuiApp } = await import("../../../src/tui/components/App.js");
+    const session = createSession();
+    await withRenderedApp(<AgenCTuiApp session={session} isInteractive={false} />, async ({ output }) => {
+      let answer: unknown = "pending";
+      const response = session.services.requestUserInputResolver!.request({
+        turnId: "text-turn", requestId: "text-request", callId: "text-call",
+        questions: [{ id: "details", header: "Details", question: "Describe the change" }],
+      });
+      void response.then((value) => { answer = value; });
+      await vi.waitFor(() => expect(stripAnsi(output()).replace(/\s/gu, "")).toContain("Describethechange"));
+      // An empty Enter does not answer a free-text question.
+      await pressKey("\r", { return: true });
+      await typeText("Use blue");
+      expect(answer).toBe("pending");
+      await pressKey("\r", { return: true });
+      await vi.waitFor(() => expect(answer).toEqual({ answers: { details: { answers: ["Use blue"] } } }));
+    });
+  });
+
+  test("Escape skips a free-text elicitation like the options picker", async () => {
+    const { AgenCTuiApp } = await import("../../../src/tui/components/App.js");
+    const session = createSession();
+    await withRenderedApp(<AgenCTuiApp session={session} isInteractive={false} />, async ({ output }) => {
+      let answer: unknown = "pending";
+      void session.services.requestUserInputResolver!.request({
+        turnId: "skip-turn", requestId: "skip-request", callId: "skip-call",
+        questions: [{ id: "details", header: "Details", question: "Describe the change" }],
+      }).then((value) => { answer = value; });
+      await vi.waitFor(() => expect(stripAnsi(output()).replace(/\s/gu, "")).toContain("Describethechange"));
+      await typeText("draft");
+      await pressKey("\u001b", { escape: true, meta: true });
+      await vi.waitFor(() => expect(answer).toEqual({ answers: { details: { answers: ["skip"] } } }));
+    });
+  });
+
   test.each(["turn cancel", "card Escape"])("the first %s answers Stop here and dismisses the budget checkpoint", async (path) => {
     const { AgenCTuiApp } = await import("../../../src/tui/components/App.js");
     const cancelActiveTurn = vi.fn(async () => undefined);
@@ -5521,14 +5782,12 @@ describeWithVitestMocks("AgenCTuiApp render smoke", () => {
     const session = {
       ...createSession({
         configStore: createAppConfigStore(defaultConfig(), agencHome),
-        authBackend: { saveByokKey: vi.fn(async () => {}) } as never,
       }),
       submit: vi.fn(async () => {}),
       setPendingProviderSwitch: vi.fn(),
     };
-    // Isolate AGENC_HOME: a real ~/.agenc/auth.json (hosted managed session)
-    // would reorder the onboarding provider menu and swap the API-key step
-    // for the hosted-access path, breaking the scripted anonymous flow.
+    // Isolate AGENC_HOME so the real home's saved keys and config never
+    // reach the scripted first-run flow.
     const previousAgencHome = process.env.AGENC_HOME;
     process.env.AGENC_HOME = agencHome;
     // Finishing setup never sends a message on the user's behalf.
@@ -5690,21 +5949,13 @@ describeWithVitestMocks("AgenCTuiApp render smoke", () => {
 
   test("routes a checked BYOK key through the real first-run TUI submission path", async () => {
     const { AgenCTuiApp } = await import("../../../src/tui/components/App.js");
-    const savedKeys = new Map<string, string>();
     const agencHome = mkdtempSync(join(tmpdir(), "agenc-onboarding-app-"));
     const session = {
       ...createSession({
-        authBackend: {
-          saveByokKey: async ({ provider, apiKey }: { provider: string; apiKey: string }) => {
-            savedKeys.set(provider, apiKey);
-          },
-        } as never,
         configStore: createAppConfigStore(defaultConfig(), agencHome),
       }),
       setPendingProviderSwitch: vi.fn(),
     };
-    // Isolate AGENC_HOME: a real ~/.agenc/auth.json (hosted managed session)
-    // would replace the BYOK API-key step with the hosted-access path.
     const previousAgencHome = process.env.AGENC_HOME;
     process.env.AGENC_HOME = agencHome;
     const fetchSpy = vi
@@ -5749,7 +6000,7 @@ describeWithVitestMocks("AgenCTuiApp render smoke", () => {
           // The full terminal history must also remain secret-free: checking
           // only the latest frame would miss a transient disclosure.
           expect(output()).not.toContain("xai-app-key-for-tests");
-          expect(savedKeys.get("grok")).toBe("xai-app-key-for-tests");
+          expect(await savedProviderKey(agencHome, "grok")).toBe("xai-app-key-for-tests");
         },
       );
     } finally {
@@ -5763,17 +6014,11 @@ describeWithVitestMocks("AgenCTuiApp render smoke", () => {
     }
   });
 
-  test("persists first-run BYOK provider selection for restarts", async () => {
+  test("persists the first-run BYOK provider selection and its key", async () => {
     const { AgenCTuiApp } = await import("../../../src/tui/components/App.js");
-    const savedKeys = new Map<string, string>();
     const agencHome = mkdtempSync(join(tmpdir(), "agenc-onboarding-persist-"));
     const session = {
       ...createSession({
-        authBackend: {
-          saveByokKey: async ({ provider, apiKey }: { provider: string; apiKey: string }) => {
-            savedKeys.set(provider, apiKey);
-          },
-        } as never,
         configStore: createAppConfigStore(defaultConfig(), agencHome),
       }),
       setPendingProviderSwitch: vi.fn(),
@@ -5817,7 +6062,7 @@ describeWithVitestMocks("AgenCTuiApp render smoke", () => {
             provider: "deepseek",
             model: "deepseek-flash",
           });
-          expect(savedKeys.get("deepseek")).toBe(
+          expect(await savedProviderKey(agencHome, "deepseek")).toBe(
             "sk-deepseek-onboarding-test",
           );
           const configToml = readFileSync(
@@ -5841,6 +6086,16 @@ describeWithVitestMocks("AgenCTuiApp render smoke", () => {
     }
   });
 });
+
+/** The key first-run setup saved for this home, read the way the provider runtime reads it. */
+async function savedProviderKey(agencHome: string, provider: string): Promise<string | undefined> {
+  const { readProviderKey } = await import("../../../src/auth/provider-keys.js");
+  const { captureSecureStorageIngress } = await import("../../../src/utils/secureStorage/home.js");
+  return readProviderKey(
+    captureSecureStorageIngress(TEST_REMOTE_AUTH_SESSION_CONTEXT.environment, agencHome).home,
+    provider,
+  );
+}
 
 function createRendererSession(): Parameters<
   typeof installElicitationResolvers

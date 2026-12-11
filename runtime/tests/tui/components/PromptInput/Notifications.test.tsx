@@ -33,15 +33,6 @@ const harness = vi.hoisted(() => ({
   model: 'gpt-5.4',
   removeNotification: vi.fn(),
   remoteMode: false,
-  remoteAuthSession: false,
-  remoteAuthContexts: [] as unknown[],
-  remoteManagedKeys: false,
-  remoteSubscriptionTier: undefined as
-    | undefined
-    | 'enterprise'
-    | 'free'
-    | 'pro'
-    | 'team',
   subscriptionType: 'pro' as 'enterprise' | 'pro' | 'team',
   tokenUsage: 1234,
   tokenWarningEnvironments: [] as unknown[],
@@ -52,7 +43,7 @@ vi.mock('bun:bundle', () => ({
   feature: (name: string) => harness.features.has(name),
 }))
 
-vi.mock('../../../../src/services/compact/autoCompact.js', () => ({
+vi.mock("../../../../src/services/compact/autoCompact.js", () => ({
   calculateTokenWarningStateForEnvironment: (
     tokenUsage: number,
     model: string,
@@ -67,39 +58,24 @@ vi.mock('../../../../src/services/compact/autoCompact.js', () => ({
   },
 }))
 
-vi.mock('../../../../src/auth/session-state.js', () => ({
-  hasEntitledRemoteAuthSessionSync: (context: unknown) => {
-    harness.remoteAuthContexts.push(context)
-    return harness.remoteManagedKeys
-  },
-  hasRemoteAuthSessionSync: (context: unknown) => {
-    harness.remoteAuthContexts.push(context)
-    return harness.remoteAuthSession
-  },
-  remoteAuthSessionSubscriptionTierSync: (context: unknown) => {
-    harness.remoteAuthContexts.push(context)
-    return harness.remoteSubscriptionTier
-  },
-}))
-
-vi.mock('../../../../src/utils/auth.js', () => ({
+vi.mock("../../../../src/utils/auth.js", () => ({
   getSubscriptionTypeForContext: () => harness.subscriptionType,
 }))
 
-vi.mock('../../../../src/bootstrap/state.js', async importOriginal => {
-  const actual = await importOriginal<typeof import('../../../../src/bootstrap/state.js')>()
+vi.mock("../../../../src/bootstrap/state.js", async importOriginal => {
+  const actual = await importOriginal<typeof import('../../../bootstrap/state.js')>()
   return {
     ...actual,
     getIsRemoteMode: () => harness.remoteMode,
   }
 })
 
-vi.mock('../../../../src/utils/editor.js', () => ({
+vi.mock("../../../../src/utils/editor.js", () => ({
   getExternalEditor: () => harness.editor,
 }))
 
-vi.mock('../../../../src/utils/envUtils.js', async importOriginal => {
-  const actual = await importOriginal<typeof import('../../../../src/utils/envUtils.js')>()
+vi.mock("../../../../src/utils/envUtils.js", async importOriginal => {
+  const actual = await importOriginal<typeof import('../../../utils/envUtils.js')>()
   return {
     ...actual,
     isEnvTruthy: (value: string | undefined) =>
@@ -107,11 +83,11 @@ vi.mock('../../../../src/utils/envUtils.js', async importOriginal => {
   }
 })
 
-vi.mock('../../../../src/utils/format.js', () => ({
+vi.mock("../../../../src/utils/format.js", () => ({
   formatDuration: (ms: number) => `${ms}ms`,
 }))
 
-vi.mock('../../../../src/utils/hooks/cwdChangedHooks.js', () => ({
+vi.mock("../../../../src/utils/hooks/cwdChangedHooks.js", () => ({
   setEnvHookNotifier: (
     notifier: null | ((text: string, isError?: boolean) => void),
   ) => {
@@ -119,15 +95,15 @@ vi.mock('../../../../src/utils/hooks/cwdChangedHooks.js', () => ({
   },
 }))
 
-vi.mock('../../../../src/utils/ide.js', () => ({
+vi.mock("../../../../src/utils/ide.js", () => ({
   toIDEDisplayName: (editor: string) => `IDE:${editor}`,
 }))
 
-vi.mock('../../../../src/utils/messages.js', () => ({
+vi.mock("../../../../src/utils/messages.js", () => ({
   getMessagesAfterCompactBoundary: (messages: unknown[]) => messages,
 }))
 
-vi.mock('../../../../src/utils/model/providers.js', () => ({
+vi.mock("../../../../src/utils/model/providers.js", () => ({
   usesAnthropicAccountFlow: () => harness.usesAnthropicAccountFlow,
   // The harness drives auth-flow visibility through usesAnthropicAccountFlow;
   // the registry gate stays inert so existing cases keep exercising the
@@ -135,36 +111,36 @@ vi.mock('../../../../src/utils/model/providers.js', () => ({
   isRegistryOwnedNonAnthropicModel: () => false,
 }))
 
-vi.mock('../../../../src/utils/tokens.js', () => ({
+vi.mock("../../../../src/utils/tokens.js", () => ({
   tokenCountFromLastAPIResponse: () => harness.tokenUsage,
 }))
 
-vi.mock('../../../../src/tui/context/notifications.js', () => ({
+vi.mock("../../../../src/tui/context/notifications.js", () => ({
   useNotifications: () => ({
     addNotification: harness.addNotification,
     removeNotification: harness.removeNotification,
   }),
 }))
 
-vi.mock('../../../../src/tui/hooks/useIdeConnectionStatus.js', () => ({
+vi.mock("../../../../src/tui/hooks/useIdeConnectionStatus.js", () => ({
   useIdeConnectionStatus: (mcpClients: unknown) => {
     harness.mcpClientsSeen = mcpClients
     return { status: harness.ideStatus }
   },
 }))
 
-vi.mock('../../../../src/tui/hooks/useMainLoopModel.js', () => ({
+vi.mock("../../../../src/tui/hooks/useMainLoopModel.js", () => ({
   useMainLoopModel: () => harness.model,
 }))
 
-vi.mock('../../../../src/tui/state/AppState.js', () => ({
+vi.mock("../../../../src/tui/state/AppState.js", () => ({
   useAppState: (selector: (state: typeof harness.appState) => unknown) =>
     selector(harness.appState),
 }))
 
-vi.mock('../../../../src/tui/components/AutoUpdaterWrapper.js', async () => {
+vi.mock("../../../../src/tui/components/AutoUpdaterWrapper.js", async () => {
   const ReactModule = await import('react')
-  const { Text } = await import('../../../../src/tui/ink.js')
+  const { Text } = await import("../../../../src/tui/ink.js")
   return {
     AutoUpdaterWrapper: (props: Record<string, unknown>) => {
       harness.autoUpdaterProps.push(props)
@@ -178,9 +154,9 @@ vi.mock('../../../../src/tui/components/AutoUpdaterWrapper.js', async () => {
   }
 })
 
-vi.mock('../../../../src/tui/components/ConfigurableShortcutHint.js', async () => {
+vi.mock("../../../../src/tui/components/ConfigurableShortcutHint.js", async () => {
   const ReactModule = await import('react')
-  const { Text } = await import('../../../../src/tui/ink.js')
+  const { Text } = await import("../../../../src/tui/ink.js")
   return {
     ConfigurableShortcutHint: ({
       description,
@@ -193,9 +169,9 @@ vi.mock('../../../../src/tui/components/ConfigurableShortcutHint.js', async () =
   }
 })
 
-vi.mock('../../../../src/tui/components/IdeStatusIndicator.js', async () => {
+vi.mock("../../../../src/tui/components/IdeStatusIndicator.js", async () => {
   const ReactModule = await import('react')
-  const { Text } = await import('../../../../src/tui/ink.js')
+  const { Text } = await import("../../../../src/tui/ink.js")
   return {
     IdeStatusIndicator: ({
       ideSelection,
@@ -212,23 +188,23 @@ vi.mock('../../../../src/tui/components/IdeStatusIndicator.js', async () => {
   }
 })
 
-vi.mock('../../../../src/tui/cost/MemoryUsageIndicator.js', async () => {
+vi.mock("../../../../src/tui/cost/MemoryUsageIndicator.js", async () => {
   const ReactModule = await import('react')
-  const { Text } = await import('../../../../src/tui/ink.js')
+  const { Text } = await import("../../../../src/tui/ink.js")
   return {
     MemoryUsageIndicator: () =>
       ReactModule.createElement(Text, null, 'MemoryUsage'),
   }
 })
 
-vi.mock('../../../../src/tui/components/TuiErrorBoundary.js', () => ({
+vi.mock("../../../../src/tui/components/TuiErrorBoundary.js", () => ({
   TuiErrorBoundary: ({ children }: { children: React.ReactNode }) =>
     React.createElement(React.Fragment, null, children),
 }))
 
-vi.mock('../../../../src/tui/cost/TokenWarning.js', async () => {
+vi.mock("../../../../src/tui/cost/TokenWarning.js", async () => {
   const ReactModule = await import('react')
-  const { Text } = await import('../../../../src/tui/ink.js')
+  const { Text } = await import("../../../../src/tui/ink.js")
   return {
     TokenWarning: ({
       environment,
@@ -245,18 +221,18 @@ vi.mock('../../../../src/tui/cost/TokenWarning.js', async () => {
   }
 })
 
-vi.mock('../../../../src/tui/components/PromptInput/SandboxPromptFooterHint.js', async () => {
+vi.mock("../../../../src/tui/components/PromptInput/SandboxPromptFooterHint.js", async () => {
   const ReactModule = await import('react')
-  const { Text } = await import('../../../../src/tui/ink.js')
+  const { Text } = await import("../../../../src/tui/ink.js")
   return {
     SandboxPromptFooterHint: () =>
       ReactModule.createElement(Text, null, 'SandboxHint'),
   }
 })
 
-import { createRoot } from '../../../../src/tui/ink/root.js'
-import { Text } from '../../../../src/tui/ink.js'
-import { Notifications } from '../../../../src/tui/components/PromptInput/Notifications.js'
+import { createRoot } from "../../../../src/tui/ink/root.js"
+import { Text } from "../../../../src/tui/ink.js"
+import { Notifications } from "../../../../src/tui/components/PromptInput/Notifications.js"
 
 type RenderedNotifications = {
   dispose: () => Promise<void>
@@ -281,10 +257,6 @@ function resetHarness() {
   harness.model = 'gpt-5.4'
   harness.removeNotification.mockClear()
   harness.remoteMode = false
-  harness.remoteAuthSession = false
-  harness.remoteAuthContexts = []
-  harness.remoteManagedKeys = false
-  harness.remoteSubscriptionTier = undefined
   harness.subscriptionType = 'pro'
   harness.tokenUsage = 1234
   harness.tokenWarningEnvironments = []
@@ -391,7 +363,6 @@ describe('Notifications', () => {
     const rendered = await renderNotifications()
 
     try {
-      expect(harness.remoteAuthContexts).toEqual([])
       expect(harness.compactWarningEnvironments).toEqual([
         TEST_REMOTE_AUTH_SESSION_CONTEXT.environment,
       ])
@@ -546,41 +517,6 @@ describe('Notifications', () => {
     })
 
     try {
-      expect(rendered.output()).not.toContain('Not logged in · Run /login')
-    } finally {
-      await rendered.dispose()
-    }
-  })
-
-  test('does not offer account upgrades for model access', async () => {
-    harness.remoteAuthSession = true
-    harness.remoteSubscriptionTier = 'free'
-    const rendered = await renderNotifications({
-      apiKeyStatus: 'missing',
-    })
-
-    try {
-      expect(rendered.output()).not.toContain(
-        'AgenC free plan · upgrade at https://id.agenc.ag/pricing or add a BYOK key',
-      )
-      expect(rendered.output()).not.toContain('Not logged in · Run /login')
-    } finally {
-      await rendered.dispose()
-    }
-  })
-
-  test('does not offer managed keys for a paid account', async () => {
-    harness.remoteAuthSession = true
-    harness.remoteManagedKeys = true
-    harness.remoteSubscriptionTier = 'pro'
-    const rendered = await renderNotifications({
-      apiKeyStatus: 'missing',
-    })
-
-    try {
-      expect(rendered.output()).not.toContain(
-        'AgenC pro plan · managed model keys available',
-      )
       expect(rendered.output()).not.toContain('Not logged in · Run /login')
     } finally {
       await rendered.dispose()

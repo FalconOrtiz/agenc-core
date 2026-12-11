@@ -43,13 +43,12 @@ import type { PreparedTurnRuntimeInputs, RunSingleTurnOpts } from "./local-turn-
 import { clearSystemPromptSections } from "../prompts/sections.js";
 import { resolveInitialResumeSession, resolveLatestSessionId, resolveResumeSessionId, reproveResumeSessionAfterDaemonReady, reproveResumeSessionAllowingAppend, type ResolvedResumeSession } from "./resume-session.js";
 import { formatAgenCDaemonCliHelpText, parseAgenCDaemonCliArgs, runAgenCDaemonCli } from "../app-server/daemon-control.js";
-import { captureRemoteCliRuntimeContext, formatAgenCRemoteCliHelpText, parseAgenCRemoteCliArgs, runAgenCRemoteCli } from "./remote-cli.js";
+import { retiredCommandNotice } from "./retired-commands.js";
 import { parseAgenCDaemonProxyCliArgs, runAgenCDaemonProxyCli } from "./daemon-proxy-cli.js";
 import { createConnectedAgenCJsonLineDaemonTuiClient, defaultEnsureDaemonReady, formatAgenCAgentCliHelpText, parseAgenCAgentCliArgs, resolveAgenCAgentAttachCwd, resolveAgenCAgentAttachRoleWorkspace, runAgenCAgentCli } from "../app-server/agent-cli.js";
 import { applyDaemonTuiRuntimeSettingsAuthority, createAgenCDaemonOnlyTuiContext, findAgenCDaemonAgentBySessionId, listAgenCDaemonAgents, resumeAgenCDaemonPromptAgent, startAgenCDaemonPromptAgent, stopAgenCDaemonPromptAgent, type AgenCDaemonOnlyTuiSession } from "../app-server-client/index.js";
 import { emitLocalTuiEvent, emitLocalTuiPhaseEvent, emitLocalTuiSlashResult } from "./tui-local-events.js";
 import type { AgentCreateParams, AgentSummary, AgenCDaemonKnownMethod, AgenCDaemonKnownResultByMethod, JsonObject, MessageContentBlock } from "../app-server/protocol/index.js";
-import { formatAgenCAuthCliHelpText, parseAgenCAuthCliArgs, runAgenCAuthCli } from "./auth-cli.js";
 import { formatOpenAiAuthCliHelpText, parseOpenAiAuthCliArgs, runOpenAiAuthCli } from "./openai-auth-cli.js";
 import { formatGrokAuthCliHelpText, parseGrokAuthCliArgs, runGrokAuthCli } from "./grok-auth-cli.js";
 import { formatOpenAiModelsCliHelpText, parseOpenAiModelsCliArgs, runOpenAiModelsCli } from "./openai-models-cli.js";
@@ -58,7 +57,9 @@ import { formatAgenCMcpCliHelpText, parseAgenCMcpCliArgs } from "./mcp-cli-args.
 import { formatAgenCDoctorCliHelpText, parseAgenCDoctorCliArgs } from "./doctor-cli-args.js";
 import { formatAgenCOnboardCliHelpText, parseAgenCOnboardCliArgs, readOnboardDaemonStatus, runAgenCOnboardCli } from "./onboard-cli.js";
 import { buildSecurityAuditReport, formatAgenCSecurityCliHelpText, formatSecurityAuditSummaryLine, parseAgenCSecurityCliArgs, runAgenCSecurityCli } from "./security-cli.js";
-import { formatAgenCUpdateCliHelpText, parseAgenCUpdateCliArgs, runAgenCUpdateCli } from "./update-cli.js";
+import { formatAgenCUpdateCliHelpText, parseAgenCUpdateCliArgs, registerUpdateDaemonHooks, restartDaemonThroughActivatedWrapper, runAgenCUpdateCli } from "./update-cli.js";
+import { runUpdateRelaunch } from "./update-relaunch.js";
+import { userRuntimeEnvironment } from "../utils/runtimeEnvironment.js";
 import { formatAgenCGatewayCliHelpText, parseAgenCGatewayCliArgs, runAgenCGatewayCli } from "./gateway-cli.js";
 import { formatAgenCBudgetCliHelpText, parseAgenCBudgetCliArgs, runAgenCBudgetCli } from "./budget-cli.js";
 import { formatAgenCRunCliHelpText, parseAgenCRunCliArgs, runAgenCRunCli } from "./run-cli.js";
@@ -87,6 +88,29 @@ import { createWorkflowApprovalControls, type WorkflowApprovalControls } from ".
 import { queueTuiStartupNotice } from "../tui/startup-notices.js";
 import { UNUSED_TUI_PREWARM_STOP_REASON } from "../app-server/agent-stop-reasons.js";
 import { oneShotCLI as runDaemonOneShotCLI, type AgenCDaemonCliDeps, startupImageMessagesFromInputs, startupContentFromInputs, validateAgencHome, stopDaemonAgentBestEffort, type OneShotDeadlineBackstopGlobal, startupPermissionMode } from "./daemon-one-shot-cli.js";
+
+// `agenc update` (and the TUI's /update in this process) runs these daemon
+// steps here; update-cli itself never imports the daemon code.
+registerUpdateDaemonHooks({
+  restartStaleDaemon: async (request) => {
+    const { restartAgenCDaemonWhenIdle } = await import("../app-server/daemon-restart-when-idle.js");
+    const { createNodeDaemonCliHost } = await import("../app-server/daemon-control.js");
+    return restartAgenCDaemonWhenIdle(createNodeDaemonCliHost(), {}, {
+      // `--pin` of this version moves a newer daemon down to it; otherwise
+      // only a daemon older than this runtime moves.
+      ...(request?.pinned === true ? { downgrade: true } : { onlyOlderDaemon: true }),
+      ...(request?.onProgress === undefined ? {} : { onProgress: request.onProgress }),
+    });
+  },
+  cancelPendingRestartAbove: async (request) => {
+    const { cancelAgenCDaemonPendingRestartAbove } = await import("../app-server/daemon-restart-when-idle.js");
+    const { homedir } = await import("node:os");
+    await cancelAgenCDaemonPendingRestartAbove(
+      { env: { ...request.env, AGENC_HOME: request.agencHome }, userHome: homedir() },
+      request.targetVersion,
+    );
+  },
+});
 export { parseStreamJsonPrompt, validateAgencHome, oneShotFinalMessageRemainder, type PrintModeGoal, parsePrintModeGoal } from "./daemon-one-shot-cli.js";
 
 export { resolveCliCwdForStartup } from "./cli-cwd.js";
@@ -149,8 +173,6 @@ export function formatCliHelpText(): string {
     "       agenc budget <status|reset> [args]",
     "       agenc run <start|status|result|replay|evidence|cancel> [<run-id>] [options]",
     "       agenc init [--force]",
-    "       agenc <login|logout|whoami>",
-    "       agenc account-access --json",
     "       agenc <openai-login|openai-logout|openai-auth-status> [--json]",
     "       agenc <grok-login|grok-logout|grok-auth-status> [--json]",
     "       agenc openai-models [--json]",
@@ -165,7 +187,6 @@ export function formatCliHelpText(): string {
     "       agenc daemon start [--foreground]",
     "       agenc daemon <stop|status|reload|restart>",
     "       agenc doctor [--json | --apparmor-profile]",
-    "       agenc remote <on|status|off>",
     "       agenc agent start <objective>",
     "       agenc agent list",
     "       agenc agent attach <id>",
@@ -181,7 +202,6 @@ export function formatCliHelpText(): string {
     "  budget                                  Inspect/operate cost-bounded autonomy",
     "  run                                     Start, inspect, replay, export, or cancel a durable run",
     "  init                                    Create .agenc/config.toml and AGENC.md",
-    "  login | logout | whoami                  Manage the configured auth session",
     "  openai-login | openai-logout              Manage OpenAI ChatGPT sign-in",
     "  openai-auth-status                        Inspect OpenAI ChatGPT sign-in",
     "  grok-login | grok-logout                  Manage X / xAI subscription sign-in",
@@ -196,7 +216,6 @@ export function formatCliHelpText(): string {
     "  trajectories                            Curate exported trajectories into training JSONL",
     "  daemon                                  Manage the local AgenC daemon",
     "  doctor                                  Diagnose installation and runtime readiness",
-    "  remote                                  Manage phone remote-control pairing",
     "  agent                                   Start, attach, inspect, or stop background agents",
     "  mcp                                     Manage MCP servers or serve read-only AgenC tools over MCP",
     "  help [command]                          Show top-level or command help",
@@ -262,11 +281,13 @@ export function formatCliHelpTopicText(topic: string): string | null {
     case "init":
       return formatAgenCInitCliHelpText();
     case "auth":
+      return retiredCommandNotice("login");
     case "login":
     case "logout":
     case "whoami":
     case "account-access":
-      return formatAgenCAuthCliHelpText();
+    case "remote":
+      return retiredCommandNotice(normalizeCliHelpTopic(topic));
     case "openai-login":
     case "openai-logout":
     case "openai-auth-status":
@@ -287,8 +308,6 @@ export function formatCliHelpTopicText(topic: string): string | null {
       return formatKimiModelsCliHelpText();
     case "daemon":
       return formatAgenCDaemonCliHelpText();
-    case "remote":
-      return formatAgenCRemoteCliHelpText();
     case "mcp":
       return formatAgenCMcpCliHelpText();
     case "doctor":
@@ -908,6 +927,9 @@ export async function exitOrResumeAfterTui(
   exitCode: number,
   startupCliFlags?: StartupCliFlags,
 ): Promise<number> {
+  const state = await loadUpdateRelaunchState();
+  const relaunch = state.consumePendingUpdateRelaunch();
+  if (relaunch !== null) return relaunchAfterUpdate(relaunch, state, startupCliFlags);
   const resumeId = await consumePendingResumeSessionId();
   if (resumeId === null) return exitCode;
   try {
@@ -925,6 +947,88 @@ export async function exitOrResumeAfterTui(
   }, startupCliFlags);
 }
 
+
+type UpdateRelaunchStateModule = typeof import("../tui/update-relaunch-state.js");
+
+/** Loaded like pending-resume: one copy shared with the TUI. */
+async function loadUpdateRelaunchState(): Promise<UpdateRelaunchStateModule> {
+  const specifier = "../tui/update-relaunch-state.js";
+  return (await import(specifier)) as UpdateRelaunchStateModule;
+}
+
+/**
+ * The update menu installed a new version and the TUI has exited: move the
+ * daemon, then replace this process with the new version in the same
+ * conversation, or reopen this version with the reason.
+ */
+async function relaunchAfterUpdate(
+  request: import("../tui/update-relaunch-state.js").UpdateRelaunchRequest,
+  state: UpdateRelaunchStateModule,
+  startupCliFlags?: StartupCliFlags,
+): Promise<number> {
+  const agencHome = resolveAgencHome(process.env);
+  const execve = (process as unknown as {
+    execve?: (file: string, args: readonly string[], env: NodeJS.ProcessEnv) => never;
+  }).execve;
+  return runUpdateRelaunch(request, {
+    agencHome,
+    pid: process.pid,
+    platform: process.platform,
+    env: userRuntimeEnvironment(process.env),
+    runDaemonStep: (current, extraArgs) => restartDaemonThroughActivatedWrapper({
+      wrapperPath: current.command,
+      agencHome,
+      env: process.env,
+      targetVersion: current.targetVersion,
+    }, {
+      extraArgs,
+      onProgress: (line) => process.stderr.write(`agenc: ${line}\n`),
+    }),
+    execve: (file, args, env) => {
+      if (execve === undefined) throw new Error("this Node cannot replace its process");
+      execve(file, args, env);
+    },
+    chdir: (cwd) => process.chdir(cwd),
+    reopen: async (current, notice, follow) => {
+      state.setPendingUpdateNotice(notice);
+      state.setPendingUpdateFollow(follow);
+      if (current.conversationId !== undefined) {
+        try {
+          return await daemonCliDeps().resumeTui({ resumeId: current.conversationId }, startupCliFlags, {
+            throwOnOpenFailure: true,
+          });
+        } catch (error) {
+          if (!(error instanceof ResumeTuiOpenError)) throw error;
+        }
+      }
+      return bootTUIEntry(current.conversationId === undefined ? {} : {
+        resumeFailureMessage: `${notice.text} Reopen the conversation with /resume.`,
+      }, startupCliFlags);
+    },
+    markerName: state.AGENC_UPDATE_RELAUNCH_ENV,
+    encodeMarker: state.encodeUpdateRelaunchMarker,
+    write: (line) => process.stderr.write(`${line}\n`),
+  });
+}
+
+/**
+ * A process the update relaunched reopens its conversation; if that fails it
+ * starts a fresh TUI with the reason instead of exiting to the shell.
+ */
+async function resumeTuiAfterUpdate(
+  args: ResumeTUIArgs,
+  startupCliFlags: StartupCliFlags,
+  version: string,
+): Promise<number> {
+  try {
+    return await resumeTUIEntry(args, startupCliFlags, { throwOnOpenFailure: true });
+  } catch (error) {
+    if (!(error instanceof ResumeTuiOpenError)) throw error;
+    return bootTUIEntry({
+      resumeFailureMessage: `Updated to AgenC ${version}, but the conversation could not be reopened (${error.message}). Reopen it with /resume.`,
+    }, startupCliFlags);
+  }
+}
 
 export async function resolveAttachTargetTrustRoot(
   client: Awaited<
@@ -987,6 +1091,7 @@ type EarlyInputCapture = {
   readonly stopCapturingEarlyInput?: (options?: {
     readonly restoreRawMode?: boolean;
   }) => void;
+  readonly waitForTerminalReports?: (timeoutMs?: number) => Promise<void>;
 };
 
 
@@ -994,6 +1099,10 @@ async function startTuiEarlyInputCapture(preserveWhitespace = false): Promise<()
   try {
     const mod = (await import("../utils/earlyInput.js")) as EarlyInputCapture;
     mod.startCapturingEarlyInput?.();
+    // Keep raw mode until the terminal answers the startup background query
+    // (one round trip), so the 'auto' theme is known before the first frame
+    // and the reply is never echoed.
+    await mod.waitForTerminalReports?.();
     return () => mod.consumeEarlyInput?.({ restoreRawMode: true, preserveWhitespace }) ?? "";
   } catch {
     return () => "";
@@ -2920,6 +3029,18 @@ async function createDeferredDaemonPromptTuiSession(params: {
         }
         return;
       }
+      if (opts?.skillInvocation !== undefined) {
+        // `agent.create` cannot carry a skill's settings. Start the session
+        // without its first turn and send the prompt on it: a daemon that
+        // takes the settings gets them, an older one shows the notice.
+        if ((await ensureLiveSession("", undefined, true)) === null) return;
+        await submitToDeferredFirstTurn(
+          firstMessage.content,
+          opts,
+          activatesAgentStartup,
+        );
+        return;
+      }
       await ensureLiveSession(firstMessage.content, opts);
     },
     enqueueIdleInput: (input, ownership) => {
@@ -4351,12 +4472,10 @@ export async function main(): Promise<number> {
     // library callers (and tests running the daemon in-process) leave it.
     return runAgenCDaemonCli(daemonCommand, { enterDaemonHome: true });
   }
-  const remoteCommand = parseAgenCRemoteCliArgs(argv);
-  if (remoteCommand !== null) {
-    return runAgenCRemoteCli(
-      remoteCommand,
-      captureRemoteCliRuntimeContext(process.env),
-    );
+  const retiredNotice = retiredCommandNotice(argv[0]);
+  if (retiredNotice !== null) {
+    process.stderr.write(`${retiredNotice}\n`);
+    return 1;
   }
   const agentCommand = parseAgenCAgentCliArgs(argv);
   if (agentCommand !== null) {
@@ -4445,18 +4564,6 @@ export async function main(): Promise<number> {
           : { MOONSHOT_API_KEY: moonshotApiKey },
       ),
     });
-  }
-  const authCommand = parseAgenCAuthCliArgs(argv);
-  if (authCommand !== null) {
-    const code = await runAgenCAuthCli(authCommand);
-    if (
-      code !== 0 ||
-      authCommand.kind !== "login" ||
-      !shouldLaunchTuiAfterLogin()
-    ) {
-      return code;
-    }
-    return runDefaultAgenCCliRoute(process.argv.slice(0, 2));
   }
   const mcpConfig = shouldLoadMcpCliConfig(argv)
     ? await loadMcpCliConfig()
@@ -4582,17 +4689,19 @@ export async function main(): Promise<number> {
 }
 
 
-function shouldLaunchTuiAfterLogin(): boolean {
-  return (
-    process.env.AGENC_LOGIN_NO_TUI !== "1" &&
-    Boolean(process.stdin.isTTY) &&
-    Boolean(process.stdout.isTTY)
-  );
-}
-
-
-function runDefaultAgenCCliRoute(argv: readonly string[]): Promise<number> {
-  return runDefaultCliRoute(argv, { bootTUIEntry, resumeTUIEntry, continueTUIEntry, oneShotCLI });
+async function runDefaultAgenCCliRoute(argv: readonly string[]): Promise<number> {
+  // Taken before anything can spawn: the marker must not reach a daemon.
+  const relaunchedVersion = process.env.AGENC_UPDATE_RELAUNCH === undefined
+    ? null
+    : (await loadUpdateRelaunchState()).takeUpdateRelaunchMarker(process.env);
+  return runDefaultCliRoute(argv, {
+    bootTUIEntry,
+    resumeTUIEntry: relaunchedVersion === null
+      ? resumeTUIEntry
+      : (args, flags) => resumeTuiAfterUpdate(args, flags, relaunchedVersion),
+    continueTUIEntry,
+    oneShotCLI,
+  });
 }
 
 

@@ -36,7 +36,10 @@ const EXTENDED_REASONING_MODEL_IDS = Object.freeze([
   "gpt-5.6-terra",
   "gpt-5.6-luna",
   "gpt-6-astra",
+  "gpt-6.2-astra",
+  "gpt-6.2-sol",
   "gpt-6.1-sol",
+  "gpt-6.1-terra",
   "gpt-6-sol",
   "gpt-6-luna",
 ]);
@@ -72,11 +75,8 @@ describe("LLM registry", () => {
       },
     });
 
-    expect(resolveBuiltInProviderInfo("agenc")).toMatchObject({
-      id: "agenc",
-      name: "AgenC",
-      onboarding: { access: "retired" },
-    });
+    // The AgenC account provider is retired with the account sign-in.
+    expect(resolveBuiltInProviderInfo("agenc")).toBeUndefined();
     expect(resolveBuiltInProviderInfo("anthropic")).toMatchObject({
       baseURL: "https://api.anthropic.com/v1",
     });
@@ -157,12 +157,12 @@ describe("LLM registry", () => {
       // gpt-5 predates the xhigh tier and keeps minimal as its floor
       // (Responses API, probed 2026-09-11); every later generation runs
       // low..xhigh, the 5.6 line and GPT-6 add max, and GPT-6 Sol and Luna
-      // also take none.
+      // and GPT-6.1 Terra also take none.
       expect(entry.supportedReasoningLevels).toEqual(
         entry.model === "gpt-5"
           ? ["minimal", "low", "medium", "high"]
           : [
-              ...(["gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.2"].includes(entry.model) ? ["none"] : []),
+              ...(["gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gpt-5.4", "gpt-5.4-mini", "gpt-5.2"].includes(entry.model) ? ["none"] : []),
               "low",
               "medium",
               "high",

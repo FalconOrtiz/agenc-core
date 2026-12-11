@@ -13,13 +13,16 @@
  * docs/reference/tools-permissions-sandbox.md, "Recovering background work".
  */
 import type { Tool, ToolResult } from "../types.js";
+import { formatSessionEndNotice } from "./exec-result-format.js";
 import { safeStringify } from "../types.js";
 import { UnifiedExecProcessManager } from "../../unified-exec/process-manager.js";
-import type {
-  OwnedProcessView,
-  UnifiedExecProcessManagerLike,
+import {
+  UnifiedExecUnavailableError,
+  type OwnedProcessView,
+  type UnifiedExecProcessManagerLike,
 } from "../../unified-exec/types.js";
 import { processOwnerIdFromToolArgs, isLiveOwnedProcess, execOwnerBindingFromToolArgs } from "../../unified-exec/process-ownership.js";
+import { execUnavailableToolResult } from "./exec-unavailable.js";
 
 export interface ListProcessesToolConfig {
   readonly cwd?: string;
@@ -114,8 +117,14 @@ export function createListProcessesTool(config?: ListProcessesToolConfig): Tool 
       }
       const ownerId = processOwnerIdFromToolArgs(args);
       try {
+        // Admission below is synchronous; a pause after an unproven cleanup
+        // is checked again first.
+        await manager.recheckCleanupAdmission?.();
         manager.assertOwnerAdmission?.(ownerId, execOwnerBindingFromToolArgs(args));
       } catch (error) {
+        if (error instanceof UnifiedExecUnavailableError) {
+          return execUnavailableToolResult(error, "tool:system.list-processes:exec-unavailable");
+        }
         return { content: safeStringify({ error: error instanceof Error ? error.message : String(error) }), isError: true };
       }
       const views = manager.listOwnedProcesses({
@@ -125,10 +134,14 @@ export function createListProcessesTool(config?: ListProcessesToolConfig): Tool 
         status === "live"
           ? views.filter(isLiveOwnedProcess)
           : views;
+      const ended = manager.takeSessionEndNotices?.({
+        ...(ownerId !== undefined ? { ownerId } : {}),
+      }) ?? [];
       return {
         content: safeStringify({
           sessions: selected.map(formatOwnedProcessView),
           live_count: views.filter(isLiveOwnedProcess).length,
+          ...(ended.length > 0 ? { ended_sessions: ended.map(formatSessionEndNotice) } : {}),
           note: LIST_PROCESSES_SCOPE_NOTE,
         }),
       };

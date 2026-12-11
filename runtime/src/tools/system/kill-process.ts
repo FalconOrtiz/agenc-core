@@ -14,6 +14,7 @@
  * and killed the AgenC CLI and its process brokers in a Terminal-Bench run.
  */
 import type { Tool, ToolResult } from "../types.js";
+import { formatSessionEndNotice } from "./exec-result-format.js";
 import { validationErrorToolResult } from "../results.js";
 import { createToolEffectDispositionEvidence } from "../effect-boundary.js";
 import { safeStringify } from "../types.js";
@@ -23,7 +24,8 @@ import type {
   UnifiedExecProcessManagerLike,
 } from "../../unified-exec/types.js";
 import { processOwnerIdFromToolArgs, isLiveOwnedProcess, execOwnerBindingFromToolArgs } from "../../unified-exec/process-ownership.js";
-import { UnifiedExecError } from "../../unified-exec/types.js";
+import { UnifiedExecError, UnifiedExecUnavailableError } from "../../unified-exec/types.js";
+import { execUnavailableToolResult } from "./exec-unavailable.js";
 
 export interface KillProcessToolConfig {
   readonly cwd?: string;
@@ -221,6 +223,9 @@ export function createKillProcessTool(config?: KillProcessToolConfig): Tool {
       const ownerId = processOwnerIdFromToolArgs(args);
       const ownerArg = ownerId !== undefined ? { ownerId } : {};
       try {
+        // Admission below is synchronous; a pause after an unproven cleanup
+        // is checked again first.
+        await manager.recheckCleanupAdmission?.();
         manager.assertOwnerAdmission?.(ownerId, execOwnerBindingFromToolArgs(args));
         let body: Record<string, unknown>;
         switch (selection.kind) {
@@ -277,9 +282,13 @@ export function createKillProcessTool(config?: KillProcessToolConfig): Tool {
         }
         const remaining = ownedLiveSessions(ownerId);
         const stopping = remaining === undefined ? [] : ownedStoppingSessions(ownerId);
+        // Background sessions that ended on their own since the last
+        // exec-family result; the ones stopped here get no notice.
+        const ended = manager.takeSessionEndNotices?.(ownerArg) ?? [];
         return {
           content: safeStringify({
             ...body,
+            ...(ended.length > 0 ? { ended_sessions: ended.map(formatSessionEndNotice) } : {}),
             ...(remaining !== undefined
               ? {
                   owned_live_sessions: remaining,
@@ -294,6 +303,9 @@ export function createKillProcessTool(config?: KillProcessToolConfig): Tool {
           }),
         };
       } catch (error) {
+        if (error instanceof UnifiedExecUnavailableError) {
+          return execUnavailableToolResult(error, "tool:system.kill-process:exec-unavailable");
+        }
         const message =
           error instanceof Error ? error.message : String(error);
         return {

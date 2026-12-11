@@ -1,3 +1,5 @@
+import { editThenRunCommand, editThenRunEnabled } from "../tools/edit-then-run.js";
+import { leanEditMode } from "../session/light-request/settings.js";
 import { withCompletedToolTiming } from "../tools/stage-timing.js";
 import { autoFixPostToolHookIsInactive } from "../services/autoFix/autoFixHook.js";
 /**
@@ -82,8 +84,10 @@ import {
   type ToolEvaluatorContext,
 } from "../permissions/evaluator.js";
 import { freshDenialTracking } from "../permissions/denial-tracking.js";
+import { turnPermissionContext } from "../permissions/turn-grants.js";
 import { recoverableFailureKind } from "../tools/result-metadata.js";
 import { markLoadedToolNamesDiscovered } from "../tools/deferred-discovery.js";
+import { takeCodeModeNestedStop } from "../tools/code-mode/nested-stop.js";
 import { isEnvTruthy } from "../utils/envUtils.js";
 import { createToolUseSummaryMessage } from "../utils/messages.js";
 import {
@@ -95,6 +99,7 @@ import {
   frameUntrustedToolResultContent,
   type UntrustedToolResultKind,
 } from "../tools/untrusted-tool-result-framing.js";
+import { registerReadObservation } from "../tools/read-result-projection.js";
 import { renderHookAdditionalContextSection } from "../prompts/hook-context-framing.js";
 import { createToolResultIntegrity, createDeferredTextToolResultIntegrity } from "../session/tool-result-integrity.js";
 import { execCommandRunsConcurrently } from "../tools/read-only-shell-concurrency.js";
@@ -127,6 +132,10 @@ export function toolResultMessage(
       }),
     },
   };
+  if ((toolName === "FileRead" || toolName === "Read") && result.isError !== true &&
+      typeof result.metadata?.readObservationKey === "string") {
+    registerReadObservation(message.runtimeOnly!.toolResultIntegrity!.resultId, result.metadata.readObservationKey);
+  }
   const failureKind = recoverableFailureKind(result.metadata);
   if (failureKind !== null) {
     message.runtimeOnly = {
@@ -462,6 +471,11 @@ export function ensureStreamingToolExecutor(
   const activeTurnAbort = session.activeTurn?.unsafePeek()?.abortController;
   executor = new StreamingToolExecutor({
     registry: session.services.registry,
+    ...(editThenRunEnabled(session.services.runtimeOptions?.lightMode, session.services.providerEnvironment,
+      leanEditMode(session, session.services.provider?.name)) ? {
+      afterToolCall: (call: LLMToolCall, result: ToolDispatchResult, callSignal: AbortSignal, durationMs: number) =>
+        runEditThenCommand(state, ctx, session, call, result, callSignal, durationMs),
+    } : {}),
     maxConcurrency: resolveMaxToolUseConcurrency(),
     abortSignal: signal,
     // The escalation target when a tool abort must end the turn: the
@@ -524,6 +538,10 @@ export function buildLiveToolDispatchOptions(
   const permissionModeRegistry = session.services.permissionModeRegistry;
   const discoveredToolNames =
     session.services.registry.getDiscoveredToolNames?.();
+  // A skill turn's `allowed-tools` grants join each evaluation's snapshot of
+  // the live registry, never the registry itself, so they end with the turn.
+  // Composing the snapshot reads the managed-only policy again every time.
+  const composeTurnPermissions = turnPermissionContext(session, ctx);
   const permissionContext: ToolEvaluatorContext | null = permissionModeRegistry
     ? attachContextDefaults({
         session,
@@ -532,7 +550,8 @@ export function buildLiveToolDispatchOptions(
         // The same mode the dispatch options below hand the orchestrator.
         sandboxMode: orchestratorPolicy.sandboxMode,
         getAppState: (): AppStateSnapshot => {
-          const current = permissionModeRegistry.current();
+          const live = permissionModeRegistry.current();
+          const current = composeTurnPermissions?.(live) ?? live;
           return {
             toolPermissionContext: current,
             denialTracking: resolvedDenialTracking,
@@ -654,9 +673,10 @@ function recordCompletedToolCall(
   toolCall: LLMToolCall,
   result: ToolDispatchResult,
   durationMs?: number,
+  includeModelMessage = true,
 ): CompletedToolResultRecord {
   return withCompletedToolTiming(session, toolCall.id, () =>
-    recordCompletedToolCallTimed(state, ctx, session, toolCall, result, durationMs));
+    recordCompletedToolCallTimed(state, ctx, session, toolCall, result, durationMs, includeModelMessage));
 }
 
 function recordCompletedToolCallTimed(
@@ -666,6 +686,7 @@ function recordCompletedToolCallTimed(
   toolCall: LLMToolCall,
   result: ToolDispatchResult,
   durationMs?: number,
+  includeModelMessage = true,
 ): CompletedToolResultRecord {
   // Remaining run budget when this result landed (#2503); rendered on the
   // result in the query projection only.
@@ -720,7 +741,7 @@ function recordCompletedToolCallTimed(
     toolResultUserRecord(toolCall.id, toolCall.name, result, untrustedKind,
       session.services.runtimeOptions?.lightMode === true),
   );
-  state.messages.push(
+  if (includeModelMessage) state.messages.push(
     toolResultMessage(
       session.conversationId,
       toolCall.id,
@@ -731,6 +752,90 @@ function recordCompletedToolCallTimed(
     ),
   );
   return completed;
+}
+
+function editCheck(call: LLMToolCall, session: Session): string | undefined {
+  return editThenRunEnabled(session.services.runtimeOptions?.lightMode, session.services.providerEnvironment,
+    leanEditMode(session, session.services.provider?.name))
+    ? editThenRunCommand(call, session.services.registry) : undefined;
+}
+
+/** Keep execution records separate while the model receives one combined result. */
+async function runEditThenCommand(
+  state: TurnState, ctx: TurnContext, session: Session,
+  call: LLMToolCall, edit: ToolDispatchResult, signal: AbortSignal, durationMs: number,
+): Promise<ToolDispatchResult> {
+  const command = editCheck(call, session);
+  if (command === undefined) return edit;
+  if (edit.isError === true) return edit;
+  if (edit.preventContinuation === true || signal.aborted) {
+    return { ...edit, content: `${edit.content}\ncheck skipped: edit did not succeed.` };
+  }
+  recordCompletedToolCall(state, ctx, session, call, edit, durationMs);
+  const commandCall: LLMToolCall = {
+    id: `${call.id}-check-${crypto.randomUUID()}`, name: "exec_command",
+    arguments: JSON.stringify({ cmd: command }),
+  };
+  const commandBlock = parseToolUseBlocksForSyntheticRecovery(commandCall)!;
+  state.toolUseBlocks.push(commandBlock);
+  const blocked = blockRepeatedFailingCall(state, session, commandCall);
+  let checked: ToolDispatchResult;
+  if (blocked !== null) {
+    session.emit({ id: session.nextInternalSubId(), msg: toolCallStartedEvent(commandCall, session, ctx.cwd) });
+    checked = blocked;
+    recordCompletedToolCall(state, ctx, session, commandCall, checked, 0, false);
+    if (blocked.preventContinuation === true) {
+      state.noProgressStop ??= { explanation: repeatedFailingCallStopExplanation(commandCall, blocked) };
+    }
+  } else {
+    // A separate executor crosses the same runtime, router, hooks, permission,
+    // sandbox and admission boundaries. No edit approval is inherited.
+    const activeTurnAbort = session.activeTurn?.unsafePeek()?.abortController;
+    const executor = new StreamingToolExecutor({
+      registry: session.services.registry, abortSignal: signal,
+      ...(activeTurnAbort !== undefined ? { parentAbortController: activeTurnAbort } : {}),
+      runtime: createToolExecutionRuntime(),
+      liveToolDispatch: {
+        router: routerFromRegistry(session.services.registry),
+        options: { ...buildLiveToolDispatchOptions(ctx, session, signal),
+          ...(state.samplingRequestToolNames !== undefined
+            ? { advertisedToolNames: Object.freeze([...state.samplingRequestToolNames]) } : {}),
+        },
+      },
+    });
+    queueStreamingToolCall(executor, commandBlock, commandCall, session, ctx, state);
+    executor.close();
+    checked = { content: "check did not run.", isError: true };
+    for await (const completed of executor.getRemainingResults()) {
+      checked = completed.result;
+      recordCompletedToolCall(state, ctx, session, commandCall, checked, completed.durationMs, false);
+      appendHookAdditionalContexts(state, session, completed.additionalContexts ?? []);
+    }
+  }
+  appendRepeatToolAdvisory(state, session, [call, commandCall]);
+  const combined: ToolDispatchResult = {
+    ...edit, content: `${edit.content}\n\n${checked.content}`, contentItems: undefined,
+    isError: checked.isError === true,
+    preventContinuation: checked.preventContinuation,
+    metadata: { ...edit.metadata,
+      ...(checked.metadata?.effectReviewStop !== undefined ? { effectReviewStop: checked.metadata.effectReviewStop } : {}),
+      ...(checked.metadata?.execUnavailableStop !== undefined ? { execUnavailableStop: checked.metadata.execUnavailableStop } : {}),
+    },
+  };
+  const light = session.services.runtimeOptions?.lightMode === true;
+  // The command makes the combined body workspace data, including for Write
+  // and Edit, whose ordinary runtime-authored status lines are unframed.
+  const content = modelFacingToolResultContent("exec_command", combined, "workspace", light) as string;
+  const message = toolResultMessage(session.conversationId, call.id, call.name,
+    { ...combined, content }, "workspace", light);
+  // Seal the exact exec-framed body so replay preserves its data boundary.
+  message.content = content;
+  message.runtimeOnly = { ...message.runtimeOnly,
+    toolResultIntegrity: createToolResultIntegrity({ runId: session.conversationId, toolCallId: call.id, content }),
+  };
+  const index = state.messages.findIndex(item => item.role === "tool" && item.toolCallId === call.id);
+  state.messages[index] = message;
+  return combined;
 }
 
 function isSubagentSummaryTurn(ctx: TurnContext, session: Session): boolean {
@@ -762,7 +867,7 @@ function startToolUseSummaryGeneration(
     signal ?? session.abortController?.signal ?? new AbortController().signal;
   const toolUseIds = state.toolUseBlocks.map((block) => block.id);
   const tools: ToolUseSummaryToolInfo[] = state.toolUseBlocks.map((block) => {
-    const result = completedThisPass.get(block.id);
+    const result = completedThisPass.get(block.id) ?? state.completedToolResults.find(record => record.callId === block.id);
     return {
       name: block.name,
       input: block.input,
@@ -789,10 +894,11 @@ function startToolUseSummaryGeneration(
     .catch(() => null);
 }
 
-function effectReviewStopExplanation(
+function stopExplanation(
   metadata: Record<string, unknown> | undefined,
+  key: "effectReviewStop" | "execUnavailableStop",
 ): string | undefined {
-  const stop = metadata?.effectReviewStop;
+  const stop = metadata?.[key];
   if (typeof stop !== "object" || stop === null) return undefined;
   const explanation = (stop as { readonly explanation?: unknown }).explanation;
   return typeof explanation === "string" && explanation.length > 0
@@ -877,7 +983,9 @@ export async function executeTools(
         id: session.nextInternalSubId(),
         msg: toolCallStartedEvent(call, session, ctx.cwd),
       });
-      const completed = recordCompletedToolCall(state, ctx, session, call, blocked);
+      const refusal = editCheck(call, session) === undefined ? blocked
+        : { ...blocked, content: `${blocked.content}\ncheck skipped: edit did not succeed.` };
+      const completed = recordCompletedToolCall(state, ctx, session, call, refusal);
       completedThisPass.set(completed.callId, completed);
       if (blocked.preventContinuation === true) {
         preventContinuation = true;
@@ -909,11 +1017,16 @@ export async function executeTools(
 
   for await (const {
     toolCall,
-    result,
+    result: dispatched,
     additionalContexts: contexts,
     durationMs,
   } of executor.getRemainingResults()) {
-    const completed = recordCompletedToolCall(
+    const command = editCheck(toolCall, session);
+    const alreadyRecorded = command === undefined ? undefined
+      : state.completedToolResults.find(record => record.callId === toolCall.id);
+    const result = !alreadyRecorded && dispatched.isError === true && command !== undefined
+      ? { ...dispatched, content: `${dispatched.content}\ncheck skipped: edit did not succeed.` } : dispatched;
+    const completed = alreadyRecorded ?? recordCompletedToolCall(
       state,
       ctx,
       session,
@@ -926,19 +1039,36 @@ export async function executeTools(
     if (result.preventContinuation === true) {
       preventContinuation = true;
     }
-    const reviewStop = effectReviewStopExplanation(completed.metadata);
+    const reviewStop = stopExplanation(result.metadata, "effectReviewStop");
     if (reviewStop !== undefined) {
       // A refused side-effecting call whose earlier effect awaits review ends
       // the turn as a bounded stop (#2501), reported like the backstop's.
       preventContinuation = true;
       state.effectReviewStop ??= { explanation: reviewStop };
     }
+    const execStop = stopExplanation(result.metadata, "execUnavailableStop");
+    if (execStop !== undefined) {
+      // Shell tools are paused after an unproven process cleanup. Every
+      // later shell call would be refused the same way, so the turn ends
+      // here with the reason instead of letting the model retry.
+      preventContinuation = true;
+      state.execUnavailableStop ??= { explanation: execStop };
+    }
+  }
+  // The same refusal reached through a code-mode script: the script saw only
+  // an error it may have caught, so the turn host kept the stop for us.
+  const nestedExecStop = takeCodeModeNestedStop(session);
+  if (nestedExecStop !== undefined) {
+    preventContinuation = true;
+    state.execUnavailableStop ??= { explanation: nestedExecStop };
   }
   appendHookAdditionalContexts(state, session, additionalContexts);
   // Advisory loop-breaker: after the batch's results are on the record,
   // count consecutive identical calls and remind the model at escalating
   // run lengths. Purely additive context — never blocks or rewrites a call.
-  appendRepeatToolAdvisory(state, session, normalizedToolCalls);
+  appendRepeatToolAdvisory(state, session, normalizedToolCalls.filter(call =>
+    editCheck(call, session) === undefined ||
+      state.completedToolResults.find(record => record.callId === call.id)?.isError === true));
   if (preventContinuation) {
     state.needsFollowUp = false;
     state.preventContinuation = true;
