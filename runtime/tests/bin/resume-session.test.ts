@@ -729,6 +729,14 @@ describe("--continue in a project with many sessions", () => {
   });
 
   it("orders both project folders together and opens the newer copy of an id kept in both", () => {
+    // The two project folders only differ when a root marker makes the
+    // versioned slug resolve to an ancestor, so pin that here instead of
+    // relying on whatever happens to sit above the temp directory.
+    const markerRoot = mkdtempSync(join(tmpdir(), "agenc-resume-marker-"));
+    writeFileSync(join(markerRoot, "package.json"), "{}\n");
+    rmSync(workHome, { recursive: true, force: true });
+    workHome = mkdtempSync(join(markerRoot, "agenc-resume-cli-"));
+    agencHome = join(workHome, ".agenc");
     const versionedSlug = projectStorageKey(workHome);
     expect(join(agencHome, "projects", versionedSlug)).not.toBe(projectDir(workHome));
     for (let index = 1; index <= 3; index += 1) {
