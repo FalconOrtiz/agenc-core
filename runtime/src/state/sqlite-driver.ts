@@ -12,7 +12,7 @@ import {
   unlinkSync,
 } from "node:fs";
 import { join, toNamespacedPath } from "node:path";
-import Database from "better-sqlite3";
+import { openSqliteDatabase } from "./sqlite-engine.js";
 import type BetterSqlite3 from "better-sqlite3";
 import {
   DEFAULT_SESSION_ROOT_MARKERS,
@@ -101,7 +101,9 @@ export type SqliteDatabase = BetterSqlite3.Database;
  *   a process death keeps it; a power loss before the next FULL commit can
  *   drop it. An idempotent call can disappear from the observer index;
  *   output-only progress rolls back to earlier output while preserving the
- *   durable call identity, arguments, status and recovery category.
+ *   durable call identity, arguments, status and recovery category. On the
+ *   logs database the error-log index (state/logs.ts) commits this way: it
+ *   copies the JSONL error log for diagnostics and no recovery reads it.
  */
 export type StateCommitDurability = "full" | "rebuildable" | "observational";
 
@@ -230,6 +232,8 @@ export class StateSqliteDriver {
   readonly #eagerAdmissionState: boolean;
   /** The state connection runs in WAL mode (see {@link StateCommitDurability}). */
   readonly #stateWal: boolean;
+  /** The logs connection, once open, runs in WAL mode. */
+  #logsWal = false;
   readonly projectDir: string;
   readonly #writeBehindBarrier: () => void;
   readonly stateDbPath: string;
@@ -254,15 +258,15 @@ export class StateSqliteDriver {
     // SQLite also opens journal/WAL files, which can exceed Windows MAX_PATH
     // even when the database itself fits. Keep public paths unchanged and use
     // the extended path spelling only at the native SQLite boundary.
-    const state = new Database(toNamespacedPath(paths.stateDbPath));
+    const state = openSqliteDatabase(toNamespacedPath(paths.stateDbPath));
     let logs: SqliteDatabase | undefined;
     try {
-      if (options.deferLogs !== true) logs = new Database(toNamespacedPath(paths.logsDbPath));
+      if (options.deferLogs !== true) logs = openSqliteDatabase(toNamespacedPath(paths.logsDbPath));
       // Before the WAL pragma: switching the journal mode writes the file
       // header, and auto_vacuum can only be chosen while there is none.
       configureFreshDatabaseVacuum(state);
       this.#stateWal = configureDatabase(state);
-      if (logs !== undefined) configureDatabase(logs);
+      if (logs !== undefined) this.#logsWal = configureDatabase(logs);
       applyStateMigrations(state, paths);
       if (logs !== undefined) applyLogsMigrations(logs);
       replayAtomicSessionSnapshotWrites(state, this.projectDir);
@@ -284,9 +288,9 @@ export class StateSqliteDriver {
   get logs(): SqliteDatabase {
     if (this.#logs !== undefined) return this.#logs;
     if (!this.state.open) throw new Error("cannot open logs on a closed state driver");
-    const logs = new Database(toNamespacedPath(this.logsDbPath));
+    const logs = openSqliteDatabase(toNamespacedPath(this.logsDbPath));
     try {
-      configureDatabase(logs);
+      this.#logsWal = configureDatabase(logs);
       applyLogsMigrations(logs);
       this.#logsTransaction = logs.transaction(runTransactionOperation);
     } catch (error) {
@@ -343,9 +347,18 @@ export class StateSqliteDriver {
     );
   }
 
-  logsTransaction<T>(fn: () => T): T {
+  /**
+   * A logs-database transaction. `observational` (WAL only) commits at
+   * NORMAL: the error-log index (state/logs.ts) copies the JSONL error log
+   * for diagnostics, and nothing on a recovery or decision path reads it.
+   */
+  logsTransaction<T>(fn: () => T, durability: StateCommitDurability = "full"): T {
     const logs = this.logs;
-    return this.withTransactionDurability(logs, () => this.#logsTransaction!(fn) as T);
+    return this.withTransactionDurability(
+      logs,
+      () => this.#logsTransaction!(fn) as T,
+      durability !== "full" && this.#logsWal,
+    );
   }
 
   /**
@@ -413,7 +426,7 @@ export class StateSqliteReader {
     this.#writeBehindBarrier = projectWriteBehindBarrier(paths.projectDir);
     this.stateDbPath = paths.stateDbPath;
     this.logsDbPath = paths.logsDbPath;
-    this.state = new Database(toNamespacedPath(paths.stateDbPath), {
+    this.state = openSqliteDatabase(toNamespacedPath(paths.stateDbPath), {
       readonly: true,
       fileMustExist: true,
     });
@@ -433,7 +446,7 @@ export class StateSqliteReader {
   }
 
   private openLogs(): SqliteDatabase {
-    const logs = new Database(toNamespacedPath(this.logsDbPath), { readonly: true, fileMustExist: true });
+    const logs = openSqliteDatabase(toNamespacedPath(this.logsDbPath), { readonly: true, fileMustExist: true });
     try {
       configureReadOnlyDatabase(logs);
       return logs;
@@ -708,7 +721,7 @@ function createPreMigrationStateBackupLocked(
     // VACUUM INTO runs on a second connection because the primary connection
     // intentionally holds BEGIN IMMEDIATE. The lock prevents all source
     // writers while SQLite itself produces a transactionally consistent file.
-    snapshotSource = new Database(toNamespacedPath(paths.stateDbPath));
+    snapshotSource = openSqliteDatabase(toNamespacedPath(paths.stateDbPath));
     snapshotSource.pragma("busy_timeout = 5000");
     snapshotSource.exec(`VACUUM main INTO ${sqliteStringLiteral(toNamespacedPath(tempPath))}`);
     snapshotSource.close();
@@ -779,7 +792,7 @@ function validatePreMigrationStateBackup(
   targetVersion: number,
   label: string,
 ): void {
-  const backup = new Database(toNamespacedPath(path), { readonly: true, fileMustExist: true });
+  const backup = openSqliteDatabase(toNamespacedPath(path), { readonly: true, fileMustExist: true });
   try {
     const integrity = backup
       .prepare<[], { integrity_check: string }>("PRAGMA integrity_check")

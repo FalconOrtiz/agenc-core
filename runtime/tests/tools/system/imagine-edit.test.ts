@@ -4,8 +4,9 @@
  * price; anything outside the workspace, not an image, or not listed is
  * refused before any request.
  */
+import { execFileSync } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -16,6 +17,9 @@ import {
   recordVeniceMediaModels,
 } from "../../../src/tools/system/venice-media-models.js";
 import { createProvider } from "../../../src/llm/provider.js";
+import { hasPermissionsToUseToolInner, type ToolEvaluatorContext } from "../../../src/permissions/evaluator.js";
+import { applyPermissionUpdate } from "../../../src/permissions/permission-updates.js";
+import { createEmptyToolPermissionContext } from "../../../src/permissions/types.js";
 import type { Session } from "../../../src/session/session.js";
 import { VENICE_MEDIA_LIST } from "./media-test-helpers.js";
 
@@ -24,7 +28,11 @@ const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR
 const veniceSession = () =>
   () => ({ services: { provider: createProvider("venice", { apiKey: "venice-session", model: "zai-org-glm-5-2" }) } }) as unknown as Session;
 const workspace = () => mkdtemp(join(tmpdir(), "pv-venice-edit-"));
-const seed = () => recordVeniceMediaModels(VENICE, parseVeniceMediaModels(VENICE_MEDIA_LIST));
+/** The environment these tools are built with, and so their sessions' transport. */
+const ENV: NodeJS.ProcessEnv = Object.freeze({}) as NodeJS.ProcessEnv;
+/** A Venice list for the session the tools run for: its endpoint, key and transport. */
+const seed = () => recordVeniceMediaModels(
+  { baseURL: VENICE, bearer: "venice-session", transport: ENV }, parseVeniceMediaModels(VENICE_MEDIA_LIST));
 const bodyOf = (mock: ReturnType<typeof vi.fn>, index: number) =>
   JSON.parse(String((mock.mock.calls[index]?.[1] as RequestInit | undefined)?.body ?? "{}"));
 
@@ -37,7 +45,7 @@ describe("ImagineEdit: Venice edits and upscales a workspace image", () => {
     await mkdir(join(root, "art"));
     await writeFile(join(root, "art", "in.png"), PNG);
     const fetchImpl = vi.fn(async () => new Response(PNG, { headers: { "content-type": "image/png" } }));
-    const opts = { workspaceRoot: root, env: {}, fetchImpl, getSession: veniceSession() };
+    const opts = { workspaceRoot: root, env: ENV, fetchImpl, getSession: veniceSession() };
     expect(hasImagineEditBackend(opts)).toBe(true);
     const tool = createImagineEditTool(opts);
     expect(tool.metadata?.deferred).toBe(true);
@@ -61,7 +69,7 @@ describe("ImagineEdit: Venice edits and upscales a workspace image", () => {
     const root = await workspace();
     await writeFile(join(root, "in.png"), PNG);
     const fetchImpl = vi.fn(async () => new Response(PNG, { headers: { "content-type": "image/png" } }));
-    const result = await createImagineEditTool({ workspaceRoot: root, env: {}, fetchImpl, getSession: veniceSession() })
+    const result = await createImagineEditTool({ workspaceRoot: root, env: ENV, fetchImpl, getSession: veniceSession() })
       .execute({ image: "in.png", upscale: 2 });
     expect(result.isError).toBeFalsy();
     expect(String(fetchImpl.mock.calls[0]?.[0])).toBe(`${VENICE}/image/upscale`);
@@ -77,7 +85,7 @@ describe("ImagineEdit: Venice edits and upscales a workspace image", () => {
     await writeFile(join(root, "notes.txt"), "not an image");
     await writeFile(join(root, "in.png"), PNG);
     const fetchImpl = vi.fn();
-    const tool = createImagineEditTool({ workspaceRoot: root, env: {}, fetchImpl: fetchImpl as unknown as typeof fetch, getSession: veniceSession() });
+    const tool = createImagineEditTool({ workspaceRoot: root, env: ENV, fetchImpl: fetchImpl as unknown as typeof fetch, getSession: veniceSession() });
     expect((await tool.execute({ image: join(outside, "secret.png"), prompt: "x" })).content).toContain("inside the workspace");
     expect((await tool.execute({ image: "../" + join(outside, "secret.png").split("/").slice(-2).join("/"), prompt: "x" })).isError).toBe(true);
     expect((await tool.execute({ image: "notes.txt", prompt: "x" })).content).toContain("PNG, JPEG or WebP");
@@ -85,6 +93,41 @@ describe("ImagineEdit: Venice edits and upscales a workspace image", () => {
     expect((await tool.execute({ image: "in.png" })).content).toContain("prompt is required");
     expect(fetchImpl).not.toHaveBeenCalled();
   });
+
+  it("asks the read permission rules about the image before anything is sent", async () => {
+    seed();
+    const root = await workspace();
+    await mkdir(join(root, "private"));
+    await writeFile(join(root, "private", "id-scan.png"), PNG);
+    await writeFile(join(root, "in.png"), PNG);
+    await symlink(join(root, "private", "id-scan.png"), join(root, "scan-link.png"));
+    const fetchImpl = vi.fn();
+    const tool = createImagineEditTool({ workspaceRoot: root, env: ENV, fetchImpl: fetchImpl as unknown as typeof fetch, getSession: veniceSession() });
+    let permission = createEmptyToolPermissionContext();
+    const context = { session: {}, getAppState: () => ({ toolPermissionContext: permission, denialTracking: { consecutiveDenials: 0, totalDenials: 0 }, autoModeActive: false }) } as ToolEvaluatorContext;
+    const decide = (args: Record<string, unknown>) => hasPermissionsToUseToolInner(tool, args, context);
+    // Without a rule the call still waits for approval: it spends money and sends the image to Venice.
+    expect(await decide({ image: "private/id-scan.png", prompt: "x" })).toMatchObject({ behavior: "ask" });
+    permission = applyPermissionUpdate(permission, {
+      type: "addRules", destination: "session", behavior: "deny", rules: [{ toolName: "FileRead", ruleContent: `${root}/private/**` }],
+    });
+    expect(await decide({ image: "private/id-scan.png", prompt: "x" })).toMatchObject({ behavior: "deny" });
+    expect(await decide({ image: join(root, "private", "id-scan.png"), upscale: 2 })).toMatchObject({ behavior: "deny" });
+    expect(await decide({ image: "scan-link.png", prompt: "x" })).toMatchObject({ behavior: "deny" });
+    expect(await decide({ image: "in.png", prompt: "x" })).toMatchObject({ behavior: "ask" });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it.skipIf(process.platform === "win32")("refuses a FIFO named like an image without waiting for a writer", async () => {
+    seed();
+    const root = await workspace();
+    execFileSync("mkfifo", [join(root, "pipe.png")]);
+    const fetchImpl = vi.fn();
+    const tool = createImagineEditTool({ workspaceRoot: root, env: ENV, fetchImpl: fetchImpl as unknown as typeof fetch, getSession: veniceSession() });
+    const result = await tool.execute({ image: "pipe.png", prompt: "x" });
+    expect(String(result.content)).toContain("regular file");
+    expect(fetchImpl).not.toHaveBeenCalled();
+  }, 5_000);
 
   it("is not offered outside a Venice session", async () => {
     const root = await workspace();

@@ -32,6 +32,18 @@ const SANDBOXES: readonly [SandboxPolicy, string][] = [
   ["danger_full_access", "danger-full-access"],
   ["external_sandbox", "external-sandbox"],
 ];
+/**
+ * The network each sandbox leaves to commands, for a policy with the network
+ * off and on. Only read-only and workspace-write run commands under an AgenC
+ * sandbox; danger-full-access runs them with none, and an external sandbox
+ * decides for itself.
+ */
+const NETWORK_FOR_SANDBOX: Readonly<Record<SandboxPolicy, readonly [off: string, on: string]>> = {
+  workspace_write: ["restricted", "enabled"],
+  read_only: ["restricted", "enabled"],
+  danger_full_access: ["enabled", "enabled"],
+  external_sandbox: ["set by that sandbox", "enabled"],
+};
 
 function section(mode: PermissionMode, sandboxPolicy: SandboxPolicy, network: boolean, light: boolean): string | null {
   return getPermissionsSection(
@@ -47,10 +59,12 @@ describe("Light permission section", () => {
       for (const network of [false, true]) {
         const light = section(mode, sandboxPolicy, network, true)!;
         const canonical = section(mode, sandboxPolicy, network, false)!;
+        const access = NETWORK_FOR_SANDBOX[sandboxPolicy][network ? 1 : 0];
         expect(light.startsWith(`Permission mode: ${mode}. Sandbox ${sandboxName}: `)).toBe(true);
-        expect(light).toContain(`Network access is ${network ? "enabled" : "restricted"}.`);
+        expect(light).toContain(`Network access is ${access}.`);
         expect(light).toContain(`Approval policy ${approval}: `);
         expect(canonical).toContain(`\`sandbox_mode\` is \`${sandboxName}\``);
+        expect(canonical).toContain(`Network access is ${access}.`);
         expect(light.length).toBeLessThan(canonical.length);
       }
     }
@@ -226,9 +240,21 @@ describe("compact standard permission section", () => {
   test("bypass names the standard head's section for the action rules", () => {
     const text = compact("bypassPermissions", "danger_full_access")!;
     expect(text).toContain(LIGHT_APPROVAL_NEVER);
-    expect(text).toContain("the rules in 'Executing actions with care' still apply.");
+    expect(text).toContain("the rules in 'Executing actions with care' still apply");
     expect(text).not.toContain("the action rules above");
     expect(compact("bypassPermissions", "workspace_write")).toContain(LIGHT_APPROVAL_BYPASS_ESCALATION);
+  });
+
+  test("bypass carries what the auto-mode reminder it replaces adds to the standard head", () => {
+    // The auto-mode reminder is skipped when this note is present (session/permission-instructions.ts),
+    // so its assumptions sentence and its secrets rule live here; the head's action rules already
+    // cover its destructive, shared-system and posting rules.
+    expect(COMPACT_BYPASS_AUTONOMY_NOTE).toContain("else make reasonable assumptions");
+    expect(COMPACT_BYPASS_AUTONOMY_NOTE).toContain("never share a secret unless the user authorized that secret and its destination");
+    expect(compact("bypassPermissions", "workspace_write")).toContain(COMPACT_BYPASS_AUTONOMY_NOTE);
+    for (const mode of ["default", "acceptEdits", "plan"] as const) {
+      expect(compact(mode, "workspace_write")).not.toContain(COMPACT_BYPASS_AUTONOMY_NOTE);
+    }
   });
 
   test("Light wins when both are set", () => {

@@ -58,7 +58,7 @@ function facts(entry: ProviderRetentionFacts): ProviderRetentionFacts {
 
 const LOCAL_SUMMARY = "Runs on this computer. Nothing leaves it unless the server address points elsewhere.";
 
-export const PROVIDER_RETENTION: Readonly<Record<Exclude<BuiltInProviderSlug, "agenc">, ProviderRetentionFacts>> = Object.freeze({
+export const PROVIDER_RETENTION: Readonly<Record<BuiltInProviderSlug, ProviderRetentionFacts>> = Object.freeze({
   grok: facts({
     retention: "account-level",
     summary: "xAI keeps every API request and response for 30 days. ZDR is a team setting in the xAI Console.",
@@ -166,9 +166,14 @@ export const PROVIDER_RETENTION: Readonly<Record<Exclude<BuiltInProviderSlug, "a
   gemini: facts({
     retention: "retains",
     summary: "The Gemini API logs prompts for abuse monitoring and the free tier trains on them. ZDR is only on Vertex AI.",
+    // Since 2026-10-26 new paid projects keep generateContent requests in
+    // their AI Studio logs unless a request says store: false. AgenC sends it
+    // on the Developer API; it does not stop the abuse-monitoring logs.
+    requestPrivacy: ["store: false"],
     docs: [
       "https://ai.google.dev/gemini-api/docs/zdr",
       "https://ai.google.dev/gemini-api/terms",
+      "https://ai.google.dev/gemini-api/docs/logs-datasets",
     ],
   }),
   kimi: facts({
@@ -218,4 +223,4 @@ export const PROVIDER_RETENTION: Readonly<Record<Exclude<BuiltInProviderSlug, "a
       "https://docs.aws.amazon.com/bedrock/latest/userguide/abuse-detection.html",
     ],
   }),
-} satisfies Record<Exclude<BuiltInProviderSlug, "agenc">, ProviderRetentionFacts>);
+} satisfies Record<BuiltInProviderSlug, ProviderRetentionFacts>);

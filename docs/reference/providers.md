@@ -1,13 +1,13 @@
 # Providers reference
 
-Built-in model providers for AgenC **0.19.18**. Source of truth:
+Built-in model providers for AgenC **0.19.38**. Source of truth:
 `runtime/src/llm/registry/provider-info.ts`
 (`BUILT_IN_PROVIDER_DEFINITIONS`). Each row owns the display name, defaults,
 ordered credential and endpoint environment ingress names, and first-run
 access metadata. Exported default maps are mechanically derived views of
 those rows.
 
-CLI: `agenc providers` · `agenc login` · `agenc config` · `/provider` and
+CLI: `agenc providers` · `agenc openai-login` · `agenc grok-login` · `agenc config` · `/provider` and
 `/model` in the TUI.
 
 ## Defaults
@@ -28,8 +28,34 @@ key and its default remains **`x-ai/grok-4.5`**.
 
 ## Gemini reasoning effort
 
-Core defaults to `gemini-3.8-flash` for the Gemini provider.
-`gemini-3.1-pro-preview` remains selectable through an explicit model setting.
+Core defaults to `gemini-3.8-flash` for the Gemini provider. Gemini 4 Argon
+(`gemini-4-argon`) leads the model list, followed by Gemini 4 Carbon
+(`gemini-4-carbon`). Neither has a free tier, and both cost more per token
+than Flash. Carbon is Google's strongest reasoning model and spends more
+thinking tokens per turn than Argon, so it is slower and uses more tokens.
+Choose either with `/model` or an explicit model setting.
+Gemini 4 Hydrogen (`gemini-4-hydrogen`) follows them: it costs less than
+Argon and Carbon, has a free tier, and is the only Gemini model with an
+`xhigh` level. `gemini-3.1-pro-preview` remains selectable the same way.
+
+`gemini-3.7-flash` and `gemini-3.5-flash` are deprecated. Google answers them
+with `gemini-3.8-flash` and `gemini-3.6-flash`, so AgenC hides them from the
+model list, keeps saved settings that name them working, and prices them as
+the model that answers. The same holds for `gemini-3.1-flash-lite-preview`,
+which Google answers with `gemini-3.1-flash-lite`.
+
+`gemini-2.5-pro` and `gemini-2.5-flash` were deprecated on November 2, 2026.
+Google no longer offers them to new keys (HTTP 404) and routes them to
+`gemini-3.8-flash` and `gemini-3.5-flash-lite` from December 1, 2026. AgenC
+hides both from the model list and keeps saved settings working.
+`gemini-3-pro-preview` was shut down on March 9, 2026 and is no longer a
+known model.
+
+The moving aliases `gemini-pro-latest`, `gemini-flash-latest` and
+`gemini-flash-lite-latest` are accepted when Google's model list has them.
+Google re-points an alias with two weeks' notice, so an alias takes its
+limits from that list, takes no effort setting (the model thinks at its own
+default), and shows its cost as unknown.
 
 The native Gemini adapter sends an explicit effort as
 `generationConfig.thinkingConfig.thinkingLevel`. The model catalog, `/effort`,
@@ -38,12 +64,38 @@ supported-level metadata.
 
 | Model | Explicit levels | Provider default when omitted |
 | --- | --- | --- |
+| `gemini-4-argon` | `low`, `medium`, `high` | `medium` |
+| `gemini-4-carbon` | `low`, `medium`, `high` | `medium` |
+| `gemini-4-hydrogen` | `low`, `medium`, `high`, `xhigh` | `high` |
 | `gemini-3.8-flash` | `low`, `medium`, `high` | `medium` |
 | `gemini-3.1-pro-preview` | `low`, `medium`, `high` | `high` |
-| `gemini-3.7-flash` | `low`, `medium`, `high` | `medium` |
-| `gemini-3.5-flash` | `minimal`, `low`, `medium`, `high` | `medium` |
+| `gemini-3.6-flash` | `minimal`, `low`, `medium`, `high` | `medium` |
+| `gemini-3.5-flash-lite`, `gemini-3.1-flash-lite` | `minimal`, `low`, `medium`, `high` | `minimal` |
+| `gemini-3.7-flash` (deprecated) | `low`, `medium`, `high` | `medium` |
+| `gemini-3.5-flash` (deprecated) | `minimal`, `low`, `medium`, `high` | `medium` |
+| `gemini-3.1-flash-lite-preview` (served by 3.1 Flash-Lite) | `minimal`, `low`, `medium`, `high` | `minimal` |
 | `gemini-3-flash-preview` | `minimal`, `low`, `medium`, `high` | `high` |
-| `gemini-3-pro-preview` | `low`, `high` | `high` |
+
+Gemini 4 Argon, Carbon and Hydrogen each share one 1,048,576-token window between input,
+thinking and output. A streamed response may use 65,536 output tokens. On Argon
+and Carbon a non-streaming call returns at most 32,768, so AgenC lowers the
+limit it sends on non-streaming calls to those two models; Hydrogen returns
+65,536 either way. Thinking tokens count toward the limit. Argon and Carbon have the same
+built-in tools and per-token prices. Explicit context caching is unsupported
+on Gemini 4, and Google ignores sampling parameters.
+
+Native Gemini 4 calls can think silently for more than five minutes,
+which is where Node's fetch gives up on a response by default. For the three
+Gemini 4 models (Argon, Carbon and Hydrogen, the last one by its exact id
+`gemini-4-hydrogen` as well) the header and body silence limits are 20 minutes, the wait Google asks
+of a client. A request that already carries a longer limit, or none, keeps it.
+The limit is finite on purpose: a connection that died without a reset would
+otherwise hold the turn until someone cancelled it. This applies to streaming,
+non-streaming and token-count calls, using the effective model for each
+request. Provider and per-call timeouts, the session stream watchdog, user
+cancellation and run deadlines still apply. Other Gemini models keep their
+existing transport limits. An injected custom fetch must preserve the supplied
+dispatcher to get the longer wait.
 
 An unconfigured Gemini session leaves thinking controls out of the request.
 An explicit `reasoning_effort = "none"` also omits the control, even when
@@ -56,16 +108,137 @@ default. A cleared or dropped effort stays cleared: the configured
 runs at its own default until a level is chosen again.
 
 Unsupported explicit levels fail before a request is sent. AgenC does not
-translate `minimal`, `xhigh`, or `max` into a different Gemini level. Unknown
+translate `minimal`, `xhigh`, or `max` into a different Gemini level; `xhigh`
+is sent only to Gemini 4 Hydrogen, which has that level. Unknown
 model variants do not inherit levels from a name prefix. Gemini 2.5 Pro,
 Flash, and Flash-Lite use `thinkingBudget` on the native `generateContent`
 API, so AgenC does not accept named effort levels for those models or invent
 a token-budget conversion.
 
-Sources checked on 2026-09-08: Google's
+Sources checked on 2026-09-08, 2026-10-28, for Carbon on 2026-11-11, and with
+the model list, deprecations page and live requests on 2026-11-15: Google's
 [native ThinkingConfig reference](https://ai.google.dev/api/generate-content#ThinkingConfig),
-[thinking guide](https://ai.google.dev/gemini-api/docs/thinking), and
+[thinking guide](https://ai.google.dev/gemini-api/docs/generate-content/thinking),
+[Latest Gemini models guide](https://ai.google.dev/gemini-api/docs/generate-content/latest-model), and
 [Gemini 3 guide](https://ai.google.dev/gemini-api/docs/gemini-3).
+
+### Gemini prices, logging and credits
+
+Several Gemini prices are introductory and change on a date Google announces:
+Gemini 4 Argon and Carbon from December 1, 2026, and 3.8 Flash, 3.6 Flash and
+Robotics ER 2 from January 1, 2027. AgenC records both prices and bills each call at
+the rate in effect when it ran, switching at 00:00 UTC on the first day of the
+new price. Argon and Carbon cost $2 per million input tokens and $10 per
+million output tokens through November 30, then $4 and $20. Implicit caching
+discounts input by 95% ($0.10, then $0.20 per million cached tokens). Output
+prices include thinking tokens. Gemini 4 Hydrogen costs $1.50 per million
+input tokens, $7.50 per million output tokens and $0.075 per million cached
+tokens, with no announced change. `gemini-2.5-pro` is billed at the
+`gemini-3.8-flash` rates once Google routes it there; because that is a
+lower price, AgenC switches at 08:00 UTC on December 2, 2026, so an estimate
+near the change errs high. A Gemini model with no price row shows its
+cost as unknown; AgenC never borrows another model's price for it.
+
+Since October 26, 2026, new paid Gemini API projects keep `generateContent`
+requests in their AI Studio logs unless a request sets `store` to `false`.
+AgenC sends `store: false` on every request to the Gemini Developer API and to
+a custom `GEMINI_BASE_URL`. Vertex AI requests leave the field out. This does
+not stop the abuse-monitoring logs Google keeps on paid requests.
+
+When the Prepay credit balance of a billing account reaches zero, the Gemini
+API answers HTTP 402 for every key on it. AgenC stops the turn instead of
+retrying and says to add credits or turn on auto-reload.
+
+### Gemini tool calls and thought signatures
+
+Gemini 3 and newer put a thought signature on the first function call of each
+step. Google refuses a request with HTTP 400 when a step of the current turn
+comes back without one, and it treats a call that follows a text part as the
+start of a new run that needs its own. AgenC returns each call with the
+signature Google gave it, keeps the calls of a step together, and sends the
+declared call name. That holds after a resume and after a compaction too, also
+when the durable record had to redact the call's text or arguments: the record
+keeps the signatures without that text.
+
+A step that this model did not produce has no signature to return, for example
+after a mid-turn fallback to another model or provider. AgenC then sends
+Google's documented placeholder, `skip_thought_signature_validator`, on the
+first call of each run of calls in that step. Earlier turns are not validated
+and go back as they are.
+
+Each function call goes back with its call id, and each function response
+names the id of its call. The results of one step travel in one user content,
+after all the calls of that step.
+
+An image in a tool result (a screenshot, an image file the model read) goes
+to Gemini 3 and newer inside the function response, as Google documents for
+multimodal function responses. This covers inline PNG, JPEG and WebP data.
+Other image types, image URLs, and Gemini 2.5 and Gemma models keep a short
+note that the image was left out. This was checked live on the Gemini
+Developer API, not on Vertex AI.
+
+Sources checked on 2026-10-28 and 2026-11-15: Google's
+[thought signatures guide](https://ai.google.dev/gemini-api/docs/generate-content/thought-signatures) and
+[function calling guide](https://ai.google.dev/gemini-api/docs/generate-content/function-calling).
+
+### Gemini token counting
+
+Google bills the thinking behind a returned thought signature again as input
+on every later request, and its `countTokens` endpoint leaves that thinking
+out. AgenC adds an estimate for it (a quarter of each signature's length) to
+the count Google returns, so the context size it tracks does not fall behind
+the prompt Google bills. This applies to Gemini 3 and newer.
+
+A model request whose body is no larger than half the context window in bytes
+stays far below the window, so AgenC estimates it locally, as it does for
+providers without a counter, and does not call `countTokens` before the model
+call. The estimate is conservative: a session whose compaction threshold is
+set below half the window compacts on the estimate, which can be earlier than
+Google's count would ask. Google's counter is still used for a larger request,
+for explicit cached content, for file references and thought parts, and for
+the summary size check of a compaction.
+
+### Gemini tool results, steps and the prefix cache
+
+A workspace tool result reaches Gemini as `{"AGENC_DATA": "<output>"}` in the
+function response. Other providers get the output between two `AGENC_DATA`
+marker lines; on `gemini-3.8-flash` those lines led to empty answers after a
+step of several small parallel reads. The key keeps the boundary the system
+text names, and the data inside a JSON string cannot close it.
+
+The Light head of the native Gemini provider asks for fuller steps: every
+file the task needs in one response, and independent commands together.
+`gemini-3.1-pro-preview` and `gemini-3.1-pro-preview-customtools` keep the
+short sentence: with the fuller one Pro made fewer calls but solved 12 of 14
+tasks against 14 of 14, which 14 runs do not settle.
+
+`gemini-3.1-pro-preview` does not apply Google's implicit cache to a request
+under about 8,200 prompt tokens (measured 2026-11-15: no cached token at
+6,450, a cached part of 6,180 at 8,230). AgenC therefore keeps the system
+instruction and the function declarations of a session in an explicit cache
+(`cachedContents`, 10 minutes, renewed after 7): it is created beside the
+second request with the same head and named from the third on, so about
+1,500 tokens per call are billed at the cached rate. A request larger than
+40 kB carries its head again and leaves the history to the implicit cache,
+which Google turns off for a request that names an explicit cache. Google
+bills storage for the cache (about $0.001 per 10 minutes). Set
+`GEMINI_CACHED_CONTENT=off` to turn this off; a cache of your own named there
+is used instead. The cache is used on Google's own endpoint only, not on
+Vertex or a custom `GEMINI_BASE_URL`. Creating it is billed as input (about
+1,500 tokens every 7 minutes of a running session) and is not part of the
+session's token accounting. If Google refuses a request that names the
+cache, AgenC sends it again with its head and stops caching that head. Gemini 4 models reject explicit caches, and
+`gemini-3.8-flash` gains more from its implicit cache, so neither uses one.
+
+### New Gemini models
+
+A Gemini chat model that Google lists in `GET /v1beta/models` works before
+AgenC registers it. Select it with `--model` or `/model <id>`. With an API key,
+the session reads Google's list and takes the model's context window, output
+limit and thinking flag from it. Until AgenC registers the model, it runs at
+its own default thinking level (an effort setting is not sent), and its cost
+shows as unknown. Registering it adds the price, the thinking levels and the
+model list entry.
 The Interactions API's level abstraction for Gemini 2.5 does not apply to
 AgenC's native `generateContent` requests.
 
@@ -177,8 +350,8 @@ they run only through the Grok Build CLI ACP path. See
 | `github` | GitHub Copilot | `gpt-5.3-codex` | `https://api.githubcopilot.com` | `GITHUB_TOKEN`, `GH_TOKEN` | `GITHUB_BASE_URL` | `api-key` |
 | `amazon-bedrock` | Amazon Bedrock | `amazon.nova-pro-v1:0` | `https://bedrock-runtime.us-east-1.amazonaws.com` | access: `AWS_BEDROCK_ACCESS_KEY_ID`, `AWS_ACCESS_KEY_ID`; secret: `AWS_BEDROCK_SECRET_ACCESS_KEY`, `AWS_SECRET_ACCESS_KEY`; optional session: `AWS_BEDROCK_SESSION_TOKEN`, `AWS_SESSION_TOKEN` | `AWS_BEDROCK_BASE_URL` | `environment` |
 
-`openrouter` uses your own OpenRouter key, including for free models. AgenC
-accounts do not supply provider credentials or model access.
+`openrouter` uses your own OpenRouter key, including for free models. There is
+no AgenC account; nothing else supplies provider credentials or model access.
 
 For current Claude models, limits and thinking behavior, see
 [Anthropic models](./anthropic-models.md).
@@ -187,6 +360,32 @@ Amazon Bedrock is an environment-only first-run route because SigV4 requires
 both an access-key ID and secret access key. The optional session token is used
 when present. AgenC's one-field BYOK paste/store path does not accept or persist
 a partial Bedrock credential set.
+
+Qwen4 Max (`qwen4-max`) is listed first on both QwenCloud routes: 1M context,
+images, tools, and one 262,144-token output cap shared by thinking and the
+answer. Its efforts are `none`, `low`, `high` (default) and `xhigh`; `minimal`,
+`medium` and `max` are sent as `low`, `high` and `xhigh`. Pay-As-You-Go costs
+$1.5 input, $4.5 output and $0.075 cached input per million tokens; the Token
+Plan bills Credits. Qwen3.8 Max remains the default model. `qwen4-max-preview`
+stays a Token Plan model until its retirement. Sources:
+[Qwen4 Max, 2026-11-16](../models/qwen4-max-2026-11.md).
+
+`qwen-token-plan` serves the plan's Qwen chat models (`qwen4-max`, `qwen3.8-max`,
+`qwen3.8-flash`, `qwen3.7-max`, `qwen3.7-plus`, `qwen3.6-flash`) and the
+DeepSeek and GLM deployments the plan hosts (`deepseek-v4.1-flash`,
+`deepseek-v4.1-flash-1017`, `deepseek-v4-pro`, `deepseek-v4-pro-0813`,
+`deepseek-v4-flash-0731`, `glm-5.3`, `glm-5.2`), each with the same limits and
+controls as that deployment on Pay-As-You-Go. The plan's `auto` router and its
+image, audio and video models are not chat models here. An exhausted plan quota
+(HTTP 429 `insufficient_quota`) ends the turn with a quota message instead of
+being retried as a rate limit; ordinary throttling is still retried.
+`qwen3.6-flash` caches only with explicit `cache_control` markers, so its
+requests mark the system prompt and the newest message. Qwen3.8 Max and Flash
+take the `none` effort (thinking off) besides `low`, `medium` and `xhigh`. In Light, Qwen3.8 Max
+and Flash (on either QwenCloud route) get the task limits and batch Edit that
+DeepSeek uses, with the rule to compute numeric answers with a command kept
+(`AGENC_LIGHT_TASK_LIMITS=0` turns the limits off). Inventory and sources:
+[Qwen Token Plan, 2026-10-31](../models/qwen-token-plan-2026-10-31.md).
 
 ## Auth model
 
@@ -197,10 +396,10 @@ stores credential values.
 
 - **Local BYOK** — explicit provider environment keys are transient inputs;
   keys saved through AgenC live only in the home-scoped native credential
-  secure storage. `auth.json` contains non-secret identity/timestamp metadata only.
-- **AgenC account**: `auth.backend = "remote"` controls account sign-in only.
-  Account identity, remote access, and desktop sync do not grant model access.
-  The account bearer remains in native secure storage.
+  secure storage.
+- **AgenC account**: retired. The daemon removes an older sign-in's
+  `auth.json` and secure storage token at startup; see
+  [the retired sign-in](../agenc-account-model-access.md).
 - **OpenAI / ChatGPT OAuth** — `agenc openai-login` stores one home-scoped
   native `openAiOauth` record. While `openai` is selected, that stored sign-in
   wins over `OPENAI_API_KEY`; it never affects `openai-compatible` or another
@@ -275,10 +474,10 @@ the AWS SDK profile, shared-file, instance-metadata, or web-identity chains.
 
 Meta Model API uses `MODEL_API_KEY`, the key variable Meta documents for the
 Model API, sent as a bearer token. Meta's own Muse Code CLI reads
-`META_API_KEY` instead; AgenC does not read that variable. Muse Spark models use
-the OpenAI-compatible `/chat/completions` transport and Muse Wonder uses
+`META_API_KEY` instead; AgenC does not read that variable. Muse Spark and Ember
+models use the OpenAI-compatible `/chat/completions` transport and Muse Wonder uses
 `/responses` (below). The default model is `muse-wonder-1.0`. The LLM
-catalog includes `muse-wonder-1.0`, `muse-spark-1.3`,
+catalog includes `muse-wonder-1.0`, `muse-ember-1.0`, `muse-spark-1.3`,
 `muse-spark-1.3-contributor`, `muse-spark-1.2`,
 `muse-spark-1.2-contributor`, and `muse-spark-1.1`. The `/models` entries
 `muse-image-1.0` and `muse-voice-transcribe-1.0` are media APIs, so they remain
@@ -292,7 +491,7 @@ Muse Spark is registered with a 1,048,576-token context window and a
 131,072-token maximum output. Its supported reasoning levels are `minimal`,
 `low`, `medium`, `high`, and `xhigh` (default `medium`); standard-tier
 `muse-spark-1.3` also accepts `max`. The API rejects `none`, and `max` is not
-available on the other registered models. See Meta's
+available on the other registered Spark models. See Meta's
 [reasoning guide](https://dev.meta.ai/docs/reasoning). The chat models accept image input, JSON-schema structured
 output, and parallel function calls. Meta accepts only `tool_choice: "auto"`
 and rejects `stop`, so AgenC normalizes those controls before sending a
@@ -302,6 +501,15 @@ require `finish_reason: "tool_calls"` before dispatch. This follows Meta's
 [Chat Completions contract](https://dev.meta.ai/docs/protocols/chat-completions).
 Per-token prices for every registered Muse model come from Meta's
 [pricing page](https://dev.meta.ai/docs/pricing-rate-limits).
+
+Registered Meta reasoning models can think silently for more than five
+minutes before sending headers or more body bytes. Their Chat Completions
+and Responses calls, streaming and non-streaming, use 20 minute header and
+body silence limits instead of Node fetch's five-minute limits. A request
+with a longer limit, or no limit, keeps it. The wrapper delegates to the same
+pool, preserving proxy, TLS and DNS policy. Provider and per-call timeouts,
+the stream watchdog, user cancellation and run deadlines still apply.
+Unregistered models and other providers keep their existing transport.
 
 Muse Wonder (`muse-wonder-1.0`) uses Meta's Responses API. It is the only Meta
 surface that carries the model's reasoning from one turn to the next; Chat
@@ -332,6 +540,38 @@ reasoning tokens. A stream that ends with an `error` event or `response.failed`
 carrying `server_shutting_down`, `service_overloaded`, `backend_unavailable`,
 or `server_error` is retried like a server error; a 402 billing error is
 terminal ([error handling](https://dev.meta.ai/docs/error-handling)).
+
+Muse Ember (`muse-ember-1.0`, display name Muse Ember) is Meta's efficient
+execution model for high-volume, repeated work: sub-agent tasks, tool calls,
+routing, and large collections of files. Meta recommends pairing it with Spark
+or Wonder for planning, and using Spark or Wonder for hard single-shot coding
+([Ember guide](https://dev.meta.ai/docs/muse-ember),
+[model selection](https://dev.meta.ai/docs/choose-a-model)). Ember uses the same
+Chat Completions wire as Spark in AgenC, with image input, JSON-schema output,
+and parallel function calls. Meta also offers Responses and Messages endpoints,
+and accepts text, image, video, audio, and PDF input; AgenC's chat adapter exposes
+text and image input here. Its context window is 1,048,576 tokens and maximum
+output is 524,288 tokens. The six reasoning efforts are `minimal`, `low`,
+`medium`, `high`, `xhigh`, and `max`. The catalog and Meta's omitted-effort
+default are `max`; an AgenC session without an explicit effort still sends the
+global `reasoning_effort` default (`medium`), as with Wonder. Explicit `none`
+is omitted because Meta rejects it, so Meta uses `max` for that request.
+Ember has standard mode only, with no Contributor variant.
+
+Ember's prices per 1M tokens depend on the entire request's input size,
+including cached tokens:
+
+| Input tokens per request | Input | Cached input | Output |
+| --- | --- | --- | --- |
+| Up to 200,000 | $0.10 | $0.004 | $0.50 |
+| Over 200,000 | $0.30 | $0.012 | $1.50 |
+
+A request over 200,000 input tokens uses the long-context rates for all tokens,
+including output, rather than just the excess input. Grounded web search is
+$2.50 per 1,000 queries. Spark and Wonder have no long-context premium. Ember's
+published rate limits are 3,000 requests and 4,000,000 tokens per minute, the
+same as Wonder and Spark 1.3
+([pricing and limits](https://dev.meta.ai/docs/pricing-rate-limits)).
 
 Muse Wonder Full is not on the Model API. Meta offers it only inside its Muse
 Code CLI on the Power Usage and Maximum Usage subscription plans, and that
@@ -771,6 +1011,92 @@ skips the incremental delta. Chaining an unstored id used to reject
 every later request of a subscription conversation once tools or
 history made it an extension.
 
+### Shorter exec_command arguments in Light sessions
+
+Light sessions of the `openai` provider, on the platform API and with ChatGPT
+sign-in, show `exec_command` to the model with two fields, `cmd` and
+`timeoutMs`. GPT models write every field they are shown on every call, so
+with `workdir` and `background` listed each command carried the absolute
+workspace path and `background: false`, about half of the characters of its
+arguments. A command runs in the workspace root, and `workdir`, `background`
+and the other fields are named in the tool's description and still accepted;
+the model loads them with `system.searchTools` when a command needs one. In
+the 2026-11-15 measurements on GPT-6.1 Terra and Sol this cut the output
+tokens by 11.8% and the task time by 6.9%, with the same number of tasks
+solved.
+
+`AGENC_OPENAI_LIGHT_OUTPUT=off` turns it off and shows `exec_command` with
+`cmd`, `workdir`, `timeoutMs` and `background` as in 0.19.35. The variable
+also has opt-in names: `AGENC_OPENAI_LIGHT_OUTPUT=no-summary` stops asking
+for a reasoning summary unless `reasoning_summary` is configured (the
+encrypted reasoning is still replayed), and `off,no-summary` gives that
+without the shorter arguments. `exec-timeout` additionally hides `timeoutMs`
+from the lean declaration; execution still accepts it and discovery restores
+its schema. `exec-results` removes footer timing/token telemetry and one added
+blank line from command and poll results, preserving command output, status,
+handles, warnings and structured telemetry. Neither experiment is on by
+default. Use `AGENC_OPENAI_LIGHT_OUTPUT=exec-timeout,exec-results` to try both
+alongside the default shorter arguments. Other modes and other providers are unchanged;
+see [env.md](env.md).
+
+### Responses over WebSocket
+
+Light sessions of the `openai` provider, on the platform API and with ChatGPT
+sign-in, send their streamed Responses calls over one WebSocket per session
+instead of one HTTP request per call, using OpenAI's
+[WebSocket mode](https://developers.openai.com/api/docs/guides/websocket-mode).
+The socket connects to the same `/responses` endpoint with the same
+credentials. Each call is a `response.create` message with the body an HTTP
+call would send, and the answer is the same stream of events. In the
+2026-11-15 measurements the wait for the first event of a call fell from 0.38
+to 0.11 s on the platform API and from 0.81 to 0.39 s with ChatGPT sign-in.
+
+`[providers.openai] transport = "http"` (or `AGENC_OPENAI_TRANSPORT=http`)
+turns the WebSocket off: every call goes over HTTP as before.
+`transport = "websocket"` uses it for every session of the provider, not only
+Light ones. Without a setting, calls outside a Light session's main loop
+(other modes, auxiliary calls) stay on HTTP.
+
+The socket is opened when the session starts, before the first model call, so
+that call does not wait for the connect. Nothing is sent on it until then. It
+is opened again ahead of the next call when it is lost: closed by the service
+while idle, at its age limit, or together with a call that was cut or
+cancelled. Two sockets in a row that go unused are not replaced until a call
+needs one.
+
+When a call continues the previous response on the same socket, AgenC sends
+`previous_response_id` and only the new input items (tool outputs, a user
+message). The service keeps the latest response of a connection in memory, so
+this also works with `store: false`, unlike the HTTP continuation above. AgenC sends the full input instead
+whenever the model, the instructions, the tools or another request field
+changed, the earlier history was rewritten (compaction, an edit), or the
+replayed part of the history differs from what the previous response returned.
+Instructions and tools travel on every call either way.
+
+The session returns to HTTP by itself: a call goes over HTTP when the socket
+cannot connect, when the service refuses the call before it starts, or when the
+socket is busy with another call. After two failed connects in a row the
+session stays on HTTP and shows one notice (`openai_websocket_unavailable`). If
+the service refuses a continuation, the session keeps the socket, sends the
+full input on every call from then on, and shows one notice
+(`openai_websocket_full_input`). A cancelled call closes the socket. A socket
+is replaced before OpenAI's 60 minute limit. A failed
+pre-connect is not one of the two failed connects.
+
+The default applies to OpenAI's own endpoints (`api.openai.com`, its regional
+hosts and the ChatGPT backend). Without a setting, a session stays on HTTP
+when `[providers.openai] base_url` points at another remote host (a gateway),
+or when an HTTP proxy is configured for the endpoint, because the socket does
+not use the proxy. A local endpoint (`localhost`, `127.0.0.1`) gets one quiet
+try: a failed start, with a 3 second connect limit, keeps the session on HTTP
+and shows no notice. `transport = "websocket"` forces the socket in all these
+cases and `transport = "http"` skips it.
+
+Other providers never open a socket, and the config rejects `transport` under
+any other provider table. OpenAI does not document WebSocket mode for ChatGPT
+sign-in; it was measured working there on 2026-11-15, and a sign-in session
+that is refused falls back to HTTP as described above.
+
 ### OpenAI prompt cache layout
 
 A Responses request on the platform API puts the static head of the system
@@ -931,7 +1257,7 @@ rejects or silently ignores. An undefined `acceptsX` flag still means
 
 | Field | Who gets it |
 | --- | --- |
-| `reasoning_effort` | OpenAI reasoning-family slugs (`gpt-5`, `o1`, `o3`, `o4`, `codex`, `chatgpt-5`). Grok 4.3 / 4.5 / 4.6, `grok-4-20-multi-agent` / `grok-4.20-multi-agent`, and `grok-build-latest`. Meta Muse Spark models for `minimal`, `low`, `medium`, `high`, and `xhigh`, plus `max` on standard-tier `muse-spark-1.3` (Muse Wonder uses the Responses wire). Z.AI GLM-5.3 models and native Kimi K3 for `low`, `high`, and `max` only. Cerebras `gpt-oss-120b` for `low`, `medium`, `high`; Cerebras `qwen-3.8-27b` and `gemma-4-31b` for `none`, `low`, `medium`, `high`. NVIDIA NIM families below, and only values in that family's enum. Everyone else: stripped. `/effort` on a local model is a no-op on the wire. |
+| `reasoning_effort` | OpenAI reasoning-family slugs (`gpt-5`, `o1`, `o3`, `o4`, `codex`, `chatgpt-5`). Grok 4.3 / 4.5 / 4.6, `grok-4-20-multi-agent` / `grok-4.20-multi-agent`, and `grok-build-latest`. Meta Muse Spark and Ember models for `minimal`, `low`, `medium`, `high`, and `xhigh`, plus `max` on standard-tier `muse-spark-1.3` and `muse-ember-1.0` (Muse Wonder uses the Responses wire). Z.AI GLM-5.3 models and native Kimi K3 for `low`, `high`, and `max` only. Cerebras `gpt-oss-120b` for `low`, `medium`, `high`; Cerebras `qwen-3.8-27b` and `gemma-4-31b` for `none`, `low`, `medium`, `high`. NVIDIA NIM families below, and only values in that family's enum. Everyone else: stripped. `/effort` on a local model is a no-op on the wire. |
 | `tool_choice` | Meta and Z.AI accept only `auto`. `required` and named choices are normalized to `auto`; `none` omits both the tools and choice fields. Native Kimi K3 additionally accepts `required`; Kimi K2.7/K2.6 normalize it to `auto`, and all native Kimi models normalize named choices because they are incompatible with thinking. Requests above the Z.AI or Kimi 128-function limit fail locally rather than dropping tools. Cerebras omits tool-choice/parallel controls whenever no tool definitions are attached, as required by API v2. Other compatible providers keep the requested value. |
 | `stop` | Meta rejects stop sequences, so its adapter strips them. Z.AI receives only the first sequence from a caller list. Other compatible providers keep caller-supplied sequences. |
 | `service_tier` | `openai` and `azure-openai`; explicit Cerebras pass-through remains for configured dedicated endpoints, while its shared catalog advertises no selectable tier |
@@ -998,7 +1324,7 @@ single "Fast" dial. What it does depends on the provider:
 
 | Provider | Wire | Models | Price | Notes |
 | --- | --- | --- | --- | --- |
-| OpenAI | `service_tier: "priority"` on chat completions and Responses (OpenAI also accepts `"fast"`, its new name for the same tier) | GPT-6 Astra/Sol/Luna, GPT-5.6 Sol/Terra/Luna, GPT-5.5, 5.4, 5.4 Mini, 5.3 Codex, 5.2, 5, plus the GPT-4.1/4o/o3/o4-mini rows on the pricing page | 2x standard on GPT-5.6 and later; see the pricing page per model | The response reports the served tier; requests over the fast-mode rate limit fall back per OpenAI's rules. |
+| OpenAI | `service_tier: "priority"` on chat completions and Responses (OpenAI also accepts `"fast"`, its new name for the same tier) | GPT-6.1 Sol/Terra, GPT-6 Astra/Sol/Luna, GPT-5.6 Sol/Terra/Luna, GPT-5.5, 5.4, 5.4 Mini, 5.3 Codex, 5.2, 5, plus the GPT-4.1/4o/o3/o4-mini rows on the pricing page | 2x standard on GPT-5.6 and later; see the pricing page per model | The response reports the served tier; requests over the fast-mode rate limit fall back per OpenAI's rules. |
 | Anthropic | `speed: "fast"` plus the `anthropic-beta: fast-mode-2026-02-01` header | Claude Opus 5.5, Claude Opus 5, Claude Opus 4.8 only | 2x standard: $8 input / $40 output per MTok on Opus 5.5, $10 / $50 on Opus 5 and 4.8 | Research preview: the organization needs access from Anthropic; without it the API returns an error. `usage.speed` reports `fast` or `standard`; AgenC warns when a request asked for fast and was served standard. Switching speeds invalidates the prompt cache. Not sent to other Claude models, which reject the field. |
 | xAI Grok | `service_tier: "priority"` on the Responses API, the only xAI wire AgenC uses (xAI documents the same field on Chat Completions) | Grok 4.7 and Grok 4.6 | 2x standard on every token type, cache discount first: $4 input / $1 cached input / $12 output per MTok below 200K prompt tokens | Priority processing: higher scheduling priority, not a faster model. API-key billing only: a session signed in with X (`/grok-login`) never sends it, because xAI does not document priority for the sign-in grant; set `GROK_AUTH_MODE=api-key` to use Fast while signed in. The response `service_tier` reports `priority` or `default`, and only `priority` bills the higher rates. This is not the Grok 4.7 Fast model, which xAI serves only in Cursor and Grok Build. |
 | Cerebras, Azure OpenAI | `service_tier` passthrough | per provider | per provider | Documented `service_tier` support; other chat-completions providers have the field stripped. |
@@ -1087,7 +1413,7 @@ Read on 2026-10-22 from each provider's documentation:
 | Kimi (Moonshot) | Kept while the account is active | Enterprise, on request | Red ([zdr](https://platform.kimi.ai/docs/guide/zero-data-retention)) |
 | Amazon Bedrock | May be kept for abuse detection | Account `data_retention_mode: none` | Red ([retention](https://docs.aws.amazon.com/bedrock/latest/userguide/data-retention.html)) |
 | GitHub Copilot | Upstream models under ZDR; individual plans may train on interactions | Plan setting | Red ([hosting](https://docs.github.com/en/copilot/reference/ai-models/model-hosting)) |
-| Gemini API | Logged for abuse monitoring; the free tier trains on prompts | Only on Vertex AI | Red ([zdr](https://ai.google.dev/gemini-api/docs/zdr)) |
+| Gemini API | Logged for abuse monitoring; the free tier trains on prompts | Only on Vertex AI; AgenC sends `store: false` | Red ([zdr](https://ai.google.dev/gemini-api/docs/zdr)) |
 | Z.AI, Z.AI Coding Plan | No-storage promise covers business customers; cache retention unannounced | None for individuals | Red ([privacy](https://docs.z.ai/legal-agreement/privacy-policy), [faq](https://docs.z.ai/help/faq)) |
 | DeepSeek | Kept while the account exists | None | Red ([privacy](https://cdn.deepseek.com/policies/en-US/deepseek-privacy-policy.html)) |
 | MiniMax | Kept as long as necessary | None | Red ([privacy](https://platform.minimax.io/protocol/privacy-policy)) |
@@ -1157,15 +1483,30 @@ equivalent field:
 The managed AgenC route and custom OpenAI-compatible endpoints keep their own
 contracts.
 
+Native Flash sessions also offer an off-by-default `[providers.deepseek] app_tools = true`
+setting, used together with session `web_search = "on"`. It enables the new server web tools
+on Chat Completions. See [App server web tools](../providers/deepseek-direct.md#app-server-web-tools)
+for replay, thinking and budget behavior.
+
 In a `deepseek` session on DeepSeek's own API host, the WebSearch tool searches
 through DeepSeek's Search API with the session's key, for both models, at
 $0.75 per 1,000 successful searches; see
 [Direct DeepSeek](../providers/deepseek-direct.md#web-search) for the setting
 and the fallback.
 
+In the "never asks" permission mode with no `web_fetch` rule in effect, the
+`web_fetch` tool of the same session reads pages through DeepSeek's Fetch API,
+also with the session's key and at $0.75 per 1,000 successful fetches, so
+DeepSeek's servers load the page instead of your machine. DeepSeek follows
+redirects on its servers, so every other session, and private, local and
+preapproved-documentation URLs, keep the local fetcher; see
+[Direct DeepSeek](../providers/deepseek-direct.md#web-fetch) for the setting,
+the URL rules and the fallback.
+
 Sources: https://api-docs.deepseek.com/quick_start/pricing/,
-https://api-docs.deepseek.com/news/news261017 and
-https://api-docs.deepseek.com/guides/search
+https://api-docs.deepseek.com/news/news261017,
+https://api-docs.deepseek.com/guides/search and
+https://api-docs.deepseek.com/api/fetch
 
 ## Ollama Cloud
 
@@ -1188,12 +1529,20 @@ DeepSeek's own 393,216 ceiling (Cloud refuses more); for other models the 16k
 default and 32k recovery budget are AgenC output budgets, not advertised Cloud
 limits. Cloud quota and model availability depend on the Ollama account.
 
-An Ollama Cloud session uses its own key for `web_fetch` through Ollama's
-`/api/web_fetch` API. Successful fetches cost $0.001 each (balance-verified
-2026-10-21). URL permission checks and private-address rejection still apply.
-A provider failure falls back to guarded direct fetching and is named in the
-result. Ollama returns page text, title and links; it does not report the
-origin HTTP status or the final redirected URL.
+In the "never asks" permission mode with no `web_fetch` rule in effect, an
+Ollama Cloud session's `web_fetch` reads pages through Ollama's
+`/api/web_fetch` API with the session's own key. Successful fetches cost
+$0.001 each (balance-verified 2026-10-21). Ollama follows redirects on its
+servers and does not report them, so, as for
+[DeepSeek's fetch](../providers/deepseek-direct.md#web-fetch), every other
+session keeps the local fetcher, which checks each redirect. A URL goes to
+Ollama only after the local fetcher's own checks on the starting URL pass and
+its host is a public DNS name that does not resolve to a private address;
+preapproved documentation URLs stay local. A sub-agent decides from its own
+session, never its parent's. A provider failure falls back to guarded direct
+fetching and is named in the result (`provider_fetch_fallback`). Ollama
+returns page text, title and links; it does not report the origin HTTP status
+or the final redirected URL.
 
 Sources: https://docs.ollama.com/cloud and
 https://docs.ollama.com/api/openai-compatibility.
@@ -1262,7 +1611,9 @@ They read it again after a key is saved or replaced. When the list cannot be
 read, they show a small bundled catalog and say so. Any ID from the live list
 can be selected, in the screens, with `/model venice:<id>`, or with
 `--model venice:<id>`. An ID that Venice does not list is refused before the
-first request.
+first request. A bundled model whose announced removal date has arrived is left
+out of the screens and refused at selection unless Venice's live list still has
+it, as for [OpenRouter's bundled catalog](openrouter-models.md).
 
 The `function_calling_default` trait selects the discovered provider default.
 The offline fallback is `zai-org-glm-5-2`. Explicit model selections and

@@ -105,6 +105,7 @@ export type TerminalReason =
   | "cancelled"
   | "no_progress" // behavioral backstop (semantic non-termination, goal #3)
   | "effect_review_required" // live-effect gate refused a call nobody can unblock now (#2501)
+  | "exec_unavailable" // shell tools are paused: an earlier command's cleanup is unproven
   | "deadline_reached"; // the run's --deadline passed (#2503)
 
 export interface Terminal {
@@ -316,6 +317,9 @@ export interface TurnState {
    * from a mutable registry/discovery set during tool execution. */
   samplingRequestToolNames?: readonly string[];
 
+  /** Output ceiling of the sampled request, including completion-gate caps. */
+  samplingRequestMaxOutputTokens?: number;
+
   /** Auto-compact tracking (turn counter since last compact, consecutive
    *  failure count for circuit breaker). AgenC query.ts:371, 531.
    *  Reset on every successful compact so `turnsSincePreviousCompact`
@@ -456,6 +460,21 @@ export interface TurnState {
    * it. Turn-scoped like the ledger mark, and deliberately not journaled.
    */
   completionGateUnavailablePrompted: boolean;
+  /**
+   * Exact output: the candidate answer's exact text, held while the
+   * verification rounds run as internal work. Runtime-only; a resumed turn
+   * holds none and asks for its final answer instead.
+   */
+  completionGateHeldAnswer: string | undefined;
+  /** Exact output: a verification reply said the held answer must change. */
+  completionGateAnswerChanged: boolean;
+  /** Exact output: the gate asked for the final answer itself after verification. */
+  completionGateFinalAnswerRequested: boolean;
+  /**
+   * Exact output: the text the turn ends with, set when the gate settles on a
+   * held answer and consumed by the turn's completion.
+   */
+  completionGateFinalAnswer: string | undefined;
 
   // ── Phase 4c — goal gate (`/goal`) — turn-scoped ──
   /**
@@ -493,6 +512,13 @@ export interface TurnState {
    * ends with the bounded `effect_review_required` terminal.
    */
   effectReviewStop?: { readonly explanation: string };
+
+  /**
+   * Set alongside `preventContinuation` when a shell tool was refused because
+   * unified exec is paused after an unproven process cleanup. The turn ends
+   * with the bounded `exec_unavailable` terminal and the reason.
+   */
+  execUnavailableStop?: { readonly explanation: string };
 
   /** Cached token-budget decision captured mid-stream (I-22). Acted on
    *  in commit phase to decide continuation vs terminate. */
@@ -622,6 +648,10 @@ export function buildInitialTurnState(
     completionGateLastRequest: undefined,
     completionGateSettled: false,
     completionGateUnavailablePrompted: false,
+    completionGateHeldAnswer: undefined,
+    completionGateAnswerChanged: false,
+    completionGateFinalAnswerRequested: false,
+    completionGateFinalAnswer: undefined,
     goalGateToolLedgerMark: 0,
     // Phase 5
     streamingToolExecutor: null,
@@ -932,6 +962,7 @@ export function resetIterationFields(state: TurnState): void {
   state.preventContinuation = false;
   state.noProgressStop = undefined;
   state.effectReviewStop = undefined;
+  state.execUnavailableStop = undefined;
   state.snipTokensFreed = 0;
   state.pendingBudgetDecision = undefined;
   state.lastResponseUsage = undefined;

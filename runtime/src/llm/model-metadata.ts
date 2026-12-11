@@ -7,6 +7,8 @@ import {
 } from "./registry/abliteration-models.js";
 import { recordPublishedModelCosts } from "./registry/published-model-costs.js";
 import { recordPublishedModelCatalog, recordPublishedModelDetail } from "./registry/published-model-catalog.js";
+import { geminiLiveCatalogEntry, parseGeminiLiveModels, type GeminiLiveModel } from "./registry/gemini-live-models.js";
+import { resolveGeminiThinkingModel } from "./registry/gemini-thinking-models.js";
 import { OpenRouterCatalog, openRouterCatalogFor, type OpenRouterCatalogSnapshot } from "./registry/openrouter-live-catalog.js";
 import {
   OPENROUTER_ZDR_ENDPOINTS_URL,
@@ -136,6 +138,12 @@ interface FetchJsonOptions {
   readonly jsonBody?: Readonly<Record<string, unknown>>;
   /** Overrides the resolver's timeout for one large listing. */
   readonly timeoutMs?: number;
+  /**
+   * Told when the endpoint answered the JSON returned: now for a new
+   * download, earlier for one shared between resolvers. Not called when this
+   * resolver's own cache answers or the request fails.
+   */
+  readonly onAnswer?: (answeredAt: number) => void;
 }
 
 /**
@@ -211,11 +219,15 @@ export class ModelMetadataResolver {
   private veniceModels?: readonly VeniceModel[];
   private abliterationResponse?: MetadataJson;
   private abliterationModels?: readonly AbliterationModel[];
+  private geminiResponse?: MetadataJson;
+  private geminiModels?: readonly GeminiLiveModel[];
   private openRouterCatalog?: OpenRouterCatalog;
   private readonly catalogHome?: string;
   private ollamaCloudTags?: MetadataJson;
   private ollamaCloudListed?: readonly OllamaCloudModelRow[];
   private readonly ollamaCloudShown = new Map<string, OllamaCloudModelRow>();
+  /** When Ollama answered each `ollamaCloudShown` row. */
+  private readonly ollamaCloudShownAt = new Map<string, number>();
   private readonly readSavedApiKey?: (provider: string) => string | undefined;
   private readonly fetchImpl?: typeof fetch;
   private readonly env: Readonly<Record<string, string | undefined>>;
@@ -263,6 +275,7 @@ export class ModelMetadataResolver {
       this.ollamaCloudTags = undefined;
       this.ollamaCloudListed = undefined;
       this.ollamaCloudShown.clear();
+      this.ollamaCloudShownAt.clear();
       this.inFlightJson = new Map();
       this.jsonCache = new Map();
       this.endpointRevision = revision;
@@ -287,6 +300,9 @@ export class ModelMetadataResolver {
     }
     if (provider === "abliteration" && resolveProviderApiKeyEnvironment(provider, this.env) === undefined) {
       return { ...this.env, ABLIT_KEY: this.readSavedApiKey?.("abliteration") };
+    }
+    if (provider === "gemini" && resolveProviderApiKeyEnvironment(provider, this.env) === undefined) {
+      return { ...this.env, GEMINI_API_KEY: this.readSavedApiKey?.("gemini") };
     }
     return this.env;
   }
@@ -349,13 +365,18 @@ export class ModelMetadataResolver {
 
   private async resolveMetadata(params: LookupParams): Promise<ResolvedModelMetadata> {
     const metadataProvider = normalizeMetadataProviderIdentity(params.provider);
-    if (metadataProvider === "ollama-cloud" || metadataProvider === "abliteration") {
+    // A Gemini model Core registers keeps its reviewed row and needs no lookup.
+    const unregisteredGemini = metadataProvider === "gemini" &&
+      resolveGeminiThinkingModel(params.model) === undefined;
+    if (metadataProvider === "ollama-cloud" || metadataProvider === "abliteration" || unregisteredGemini) {
       // Record the live row first: the catalog lookups below then read it.
       try {
         if (metadataProvider === "ollama-cloud") {
           await this.discoverOllamaCloudModels(params.config, params.model);
-        } else {
+        } else if (metadataProvider === "abliteration") {
           await this.discoverAbliterationModels(params.config);
+        } else {
+          await this.discoverGeminiModels(params.config);
         }
       } catch {
         // Best effort, as every other live lookup here.
@@ -496,18 +517,20 @@ export class ModelMetadataResolver {
    * Undefined without a key or transport, without a network request.
    */
   private async readKeyedModelList(
-    provider: "venice" | "abliteration",
+    provider: "venice" | "abliteration" | "gemini",
     config: AgenCConfig,
     timeoutMs: number,
     usable: (json: MetadataJson | undefined) => boolean,
+    query = "",
   ): Promise<MetadataJson | undefined> {
     this.cacheRevision({ provider, model: "", config });
     const baseUrl = providerBaseUrl(config, provider, this.env);
     const headers = authHeaders(provider, config, this.credentialEnvironment(provider));
-    if (!baseUrl || !headers?.Authorization || !this.keyedListCatalogs) return undefined;
+    const keyed = headers?.Authorization !== undefined || headers?.["x-goog-api-key"] !== undefined;
+    if (!baseUrl || headers === undefined || !keyed || !this.keyedListCatalogs) return undefined;
     const cache = this.keyedListCatalogs;
     const scope = cache.observe(provider, { baseUrl, headers });
-    const url = modelsUrlFromBaseUrl(baseUrl);
+    const url = `${modelsUrlFromBaseUrl(baseUrl)}${query}`;
     const response = await cache.get(scope, {
       baseUrl, url, method: "GET", headers, timeoutMs,
     }, async () => {
@@ -567,6 +590,34 @@ export class ModelMetadataResolver {
       );
     }
     return this.abliterationModels;
+  }
+
+  /**
+   * Google's `GET /v1beta/models` with the session's API key: the chat
+   * models Core does not register yet, with the window, output limit and
+   * thinking flag Google lists (gemini-live-models.ts). They become the
+   * published Gemini rows, so a model Google ships today runs without a Core
+   * update. Vertex and token credentials are not read here.
+   */
+  async discoverGeminiModels(config: AgenCConfig): Promise<readonly GeminiLiveModel[] | undefined> {
+    const response = await this.readKeyedModelList(
+      "gemini",
+      config,
+      this.liveModelListTimeoutMs(),
+      result => parseGeminiLiveModels(result) !== undefined,
+      "?pageSize=1000",
+    );
+    if (response === undefined) return undefined;
+    if (response !== this.geminiResponse) {
+      this.geminiResponse = response;
+      this.geminiModels = parseGeminiLiveModels(response) ?? [];
+      recordPublishedModelCatalog(
+        "gemini",
+        this.geminiModels.map((model, index) => geminiLiveCatalogEntry(model, index)),
+        { replace: true },
+      );
+    }
+    return this.geminiModels;
   }
 
   private async resolveLiveEndpointMetadata(
@@ -635,6 +686,8 @@ export class ModelMetadataResolver {
     const shared = this.endpointCatalogs;
     const scope = this.endpointScope(params);
     if (shared === undefined || scope === undefined) return this.fetchJson(url, options);
+    // The shared download reports when the endpoint answered, also on reuse.
+    const { onAnswer, ...downloadOptions } = options;
     return this.fetchJson(url, options, () => shared.get(scope, {
       baseUrl,
       url,
@@ -645,7 +698,7 @@ export class ModelMetadataResolver {
       },
       ...(options.jsonBody !== undefined ? { body: JSON.stringify(options.jsonBody) } : {}),
       timeoutMs: options.timeoutMs ?? this.timeoutMs,
-    }, () => this.fetchJsonUncached(url, options)));
+    }, () => this.fetchJsonUncached(url, downloadOptions), onAnswer === undefined ? {} : { onAnswer }));
   }
 
   private async resolveOpenRouterMetadata(
@@ -657,6 +710,12 @@ export class ModelMetadataResolver {
   }
 
   private openRouterCatalogForSession(): OpenRouterCatalog {
+    // Picker construction resolves every catalog entry. The catalog captures
+    // its credential on creation, so later reads cannot change its authority.
+    // Avoid a blocking keychain subprocess for each entry during agent spawn.
+    if (this.openRouterCatalog !== undefined && process.env.AGENC_SPAWN_RESPONSIVENESS !== "off") {
+      return this.openRouterCatalog;
+    }
     const apiKey = resolveProviderApiKeyEnvironment("openrouter", this.credentialEnvironment("openrouter"))?.value;
     if (this.openRouterCatalog === undefined) {
       const options = { home: this.catalogHome, apiKey, fetchImpl: this.fetchImpl, timeoutMs: this.liveModelListTimeoutMs() };
@@ -703,6 +762,7 @@ export class ModelMetadataResolver {
     this.cacheRevision(params);
     const headers = authHeaders("ollama-cloud", config, this.credentialEnvironment("ollama-cloud"));
     const timeoutMs = this.liveModelListTimeoutMs();
+    let showAnsweredAt: number | undefined;
     const [tags, show] = await Promise.all([
       this.fetchEndpointJson(params, OLLAMA_CLOUD_BASE_URL, `${OLLAMA_CLOUD_ORIGIN}/api/tags`, {
         ...(headers !== undefined ? { headers } : {}),
@@ -714,6 +774,9 @@ export class ModelMetadataResolver {
           ...(headers !== undefined ? { headers } : {}),
           jsonBody: { model: model.trim() },
           timeoutMs,
+          onAnswer: (answeredAt) => {
+            showAnsweredAt = answeredAt;
+          },
         }),
     ]);
     if (tags !== undefined && tags !== this.ollamaCloudTags) {
@@ -723,7 +786,10 @@ export class ModelMetadataResolver {
     const shown = model !== undefined && show !== undefined
       ? parseOllamaCloudShow(model.trim(), show)
       : undefined;
-    if (shown !== undefined) this.ollamaCloudShown.set(shown.model, shown);
+    if (shown !== undefined) {
+      this.ollamaCloudShown.set(shown.model, shown);
+      if (showAnsweredAt !== undefined) this.ollamaCloudShownAt.set(shown.model, showAnsweredAt);
+    }
     if (this.ollamaCloudListed === undefined && this.ollamaCloudShown.size === 0) return undefined;
     const listed = this.ollamaCloudListed ?? [];
     const rows = [
@@ -735,7 +801,12 @@ export class ModelMetadataResolver {
       rows.map((row, priority) => ollamaCloudCatalogEntry(row, priority, "list")),
       { replace: this.ollamaCloudListed !== undefined },
     );
-    if (shown !== undefined) recordPublishedModelDetail("ollama-cloud", shown.model);
+    // Mark each detailed row with the time Ollama answered for it: an answer
+    // read again from a cache must not make a row look newer than it is.
+    for (const row of this.ollamaCloudShown.values()) {
+      const answeredAt = this.ollamaCloudShownAt.get(row.model);
+      if (answeredAt !== undefined) recordPublishedModelDetail("ollama-cloud", row.model, answeredAt);
+    }
     return Object.freeze(rows);
   }
 
@@ -808,7 +879,9 @@ export class ModelMetadataResolver {
         signal: controller.signal,
       }, this.fetchImpl!);
       if (!response.ok) return undefined;
-      return await response.json();
+      const json = await response.json() as MetadataJson | undefined;
+      if (json !== undefined) options.onAnswer?.(Date.now());
+      return json;
     } catch {
       return undefined;
     } finally {
@@ -1525,6 +1598,7 @@ function authHeaders(
       envBaseUrl(provider, env) ?? readProviderConfig(config, provider)?.base_url?.trim(),
     )
   ) return undefined;
+  if (credential && provider === "gemini") return { "x-goog-api-key": credential.value };
   return credential ? { Authorization: `Bearer ${credential.value}` } : undefined;
 }
 

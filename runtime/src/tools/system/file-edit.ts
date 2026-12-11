@@ -57,6 +57,7 @@ import {
 } from "./filesystem.js";
 import { readBeforeWriteMessage, unreadFilePreflight } from "./read-before-write.js";
 import { provePrintedRead } from "./printed-read-proof.js";
+import { proveOwnShellWrite } from "./own-shell-changes.js";
 import { checkMemorySecrets } from "../../memory/privacy.js";
 import {
   FILE_TOOL_PATH_SCHEMA,
@@ -70,6 +71,7 @@ import { WorkspaceMutationError } from "../../workspace/mutation-error.js";
 import { type WorkspaceFileMutationTestHooks } from "../../workspace/file-mutation-transaction.js";
 import { describeWorkspaceMutationNoEffect, workspaceMutationNoEffectEvidence } from "../../workspace/file-mutation-evidence.js";
 import { executeWorkspaceFileMutation } from "../../workspace/lazy-file-mutation.js";
+import { boundTargetFor, observeFileTarget, type ObservedFileTarget } from "../bound-targets.js";
 
 export const FILE_EDIT_TOOL_NAME = "Edit";
 export const FILE_MULTI_EDIT_TOOL_NAME = "MultiEdit";
@@ -541,6 +543,8 @@ async function coordinateFileWrite(
     readonly afterText: string;
     readonly observedEncoding?: BufferEncoding;
     readonly testHooks?: WorkspaceFileMutationTestHooks;
+    /** The target the call was checked against (tools/bound-targets.ts). */
+    readonly expectedTarget?: ObservedFileTarget;
   },
   write: () => Promise<void>,
 ): Promise<ToolResult | null> {
@@ -548,6 +552,7 @@ async function coordinateFileWrite(
     path: input.absolutePath,
     afterText: input.afterText,
     write,
+    ...(input.expectedTarget !== undefined ? { expectedTarget: input.expectedTarget } : {}),
     decodeObserved: (content) =>
       content
         .toString(input.observedEncoding ?? "utf8")
@@ -902,6 +907,12 @@ export function createFileEditTool(config: FileEditToolConfig): Tool {
       if ("error" in validated) return { code: "invalid_edit", message: validated.error };
       return unreadFilePreflight(args, [validated.file_path], config.allowedPaths[0] ?? process.cwd(), config.allowedPaths);
     },
+    observeTargets(input) {
+      const filePath = asNonEmptyString((input as EditArgs).file_path);
+      if (!filePath) return [];
+      const cwd = asNonEmptyString(input.cwd) ?? config.allowedPaths[0] ?? process.cwd();
+      return [observeFileTarget(isAbsolute(filePath) ? filePath : resolve(cwd, filePath))];
+    },
     checkPermissions(input, context) {
       const args = input as EditArgs;
       const filePath = asNonEmptyString(args.file_path);
@@ -952,6 +963,8 @@ export function createFileEditTool(config: FileEditToolConfig): Tool {
       const candidatePath = isAbsolute(file_path)
         ? file_path
         : resolve(cwd, file_path);
+      // The file this call was checked against before any prompt.
+      const expectedTarget = boundTargetFor(rawArgs, candidatePath);
 
       // For nonexistent paths, safePath() canonicalizes the deepest
       // existing parent — so creation under an allowed root still
@@ -1019,6 +1032,7 @@ export function createFileEditTool(config: FileEditToolConfig): Tool {
               beforeText: "",
               afterText: new_string,
               testHooks: config,
+              ...(expectedTarget !== undefined ? { expectedTarget } : {}),
             },
             () => writeFileCreatingParents(absoluteFilePath, new_string),
           );
@@ -1070,10 +1084,12 @@ export function createFileEditTool(config: FileEditToolConfig): Tool {
         undefined;
       if (sessionId !== undefined) {
         recordedSnapshot = getSessionReadSnapshot(sessionId, absoluteFilePath);
-        // A file the model saw whole in a recent exec_command result counts as read.
+        // A file the model saw whole in a recent exec_command result counts as
+        // read, and so does one a command of the session made and left as is.
         if (
           !isAuthorizingSessionRead(recordedSnapshot) &&
-          await provePrintedRead(sessionId, absoluteFilePath, config.allowedPaths, rawArgs)
+          (await provePrintedRead(sessionId, absoluteFilePath, config.allowedPaths, rawArgs) ||
+            await proveOwnShellWrite(sessionId, absoluteFilePath, config.allowedPaths, rawArgs))
         ) {
           recordedSnapshot = getSessionReadSnapshot(sessionId, absoluteFilePath);
         }
@@ -1138,6 +1154,7 @@ export function createFileEditTool(config: FileEditToolConfig): Tool {
               afterText: new_string,
               observedEncoding: snapshot.encoding,
               testHooks: config,
+              ...(expectedTarget !== undefined ? { expectedTarget } : {}),
             },
             () =>
               writeFilePreservingSnapshot(
@@ -1187,6 +1204,7 @@ export function createFileEditTool(config: FileEditToolConfig): Tool {
             afterText: updated,
             observedEncoding: snapshot.encoding,
             testHooks: config,
+            ...(expectedTarget !== undefined ? { expectedTarget } : {}),
           },
           () =>
             writeFilePreservingSnapshot(absoluteFilePath, updated, snapshot),
@@ -1294,6 +1312,13 @@ function createMultiEditTool(config: FileEditToolConfig, originalDisjoint: boole
       if ("error" in validated) return { code: "invalid_edit", message: validated.error };
       return unreadFilePreflight(args, [validated.file_path], config.allowedPaths[0] ?? process.cwd(), config.allowedPaths);
     },
+    observeTargets(input) {
+      const args = input as MultiEditArgs & { readonly path?: unknown };
+      const filePath = asNonEmptyString(originalDisjoint ? args.path : args.file_path);
+      if (!filePath) return [];
+      const cwd = asNonEmptyString(args.cwd) ?? config.allowedPaths[0] ?? process.cwd();
+      return [observeFileTarget(isAbsolute(filePath) ? filePath : resolve(cwd, filePath))];
+    },
     checkPermissions(input, context) {
       const args = input as MultiEditArgs & { readonly path?: unknown };
       // Authority depends on the target alone, as for Edit and Write: MultiEdit is
@@ -1365,6 +1390,8 @@ function createMultiEditTool(config: FileEditToolConfig, originalDisjoint: boole
       const candidatePath = isAbsolute(file_path)
         ? file_path
         : resolve(cwd, file_path);
+      // The file this call was checked against before any prompt.
+      const expectedTarget = boundTargetFor(rawArgs, candidatePath);
       const safe = await safePathAllowingSessionPlanFile(
         candidatePath,
         config.allowedPaths,
@@ -1423,6 +1450,7 @@ function createMultiEditTool(config: FileEditToolConfig, originalDisjoint: boole
               beforeText: "",
               afterText: firstEdit.new_string,
               testHooks: config,
+              ...(expectedTarget !== undefined ? { expectedTarget } : {}),
             },
             () =>
               writeFileCreatingParents(absoluteFilePath, firstEdit.new_string),
@@ -1480,10 +1508,12 @@ function createMultiEditTool(config: FileEditToolConfig, originalDisjoint: boole
         undefined;
       if (sessionId !== undefined) {
         recordedSnapshot = getSessionReadSnapshot(sessionId, absoluteFilePath);
-        // A file the model saw whole in a recent exec_command result counts as read.
+        // A file the model saw whole in a recent exec_command result counts as
+        // read, and so does one a command of the session made and left as is.
         if (
           !isAuthorizingSessionRead(recordedSnapshot) &&
-          await provePrintedRead(sessionId, absoluteFilePath, config.allowedPaths, rawArgs)
+          (await provePrintedRead(sessionId, absoluteFilePath, config.allowedPaths, rawArgs) ||
+            await proveOwnShellWrite(sessionId, absoluteFilePath, config.allowedPaths, rawArgs))
         ) {
           recordedSnapshot = getSessionReadSnapshot(sessionId, absoluteFilePath);
         }
@@ -1536,6 +1566,7 @@ function createMultiEditTool(config: FileEditToolConfig, originalDisjoint: boole
               afterText: firstEdit.new_string,
               observedEncoding: snapshot.encoding,
               testHooks: config,
+              ...(expectedTarget !== undefined ? { expectedTarget } : {}),
             },
             () =>
               writeFilePreservingSnapshot(
@@ -1627,6 +1658,7 @@ function createMultiEditTool(config: FileEditToolConfig, originalDisjoint: boole
             afterText: updated,
             observedEncoding: snapshot.encoding,
             testHooks: config,
+            ...(expectedTarget !== undefined ? { expectedTarget } : {}),
           },
           () =>
             writeFilePreservingSnapshot(absoluteFilePath, updated, snapshot),

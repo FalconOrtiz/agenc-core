@@ -1,3 +1,4 @@
+import { clientFacingSessionEvent } from "./background-agent-runner/daemon-events.js";
 import { StartupResumeCwdPermissionError } from "../state/startup-resume-cwd.js";
 import { armDaemonExitWatchdog } from "./daemon-exit-watchdog.js";
 import { refreshEndpointMetadata } from "../llm/endpoint-metadata-cache.js";
@@ -29,12 +30,9 @@ import { mkdir, rm, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 
 import { resolveHomeContext } from "../config/home.js";
+import { captureSecureStorageIngress } from "../utils/secureStorage/home.js";
 
 import { createLazyWhisperService } from "../audio/lazy-whisper.js";
-
-import type { createLazyRemoteService } from "../remote/lazy-service.js";
-
-import { remoteAuthSessionTokenSync } from "../auth/session-state.js";
 
 import { createLazyOwnerTelegramService } from "../gateway/lazy-owner-telegram.js";
 
@@ -109,6 +107,7 @@ import {
   type JsonObject,
   type JsonValue,
   type SessionStatus,
+  type SessionSummary,
 } from "./protocol/index.js";
 
 import { sessionEventDelivery } from "./approval-delivery.js";
@@ -153,9 +152,7 @@ import { finishAllSessionWriteBehind } from "../session/write-behind.js";
 
 import type { AgenCSignalProcess } from "../lifecycle/signal-handlers.js";
 
-import { createAuthBackend } from "../auth/selection.js";
-
-import type { AuthBackend } from "../auth/backend.js";
+import { removeRetiredAgenCSignIn, type RetiredSignInCleanup } from "../auth/retired-sign-in.js";
 
 import type { ToolRecoveryCategory } from "../tools/types.js";
 
@@ -195,10 +192,14 @@ import {
   startMcpServerFromConfig,
 } from "../mcp/server/configured-start.js";
 import { resolveMcpServeDefaults } from "../mcp/server/defaults.js";
-import type { StartedMcpSseServer } from "../mcp/server/start.js";
+import type {
+  McpServerStartOptions,
+  StartedMcpSseServer,
+} from "../mcp/server/start.js";
 
 import {
   recoverDaemonStateOnStartup,
+  RECOVERABLE_AGENT_RUN_STATUSES,
   materializeRecoveredRunSnapshot,
   StartupResumeSourceBudget,
   type DaemonStartupRecoveryReport,
@@ -243,6 +244,7 @@ import {
   discoverStateDatabasePaths,
   LOGS_DATABASE_FILENAME,
   openStateDatabasePaths,
+  openStateDatabasePathReader,
   resolveStateDatabasePaths,
   STATE_DATABASE_FILENAME,
   type StateDatabasePaths,
@@ -272,6 +274,7 @@ import {
 
 import { startHeapWatchdog } from "../services/heapWatchdog/heapWatchdog.js";
 import { scheduleDaemonCompileCacheFlush } from "../bin/compile-cache.js";
+import { retiredPhonePairingPath, revokeRetiredPhonePairing } from "./retired-phone-pairing.js";
 import {
   acquireAgenCDaemonLifecycleLock,
   type AgenCDaemonCliHost,
@@ -320,6 +323,7 @@ export async function runAgenCDaemonForeground(
     readonly beforeDaemonAuthorityCleanup?: () => void | Promise<void>;
     readonly startupCancelCleanupTaskTimeoutMs?: number;
     readonly startupRestoreShutdownGraceMs?: number;
+    readonly startupRestoreMode?: "on-demand" | "background";
     readonly runner?: AgenCBackgroundAgentRunner;
     readonly nativePeerCredentialBinding?: AgenCNativePeerCredentialBinding;
     readonly nativePeerCredentialAddonPath?: string;
@@ -409,6 +413,7 @@ async function runAgenCDaemonForegroundLocked(
     readonly inspectLegacyDaemonProcess?: RunAgenCDaemonCliOptions["inspectLegacyDaemonProcess"];
     readonly findLegacyDaemonProcesses?: RunAgenCDaemonCliOptions["findLegacyDaemonProcesses"];
     readonly releaseLifecycleLock: () => Promise<void>;
+    readonly startupRestoreMode?: "on-demand" | "background";
   },
 ): Promise<number> {
   const startupStartedAt = Date.now();
@@ -587,28 +592,31 @@ async function runAgenCDaemonForegroundLocked(
     startupStartedAt,
     "singleton admission complete",
   );
-  const authStartup = await tryResolveAgenCDaemonAuthStartup(host, io);
-  if (authStartup === null) {
+  const configStartup = await tryResolveAgenCDaemonConfigStartup(host, io);
+  if (configStartup === null) {
     return 1;
   }
   writeAgenCDaemonStartupDebug(
     host,
     io,
     startupStartedAt,
-    "canonical configuration and auth ready",
+    "canonical configuration ready",
+  );
+  reportRetiredAgenCSignInCleanup(
+    removeRetiredAgenCSignIn(
+      captureSecureStorageIngress(host.env, configStartup.daemonHome).home,
+    ),
+    io,
   );
   if (host.startupGuardReceiver?.wasRequested() === true) return 1;
   // OOM self-diagnosis: the daemon is the longest-lived agenc process, so a
   // near-limit heap snapshot here is the difference between a diagnosable
   // field OOM and a bare V8 abort.
   startHeapWatchdog({
-    agencHome: authStartup.daemonHome,
+    agencHome: configStartup.daemonHome,
     warn: (message) => io.stderr.write(`${message}\n`),
   });
-  let activeConfig = authStartup.config;
-  const reloadableAuthBackend = new AgenCDaemonReloadableAuthBackend(
-    authStartup.authBackend,
-  );
+  let activeConfig = configStartup.config;
   const socketPath = resolveAgenCDaemonSocketPath(host.env, host.userHome);
   let webSocketListenOptions: AgenCDaemonWebSocketListenOptions;
   try {
@@ -662,15 +670,14 @@ async function runAgenCDaemonForegroundLocked(
   };
   let lifecycleLockReleased = false;
   let startupRecovery: DaemonStartupRecoveryReport;
+  const savedSessionListings = new Map<string, AgenCDaemonSavedSessionListing>();
   if (host.startupGuardReceiver?.wasRequested() === true) return 1;
   try {
-    startupRecovery = recoverAgenCDaemonStartupState(
-      authStartup.daemonHome,
-      process.cwd(),
-      activeConfig,
-      (message) => io.stderr.write(`agenc: ${message}\n`),
-      distVersion !== null ? `${distVersion.runtimeVersion}+${distVersion.commit}+${distVersion.buildTime}` : undefined,
-    );
+    startupRecovery = options.startupRestoreMode === "background"
+      ? recoverAgenCDaemonStartupState(configStartup.daemonHome, process.cwd(), activeConfig,
+          message => io.stderr.write(`agenc: ${message}\n`),
+          distVersion !== null ? `${distVersion.runtimeVersion}+${distVersion.commit}+${distVersion.buildTime}` : undefined)
+      : discoverAgenCDaemonStartupState(configStartup.daemonHome, process.cwd(), savedSessionListings);
     reportAgenCDaemonStartupRecovery(io, startupRecovery);
     writeAgenCDaemonStartupDebug(
       host,
@@ -694,12 +701,20 @@ async function runAgenCDaemonForegroundLocked(
     const primaryCwd = resolveDaemonDefaultCwd(host.env);
     const threadStore = new MultiProjectFileThreadStore({
       primaryCwd,
-      agencHome: authStartup.daemonHome,
+      agencHome: configStartup.daemonHome,
+      deferPrimary: options.startupRestoreMode !== "background",
     });
     cleanup.register("daemon-thread-store", async () => {
       threadStore.close();
     });
-    const sessionManager = new AgenCDaemonSessionManager({ threadStore });
+    // On demand, saved sessions stay listed until they are opened, as the
+    // eager restore listed them: under the daemon session id they had, with
+    // the waiting status, the run's start time and the thread's workspace.
+    let listUnopenedSavedSessions = (): readonly SessionSummary[] => [];
+    const sessionManager = new AgenCDaemonSessionManager({
+      threadStore,
+      unopenedSessions: () => listUnopenedSavedSessions(),
+    });
     // Forward declaration: set once the connection registry below exists. Lets
     // the multiplexer ask the transport to tear down a slow consumer's socket
     // when that client's pending delivery backlog trips the per-client cap.
@@ -722,7 +737,7 @@ async function runAgenCDaemonForegroundLocked(
     };
     const unregisterCommandExecCleanup = cleanup.register("daemon-command-exec", closeCommandExec);
     const csvAgentJobsRepositories = new CsvAgentJobsRepositoryAuthority({
-      agencHome: authStartup.daemonHome,
+      agencHome: configStartup.daemonHome,
     });
     cleanup.register("daemon-csv-agent-jobs", () =>
       csvAgentJobsRepositories.close(),
@@ -730,7 +745,7 @@ async function runAgenCDaemonForegroundLocked(
     let executionAdmissionKernel: ExecutionAdmissionKernel;
     try {
       executionAdmissionKernel = new ExecutionAdmissionKernel({
-        agencHome: authStartup.daemonHome,
+        agencHome: configStartup.daemonHome,
         limits: resolveAdmissionConcurrencyLimits(host.env, {
           sessionLimit: activeConfig.agent_max_threads,
         }),
@@ -742,29 +757,33 @@ async function runAgenCDaemonForegroundLocked(
             }
           : {}),
       });
-      const recovery = executionAdmissionKernel.initializeExistingState();
-      if (
-        recovery.requeued > 0 ||
-        recovery.heldUnknown > 0 ||
-        recovery.expired > 0 ||
-        recovery.detachedQueued > 0 ||
-        recovery.staleRunBindings > 0
-      ) {
-        io.stderr.write(
-          `agenc: admission recovery databases=${recovery.databases} ` +
-            `requeued=${recovery.requeued} held_unknown=${recovery.heldUnknown} ` +
-            `expired=${recovery.expired} detached=${recovery.detachedQueued} ` +
-            `stale_run_bindings=${recovery.staleRunBindings}\n`,
-        );
-      }
-      // A failed project is excluded from admission, not fatal: the daemon
-      // must keep serving every other project (a legacy or damaged journal
-      // in one old workspace used to brick startup globally).
-      for (const failure of recovery.failures) {
-        io.stderr.write(
-          `agenc: execution admission recovery excluded ${failure.projectDir} ` +
-            `(${failure.stateDbPath}): ${failure.message}\n`,
-        );
+      if (options.startupRestoreMode === "background") {
+        const recovery = executionAdmissionKernel.initializeExistingState();
+        if (
+          recovery.requeued > 0 ||
+          recovery.heldUnknown > 0 ||
+          recovery.expired > 0 ||
+          recovery.detachedQueued > 0 ||
+          recovery.staleRunBindings > 0
+        ) {
+          io.stderr.write(
+            `agenc: admission recovery databases=${recovery.databases} ` +
+              `requeued=${recovery.requeued} held_unknown=${recovery.heldUnknown} ` +
+              `expired=${recovery.expired} detached=${recovery.detachedQueued} ` +
+              `stale_run_bindings=${recovery.staleRunBindings}\n`,
+          );
+        }
+        // A failed project is excluded from admission, not fatal: the daemon
+        // must keep serving every other project (a legacy or damaged journal
+        // in one old workspace used to brick startup globally).
+        for (const failure of recovery.failures) {
+          io.stderr.write(
+            `agenc: execution admission recovery excluded ${failure.projectDir} ` +
+              `(${failure.stateDbPath}): ${failure.message}\n`,
+          );
+        }
+      } else {
+        executionAdmissionKernel.deferExistingState();
       }
     } catch (error) {
       io.stderr.write(
@@ -822,7 +841,12 @@ async function runAgenCDaemonForegroundLocked(
           );
         },
       });
-      cleanup.register("daemon-heartbeat", disposeHeartbeat);
+      // A beat still being written when the daemon stops publishes nothing;
+      // waiting for it removes its temporary file before the process exits.
+      cleanup.register("daemon-heartbeat", async () => {
+        disposeHeartbeat();
+        await disposeHeartbeat.idle();
+      });
     }
     // daemon.log appends across daemons, so this is the durable record that a
     // daemon was replaced; a foreground run writes it to its terminal instead.
@@ -883,7 +907,6 @@ async function runAgenCDaemonForegroundLocked(
         ...createAgenCDaemonDelegateRunnerRuntimeConfig(
           host,
           activeConfig,
-          reloadableAuthBackend,
         ),
       });
       runner = configuredRunner;
@@ -891,9 +914,10 @@ async function runAgenCDaemonForegroundLocked(
     let snapshotPolicies: AgenCDaemonSnapshotPolicyRegistry;
     try {
       snapshotPolicies = new AgenCDaemonSnapshotPolicyRegistry({
-        agencHome: authStartup.daemonHome,
+        agencHome: configStartup.daemonHome,
         defaultCwd: primaryCwd,
         snapshotRetention: activeConfig.agent?.retention,
+        deferInitialPolicy: options.startupRestoreMode !== "background",
         periodicIntervalMs: options.snapshotPeriodicIntervalMs,
         onError: (error) =>
           io.stderr.write(
@@ -915,9 +939,9 @@ async function runAgenCDaemonForegroundLocked(
     cleanup.register("daemon-snapshot-policy", async () => {
       snapshotPolicies.close();
     });
-    // The sessions open at the last shutdown are restored after the daemon
-    // starts serving. Each is registered here, before the socket listens, so
-    // no request can name one before the daemon knows it is still restoring.
+    // Register saved ids before listening. Their histories stay on disk until
+    // a request names them; publication still follows canonical recovery.
+    const recoveredProjects = new Map<string, DaemonStartupRecoveryReport>();
     const startupRestores: StartupSessionRestores<StartupSessionRestoreRunTarget> =
       new StartupSessionRestores<StartupSessionRestoreRunTarget>({
       targets: startupRecovery.recoveredRuns.map((run) => ({
@@ -928,13 +952,46 @@ async function runAgenCDaemonForegroundLocked(
         run,
       })),
       concurrency: STARTUP_RUNTIME_RESTORE_CONCURRENCY,
+      onDemand: options.startupRestoreMode !== "background",
       task: ({ run }, context): Promise<"published" | "unavailable"> => {
+        // Discovery is only an index. Canonical journal validation, tool
+        // reconciliation and migrations must finish before this session is
+        // hydrated or published, exactly as with eager startup recovery.
+        let report = options.startupRestoreMode === "background"
+          ? startupRecovery : recoveredProjects.get(run.projectDir);
+        if (report === undefined) {
+          report = recoverAgenCDaemonStartupState(
+            configStartup.daemonHome, primaryCwd, activeConfig,
+            message => io.stderr.write(`agenc: ${message}\n`),
+            distVersion !== null ? `${distVersion.runtimeVersion}+${distVersion.commit}+${distVersion.buildTime}` : undefined,
+            { paths: [{ projectDir: run.projectDir, stateDbPath: join(run.projectDir, STATE_DATABASE_FILENAME), logsDbPath: join(run.projectDir, LOGS_DATABASE_FILENAME) }],
+              runIds: startupRecovery.recoveredRuns.filter(candidate => candidate.projectDir === run.projectDir).map(candidate => candidate.id),
+              retainRuntimeResumeSources: false },
+          );
+          recoveredProjects.set(run.projectDir, report);
+          reportAgenCDaemonStartupRecovery(io, report);
+        }
+        if (options.startupRestoreMode !== "background") {
+          if (!report.recoveredRuns.some(candidate => candidate.id === run.id)) return Promise.resolve("unavailable");
+          // Retain descriptor authority only for the requested session. Keeping
+          // sources for unopened sessions would exhaust the startup fd budget.
+          report = recoverAgenCDaemonStartupState(
+            configStartup.daemonHome, primaryCwd, activeConfig,
+            message => io.stderr.write(`agenc: ${message}\n`),
+            distVersion !== null ? `${distVersion.runtimeVersion}+${distVersion.commit}+${distVersion.buildTime}` : undefined,
+            { paths: [{ projectDir: run.projectDir, stateDbPath: join(run.projectDir, STATE_DATABASE_FILENAME), logsDbPath: join(run.projectDir, LOGS_DATABASE_FILENAME) }], runIds: [run.id] },
+          );
+        }
+        const recovered = report.recoveredRuns.find(candidate => candidate.id === run.id);
+        // Canonical replay may prove that a stale running row is terminal or
+        // excluded. Never publish that discovery row as a runnable session.
+        if (recovered === undefined) return Promise.resolve("unavailable");
         let hydratedRun: RecoveredAgentRun;
         try {
-          hydratedRun = snapshotPolicies.hydrateStartupRun(startupRecovery, run);
+          hydratedRun = snapshotPolicies.hydrateStartupRun(report, recovered);
         } catch (error) {
           try {
-            run.resumeSource?.close();
+            recovered.resumeSource?.close();
           } catch (cleanupError) {
             throw new AggregateError(
               [error, cleanupError],
@@ -948,7 +1005,7 @@ async function runAgenCDaemonForegroundLocked(
           sessionManager,
           agentManager,
           runner,
-          startupRecovery,
+          report,
           hydratedRun,
           context,
           {
@@ -994,12 +1051,30 @@ async function runAgenCDaemonForegroundLocked(
         );
       },
     });
+    if (options.startupRestoreMode !== "background") {
+      listUnopenedSavedSessions = () => startupRestores.unsettledTargets().flatMap(({ run }) => {
+        if (run.currentSessionId === undefined) return [];
+        const listing = savedSessionListings.get(savedSessionListingKey(run.projectDir, run.id));
+        return [{
+          sessionId: run.currentSessionId,
+          agentId: run.id,
+          status: "waiting" as const,
+          createdAt: run.startedAt,
+          ...(listing?.cwd !== undefined ? { cwd: listing.cwd } : {}),
+          metadata: {
+            ...(listing?.model !== undefined ? { model: listing.model } : {}),
+            ...(listing?.modelProvider !== undefined ? { modelProvider: listing.modelProvider } : {}),
+            recovered: true,
+            recovery: { projectDir: run.projectDir, runStatus: run.status, loaded: false },
+          },
+        }];
+      });
+    }
     let routines: RoutineService | undefined;
-    let remote: ReturnType<typeof createLazyRemoteService> | undefined;
     let ownerTelegram: ReturnType<typeof createLazyOwnerTelegramService> | undefined;
     const agentManager: AgenCDaemonAgentManager = new AgenCDaemonAgentManager({
       approvalBroker,
-      agencHome: authStartup.daemonHome,
+      agencHome: configStartup.daemonHome,
       runner,
       sessionManager,
       waitForStartupRestore: (ids, signal): Promise<void> | undefined =>
@@ -1016,14 +1091,13 @@ async function runAgenCDaemonForegroundLocked(
       threadStore,
       // DAE-02: prefer client/workspace env over frozen OS cwd when params omit cwd.
       defaultCwd: () => resolveDaemonDefaultCwd(host.env),
-      // A new agent created without a mode (an API client, a phone or
-      // Telegram session, a routine run) starts in the operator's default.
+      // A new agent created without a mode (an API client, a Telegram
+      // session, a routine run) starts in the operator's default.
       defaultLightMode: () => resolveDefaultLightMode(activeConfig.light_mode),
       snapshotFlush: (snapshot) =>
         writeAgenCDaemonSnapshot(snapshotPath, snapshot),
       broadcastSessionEvent: async (sessionId, event) => {
         routines?.observeSessionEvent(sessionId, event);
-        remote?.observeSessionEvent(sessionId, event);
         ownerTelegram?.observeSessionEvent(sessionId, event);
         try {
           snapshotPolicies.recordSessionEvent(sessionId, event);
@@ -1036,11 +1110,13 @@ async function runAgenCDaemonForegroundLocked(
         // request that nobody received and nobody will list is denied.
         return await sessionEventDelivery(
           event,
-          await clientMultiplexer.broadcastSessionEvent(sessionId, event),
+          // Clients alone get the user-facing copy of a tool result; the
+          // observers above keep the event as recorded.
+          await clientMultiplexer.broadcastSessionEvent(sessionId, clientFacingSessionEvent(event)),
           async () =>
-            (await clientMultiplexer.hasClientWithCapability(
+            await clientMultiplexer.hasClientWithCapability(
               AGENC_PENDING_APPROVALS_LIST_CAPABILITY,
-            )) || (remote?.status().connectedDevices ?? 0) > 0,
+            ),
         );
       },
       recordMessageExchange: (exchange) => {
@@ -1101,7 +1177,7 @@ async function runAgenCDaemonForegroundLocked(
           `agenc: daemon snapshot policy failed: ${formatCleanupError(error)}\n`,
         ),
       permissionAuditLogger: createPermissionAuditFileLogger({
-        agencHome: authStartup.daemonHome,
+        agencHome: configStartup.daemonHome,
       }),
       onPermissionAuditError: (error) =>
         io.stderr.write(
@@ -1109,7 +1185,7 @@ async function runAgenCDaemonForegroundLocked(
         ),
       cancelRunTreeDurable: (params) =>
         cancelRunTreeAcrossStateDatabases(
-          authStartup.daemonHome,
+          configStartup.daemonHome,
           primaryCwd,
           params,
         ),
@@ -1169,22 +1245,25 @@ async function runAgenCDaemonForegroundLocked(
     // restores now finish after the daemon starts serving (see below).
     const workflowWiring = createDaemonWorkflowController({
       approvalBroker,
-      agencHome: authStartup.daemonHome,
+      agencHome: configStartup.daemonHome,
       primaryCwd,
       kernel: executionAdmissionKernel,
       warn: (message) => io.stderr.write(`agenc: ${message}\n`),
       env: host.env,
       config: () => activeConfig,
       argv: [host.execPath, host.entrypointPath],
-      authBackend: reloadableAuthBackend,
       stateDatabasePaths: () =>
         discoverExistingAgenCDaemonStateDatabasePaths(
-          authStartup.daemonHome,
+          configStartup.daemonHome,
           primaryCwd,
         ),
     });
     cleanup.register("daemon-workflow-controller", () => workflowWiring.close());
+    let workflowsResumed = false;
+    let workflowRecoveryTimer: ReturnType<typeof setTimeout> | undefined;
     const resumeOpenWorkflows = (): void => {
+      if (workflowsResumed || shuttingDown) return;
+      workflowsResumed = true;
       void workflowWiring.resumeOpenWorkflows().catch((error) => {
         io.stderr.write(
           `agenc: workflow startup recovery failed: ${formatCleanupError(error)}\n`,
@@ -1192,7 +1271,8 @@ async function runAgenCDaemonForegroundLocked(
       });
     };
     // With no session to restore, nothing is left to order them after.
-    if (startupRestores.total === 0) resumeOpenWorkflows();
+    if (options.startupRestoreMode === "background" && startupRestores.total === 0) resumeOpenWorkflows();
+    cleanup.register("daemon-workflow-recovery-timer", () => clearTimeout(workflowRecoveryTimer));
     const workflowStartService = new DaemonWorkflowStartService({
       controller: workflowWiring.controller,
       primaryCwd,
@@ -1204,10 +1284,11 @@ async function runAgenCDaemonForegroundLocked(
     });
     const workflowControlService = new DaemonWorkflowControlService(workflowWiring.controller);
     const health = createLazyDaemonHealth({
-      sessionCounter: sessionManager,
+      sessionCounter: options.startupRestoreMode === "background" ? sessionManager
+        : { countSessions: () => sessionManager.countSessions({ includePersisted: false }) },
       stateCounter: new StateSqliteHealthStatsReader(
         discoverAgenCDaemonStateDatabasePaths(
-          authStartup.daemonHome,
+          configStartup.daemonHome,
           process.cwd(),
         ),
       ),
@@ -1219,6 +1300,15 @@ async function runAgenCDaemonForegroundLocked(
         runner.resolveRealtimeThread?.(threadId) ?? null,
     });
     let activeMcpServer = inactiveDaemonMcpServerHandle(activeConfig);
+    // The MCP SSE listener resolves its bearer token from the daemon's own
+    // environment or the native secure storage of the daemon's home, and
+    // only when a listener actually starts. The daemon never prints it.
+    const mcpServerStartOptions: McpServerStartOptions = Object.freeze({
+      environment: Object.freeze({
+        ...host.env,
+        AGENC_HOME: configStartup.daemonHome,
+      }),
+    });
     let reloadChain = Promise.resolve<DaemonReloadResult | null>(null);
     const reloadConfig = (): Promise<DaemonReloadResult> => {
       reloadChain = reloadChain
@@ -1227,7 +1317,7 @@ async function runAgenCDaemonForegroundLocked(
           if (shuttingDown) {
             throw new Error("daemon is shutting down");
           }
-          const next = await resolveAgenCDaemonAuthStartup(host, io);
+          const next = await resolveAgenCDaemonConfigStartup(host, io);
           if (shuttingDown) {
             throw new Error("daemon is shutting down");
           }
@@ -1241,6 +1331,7 @@ async function runAgenCDaemonForegroundLocked(
               previousMcpServer,
               next.config,
               io,
+              mcpServerStartOptions,
             );
           let adopted = false;
           try {
@@ -1252,12 +1343,10 @@ async function runAgenCDaemonForegroundLocked(
               throw new Error("daemon is shutting down");
             }
             refreshEndpointMetadata();
-            reloadableAuthBackend.replace(next.authBackend);
             configuredRunner?.updateRuntimeConfig(
               createAgenCDaemonDelegateRunnerRuntimeConfig(
                 host,
                 next.config,
-                reloadableAuthBackend,
               ),
             );
             snapshotPolicies.updateSnapshotRetention(
@@ -1268,7 +1357,6 @@ async function runAgenCDaemonForegroundLocked(
                 sessionLimit: next.config.agent_max_threads,
               }),
             );
-            if (next.config.remote_control?.enabled !== true) remote?.stop();
             activeConfig = next.config;
             activeMcpServer = preparedMcpChange.adopt();
             adopted = true;
@@ -1325,14 +1413,14 @@ async function runAgenCDaemonForegroundLocked(
     const routinePreparation = new RoutineSessionPreparation(clientMultiplexer);
     try {
       routines = new RoutineService({
-        home: authStartup.daemonHome,
+        home: configStartup.daemonHome,
         executor: createDaemonRoutineExecutor({
           agentManager,
           prepareSession: (input, signal) => routinePreparation.prepare(input, signal),
           environment: host.env,
           defaultProvider: () => resolveBuiltInProviderSlug(activeConfig.model_provider),
           runtimeOptions: resolveAgentRuntimeOptions(
-            { ...host.env, AGENC_HOME: authStartup.daemonHome },
+            { ...host.env, AGENC_HOME: configStartup.daemonHome },
             { dangerouslyBypassApprovalsAndSandbox: false, allowUntrustedHooks: false, remoteMode: false, stdinDataMode: false },
           ),
         }),
@@ -1347,7 +1435,25 @@ async function runAgenCDaemonForegroundLocked(
       routines = undefined;
       io.stderr.write("agenc: local routines are unavailable; routine storage was preserved\n");
     }
-    const remoteContext = { home: resolveHomeContext({ ...host.env, AGENC_HOME: authStartup.daemonHome }), environment: Object.freeze({ ...host.env }) };
+    const daemonHomeContext = resolveHomeContext({ ...host.env, AGENC_HOME: configStartup.daemonHome });
+    // Phone remote control is retired. A connector an older Core started may
+    // still run; the oldest ones send only the daemon cookie, never the
+    // bridge flag the dispatcher refuses. They stop when the stop marker
+    // changes or pair.json is gone, so the pairing is revoked at every start.
+    // Each step is tried and a failed one is reported. When the pairing is
+    // still there afterwards the revocation did not hold, and the daemon does
+    // not start (fail closed).
+    const pairingRevocation = revokeRetiredPhonePairing(daemonHomeContext.path);
+    for (const error of pairingRevocation.errors) {
+      io.stderr.write(`agenc: phone remote revocation step failed: ${formatCleanupError(error)}\n`);
+    }
+    if (!pairingRevocation.revoked) {
+      io.stderr.write(
+        "agenc: the retired phone remote pairing could not be revoked; " +
+          `remove ${retiredPhonePairingPath(daemonHomeContext.path)} or fix the permissions of its folder; the daemon did not start\n`,
+      );
+      return 1;
+    }
     const assertRemoteControlSession = async (sessionId: string): Promise<void> => {
       const session = await sessionManager.getSession(sessionId);
       if (!session) throw new RemoteError("REMOTE_SESSION_UNAVAILABLE");
@@ -1360,7 +1466,7 @@ async function runAgenCDaemonForegroundLocked(
           cwd: workspacePath, objective: title, deferInitialTurn: true, permissionMode: "default",
           ...(selection ? { provider: selection.provider, model: selection.model, envOverrides: selection.envOverrides } : {}),
           runtimeOptions: resolveAgentRuntimeOptions(
-            { ...host.env, AGENC_HOME: authStartup.daemonHome },
+            { ...host.env, AGENC_HOME: configStartup.daemonHome },
             { dangerouslyBypassApprovalsAndSandbox: false, allowUntrustedHooks: false, remoteMode: true, stdinDataMode: false },
           ),
         });
@@ -1370,24 +1476,10 @@ async function runAgenCDaemonForegroundLocked(
         }
         return { sessionId: agent.sessionId, agentId: agent.agentId };
       };
-    if (activeConfig.remote_control?.enabled === true) {
-      const [{ createLazyRemoteService }, { createRemoteBackend }] = await Promise.all([
-        import("../remote/lazy-service.js"), import("../remote/backend.js"),
-      ]);
-      remote = createLazyRemoteService({
-        home: authStartup.daemonHome,
-        backend: createRemoteBackend({ backendUrl: host.env.AGENC_BACKEND_URL || "https://id.agenc.ag", token: () => remoteAuthSessionTokenSync(remoteContext) }),
-        lookupSession: (sessionId) => sessionManager.getSession(sessionId),
-        createConnection: (remoteAccess, remoteCid) => dispatcher.createConnection({ remoteAccess, remoteCid }),
-        createSession: createRemoteSession,
-        assertControlSession: assertRemoteControlSession,
-      });
-      cleanup.register("daemon-browser-remote", () => remote?.close());
-    }
     try {
       ownerTelegram = createLazyOwnerTelegramService({
-        home: authStartup.daemonHome,
-        storage: createOwnerTelegramStorage(remoteContext.home),
+        home: configStartup.daemonHome,
+        storage: createOwnerTelegramStorage(daemonHomeContext),
         onSessionFailure: (diagnostic) => writeErrorLog(`agenc: Telegram session.create failed: ${diagnostic}\n`),
         lookupSession: (sessionId) => sessionManager.getSession(sessionId),
         createConnection: (remoteAccess) => dispatcher.createConnection({ remoteAccess }),
@@ -1401,15 +1493,13 @@ async function runAgenCDaemonForegroundLocked(
     }
     cleanup.register("daemon-owner-telegram", () => ownerTelegram?.close());
     const dispatcher: AgenCDaemonJsonRpcDispatcher = new AgenCDaemonJsonRpcDispatcher({
-      printHome: authStartup.daemonHome,
+      printHome: configStartup.daemonHome,
       pluginSettings: new PluginSettingsService({
-        home: authStartup.daemonHome,
-        pluginStorageRoot: resolvePluginStorageRootAtIngress({ ...host.env, AGENC_HOME: authStartup.daemonHome }),
+        home: configStartup.daemonHome,
+        pluginStorageRoot: resolvePluginStorageRootAtIngress({ ...host.env, AGENC_HOME: configStartup.daemonHome }),
         workspaceRoot: primaryCwd,
-        env: { ...host.env, AGENC_HOME: authStartup.daemonHome },
+        env: { ...host.env, AGENC_HOME: configStartup.daemonHome },
       }),
-      remote,
-      remoteControlEnabled: () => activeConfig.remote_control?.enabled === true,
       ownerTelegram,
       agentManager,
       routines,
@@ -1419,7 +1509,6 @@ async function runAgenCDaemonForegroundLocked(
       startupRestores,
       fuzzyAllowedRoots: [primaryCwd],
       commandExec,
-      authBackend: reloadableAuthBackend,
       daemonControl: {
         reloadConfig,
         shutdown: (instanceId) => {
@@ -1428,10 +1517,53 @@ async function runAgenCDaemonForegroundLocked(
           shuttingDown = true;
           return rpcShutdown.accept(instanceId);
         },
+        // daemon.shutdownIfIdle: the dispatcher holds new requests while this
+        // reads in-memory state; saved sessions are never loaded.
+        busyReason: async (params) => {
+          const { daemonBusyReason, routineRunIsActive } = await import("./daemon-idle-check.js");
+          if (shuttingDown) return "the daemon is stopping";
+          if (startupRestores.unsettledTargets().length > 0 && options.startupRestoreMode === "background") {
+            return "the daemon is restoring sessions";
+          }
+          return daemonBusyReason({
+            listSessions: async (cursor) => sessionManager.listSessions({ limit: 100, ...(cursor === undefined ? {} : { cursor }) }),
+            listAgents: async (cursor) => agentManager.listAgents({ limit: 500, ...(cursor === undefined ? {} : { cursor }) }),
+            inFlightToolCalls: async () => {
+              const stats = (await health.stats()) as { readonly state?: { readonly inFlightToolCalls?: unknown } };
+              return typeof stats.state?.inFlightToolCalls === "number" ? stats.state.inFlightToolCalls : 0;
+            },
+            activeRoutineRuns: () => (routines === undefined ? 0 : routines.list().routines.filter(routineRunIsActive).length),
+            sessionDetail: async (sessionId) => {
+              const snapshot = await agentManager.snapshotSession({ sessionId });
+              const goal = await agentManager.updateSessionGoal({ sessionId, action: "get" });
+              const processes = await agentManager.listSessionProcesses({ sessionId });
+              return {
+                nativeWorkers: (snapshot as { readonly nativeWorkers?: unknown }).nativeWorkers,
+                ...(typeof (goal as { readonly goal?: { readonly status?: unknown } }).goal?.status === "string"
+                  ? { goalStatus: (goal as { readonly goal: { readonly status: string } }).goal.status }
+                  : {}),
+                processes: (processes as { readonly processes?: unknown }).processes,
+              };
+            },
+          }, params.exemptAttachmentIds !== undefined && params.requesterAgentId !== undefined
+            ? { attachmentIds: params.exemptAttachmentIds, agentId: params.requesterAgentId }
+            : undefined);
+        },
+        busyReasonNow: () => {
+          if (shuttingDown) return "the daemon is stopping";
+          const activeRuns = routines === undefined
+            ? 0
+            : routines.list().routines.filter((routine) => {
+                const status = (routine as { readonly lastRun?: { readonly status?: string } }).lastRun?.status;
+                return status === "starting" || status === "running" || status === "waiting_permission";
+              }).length;
+          if (activeRuns > 0) return `${activeRuns} routine run${activeRuns === 1 ? "" : "s"} active`;
+          return undefined;
+        },
       },
       health,
       realtime,
-      whisper: createLazyWhisperService({ home: authStartup.daemonHome, env: host.env }),
+      whisper: createLazyWhisperService({ home: configStartup.daemonHome, env: host.env }),
       runInspection: createLazyRunInspection({
         runtimeFailure: (runId) => workflowWiring.controller.currentRuntimeFailure(runId),
         effectivePermissionMode: (runId) => workflowWiring.controller.currentPermissionMode(runId),
@@ -1439,10 +1571,10 @@ async function runAgenCDaemonForegroundLocked(
         pendingApprovals: (runId) => approvalBroker.list(runId),
         stateDatabasePaths: () =>
           discoverAgenCDaemonStateDatabasePaths(
-            authStartup.daemonHome,
+            configStartup.daemonHome,
             primaryCwd,
           ),
-        agencHome: authStartup.daemonHome,
+        agencHome: configStartup.daemonHome,
       }),
       workflow: {
         supportsContinuation: true,
@@ -1455,7 +1587,7 @@ async function runAgenCDaemonForegroundLocked(
       // Sessions this daemon starts read trust from its home, with the
       // operator's root markers; a reload replaces activeConfig.
       projectTrust: new AgenCProjectTrustService({
-        agencHome: authStartup.daemonHome,
+        agencHome: configStartup.daemonHome,
         projectRootMarkers: () => activeConfig.project_root_markers,
       }),
       daemonIdentity,
@@ -1737,6 +1869,7 @@ async function runAgenCDaemonForegroundLocked(
         activeMcpServer = await startConfiguredDaemonMcpServer(
           activeConfig,
           io,
+          mcpServerStartOptions,
         );
         writeAgenCDaemonStartupDebug(
           host,
@@ -1837,11 +1970,13 @@ async function runAgenCDaemonForegroundLocked(
         await host.startupGuardReceiver?.notifyReady();
         io.stdout.write(`AgenC daemon running (pid ${host.pid})\n`);
         scheduleDaemonCompileCacheFlush();
-        // The daemon serves from here on. The sessions open at its last
-        // shutdown are rebuilt in the background, four at a time; a request
-        // naming one waits for it (see StartupSessionRestores).
+        // The daemon serves from here on. Requests can now reopen saved
+        // sessions through the bounded restore gate.
         void startupRestores.settled.then((summary) => {
-          reportStartupSessionRestoreSummary(host, io, startupStartedAt, summary);
+          reportStartupSessionRestoreSummary(
+            host, io, startupStartedAt, summary,
+            options.startupRestoreMode !== "background",
+          );
           if (summary.total > 0 && summary.abandoned === 0 && !shuttingDown) {
             resumeOpenWorkflows();
           }
@@ -1858,6 +1993,12 @@ async function runAgenCDaemonForegroundLocked(
           );
         });
         startupRestores.start();
+        if (options.startupRestoreMode !== "background") {
+          // Workflows resume independently of unopened chats. Their session
+          // requests pass through the same on-demand restore gate.
+          workflowRecoveryTimer = setTimeout(resumeOpenWorkflows, 1_000);
+          workflowRecoveryTimer.unref?.();
+        }
       }
 
       const termination = await Promise.race([
@@ -2080,6 +2221,7 @@ async function prepareConfiguredDaemonMcpServerChange(
   active: AgenCDaemonMcpServerHandle,
   config: AgenCConfig,
   io: AgenCDaemonCliIo,
+  startOptions: McpServerStartOptions,
 ): Promise<PreparedDaemonMcpServerChange> {
   const fingerprint = daemonMcpServerFingerprint(config);
   if (active.fingerprint === fingerprint) {
@@ -2116,7 +2258,7 @@ async function prepareConfiguredDaemonMcpServerChange(
     };
   }
 
-  const next = await startConfiguredDaemonMcpServer(config, io);
+  const next = await startConfiguredDaemonMcpServer(config, io, startOptions);
   return {
     closePreviousAfterAdoption: next !== active,
     adopt: () => next,
@@ -2127,9 +2269,10 @@ async function prepareConfiguredDaemonMcpServerChange(
 async function startConfiguredDaemonMcpServer(
   config: AgenCConfig,
   io: AgenCDaemonCliIo,
+  startOptions: McpServerStartOptions,
 ): Promise<AgenCDaemonMcpServerHandle> {
   try {
-    const result = await startMcpServerFromConfig(config);
+    const result = await startMcpServerFromConfig(config, startOptions);
     if (result.kind === "disabled") {
       return inactiveDaemonMcpServerHandle(config, "disabled");
     }
@@ -2141,6 +2284,11 @@ async function startConfiguredDaemonMcpServer(
     }
 
     io.stderr.write(`AgenC MCP server listening on ${result.server.url}\n`);
+    // This stream is a log, so it names where the token is shown and never
+    // the token itself.
+    io.stderr.write(
+      "AgenC MCP server requires a bearer token; print it with `agenc mcp serve --print-token`\n",
+    );
     return listeningDaemonMcpServerHandle(config, result.server);
   } catch (error) {
     io.stderr.write(
@@ -2284,6 +2432,67 @@ function describeRolloutRetentionPrune(
   );
 }
 
+/** What `session.list` shows for a saved session before it is opened. */
+export interface AgenCDaemonSavedSessionListing {
+  readonly cwd?: string;
+  readonly model?: string;
+  readonly modelProvider?: string;
+}
+
+/** Key of {@link AgenCDaemonSavedSessionListing} entries: project and run id. */
+function savedSessionListingKey(projectDir: string, runId: string): string {
+  return `${projectDir}\0${runId}`;
+}
+
+/** @internal Exported for startup recovery boundary tests. */
+export function discoverAgenCDaemonStartupState(
+  daemonHome: string,
+  cwd: string,
+  listings?: Map<string, AgenCDaemonSavedSessionListing>,
+): DaemonStartupRecoveryReport {
+  const recoveredRuns: RecoveredAgentRun[] = [];
+  for (const paths of discoverExistingAgenCDaemonStateDatabasePaths(daemonHome, cwd)) {
+    // No migrations, retention, journal scans or snapshot payloads here.
+    // These rows only reserve ids in the restore gate; they have no execution
+    // authority until recoverAgenCDaemonStartupState validates their project.
+    const reader = openStateDatabasePathReader(paths, { deferLogs: true });
+    try {
+      // The thread row (keyed by the durable session id, which is the run id)
+      // carries the workspace and model a client lists the session under.
+      const rows = reader.prepareState<string[], {
+        id: string; objective: string; status: RecoveredAgentRun["status"];
+        started_at: string; last_active_at: string; current_session_id: string | null;
+        thread_cwd: string | null; thread_model: string | null; thread_model_provider: string | null;
+      }>(`SELECT runs.id, runs.objective, runs.status, runs.started_at, runs.last_active_at,
+                 runs.current_session_id,
+                 COALESCE(durable.cwd, live.cwd) AS thread_cwd,
+                 COALESCE(durable.model, live.model) AS thread_model,
+                 COALESCE(durable.model_provider, live.model_provider) AS thread_model_provider
+          FROM agent_runs AS runs
+          LEFT JOIN threads AS durable ON durable.thread_id = runs.id
+          LEFT JOIN threads AS live ON live.thread_id = runs.current_session_id
+          WHERE runs.status IN (${RECOVERABLE_AGENT_RUN_STATUSES.map(() => "?").join(",")})
+          ORDER BY runs.last_active_at ASC, runs.id ASC`).all(...RECOVERABLE_AGENT_RUN_STATUSES);
+      for (const row of rows) {
+        recoveredRuns.push({
+          projectDir: paths.projectDir, id: row.id, objective: row.objective,
+          status: row.status, startedAt: row.started_at, lastActiveAt: row.last_active_at,
+          ...(row.current_session_id !== null ? { currentSessionId: row.current_session_id } : {}),
+        });
+        listings?.set(savedSessionListingKey(paths.projectDir, row.id), {
+          ...(row.thread_cwd !== null ? { cwd: row.thread_cwd } : {}),
+          ...(row.thread_model !== null ? { model: row.thread_model } : {}),
+          ...(row.thread_model_provider !== null ? { modelProvider: row.thread_model_provider } : {}),
+        });
+      }
+    } finally {
+      reader.close();
+    }
+  }
+  return { recoveredAt: new Date().toISOString(), recoveredRuns,
+    recoveredToolCalls: [], warnings: [], recoveryExclusions: [] };
+}
+
 /** @internal Exported for startup recovery boundary tests. */
 export function recoverAgenCDaemonStartupState(
   daemonHome: string,
@@ -2291,9 +2500,10 @@ export function recoverAgenCDaemonStartupState(
   config: AgenCConfig,
   log: (message: string) => void = () => {},
   canonicalProjectionEpoch?: string,
+  options: { readonly paths?: readonly StateDatabasePaths[]; readonly runIds?: readonly string[]; readonly retainRuntimeResumeSources?: boolean } = {},
 ): DaemonStartupRecoveryReport {
   const recoveredAt = new Date().toISOString();
-  const paths = discoverExistingAgenCDaemonStateDatabasePaths(daemonHome, cwd);
+  const paths = options.paths ?? discoverExistingAgenCDaemonStateDatabasePaths(daemonHome, cwd);
   const recoveredRuns: RecoveredAgentRun[] = [];
   const recoveredToolCalls: RecoveredInFlightToolCall[] = [];
   const startupResumeSourceBudget = new StartupResumeSourceBudget();
@@ -2349,8 +2559,9 @@ export function recoverAgenCDaemonStartupState(
           );
         }
         const report = phase("journal and snapshot recovery", () => recoverDaemonStateOnStartup(driver, {
+          runIds: options.runIds,
           now: () => recoveredAt,
-          retainRuntimeResumeSources: true,
+          retainRuntimeResumeSources: options.retainRuntimeResumeSources !== false,
           deferSnapshots: true,
           startupResumeSourceBudget,
           ...(canonicalProjectionEpoch !== undefined ? { canonicalProjectionEpoch } : {}),
@@ -2564,6 +2775,7 @@ interface AgenCDaemonSnapshotPolicyRegistryOptions {
   readonly periodicIntervalMs?: number;
   readonly onError: (error: unknown) => void;
   readonly log?: (message: string) => void;
+  readonly deferInitialPolicy?: boolean;
 }
 
 interface AgenCDaemonSnapshotPolicyEntry {
@@ -2597,10 +2809,7 @@ export class AgenCDaemonSnapshotPolicyRegistry {
       cwd: this.#defaultCwd,
       agencHome: this.#agencHome,
     });
-    // Existing projects keep their eager recovery/retention policy. A new
-    // project acquires the same policy on its first routed durable write, or
-    // on a periodic tick if another process created it in the meantime.
-    if (daemonProjectDirectoryExists(defaultPaths.projectDir)) {
+    if (options.deferInitialPolicy !== true && daemonProjectDirectoryExists(defaultPaths.projectDir)) {
       this.#policyForPaths(defaultPaths);
     } else {
       this.#pendingInitialDefaultPaths = defaultPaths;
@@ -3235,6 +3444,7 @@ function reportStartupSessionRestoreSummary(
   io: AgenCDaemonCliIo,
   startupStartedAt: number,
   summary: StartupSessionRestoreSummary,
+  onDemand: boolean,
 ): void {
   if (summary.abandoned > 0) {
     writeAgenCDaemonStartupDebug(
@@ -3243,9 +3453,14 @@ function reportStartupSessionRestoreSummary(
       startupStartedAt,
       "startup session restore stopped",
     );
+    // On demand, a saved session nobody asked for is expected to stay on
+    // disk; only the background warmup promised to restore every one.
     io.stderr.write(
-      `agenc: daemon shutdown stopped restoring the sessions open at its last shutdown; ` +
-        `${summary.abandoned} of ${summary.total} were not restored and will be at the next start\n`,
+      onDemand
+        ? `agenc: daemon shutdown left ${summary.abandoned} of ${summary.total} saved session(s) ` +
+            `unopened; they stay on disk and reopen when requested\n`
+        : `agenc: daemon shutdown stopped restoring the sessions open at its last shutdown; ` +
+            `${summary.abandoned} of ${summary.total} were not restored and will be at the next start\n`,
     );
     return;
   }
@@ -4045,74 +4260,22 @@ function summarizeToolRecoveryActions(
   return summary;
 }
 
-interface AgenCDaemonAuthStartup {
+interface AgenCDaemonConfigStartup {
   readonly daemonHome: string;
   readonly config: AgenCConfig;
-  readonly authBackend: AuthBackend;
-}
-
-class AgenCDaemonReloadableAuthBackend implements AuthBackend {
-  #current: AuthBackend;
-
-  constructor(initial: AuthBackend) {
-    this.#current = initial;
-  }
-
-  get kind(): AuthBackend["kind"] {
-    return this.#current.kind;
-  }
-
-  replace(next: AuthBackend): void {
-    this.#current = next;
-  }
-
-  login(params?: Parameters<AuthBackend["login"]>[0]) {
-    return this.#current.login(params);
-  }
-
-  logout(params?: Parameters<AuthBackend["logout"]>[0]) {
-    return this.#current.logout(params);
-  }
-
-  whoami(params?: Parameters<AuthBackend["whoami"]>[0]) {
-    return this.#current.whoami(params);
-  }
-
-  async vendKey(): Promise<never> {
-    throw new Error("AgenC accounts no longer provide models.");
-  }
-
-  async inferAgencModel(): Promise<never> {
-    throw new Error("AgenC accounts no longer provide models.");
-  }
-
-  async getLlmUsage(): Promise<never> {
-    throw new Error("AgenC accounts no longer provide models.");
-  }
-
-  getSubscriptionTier(
-    params?: Parameters<AuthBackend["getSubscriptionTier"]>[0],
-  ) {
-    return this.#current.getSubscriptionTier(params);
-  }
 }
 
 function createAgenCDaemonDelegateRunnerRuntimeConfig(
   host: AgenCDaemonCliHost,
   config: AgenCConfig,
-  authBackend: AuthBackend,
 ): AgenCDelegateBackgroundAgentRunnerRuntimeConfig {
   const realtimeBaseUrl = resolveAgenCDaemonRealtimeBaseUrl(host.env, config);
-  const realtimeHeaders = createAgenCDaemonRealtimeHeaderResolver(
-    authBackend,
-    host.env,
-  );
+  const realtimeHeaders = createAgenCDaemonRealtimeHeaderResolver(host.env);
   const realtime = createLazyRealtimeTransports({
     baseUrl: realtimeBaseUrl,
     defaultHeaders: realtimeHeaders,
   });
   return {
-    authBackend,
     realtimeCallClient: realtime.callClient,
     realtimeConnectTransport: realtime.connect,
   };
@@ -4130,7 +4293,6 @@ export function resolveAgenCDaemonRealtimeBaseUrl(
 }
 
 export function createAgenCDaemonRealtimeHeaderResolver(
-  _authBackend: AuthBackend,
   env: NodeJS.ProcessEnv,
 ): AgenCRealtimeHeadersProvider {
   const apiKey = readNonEmptyString(env.OPENAI_API_KEY);
@@ -4143,24 +4305,24 @@ export function createAgenCDaemonRealtimeHeaderResolver(
   };
 }
 
-async function tryResolveAgenCDaemonAuthStartup(
+async function tryResolveAgenCDaemonConfigStartup(
   host: AgenCDaemonCliHost,
   io: AgenCDaemonCliIo,
-): Promise<AgenCDaemonAuthStartup | null> {
+): Promise<AgenCDaemonConfigStartup | null> {
   try {
-    return await resolveAgenCDaemonAuthStartup(host, io);
+    return await resolveAgenCDaemonConfigStartup(host, io);
   } catch (error) {
     io.stderr.write(
-      `agenc: daemon auth backend initialization failed: ${formatCleanupError(error)}\n`,
+      `agenc: daemon configuration failed to load: ${formatCleanupError(error)}\n`,
     );
     return null;
   }
 }
 
-async function resolveAgenCDaemonAuthStartup(
+async function resolveAgenCDaemonConfigStartup(
   host: AgenCDaemonCliHost,
   io: AgenCDaemonCliIo,
-): Promise<AgenCDaemonAuthStartup> {
+): Promise<AgenCDaemonConfigStartup> {
   const startupStartedAt = Date.now();
   const daemonHome = resolveAgenCDaemonHome(host.env, host.userHome);
   writeAgenCDaemonStartupDebug(
@@ -4180,21 +4342,23 @@ async function resolveAgenCDaemonAuthStartup(
     startupStartedAt,
     "canonical configuration load complete",
   );
-  const authBackend = createAuthBackend(loadedConfig.config, {
-    agencHome: daemonHome,
-    env: host.env,
-  });
-  writeAgenCDaemonStartupDebug(
-    host,
-    io,
-    startupStartedAt,
-    "auth backend constructed",
-  );
   return {
     daemonHome,
     config: loadedConfig.config,
-    authBackend,
   };
+}
+
+/** One line when the retired sign-in could not be removed; never a value. */
+function reportRetiredAgenCSignInCleanup(
+  cleanup: RetiredSignInCleanup,
+  io: AgenCDaemonCliIo,
+): void {
+  if (cleanup.removed) return;
+  io.stderr.write(
+    "agenc: the retired AgenC sign-in could not be removed from this computer; it is tried again at the next start" +
+      (cleanup.errors.length > 0 ? ` (${cleanup.errors.map(formatCleanupError).join("; ")})` : "") +
+      "\n",
+  );
 }
 
 async function writeAgenCDaemonSnapshot(

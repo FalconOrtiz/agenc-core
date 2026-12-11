@@ -1,3 +1,5 @@
+import { cacheUnknownNote, sessionSpendLabel, usageCachePercent, usagePlanLabel } from "../../session/usage-display.js";
+import type { AdmissionUsageSummary } from "../../budget/admission-types.js";
 import { c as _c } from "react-compiler-runtime";
 import { homedir } from 'node:os';
 import { basename, resolve, sep } from 'node:path';
@@ -5,31 +7,29 @@ import React, { createContext, type ReactNode, type RefObject, useCallback, useE
 import { fileURLToPath } from 'url';
 import { useFullscreenMode } from '../context/fullscreenModeContext.js';
 import { useSessionUsage } from '../context/sessionUsageContext.js';
-import { ModalContext } from '../context/modalContext';
+import { ModalContext } from '../context/modalContext.js';
 import { PromptOverlayProvider } from '../context/promptOverlayContext.js';
-import { useTerminalSize } from '../hooks/useTerminalSize';
+import { useTerminalSize } from '../hooks/useTerminalSize.js';
 import { selectAgenCTuiGlyphs } from "../glyphs.js";
 import ScrollBox, { type ScrollBoxHandle } from '../ink/components/ScrollBox.js';
 import instances from '../ink/instances.js';
 import { Box, Text } from '../ink.js';
 import { isBackgroundTask } from '../../tasks/types.js';
-import type { Message } from '../../types/message';
+import type { Message } from '../../types/message.js';
 import { openBrowser, openPath } from '../../utils/browser.js';
 import { logError } from '../../utils/log.js';
 import { plural } from '../../utils/stringUtils.js';
-import { truncateMiddleToWidth } from '../../utils/truncate.js';
 import { modelDisplayString } from '../../utils/model/model.js';
 import { getTotalCost } from '../../cost/tracker.js';
 import { formatUsdCost } from '../../session/cost.js';
-import { isOffPeakAt, msUntilNextUtcHour, type OffPeakSchedule } from '../../session/off-peak-pricing.js';
 import { isNullRenderingAttachment } from '../message-visibility.js';
 import { PromptDialogOverlay, PromptSuggestionsList } from './PromptOverlaySurfaces.js';
 import { permissionModePlainLabel } from '../../permissions/mode-display.js';
 import type { PermissionMode } from '../../permissions/types.js';
-import type { StickyPrompt } from './VirtualMessageList';
+import type { StickyPrompt } from './VirtualMessageList.js';
 import { useAppStateMaybeOutsideOfProvider } from '../state/AppState.js';
 import { PlanModeBanner } from './v2/primitives.js';
-import { useStatusEffort, useStatusContextUsage, useStatusPromptCache, useStatusOffPeakSchedule, useStatusZdr, useStatusWebSearch } from '../context/statusEffortContext.js';
+import { useStatusEffort, useStatusContextUsage, useStatusPromptCache, useStatusZdr, useStatusWebSearch } from '../context/statusEffortContext.js';
 import ThemedText from './design-system/ThemedText.js';
 import { useTheme } from './design-system/ThemeProvider.js';
 import { LedgerStatus } from './LedgerStatus.js';
@@ -418,10 +418,10 @@ export function FullscreenLayout(t0) {
   } = useTerminalSize();
   // The status line reports whether it needs a second row; the transcript,
   // prompt and suggestion list give that row up instead of overlapping it.
-  const [statusRows, setStatusRows] = useState<1 | 2>(1);
+  const [statusRows, setStatusRows] = useState<1 | 2 | 3>(1);
   const layoutBudget = calculateFullscreenLayoutBudget(terminalRows, statusRows);
   const isFullscreen = useFullscreenMode();
-  const [stickyPrompt, setStickyPrompt] = useState(null);
+  const [stickyPrompt, setStickyPrompt] = useState<StickyPrompt | null>(null);
   let t4;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
     t4 = {
@@ -584,29 +584,8 @@ function useSessionSpendLabel(): string {
   if (usage === null) return '';
   // An estimated call was priced at the registry ceiling because its model
   // has no known price: that figure is not a cost, so say so instead.
-  if (usage?.costEstimated === true) return PRICE_UNKNOWN_LABEL;
-  if (usage !== undefined) return `${usage.hasUnknownCost ? '≥' : ''}${formatUsdCost(usage.costUsd)}`;
+  if (usage !== undefined) return sessionSpendLabel(usage);
   return spend;
-}
-
-/** Whether a call made now bills off-peak. Re-checks on each whole UTC hour,
- *  where every recorded window starts and ends. */
-function useOffPeakNow(schedule: OffPeakSchedule | null): boolean {
-  const [, setHourTick] = useState(0);
-  useEffect(() => {
-    if (schedule === null) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const arm = (): void => {
-      timer = setTimeout(() => {
-        setHourTick(tick => tick + 1);
-        arm();
-      }, msUntilNextUtcHour(Date.now()) + 1_000);
-      timer.unref?.();
-    };
-    arm();
-    return () => clearTimeout(timer);
-  }, [schedule]);
-  return schedule !== null && isOffPeakAt(schedule, Date.now());
 }
 
 function DesignPlanModeBanner(): React.ReactNode {
@@ -685,68 +664,100 @@ export type StatusLineUsageSpan = {
 };
 
 export type StatusLineUsageItem = {
-  readonly key: 'ctx' | 'cache' | 'spend';
+  readonly key: 'ctx' | 'cache' | 'spend' | 'plan';
   readonly spans: readonly StatusLineUsageSpan[];
 };
 
 const OFF_PEAK_NOTE = ' off-peak';
-const OFF_PEAK_SHORT_NOTE = ' op';
+const PEAK_ESTIMATE_NOTE = ' peak est.';
 const PRICE_UNKNOWN_SHORT_LABEL = 'no price';
 
 /**
- * The usage facts on the right of the status line, in order: context, the
- * share of input served from prompt cache, then spend. Their names and the
- * "off-peak" note use secondary ink and the figures use the value color, so
- * the numbers read at a glance. A context share of 80% or more shows as an
- * error. "off-peak" qualifies a dollar figure while a call made now bills at
- * the provider's off-peak rate; a spend that is not a figure ("price
- * unknown") keeps primary ink and gets no note.
+ * `swarm`: sub-agents ran or run, so ctx is named the lead's. `cache`: whose
+ * calls the cache share covers. `unknownCalls`: calls left out of that share
+ * because they reported no cache count.
  */
+export type StatusUsageScope = {
+  readonly swarm: boolean;
+  readonly cache: 'swarm' | 'lead';
+  readonly unknownCalls: number;
+};
+
+/**
+ * What the status line's ctx and cache figures cover, for a session whose
+ * ledger records billing routes. `swarm` is true once sub-agents have usage
+ * or are running, so ctx reads "ctx lead" from the first spawn on, not only
+ * after the first sub-agent call returns. Undefined for older summaries.
+ */
+export function statusUsageScope(
+  usage: Pick<AdmissionUsageSummary, 'planCalls' | 'includesSubagents' | 'cacheInputTokens' | 'cacheUnreportedCalls'> | null | undefined,
+  runningAgents: number,
+): StatusUsageScope | undefined {
+  if (usage === null || usage === undefined) return undefined;
+  if (usage.planCalls === undefined && usage.includesSubagents !== true) return undefined;
+  return {
+    swarm: usage.includesSubagents === true || runningAgents > 0,
+    cache: usage.cacheInputTokens !== undefined && usage.includesSubagents === true ? 'swarm' : 'lead',
+    unknownCalls: usage.cacheInputTokens === undefined ? 0 : usage.cacheUnreportedCalls ?? 0,
+  };
+}
+
 export function statusLineUsageItems(
   contextPercent: number | null,
   cachePercent: number | null,
   spend: string | null,
-  offPeak: boolean,
+  costBasis: 'off-peak' | 'peak-estimate' | null,
   valueColor: 'accentSoft' | 'accent' = 'accentSoft',
+  scope?: StatusUsageScope,
+  planLabel: string | null = null,
 ): StatusLineUsageItem[] {
   const items: StatusLineUsageItem[] = [];
   if (contextPercent !== null) {
     items.push({ key: 'ctx', spans: [
-      { text: 'ctx ', color: 'text2' },
+      { text: scope?.swarm ? 'ctx lead ' : 'ctx ', color: 'text2' },
       { text: `${contextPercent}%`, color: contextPercent >= 80 ? 'error' : valueColor },
     ] });
   }
   if (cachePercent !== null) {
+    // "swarm cache" is the share over the lead and its sub-agents; plain
+    // "cache" is the lead's own. Calls without a cache count are named.
+    const unknown = cacheUnknownNote(scope?.unknownCalls);
     items.push({ key: 'cache', spans: [
-      { text: 'cache ', color: 'text2' },
+      { text: scope?.cache === 'swarm' ? 'swarm cache ' : 'cache ', color: 'text2' },
       { text: `${cachePercent}%`, color: valueColor },
+      ...(unknown ? [{ text: ` ${unknown}`, color: 'text2' as const }] : []),
     ] });
   }
   if (spend !== null) {
-    const figure = /^≥?\$/u.test(spend);
+    const figure = /^(swarm )?(≥?\$[^ ]+)(.*)$/u.exec(spend);
+    const note = costBasis === 'off-peak' ? OFF_PEAK_NOTE : costBasis === 'peak-estimate' ? PEAK_ESTIMATE_NOTE : null;
     items.push({ key: 'spend', spans: !figure
       ? [{ text: spend, color: 'text' }]
-      : [{ text: spend, color: valueColor }, ...(offPeak ? [{ text: OFF_PEAK_NOTE, color: 'text2' as const }] : [])] });
+      : [...(figure[1] ? [{ text: figure[1], color: 'text2' as const }] : []),
+        { text: figure[2]!, color: valueColor },
+        ...(figure[3] ? [{ text: figure[3], color: 'text2' as const }] : []),
+        ...(note === null ? [] : [{ text: note, color: 'text2' as const }])] });
   }
+  // The subscription that covers the plan calls, by name ("ChatGPT plan").
+  if (planLabel !== null) items.push({ key: 'plan', spans: [{ text: planLabel, color: 'text2' }] });
   return items;
 }
 
 /**
  * The status line's ZDR badge: green when the provider and model keep
- * nothing, red when data may be kept, a dim "ZDR?" when AgenC cannot tell
- * (a custom address). It has no shorter form and is never dropped.
+ * nothing, red when data may be kept. While AgenC cannot tell (a custom
+ * address) the line shows no badge; /status still explains the state. A
+ * known badge has no shorter form and is never dropped.
  */
 export function statusLineZdrFact(status: ZeroDataRetentionStatus | null): StatusLineFact | null {
-  if (status === null) return null;
+  if (status === null || status.state === 'unknown') return null;
   const span: StatusLineSpan = status.state === 'zdr'
     ? { text: 'ZDR', color: 'success' }
-    : status.state === 'retained'
-      ? { text: 'ZDR', color: 'error' }
-      : { text: 'ZDR?', color: 'inactive' };
+    : { text: 'ZDR', color: 'error' };
   return { key: 'zdr', forms: [[span]] };
 }
 
-/** The usage block with its short forms ("c 82%", "$0.041 op", "no price"), then the ZDR badge. */
+/** The usage block with short cache/off-peak/unknown labels, then the ZDR badge. */
 export function statusLineRightFacts(
   items: readonly StatusLineUsageItem[],
   zdr: ZeroDataRetentionStatus | null,
@@ -754,11 +765,11 @@ export function statusLineRightFacts(
 ): StatusLineFact[] {
   const facts: StatusLineFact[] = items.map((item): StatusLineFact => {
     const short = item.key === 'cache'
-      ? item.spans.map(span => (span.text === 'cache ' ? { ...span, text: 'c ' } : span))
+      ? item.spans.map(span => (span.text.endsWith('cache ') ? { ...span, text: span.text.replace('cache ', 'c ') }
+        : / calls? unknown\)$/u.test(span.text) ? { ...span, text: span.text.replace(/ calls? unknown\)$/u, ' unknown)') } : span))
       : item.key === 'spend'
         ? item.spans.map(span => (
-          span.text === OFF_PEAK_NOTE
-            ? { ...span, text: OFF_PEAK_SHORT_NOTE }
+          span.text.endsWith(OFF_PEAK_NOTE) ? { ...span, text: span.text.replace(OFF_PEAK_NOTE, ' op') }
             : span.text === PRICE_UNKNOWN_LABEL ? { ...span, text: PRICE_UNKNOWN_SHORT_LABEL } : span
         ))
         : null;
@@ -818,10 +829,6 @@ export function workspacePathLabel(cwd: string, home: string = homedir()): strin
       : directory;
 }
 
-function workspaceFolderLabel(columns: number): string {
-  return truncateMiddleToWidth(workspacePathLabel(process.cwd()), Math.max(12, Math.floor(columns * 0.24)));
-}
-
 /** The workspace folder's own name; `~` for the home directory itself. */
 export function folderName(cwd: string, home: string = homedir()): string {
   const label = workspacePathLabel(cwd, home);
@@ -864,7 +871,7 @@ function StatusLineFacts({ facts }: { readonly facts: readonly PlacedStatusLineF
 function StatusLineChrome({ columns, onRowsChange }: {
   columns: number;
   /** Told the row count the line takes, so the layout can give it room. */
-  onRowsChange?: (rows: 1 | 2) => void;
+  onRowsChange?: (rows: 1 | 2 | 3) => void;
 }): React.ReactNode {
   const model = useAppStateMaybeOutsideOfProvider(state => state.mainLoopModel) ?? 'agenc';
   const mode = useAppStateMaybeOutsideOfProvider(state => state.toolPermissionContext.mode) ?? 'default';
@@ -879,13 +886,19 @@ function StatusLineChrome({ columns, onRowsChange }: {
   const shellCount = Object.values(tasks).filter(task =>
     isBackgroundTask(task) && task.type === 'local_bash',
   ).length;
-  const folder = React.useMemo(() => workspaceFolderLabel(columns), [columns]);
+  // Only the folder's own name ("~" for home): a path cut in the middle
+  // ("/Users/someone…/project") says less and takes more room.
+  const folder = React.useMemo(() => folderName(process.cwd()), []);
   const spend = useSessionSpendLabel();
   const effort = useStatusEffort();
   const contextPercent = useStatusContextUsage();
-  const cachePercent = useStatusPromptCache();
-  const offPeakSchedule = useStatusOffPeakSchedule();
-  const offPeak = useOffPeakNow(offPeakSchedule);
+  const leadCachePercent = useStatusPromptCache();
+  const usage = useSessionUsage();
+  const cachePercent = usage?.cacheInputTokens !== undefined ? usageCachePercent(usage) : leadCachePercent;
+  const usageScope = statusUsageScope(usage, runningAgents);
+  const detailedUsage = usageScope !== undefined;
+  const costBasis = detailedUsage ? null : usage?.hasMissingDispatchTime ? 'peak-estimate'
+    : usage?.billedEstimateUsd !== undefined && usage.hasOffPeakDiscount ? 'off-peak' : null;
   const zdr = useStatusZdr();
   const webSearch = useStatusWebSearch();
   // Unset means the default (Light). A session sets it from its runtime options.
@@ -899,6 +912,7 @@ function StatusLineChrome({ columns, onRowsChange }: {
   // (PuTTY, Ubuntu, the Windows console), so the dark ANSI theme shows the
   // figures in its bright accent instead.
   const valueColor = themeName === 'dark-ansi' ? 'accent' : 'accentSoft';
+  const planLabel = usageScope !== undefined && usage ? usagePlanLabel(usage) : null;
   const layout = layoutStatusLine(
     columns,
     statusLineLeftFacts({
@@ -908,14 +922,16 @@ function StatusLineChrome({ columns, onRowsChange }: {
       shellCount,
       runningAgents,
     }),
-    statusLineRightFacts(statusLineUsageItems(contextPercent, cachePercent, segments.spend, offPeak, valueColor), zdr, webSearch),
+    statusLineRightFacts(statusLineUsageItems(contextPercent, cachePercent, segments.spend, costBasis, valueColor, usageScope,
+      planLabel), zdr, webSearch),
+    { wholeWords: usageScope?.swarm === true || planLabel !== null },
   );
   useLayoutEffect(() => {
     onRowsChange?.(layout.rows);
   }, [layout.rows, onRowsChange]);
-  if (layout.rows === 2) {
+  if (layout.rows >= 2) {
     return (
-      <Box flexDirection="column" paddingX={2} height={2} overflow="hidden" flexShrink={0}>
+      <Box flexDirection="column" paddingX={2} height={layout.rows} overflow="hidden" flexShrink={0}>
         <Box flexDirection="row" height={1} overflow="hidden">
           <StatusLineFacts facts={layout.left} />
         </Box>
@@ -924,6 +940,12 @@ function StatusLineChrome({ columns, onRowsChange }: {
           <LedgerStatus />
           <StatusLineFacts facts={layout.right} />
         </Box>
+        {layout.rows === 3 ? (
+          <Box flexDirection="row" height={1} overflow="hidden">
+            <Box flexGrow={1} />
+            <StatusLineFacts facts={layout.rightSecond ?? []} />
+          </Box>
+        ) : null}
       </Box>
     );
   }
