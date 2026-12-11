@@ -38,9 +38,9 @@ observable.
 - Mounts `FullscreenLayout` (`components/FullscreenLayout.tsx`) with the
   transcript / composer / overlay / modal slots.
 
-`FullscreenLayout` owns the v2 top chrome and status bar (`BrandCells`,
-`TuiHeader`, `StatusBar` from `components/v2/primitives.tsx`). The header mode
-pill reads `toolPermissionContext.mode` from app state via
+`FullscreenLayout` owns the one status line under the prompt (folder, model,
+mode, branch, and spend once known). There is no top bar. The mode label reads
+`toolPermissionContext.mode` from app state via
 `useAppStateMaybeOutsideOfProvider` and falls back to `default` in static
 render/test harnesses that do not mount `AppStateProvider`. A v2
 `PlanModeBanner` renders above scrollback whenever the permission mode is
@@ -60,7 +60,7 @@ screens, and hooks imported by live runtime paths.
 `MenuModal` backs the default interactive menu views for the slash commands:
 `/model`, `/provider`, `/hooks`, `/skills`, `/mcp`,
 `/plugins`, `/permissions`, `/memory`, `/resume`, `/config`, `/agents`,
-`/status`, `/diff` — see the `*-menu.tsx` files under `runtime/src/commands/`.
+`/status`, `/diff`: see the `*-menu.tsx` files under `runtime/src/commands/`.
 (`/provider` is the only provider-switch command; there is no `/model-provider`.)
 `/context` (alias `/ctx`, registered in `commands/session-compact.ts`) renders
 through `ContextUsageModal` when the TUI bridge is available; headless
@@ -87,6 +87,14 @@ tokens: `agencWash`, `worker`, `workerWash`, `successWash`, `errorWash`,
 Components resolve these through `components/design-system/`
 (`ThemeProvider`, `resolveThemedColor`, `ThemedBox`, `ThemedText`).
 
+The saved theme is `tui.theme` in the user's `config.toml`.
+`utils/themeSetting.ts` holds what each theme is for and the one writer,
+`saveThemeSetting`. `ThemeProvider` reads the saved theme from its settings
+store and follows the store's reloads, so `/theme` and its picker
+(`commands/theme-menu.tsx`), first-run setup and `/config reload` all repaint
+the open TUI. A picker's preview sits on top of the saved theme until the
+picker closes.
+
 ## Permission modes
 
 The permission mode enum lives in `runtime/src/permissions/types.ts`. The full
@@ -94,6 +102,11 @@ set (`ALL_PERMISSION_MODES`) is `default`, `acceptEdits`, `plan`,
 `bypassPermissions`, `dontAsk`, `auto`, `unattended`, `bubble`. The last two
 are internal-only and excluded from `USER_ADDRESSABLE_PERMISSION_MODES`; they
 render in the header if active but are not part of the user-facing mode cycle.
+
+A daemon-backed turn whose connection drops mid-flight ends locally when a
+`session.snapshot` probe fails or gets no answer within 10 s
+(`AGENC_DAEMON_LOST_TURN_PROBE_MS` in `daemon-session.ts`).
+Operator contract: [daemon.md](../../../docs/reference/daemon.md#recovery-after-a-disappeared-daemon).
 
 The live daemon permission overlay classifies low, medium, and destructive
 requests. Destructive requests require typed confirmation; low and medium

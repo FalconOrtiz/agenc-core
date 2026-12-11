@@ -1,18 +1,18 @@
+import { isAuditedAdmissionRead } from "./synchronous-admission-sql.js";
+import { projectWriteBehindBarrier } from "../session/write-behind.js";
+import { relaxedOneShotTransaction } from "../durability/one-shot-durability.js";
 import { randomUUID } from "node:crypto";
 import {
   chmodSync,
   closeSync,
-  existsSync,
   fsyncSync,
   linkSync,
   mkdirSync,
   openSync,
-  readdirSync,
   unlinkSync,
-  type Dirent,
 } from "node:fs";
-import { join } from "node:path";
-import Database from "better-sqlite3";
+import { join, toNamespacedPath } from "node:path";
+import { openSqliteDatabase } from "./sqlite-engine.js";
 import type BetterSqlite3 from "better-sqlite3";
 import {
   DEFAULT_SESSION_ROOT_MARKERS,
@@ -30,21 +30,39 @@ import { EFFECT_EVIDENCE_V2_SCHEMA_VERSION } from "./migrations/017_effect_evide
 import { CSV_JOB_IDENTITY_REPLAY_SCHEMA_VERSION } from "./migrations/019_csv_job_identity_replay.js";
 import { CSV_JOB_SCHEDULER_SCHEMA_VERSION } from "./migrations/021_csv_job_scheduler.js";
 import { replayAtomicSessionSnapshotWrites } from "./atomic-snapshot-writes.js";
+import { tryInitializeFreshStateSchema } from "./fresh-state-schema.js";
+import {
+  LOGS_DATABASE_FILENAME,
+  STATE_DATABASE_FILENAME,
+  type StateDatabasePaths,
+} from "./database-paths.js";
+export {
+  discoverStateDatabasePaths,
+  LOGS_DATABASE_FILENAME,
+  STATE_DATABASE_FILENAME,
+  type StateDatabasePaths,
+} from "./database-paths.js";
 
-export interface OpenStateDatabaseOptions {
+export interface StateSqliteDriverOptions {
+  /** State-only consumers open the independent logs database on first use. */
+  readonly deferLogs?: boolean;
+  /**
+   * Admission's private writer keeps reservations, allocations and run gates
+   * synchronous. Reads of ONLY those tables cannot observe a stale rollout
+   * projection. Its SQLite journal is synchronous too; the canonical rollout
+   * copy is queued. Other SQL readers retain the queue barrier.
+   */
+  readonly eagerAdmissionState?: boolean;
+}
+
+export interface OpenStateDatabaseOptions extends StateSqliteDriverOptions {
+  /** Explicit owner for a session-private projection connection. */
+  readonly durabilityRunId?: string;
   readonly cwd: string;
   readonly agencHome?: string;
   readonly projectRootMarkers?: readonly string[];
 }
 
-export interface StateDatabasePaths {
-  readonly projectDir: string;
-  readonly stateDbPath: string;
-  readonly logsDbPath: string;
-}
-
-export const STATE_DATABASE_FILENAME = "agenc-state_1.sqlite";
-export const LOGS_DATABASE_FILENAME = "agenc-logs_1.sqlite";
 export const STATE_PRE_V12_BACKUP_FILENAME = "agenc-state_1.pre-v12.sqlite";
 export const STATE_PRE_V15_BACKUP_FILENAME = "agenc-state_1.pre-v15.sqlite";
 export const STATE_PRE_V17_BACKUP_FILENAME = "agenc-state_1.pre-v17.sqlite";
@@ -52,6 +70,51 @@ export const STATE_PRE_V19_BACKUP_FILENAME = "agenc-state_1.pre-v19.sqlite";
 export const STATE_PRE_V21_BACKUP_FILENAME = "agenc-state_1.pre-v21.sqlite";
 
 export type SqliteDatabase = BetterSqlite3.Database;
+
+/**
+ * When a state transaction's commit must reach the disk.
+ *
+ * - `"full"` (default): `synchronous = FULL`. The commit is fsynced before it
+ *   returns, and so is every commit before it in the WAL.
+ * - `"rebuildable"`: the transaction writes only the SQLite projection of a
+ *   canonical rollout journal (`thread_rollout_items`, its `backfill_files`
+ *   and `rollout_receipts` bookkeeping and the merged thread metadata), or
+ *   the exact tool-pair validation index that its canonical owner resets and
+ *   rebuilds from response items on every open. In WAL mode it commits at
+ *   `synchronous = NORMAL`: the commit is in the WAL and visible to every
+ *   connection when it returns, and survives the process dying, but it is
+ *   fsynced only by the next FULL commit on this database (any connection) or
+ *   by a checkpoint. A power loss before that can drop it, and only it and the
+ *   other rebuildable commits after the last FULL one: WAL recovery keeps a
+ *   prefix of the commit sequence, so the database still holds every FULL
+ *   commit and stays self-consistent. The projection's receipt rolls back
+ *   with its rows, so the next index of that journal re-reads the dropped
+ *   tail. Outside WAL mode it stays FULL.
+ * - `"observational"`: the transaction writes only observer state about a
+ *   call that cannot change external state (an idempotent tool call's
+ *   in-flight row). No recovery, unknown-outcome gate, budget or effect
+ *   decision reads it: those use canonical events, effect projections and
+ *   side-effecting rows, which stay FULL. Output-only progress updates may
+ *   also use this mode: they preserve the already-committed call identity,
+ *   arguments, status and recovery category. An orphan backfill or a category
+ *   change still uses FULL. It commits like `"rebuildable"`:
+ *   a process death keeps it; a power loss before the next FULL commit can
+ *   drop it. An idempotent call can disappear from the observer index;
+ *   output-only progress rolls back to earlier output while preserving the
+ *   durable call identity, arguments, status and recovery category. On the
+ *   logs database the error-log index (state/logs.ts) commits this way: it
+ *   copies the JSONL error log for diagnostics and no recovery reads it.
+ */
+export type StateCommitDurability = "full" | "rebuildable" | "observational";
+
+type TransactionOperation = () => unknown;
+type TransactionRunner = BetterSqlite3.Transaction<
+  (operation: TransactionOperation) => unknown
+>;
+
+function runTransactionOperation(operation: TransactionOperation): unknown {
+  return operation();
+}
 
 /** One free-page reclaim pass over a state database. */
 export interface StateFreePageReclaim {
@@ -83,6 +146,34 @@ export type SqliteStatement<
   Row = unknown,
 > = BetterSqlite3.Statement<Params, Row>;
 
+function withWriteBehindReadBarrier<Params extends unknown[], Row>(
+  statement: SqliteStatement<Params, Row>,
+  beforeRead: () => void,
+): SqliteStatement<Params, Row> {
+  for (const method of ["get", "all", "iterate"] as const) {
+    const invoke = statement[method];
+    Object.defineProperty(statement, method, {
+      configurable: true,
+      value: function (this: SqliteStatement<Params, Row>, ...args: Params) {
+        beforeRead();
+        const result = Reflect.apply(invoke, this, args);
+        if (method === "iterate") {
+          // A caller can retain the cursor before a step queues work and
+          // advance it later. The actual read needs its own barrier too.
+          const iterator = result as IterableIterator<Row>;
+          const next = iterator.next;
+          iterator.next = function (...nextArgs) {
+            beforeRead();
+            return Reflect.apply(next, this, nextArgs);
+          };
+        }
+        return result;
+      },
+    });
+  }
+  return statement;
+}
+
 /** Distinct SQL texts kept compiled per connection (least recently used first out). */
 export const PREPARED_STATEMENT_CACHE_LIMIT = 512;
 
@@ -104,21 +195,26 @@ class PreparedStatementCache {
   readonly #database: SqliteDatabase;
   readonly #statements = new Map<string, SqliteStatement>();
 
-  constructor(database: SqliteDatabase) {
+  constructor(database: SqliteDatabase, private readonly beforeRead: () => void, private readonly eagerAdmissionState = false) {
     this.#database = database;
   }
 
   prepare<Params extends unknown[], Row>(
     sql: string,
   ): SqliteStatement<Params, Row> {
+    const prepare = () => {
+      const statement = this.#database.prepare<Params, Row>(sql);
+      return this.eagerAdmissionState && isAuditedAdmissionRead(sql)
+        ? statement : withWriteBehindReadBarrier(statement, this.beforeRead);
+    };
     const cached = this.#statements.get(sql);
     if (cached !== undefined) {
-      if (cached.busy) return this.#database.prepare<Params, Row>(sql);
+      if (cached.busy) return prepare();
       this.#statements.delete(sql);
       this.#statements.set(sql, cached);
       return cached as unknown as SqliteStatement<Params, Row>;
     }
-    const statement = this.#database.prepare<Params, Row>(sql);
+    const statement = prepare();
     this.#statements.set(sql, statement as unknown as SqliteStatement);
     if (this.#statements.size > PREPARED_STATEMENT_CACHE_LIMIT) {
       const leastRecent = this.#statements.keys().next().value;
@@ -133,39 +229,77 @@ class PreparedStatementCache {
 }
 
 export class StateSqliteDriver {
+  readonly #eagerAdmissionState: boolean;
+  /** The state connection runs in WAL mode (see {@link StateCommitDurability}). */
+  readonly #stateWal: boolean;
+  /** The logs connection, once open, runs in WAL mode. */
+  #logsWal = false;
   readonly projectDir: string;
+  readonly #writeBehindBarrier: () => void;
   readonly stateDbPath: string;
   readonly logsDbPath: string;
   readonly state: SqliteDatabase;
-  readonly logs: SqliteDatabase;
+  #logs: SqliteDatabase | undefined;
   readonly #stateStatements: PreparedStatementCache;
-  readonly #logsStatements: PreparedStatementCache;
+  #logsStatements: PreparedStatementCache | undefined;
+  readonly #stateTransaction: TransactionRunner;
+  #logsTransaction: TransactionRunner | undefined;
 
-  constructor(paths: StateDatabasePaths) {
+  constructor(
+    paths: StateDatabasePaths,
+    private readonly durabilityRunId?: string,
+    options: StateSqliteDriverOptions = {},
+  ) {
+    this.#eagerAdmissionState = options.eagerAdmissionState === true;
     this.projectDir = paths.projectDir;
+    this.#writeBehindBarrier = projectWriteBehindBarrier(paths.projectDir);
     this.stateDbPath = paths.stateDbPath;
     this.logsDbPath = paths.logsDbPath;
-    const state = new Database(paths.stateDbPath);
+    // SQLite also opens journal/WAL files, which can exceed Windows MAX_PATH
+    // even when the database itself fits. Keep public paths unchanged and use
+    // the extended path spelling only at the native SQLite boundary.
+    const state = openSqliteDatabase(toNamespacedPath(paths.stateDbPath));
     let logs: SqliteDatabase | undefined;
     try {
-      logs = new Database(paths.logsDbPath);
+      if (options.deferLogs !== true) logs = openSqliteDatabase(toNamespacedPath(paths.logsDbPath));
       // Before the WAL pragma: switching the journal mode writes the file
       // header, and auto_vacuum can only be chosen while there is none.
       configureFreshDatabaseVacuum(state);
-      configureDatabase(state);
-      configureDatabase(logs);
+      this.#stateWal = configureDatabase(state);
+      if (logs !== undefined) this.#logsWal = configureDatabase(logs);
       applyStateMigrations(state, paths);
-      applyMigrations(logs, LOGS_DB_MIGRATIONS);
+      if (logs !== undefined) applyLogsMigrations(logs);
       replayAtomicSessionSnapshotWrites(state, this.projectDir);
+      this.#stateTransaction = state.transaction(runTransactionOperation);
+      if (logs !== undefined) {
+        this.#logsTransaction = logs.transaction(runTransactionOperation);
+      }
     } catch (error) {
       if (state.open) state.close();
       if (logs?.open) logs.close();
       throw error;
     }
     this.state = state;
-    this.logs = logs;
-    this.#stateStatements = new PreparedStatementCache(state);
-    this.#logsStatements = new PreparedStatementCache(logs);
+    this.#logs = logs;
+    this.#stateStatements = new PreparedStatementCache(state, this.#writeBehindBarrier, this.#eagerAdmissionState);
+    if (logs !== undefined) this.#logsStatements = new PreparedStatementCache(logs, this.#writeBehindBarrier);
+  }
+
+  get logs(): SqliteDatabase {
+    if (this.#logs !== undefined) return this.#logs;
+    if (!this.state.open) throw new Error("cannot open logs on a closed state driver");
+    const logs = openSqliteDatabase(toNamespacedPath(this.logsDbPath));
+    try {
+      this.#logsWal = configureDatabase(logs);
+      applyLogsMigrations(logs);
+      this.#logsTransaction = logs.transaction(runTransactionOperation);
+    } catch (error) {
+      if (logs.open) logs.close();
+      throw error;
+    }
+    this.#logsStatements = new PreparedStatementCache(logs, this.#writeBehindBarrier);
+    this.#logs = logs;
+    return logs;
   }
 
   /** Compiled statement for `sql`, reused across calls; see {@link PreparedStatementCache}. */
@@ -179,11 +313,20 @@ export class StateSqliteDriver {
   prepareLogs<Params extends unknown[] = unknown[], Row = unknown>(
     sql: string,
   ): SqliteStatement<Params, Row> {
-    return this.#logsStatements.prepare<Params, Row>(sql);
+    const logs = this.logs;
+    return (this.#logsStatements ??= new PreparedStatementCache(logs, this.#writeBehindBarrier))
+      .prepare<Params, Row>(sql);
+  }
+
+  /** A shared connection may use only the named live writer's policy. */
+  isRelaxedOneShotRun(runId: string): boolean {
+    return (this.durabilityRunId === undefined || this.durabilityRunId === runId) &&
+      relaxedOneShotTransaction(this.projectDir, runId);
   }
 
   transaction<T>(fn: () => T): T {
-    return this.state.transaction(fn)();
+    if (!this.#eagerAdmissionState) this.#writeBehindBarrier();
+    return this.withTransactionDurability(this.state, () => this.#stateTransaction(fn) as T);
   }
 
   /**
@@ -193,12 +336,68 @@ export class StateSqliteDriver {
    * commit between the check and the write. Nested calls degrade to a
    * savepoint inside the outer transaction (better-sqlite3 semantics).
    */
-  transactionImmediate<T>(fn: () => T): T {
-    return this.state.transaction(fn).immediate();
+  transactionImmediate<T>(fn: () => T, durability: StateCommitDurability = "full"): T {
+    if (!this.#eagerAdmissionState) this.#writeBehindBarrier();
+    // The mode method supplies its fresh default wrapper as the callback's
+    // receiver. Retain that callable family and per-invocation identity.
+    return this.withTransactionDurability(
+      this.state,
+      () => this.state.transaction(fn).immediate(),
+      durability !== "full" && this.#stateWal,
+    );
   }
 
-  logsTransaction<T>(fn: () => T): T {
-    return this.logs.transaction(fn)();
+  /**
+   * A logs-database transaction. `observational` (WAL only) commits at
+   * NORMAL: the error-log index (state/logs.ts) copies the JSONL error log
+   * for diagnostics, and nothing on a recovery or decision path reads it.
+   */
+  logsTransaction<T>(fn: () => T, durability: StateCommitDurability = "full"): T {
+    const logs = this.logs;
+    return this.withTransactionDurability(
+      logs,
+      () => this.#logsTransaction!(fn) as T,
+      durability !== "full" && this.#logsWal,
+    );
+  }
+
+  /**
+   * Run `operation` at the connection's durability. `rebuildable` (state, WAL
+   * only) commits at NORMAL; see {@link StateCommitDurability}. Nested, an
+   * operation runs at its outer transaction's level, and a full-durability
+   * one refuses to run inside a relaxed transaction.
+   */
+  private withTransactionDurability<T>(
+    db: SqliteDatabase,
+    operation: () => T,
+    rebuildable = false,
+  ): T {
+    const relaxed = relaxedOneShotTransaction(this.projectDir, this.durabilityRunId);
+    if (db.inTransaction) {
+      if (!relaxed && !rebuildable && db.pragma("synchronous", { simple: true }) !== 2) {
+        throw new Error("a full-durability operation cannot nest in a relaxed transaction");
+      }
+      return operation();
+    }
+    if (!relaxed && !rebuildable) return operation();
+    // SQLite refuses to change the level inside a transaction, so it changes
+    // around one and only while no transaction is open.
+    db.pragma("synchronous = NORMAL");
+    try { return operation(); }
+    finally { restoreFullSynchronous(db); }
+  }
+
+  /** A clean one-shot seal requires stable WAL and database bytes. */
+  checkpointDurability(): void {
+    for (const db of [this.state, this.logs]) {
+      if (db.inTransaction) throw new Error("cannot seal a one-shot inside a transaction");
+      db.pragma("synchronous = FULL");
+      const rows = db.pragma("wal_checkpoint(FULL)") as { busy: number; log: number; checkpointed: number }[];
+      const result = rows[0];
+      if (result === undefined || result.busy !== 0 || result.checkpointed < result.log) {
+        throw new Error("one-shot WAL checkpoint did not complete; continuation remains refused");
+      }
+    }
   }
 
   /** Return free pages of the state database to the file system; see `reclaimStateFreePages`. */
@@ -208,50 +407,70 @@ export class StateSqliteDriver {
 
   close(): void {
     this.#stateStatements.clear();
-    this.#logsStatements.clear();
+    this.#logsStatements?.clear();
     if (this.state.open) this.state.close();
-    if (this.logs.open) this.logs.close();
+    if (this.#logs?.open) this.#logs.close();
   }
 }
 
 export class StateSqliteReader {
   readonly projectDir: string;
+  readonly #writeBehindBarrier: () => void;
   readonly stateDbPath: string;
   readonly logsDbPath: string;
   readonly state: SqliteDatabase;
-  readonly logs: SqliteDatabase;
+  #logs: SqliteDatabase | undefined;
 
-  constructor(paths: StateDatabasePaths) {
+  constructor(paths: StateDatabasePaths, options: StateSqliteDriverOptions = {}) {
     this.projectDir = paths.projectDir;
+    this.#writeBehindBarrier = projectWriteBehindBarrier(paths.projectDir);
     this.stateDbPath = paths.stateDbPath;
     this.logsDbPath = paths.logsDbPath;
-    this.state = new Database(paths.stateDbPath, {
+    this.state = openSqliteDatabase(toNamespacedPath(paths.stateDbPath), {
       readonly: true,
       fileMustExist: true,
     });
-    this.logs = new Database(paths.logsDbPath, {
-      readonly: true,
-      fileMustExist: true,
-    });
-    configureReadOnlyDatabase(this.state);
-    configureReadOnlyDatabase(this.logs);
+    try {
+      configureReadOnlyDatabase(this.state);
+      if (options.deferLogs !== true) this.#logs = this.openLogs();
+    } catch (error) {
+      if (this.state.open) this.state.close();
+      throw error;
+    }
+  }
+
+  get logs(): SqliteDatabase {
+    if (this.#logs !== undefined) return this.#logs;
+    if (!this.state.open) throw new Error("cannot open logs on a closed state reader");
+    return this.#logs = this.openLogs();
+  }
+
+  private openLogs(): SqliteDatabase {
+    const logs = openSqliteDatabase(toNamespacedPath(this.logsDbPath), { readonly: true, fileMustExist: true });
+    try {
+      configureReadOnlyDatabase(logs);
+      return logs;
+    } catch (error) {
+      if (logs.open) logs.close();
+      throw error;
+    }
   }
 
   prepareState<Params extends unknown[] = unknown[], Row = unknown>(
     sql: string,
   ): SqliteStatement<Params, Row> {
-    return this.state.prepare<Params, Row>(sql);
+    return withWriteBehindReadBarrier(this.state.prepare<Params, Row>(sql), this.#writeBehindBarrier);
   }
 
   prepareLogs<Params extends unknown[] = unknown[], Row = unknown>(
     sql: string,
   ): SqliteStatement<Params, Row> {
-    return this.logs.prepare<Params, Row>(sql);
+    return withWriteBehindReadBarrier(this.logs.prepare<Params, Row>(sql), this.#writeBehindBarrier);
   }
 
   close(): void {
     if (this.state.open) this.state.close();
-    if (this.logs.open) this.logs.close();
+    if (this.#logs?.open) this.#logs.close();
   }
 }
 
@@ -274,59 +493,74 @@ export function openStateDatabases(
   options: OpenStateDatabaseOptions,
 ): StateSqliteDriver {
   const paths = resolveStateDatabasePaths(options);
-  return openStateDatabasePaths(paths);
+  return openStateDatabasePaths(paths, options.durabilityRunId, options);
 }
 
 export function openStateDatabasePaths(
   paths: StateDatabasePaths,
+  durabilityRunId?: string,
+  options: StateSqliteDriverOptions = {},
 ): StateSqliteDriver {
   mkdirSync(paths.projectDir, { recursive: true, mode: 0o700 });
-  return new StateSqliteDriver(paths);
+  return new StateSqliteDriver(paths, durabilityRunId, options);
 }
 
 export function openStateDatabaseReader(
   options: OpenStateDatabaseOptions,
 ): StateSqliteReader {
   const paths = resolveStateDatabasePaths(options);
-  return openStateDatabasePathReader(paths);
+  return openStateDatabasePathReader(paths, options);
 }
 
 export function openStateDatabasePathReader(
   paths: StateDatabasePaths,
+  options: StateSqliteDriverOptions = {},
 ): StateSqliteReader {
-  return new StateSqliteReader(paths);
+  return new StateSqliteReader(paths, options);
 }
 
-export function discoverStateDatabasePaths(
-  agencHome: string,
-): StateDatabasePaths[] {
-  const projectsDir = join(agencHome, "projects");
-  let entries: Dirent[];
-  try {
-    entries = readdirSync(projectsDir, { withFileTypes: true });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-    throw error;
-  }
-  return entries
-    .filter((entry) => entry.isDirectory())
-    .map((entry) => {
-      const projectDir = join(projectsDir, entry.name);
-      return {
-        projectDir,
-        stateDbPath: join(projectDir, STATE_DATABASE_FILENAME),
-        logsDbPath: join(projectDir, LOGS_DATABASE_FILENAME),
-      };
-    })
-    .filter((paths) => existsSync(paths.stateDbPath));
-}
+/**
+ * WAL frames a connection lets accumulate before its commit runs an automatic
+ * checkpoint. SQLite's default is 1,000 pages (4 MiB). A one-shot command
+ * writes several hundred pages, so the default put a checkpoint (a WAL fsync,
+ * a database fsync, then a WAL-header fsync on the next write) inside every
+ * third command on a real disk. A checkpoint is never a durability point:
+ * FULL commits are already fsynced in the WAL, and relaxed one-shot commits
+ * become durable only at the seal, which runs `checkpointDurability`. The
+ * threshold changes how often that internal work runs, not what it protects.
+ */
+export const STATE_WAL_AUTOCHECKPOINT_PAGES = 10_000;
 
-function configureDatabase(db: SqliteDatabase): void {
-  db.pragma("journal_mode = WAL");
+/** Configure a read-write connection; returns whether it runs in WAL mode. */
+function configureDatabase(db: SqliteDatabase): boolean {
+  const wal = db.pragma("journal_mode = WAL", { simple: true }) === "wal";
   db.pragma("synchronous = FULL");
   db.pragma("foreign_keys = ON");
   db.pragma("busy_timeout = 5000");
   db.pragma("temp_store = MEMORY");
+  db.pragma(`wal_autocheckpoint = ${STATE_WAL_AUTOCHECKPOINT_PAGES}`);
+  return wal;
+}
+
+/**
+ * Put a connection back to FULL after a relaxed transaction. A connection
+ * left at NORMAL would commit later full-durability work without its fsync,
+ * so if that fails the connection is closed and every later use fails.
+ */
+function restoreFullSynchronous(db: SqliteDatabase): void {
+  try {
+    db.pragma("synchronous = FULL");
+  } catch (error) {
+    if (db.open) db.close();
+    throw error;
+  }
+}
+
+function applyLogsMigrations(db: SqliteDatabase): void {
+  // Publish the migration table and log schema together. Keep applyMigrations'
+  // nested savepoint and this connection's FULL durability; snapshot recovery
+  // and state migration backups are outside this transaction.
+  db.transaction(() => applyMigrations(db, LOGS_DB_MIGRATIONS)).immediate();
 }
 
 /**
@@ -466,7 +700,7 @@ function applyStateMigrations(
         );
       }
     }
-    applyMigrations(db, STATE_DB_MIGRATIONS);
+    if (!tryInitializeFreshStateSchema(db)) applyMigrations(db, STATE_DB_MIGRATIONS);
     db.exec("COMMIT");
   } catch (error) {
     if (db.inTransaction) db.exec("ROLLBACK");
@@ -487,9 +721,9 @@ function createPreMigrationStateBackupLocked(
     // VACUUM INTO runs on a second connection because the primary connection
     // intentionally holds BEGIN IMMEDIATE. The lock prevents all source
     // writers while SQLite itself produces a transactionally consistent file.
-    snapshotSource = new Database(paths.stateDbPath);
+    snapshotSource = openSqliteDatabase(toNamespacedPath(paths.stateDbPath));
     snapshotSource.pragma("busy_timeout = 5000");
-    snapshotSource.exec(`VACUUM main INTO ${sqliteStringLiteral(tempPath)}`);
+    snapshotSource.exec(`VACUUM main INTO ${sqliteStringLiteral(toNamespacedPath(tempPath))}`);
     snapshotSource.close();
     snapshotSource = undefined;
 
@@ -558,7 +792,7 @@ function validatePreMigrationStateBackup(
   targetVersion: number,
   label: string,
 ): void {
-  const backup = new Database(path, { readonly: true, fileMustExist: true });
+  const backup = openSqliteDatabase(toNamespacedPath(path), { readonly: true, fileMustExist: true });
   try {
     const integrity = backup
       .prepare<[], { integrity_check: string }>("PRAGMA integrity_check")
@@ -578,7 +812,7 @@ function validatePreMigrationStateBackup(
 }
 
 function fsyncFile(path: string): void {
-  const fd = openSync(path, "r");
+  const fd = openSync(path, process.platform === "win32" ? "r+" : "r");
   try {
     fsyncSync(fd);
   } finally {

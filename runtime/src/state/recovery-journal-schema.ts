@@ -1,3 +1,5 @@
+import { isPromptCacheState } from "../session/prompt-cache-state.js";
+import { readReasoningCapPolicy, type ReasoningCapPolicyState } from "../session/reasoning-cap-policy.js";
 import type { EventMsg } from "../session/event-log.js";
 import type { DisplayAttachment } from "../mcp-client/display-attachments.js";
 import { RUN_RUNTIME_REASONING_EFFORTS } from "../contracts/run-contracts.js";
@@ -15,6 +17,7 @@ import type {
   RunSuspensionReason,
 } from "../contracts/run-contracts.js";
 import type { RolloutItem } from "../session/rollout-item.js";
+import type { SkillInvocationRecord } from "../session/skill-invocation.js";
 import {
   readCompactionRolloutPayload,
   type CompactionRolloutType,
@@ -120,11 +123,11 @@ const isTurnFailureTime: Validator<number> = (value): value is number =>
   typeof value === "number" && Number.isFinite(value) && value >= 0;
 const isRunSuspensionReason: Validator<RunSuspensionReason> = (
   value,
-): value is RunSuspensionReason => value === "daemon_shutdown_idle";
+): value is RunSuspensionReason => value === "daemon_shutdown_idle" || value === "workflow_user_pause";
 const isRunResumeReason: Validator<RunResumeReason> = (
   value,
 ): value is RunResumeReason =>
-  value === "daemon_startup_restore" || value === "explicit_continue";
+  value === "daemon_startup_restore" || value === "explicit_continue" || value === "workflow_user_resume";
 const isRunRuntimePermissionMode: Validator<RunRuntimePermissionMode> = (
   value,
 ): value is RunRuntimePermissionMode =>
@@ -156,6 +159,7 @@ const isRunRuntimeSettingsChangeReason: Validator<
   value === "compensating_rollback";
 const isBoolean: Validator<boolean> = (value): value is boolean =>
   typeof value === "boolean";
+const isTrue: Validator<true> = (value): value is true => value === true;
 const isNumber: Validator<number> = (value): value is number =>
   typeof value === "number" && Number.isFinite(value);
 const isInteger: Validator<number> = (value): value is number =>
@@ -239,9 +243,11 @@ const isResponseItemShape = objectShape(
     toolCalls: arrayOf(isToolCall),
     toolCallId: isString,
     toolName: isString,
+    providerContextHistory: isUnknown,
     // The recovery envelope is additive. The checkpoint-v2 reader validates
     // the exact integrity shape, body digest, and owning run before replay.
     toolResultIntegrity: isUnknown,
+    toolResultIsError: (value: unknown): value is true => value === true,
     // The strict checkpoint reader authenticates the three-channel sequence,
     // reader version, envelope digest, and per-channel content identity.
     agentInvocation: isUnknown,
@@ -255,7 +261,9 @@ type ResponseItemPayload = RolloutPayload<"response_item">;
 const isResponseItem: Validator<
   ResponseItemPayload,
   AllKeys<ResponseItemPayload>
-> = (value): value is ResponseItemPayload => isResponseItemShape(value);
+> = (value): value is ResponseItemPayload =>
+  isResponseItemShape(value) &&
+  (value.toolResultIsError === undefined || value.role === "tool");
 
 const isSessionAgentTask = objectShape({
   agentRuntimeId: isString,
@@ -319,6 +327,24 @@ const isInstructionEvidence = objectShape({
   repositoryContentAuthority: literal("guidance_only"),
 });
 
+/**
+ * The skill a turn was started with (`turn_context.skillInvocation`). Only
+ * shapes are checked, never value sets, so a newer runtime's skill source or
+ * effort cannot make this journal unreadable; a durable resume reads the
+ * record strictly and runs on the session's settings when it cannot.
+ */
+const isSkillInvocationRecord = objectShape(
+  {
+    name: isString,
+    requested: objectShape(
+      {},
+      { model: isString, effort: isString, allowedTools: isStringArray },
+    ),
+    allowedTools: isStringArray,
+  },
+  { source: isString, model: isString, effort: isString },
+) as unknown as Validator<SkillInvocationRecord, keyof SkillInvocationRecord>;
+
 const isTurnContext = objectShape(
   {
     cwd: isString,
@@ -347,6 +373,7 @@ const isTurnContext = objectShape(
     finalOutputJsonSchema: isUnknown,
     truncationPolicy: oneOf("head", "middle", "off"),
     instructionEvidence: isInstructionEvidence,
+    skillInvocation: isSkillInvocationRecord,
   },
 );
 
@@ -438,6 +465,10 @@ const isPendingAdmissionFallback: Validator<PendingAdmissionFallback> = (
     allowUnknownFields: true,
   }).ok;
 
+const isReasoningCapPolicy: Validator<ReasoningCapPolicyState> = (value): value is ReasoningCapPolicyState => {
+  try { return readReasoningCapPolicy(value) !== undefined; } catch { return false; }
+};
+
 const isCheckpointSlice = objectShape(
   {
     turnCount: isNonNegativeInteger,
@@ -449,8 +480,10 @@ const isCheckpointSlice = objectShape(
   {
     planToolRequiredRetryCount: isNonNegativeInteger,
     completionGateRound: isNonNegativeInteger,
+    completionGateSampleStart: isNonNegativeInteger,
     editorToolCallsAdmitted: isNonNegativeInteger,
     pendingAdmissionFallback: isPendingAdmissionFallback,
+    reasoningCapPolicy: isReasoningCapPolicy,
     modelSampleOrdinal: isNonNegativeInteger,
     modelSampleResumePrompt: oneOf("continuation_nudge", "empty_response"),
     taskBudgetRemaining: isNumber,
@@ -484,7 +517,7 @@ type AgentStatusPayload = EventPayload<"collab_agent_spawn_end">["status"];
 const isChildTerminalOutcome = objectShape(
   {
     provider: isString, model: isString,
-    reason: oneOf("completed", "insufficient_funds", "rate_limited", "provider_unavailable", "timeout", "auth_required", "model_unavailable", "context_insufficient", "tool_protocol_unreliable", "model_refused", "parent_cancelled", "policy_revoked", "resume_blocked", "cost_cap_reached", "effect_outcome_unknown", "consent_denied", "consent_unavailable"),
+    reason: oneOf("step_limit", "no_progress", "model_loop", "completed", "insufficient_funds", "rate_limited", "provider_unavailable", "timeout", "auth_required", "model_unavailable", "context_insufficient", "tool_protocol_unreliable", "model_refused", "parent_cancelled", "policy_revoked", "resume_blocked", "cost_cap_reached", "effect_outcome_unknown", "consent_denied", "consent_unavailable"),
     retryable: isBoolean,
     dispatch: oneOf("not_sent", "sent", "unknown"),
     completedWork: isString, unfinishedWork: isString,
@@ -705,6 +738,23 @@ const isSessionUsage: Validator<
 const isNonEmptyString = (value: unknown): value is string =>
   typeof value === "string" && value.trim().length > 0;
 
+const isGoalBaselinePath: Validator<string> = (value): value is string =>
+  typeof value === "string" && value.length > 0 &&
+  !/^(?:[\\/]|[A-Za-z]:)/u.test(value) &&
+  !value.split(/[\\/]/u).some((part) => part === ".." || part === ".");
+const isGoalFileMode: Validator<number> = (value): value is number =>
+  isNonNegativeInteger(value) && value <= 0o7777;
+const isGoalContentHash: Validator<string> = (value): value is string =>
+  typeof value === "string" && /^[0-9a-f]{64}$/u.test(value);
+const isGoalBaselineFile = objectShape({
+  path: isGoalBaselinePath,
+  identity: nullable(objectShape({
+    kind: oneOf("file", "symlink"),
+    mode: isGoalFileMode,
+    sha256: isGoalContentHash,
+  })),
+});
+
 const EVENT_PAYLOAD_VALIDATORS = defineEventPayloadValidators({
   session_meta: objectShape(
     {
@@ -721,6 +771,7 @@ const EVENT_PAYLOAD_VALIDATORS = defineEventPayloadValidators({
       model: isString,
       modelProvider: isString,
       memoryMode: isString,
+      lightMode: isBoolean,
       admissionOwner: objectShape(
         { workspaceId: isNonEmptyString, runId: isNonEmptyString },
         { parentRunId: isNonEmptyString },
@@ -804,11 +855,15 @@ const EVENT_PAYLOAD_VALIDATORS = defineEventPayloadValidators({
       totalTokens: isNumber,
       cachedInputTokens: isNumber,
       cacheCreationInputTokens: isNumber,
+      cacheCreation1hInputTokens: isNumber,
       reasoningOutputTokens: isNumber,
+      reasoningIncludedInCompletion: isTrue,
       webSearchRequests: isNumber,
       model: isString,
       provider: isString,
       speed: literal("fast"),
+      billingMode: literal("plan"),
+      providerCostUsd: isNumber,
     },
   ),
   mcp_tool_call_begin: objectShape({
@@ -845,11 +900,14 @@ const EVENT_PAYLOAD_VALIDATORS = defineEventPayloadValidators({
     { callId: isString, command: isString },
     { reason: isString },
   ),
-  tool_call_started: objectShape({
-    callId: isString,
-    toolName: isString,
-    args: isString,
-  }),
+  tool_call_started: objectShape(
+    {
+      callId: isString,
+      toolName: isString,
+      args: isString,
+    },
+    { recoveryCategory: isToolRecoveryCategory },
+  ),
   tool_input_block_start: objectShape({
     callId: isString,
     index: isNonNegativeInteger,
@@ -952,15 +1010,30 @@ const EVENT_PAYLOAD_VALIDATORS = defineEventPayloadValidators({
     serverName: isString,
     elicitationId: isString,
   }),
+  elicitation_closed: objectShape(
+    {
+      requestEventId: isString,
+      kind: oneOf("request_user_input", "mcp"),
+      requestId: either(isString, isNumber),
+      turnId: isString,
+      outcome: oneOf("answered", "withdrawn"),
+    },
+    { requestEventSeq: isNonNegativeInteger, serverName: isString },
+  ),
   context_compacted: objectShape(
     {},
     {
+      activeUserMessageIds: isStringArray,
       turnId: isString,
       summary: isString,
       preCompactTokens: isNumber,
       postCompactTokens: isNumber,
     },
   ),
+  subagent_task_admitted: objectShape({
+    agentId: isString, agentPath: isString, turnId: isString, taskId: isString,
+    author: isString, taskText: isString, acceptedAt: isNumber, provider: isString, model: isString,
+  }),
   subagent_turn_outcome: objectShape(
     {
       agentId: isString,
@@ -990,12 +1063,17 @@ const EVENT_PAYLOAD_VALIDATORS = defineEventPayloadValidators({
       lastAgentMessage: isString,
       completedAt: isNumber,
       durationMs: isNumber,
+      usableFinalAnswer: isBoolean,
     },
   ),
   turn_aborted: objectShape({ reason: isString }, { turnId: isString }),
   turn_failed: objectShape(
     { turnId: isTurnFailureId, code: validFailureCode, message: isTurnFailureMessage },
-    { completedAt: isTurnFailureTime, durationMs: isTurnFailureTime },
+    { completedAt: isTurnFailureTime, durationMs: isTurnFailureTime,
+      remainingDeadlineMs: isTurnFailureTime, usableFinalAnswer: isBoolean,
+      transportFailure: objectShape({ category: oneOf("stream_truncated", "http_5xx", "connection_lost", "timeout") },
+        { status: isNonNegativeInteger }),
+    },
   ),
   turn_checkpoint: isTurnCheckpoint,
   turn_resumed: objectShape(
@@ -1038,6 +1116,11 @@ const EVENT_PAYLOAD_VALIDATORS = defineEventPayloadValidators({
         },
         {
           baseCommit: isString,
+          worktreeBaseline: objectShape({
+            version: oneOf(1, 2),
+            trackedChanges: arrayOf(isGoalBaselineFile),
+            untrackedFiles: arrayOf(isGoalBaselineFile),
+          }),
           pauseReason: isString,
           lastVerdict: objectShape({
             verdict: oneOf(
@@ -1072,6 +1155,8 @@ const EVENT_PAYLOAD_VALIDATORS = defineEventPayloadValidators({
         "unavailable_checks",
         "rounds_exhausted",
         "no_tool_use",
+        "literal_file_verified",
+        "answer_only",
         "deadline_reserve",
       ),
       toolCallsSinceInjection: isNonNegativeInteger,
@@ -1084,7 +1169,7 @@ const EVENT_PAYLOAD_VALIDATORS = defineEventPayloadValidators({
   ),
   error: objectShape(
     { cause: isString, message: isString },
-    { turnId: isString, stack: isString },
+    { turnId: isString, stack: isString, callId: isString },
   ),
   stream_error: objectShape(
     { cause: isString, message: isString },
@@ -1420,7 +1505,7 @@ const EVENT_PAYLOAD_VALIDATORS = defineEventPayloadValidators({
       prompt: isString,
       model: isString,
     },
-    { taskName: isString, agentType: isString, provider: isString, reasoningEffort: isString },
+    { taskName: isString, agentType: isString, provider: isString, routingReason: isString, reasoningEffort: isString },
   ),
   collab_agent_spawn_end: objectShape(
     {
@@ -1440,7 +1525,7 @@ const EVENT_PAYLOAD_VALIDATORS = defineEventPayloadValidators({
       taskName: isString,
       agentType: isString,
       provider: isString,
-      reasoningEffort: isString,
+      routingReason: isString, reasoningEffort: isString,
       terminal: isChildTerminalOutcome,
     },
   ),
@@ -1460,7 +1545,7 @@ const EVENT_PAYLOAD_VALIDATORS = defineEventPayloadValidators({
       prompt: isString,
       model: isString,
       provider: isString,
-      reasoningEffort: isString,
+      routingReason: isString, reasoningEffort: isString,
       toolUseCount: isNonNegativeInteger,
       tokenCount: isNonNegativeInteger,
       error: isString,
@@ -1503,6 +1588,7 @@ const EVENT_PAYLOAD_VALIDATORS = defineEventPayloadValidators({
     },
     {
       timedOut: isBoolean,
+      interrupted: isBoolean,
       agentStatuses: arrayOf(isCollabAgentStatusEntry),
     },
   ),
@@ -1592,6 +1678,8 @@ const ROLLOUT_PAYLOAD_VALIDATORS = defineRolloutPayloadValidators({
     {
       agentTask: isSessionAgentTask,
       memoryExtraction: isSessionMemoryExtractionState,
+      promptCache: nullable(isPromptCacheState),
+      coreCatalog: oneOf("expanded"),
       userStop: objectShape({ stopped: isBoolean, generation: isNonNegativeInteger }),
     },
   ),

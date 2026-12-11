@@ -1,4 +1,6 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createOperatorEffectReviewResolution } from "../../src/state/effect-review.js";
+import { seedPendingEffectReview } from "../state/helpers/effect-review-fixture.js";
+import { fsyncSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -9,6 +11,7 @@ import { LiveApprovalBroker } from "../../src/app-server/live-approval-broker.js
 import { registerChildApprovalSession } from "../../src/agents/child-approval-context.js";
 import { requestApproval } from "../../src/permissions/guardian/arbiter.js";
 import { PermissionModeRegistry } from "../../src/permissions/permission-mode.js";
+import { SessionStore } from "../../src/session/session-store.js";
 import { EventLog } from "../../src/session/event-log.js";
 import type { Session } from "../../src/session/session.js";
 import type { ApprovalCtx } from "../../src/tools/orchestrator.js";
@@ -24,6 +27,10 @@ import { upsertAgentRun } from "../../src/state/agent-runs.js";
 import { ExecutionAdmissionRepository } from "../../src/state/execution-admission.js";
 import { StateRunDurabilityRepository } from "../../src/state/run-durability.js";
 import { serializeRolloutItem } from "../../src/session/rollout-item.js";
+import { StateRecoveryIncidentRepository } from "../../src/state/recovery-incidents.js";
+import { StateThreadRepository } from "../../src/state/threads.js";
+import * as agentRuns from "../../src/state/agent-runs.js";
+import * as journalRecovery from "../../src/state/startup-run-journal-recovery.js";
 import {
   openStateDatabases,
   type StateDatabasePaths,
@@ -33,6 +40,7 @@ import {
   AGENC_DAEMON_METHOD_CAPABILITIES_KEY,
   JSON_RPC_VERSION,
   type JsonObject,
+  type RunWorkflowRuntimeFailure,
 } from "../../src/app-server/protocol/index.js";
 import {
   createAgencClient,
@@ -105,7 +113,7 @@ function admissionRequest(
  * rollout under sessions/run-complete that carries its run_terminal event.
  * Returns the rollout path.
  */
-function seedCanonicalTerminalRollout(fileName: string, eventId: string): string {
+function seedCanonicalTerminalRollout(fileName: string, eventId: string, status: "completed" | "failed" = "completed"): string {
   seedDurableRuns();
   new StateRunDurabilityRepository(driver).ensureInitialEpoch({
     runId: "run-complete",
@@ -127,8 +135,8 @@ function seedCanonicalTerminalRollout(fileName: string, eventId: string): string
           payload: {
             runId: "run-complete",
             epoch: 1,
-            status: "completed",
-            exitCode: 0,
+            status,
+            exitCode: status === "completed" ? 0 : 1,
             stopReason: "turn_completed",
             finalMessage: "Recovered from the journal",
             usage: {
@@ -169,7 +177,7 @@ function seedDurableRuns(): readonly number[] {
     });
     admissions.reconcile(claimed.lease.reservation.reservationId, {
       kind: "reported",
-      usage: { inputTokens: 10, outputTokens: 10, costUsd: 0.002 },
+      usage: { inputTokens: 10, outputTokens: 10, costUsd: 0.002, costEstimated: true },
     });
   }
   admissions.recordFallback(
@@ -235,6 +243,7 @@ describe("durable run inspection", () => {
         reservedCostUsd: 0.02,
         actualTokens: 40,
         actualCostUsd: 0.004,
+        costEstimated: true,
         allocationCount: 1,
         usedTokens: 40,
         heldTokens: 0,
@@ -525,7 +534,11 @@ describe("durable run inspection", () => {
     );
   });
 
-  it("returns the committed M4 terminal result after the original connection is gone", () => {
+  it.each([
+    {},
+    { costKnown: true, costEstimated: true },
+    { costKnown: false, costEstimated: false },
+  ])("returns the committed M4 terminal result with accounting flags %j after disconnect", (flags) => {
     seedDurableRuns();
     const durability = new StateRunDurabilityRepository(driver);
     durability.ensureInitialEpoch({ runId: "run-complete", openedAt: NOW });
@@ -543,6 +556,7 @@ describe("durable run inspection", () => {
           outputTokens: 12,
           totalTokens: 42,
           costUsd: 0.004,
+          ...flags,
         },
         lastSequence: 44,
         finishedAt: "2026-07-18T12:05:00.000Z",
@@ -570,6 +584,7 @@ describe("durable run inspection", () => {
           outputTokens: 12,
           totalTokens: 42,
           costUsd: 0.004,
+          ...flags,
         },
         lastSequence: 44,
       },
@@ -614,6 +629,22 @@ describe("durable run inspection", () => {
     expect(service.result({ runId: "canonical-only" })).not.toHaveProperty(
       "durableRun",
     );
+  });
+
+  it("reports review_needed for a completed legacy run reopened only for review", () => {
+    seedDurableRuns();
+    seedPendingEffectReview(driver, "run-complete", NOW);
+    expect(service.status({ runId: "run-complete" })).toMatchObject({
+      status: "review_needed", terminal: false,
+      statusSource: "run_lifecycle_epoch", durableRun: { status: "completed" },
+    });
+    const durability = new StateRunDurabilityRepository(driver);
+    durability.resolveEffectReview({
+      runId: "run-complete", stepId: "tool:step-1", eventId: "reviewed-1",
+      resolution: createOperatorEffectReviewResolution({ disposition: "confirmed_no_effect", actorId: "operator",
+        reviewedAt: NOW, evidenceRef: "operator:verified", evidenceSha256: "e".repeat(64) }),
+    });
+    expect(service.status({ runId: "run-complete" }).status).toBe("running");
   });
 
   it("does not expose an earlier epoch terminal after an explicit reopen", () => {
@@ -672,6 +703,101 @@ describe("durable run inspection", () => {
         "run-complete",
       ),
     ).toMatchObject({ eventId: "terminal-from-jsonl", lastSequence: 1 });
+  });
+
+  it.each(["rollout_projection", "terminal_result", "agent_run_status"] as const)(
+    "never serves running after ENOSPC at %s during terminal repair, then repairs on the next read",
+    (point) => {
+      seedCanonicalTerminalRollout("rollout-enospc.jsonl", "terminal-before-enospc", "failed");
+      driver.state.prepare("UPDATE agent_runs SET status = 'running' WHERE id = ?").run("run-complete");
+      const full = Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+      const fail = () => { throw full; };
+      const fault = point === "rollout_projection"
+        ? vi.spyOn(StateThreadRepository.prototype, "replaceRolloutItemsFromProducer").mockImplementation(fail)
+        : point === "terminal_result"
+          ? vi.spyOn(StateRunDurabilityRepository.prototype, "recordTerminalResult").mockImplementation(fail)
+          : vi.spyOn(agentRuns, "updateAgentRunStatus").mockImplementation(fail);
+      try {
+        expect(() => service.status({ runId: "run-complete" })).toThrow(/ENOSPC|storage is unavailable/);
+        expect(fault).toHaveBeenCalled();
+        expect(new StateRunDurabilityRepository(driver).getCurrentTerminalResult("run-complete")).toBeUndefined();
+      } finally { fault.mockRestore(); }
+      for (let attempt = 0; attempt < 3; attempt++) {
+        expect(service.status({ runId: "run-complete" })).toMatchObject({
+          status: "failed", terminal: true, statusSource: "run_terminal_result",
+          durableRun: { status: "failed" },
+        });
+      }
+      expect(service.result({ runId: "run-complete" }).output).toMatchObject({
+        available: true, finalMessage: "Recovered from the journal", lastSequence: 1,
+      });
+      expect(driver.state.prepare("SELECT COUNT(*) AS count FROM run_recovery_deferred WHERE state = 'active'").get())
+        .toEqual({ count: 0 });
+    },
+  );
+
+  it.each(["ENOSPC", "SQLITE_FULL"])("strictly repairs an existing %s deferral instead of leaving a journaled failure running", code => {
+    seedCanonicalTerminalRollout("rollout-old-enospc.jsonl", "terminal-with-old-deferral", "failed");
+    driver.state.prepare("UPDATE agent_runs SET status = 'running' WHERE id = ?").run("run-complete");
+    const fault = vi.spyOn(StateRunDurabilityRepository.prototype, "recordTerminalResult")
+      .mockImplementation(() => { throw Object.assign(new Error(code), { code }); });
+    try {
+      expect(journalRecovery.recoverCanonicalRunJournalForRun(driver, "run-complete").exclusion?.kind).toBe("deferred");
+    } finally { fault.mockRestore(); }
+    expect(service.status({ runId: "run-complete" })).toMatchObject({ status: "failed", terminal: true });
+    expect(driver.state.prepare("SELECT state FROM run_recovery_deferred").get()).toEqual({ state: "resolved" });
+    expect(service.result({ runId: "run-complete" }).output).toMatchObject({ available: true, lastSequence: 1 });
+  });
+
+  it("keeps an existing durable terminal visible when journal repair cannot write", () => {
+    seedCanonicalTerminalRollout("rollout-terminal-full.jsonl", "already-terminal", "failed");
+    expect(service.status({ runId: "run-complete" }).terminal).toBe(true);
+    const recovery = vi.spyOn(journalRecovery, "recoverCanonicalRunJournalForRun")
+      .mockImplementation(() => { throw Object.assign(new Error("SQLITE_FULL"), { code: "SQLITE_FULL" }); });
+    try {
+      expect(service.status({ runId: "run-complete" })).toMatchObject({ status: "failed", terminal: true });
+      expect(service.result({ runId: "run-complete" })).toMatchObject({ status: "failed", terminal: true,
+        output: { available: true, lastSequence: 1 } });
+    } finally { recovery.mockRestore(); }
+  });
+
+  it("keeps the execution deferral when strict retry finds damaged terminal evidence", () => {
+    const path = seedCanonicalTerminalRollout("rollout-damaged.jsonl", "terminal-damaged", "failed");
+    new StateRecoveryIncidentRepository(driver).recordDeferred({
+      runId: "run-complete", sourceKind: "run_journal", sourcePath: path,
+      reasonCode: "database_io", errorClass: "SQLITE_FULL", safeDetail: { message: "disk full" },
+      failedAtMs: 1, nextRetryMs: 2,
+    });
+    writeFileSync(path, '{"damaged":');
+    expect(() => service.status({ runId: "run-complete" })).toThrow();
+    expect(new StateRunDurabilityRepository(driver).getCurrentTerminalResult("run-complete")).toBeUndefined();
+    expect(driver.state.prepare("SELECT state FROM run_recovery_deferred").get()).toEqual({ state: "active" });
+  });
+
+  it.each(["append_write", "append_fsync"] as const)("recovers the failed terminal after ENOSPC at the real journal %s seam", async point => {
+    seedDurableRuns();
+    new StateRunDurabilityRepository(driver).ensureInitialEpoch({ runId: "run-live", openedAt: NOW });
+    const store = new SessionStore({ cwd, agencHome: home, sessionId: "run-live", agencVersion: "0.19.11" });
+    store.open({ sessionId: "run-live", cwd, timestamp: NOW, originator: "agenc-cli", agencVersion: "0.19.11" });
+    const fail = () => { throw Object.assign(new Error("ENOSPC"), { code: "ENOSPC" }); };
+    if (point === "append_write") store.setWriteImplForTest(fail);
+    else store.setFsyncImplForTest(fail);
+    try {
+      expect(store.append({ id: "terminal-real-enospc", eventId: "terminal-real-enospc", seq: 1,
+        msg: { type: "run_terminal", payload: { runId: "run-live", epoch: 1, status: "failed", exitCode: 1,
+          stopReason: null, finalMessage: "Terminal failure survived storage recovery", usage: null,
+          lastSequenceBeforeTerminal: null, finishedAt: NOW } },
+      }, { durable: true })).toBe(false);
+      expect(readFileSync(store.rolloutPath, "utf8").includes('"run_terminal"')).toBe(point === "append_fsync");
+    } finally {
+      store.setWriteImplForTest((fd, buffer, offset, length) => writeSync(fd, buffer, offset, length));
+      store.setFsyncImplForTest(fsyncSync);
+      await store.awaitPendingFsyncRetries();
+      store.close();
+    }
+    expect(service.status({ runId: "run-live" })).toMatchObject({ status: "failed", terminal: true });
+    expect(service.result({ runId: "run-live" }).output).toMatchObject({ available: true,
+      finalMessage: "Terminal failure survived storage recovery" });
   });
 
   // Review P1-7: an ordinary desktop refresh of a running session turned it
@@ -952,6 +1078,47 @@ describe("M5 workflow run inspection (additive fields)", () => {
     expect(service.status({ runId: "run-complete" }).workflow).toBeUndefined();
   });
 
+  it.each(["workflow_user_pause", "daemon_shutdown_idle"] as const)("projects the canonical resume after %s over a stale suspended rail row", reason => {
+    seedWorkflowEffects();
+    const durability = new StateRunDurabilityRepository(driver);
+    durability.completeEffect({ runId: WORKFLOW_RUN_ID, stepId: "workflow.plan", outcome: "committed",
+      effectBoundary: "crossed", eventId: "plan-finished", eventSequence: ++sequence,
+      evidence: { stage: "workflow.plan", attempt: 1 }, completedAt: NOW });
+    upsertAgentRun(driver, { id: WORKFLOW_RUN_ID, objective: "Goal: fix it", status: "suspended",
+      startedAt: NOW, lastActiveAt: NOW, currentSessionId: WORKFLOW_RUN_ID });
+    durability.recordRunSuspended({ runId: WORKFLOW_RUN_ID, epoch: 1, eventId: "pause-first",
+      eventSequence: ++sequence, reason, suspendedAt: NOW });
+    expect(service.status({ runId: WORKFLOW_RUN_ID })).toMatchObject({
+      status: reason === "workflow_user_pause" ? "paused" : "suspended", terminal: false,
+      durableRun: { status: "suspended" }, statusSource: "run_lifecycle_epoch",
+    });
+
+    durability.recordRunResumed({ runId: WORKFLOW_RUN_ID, epoch: 1, suspensionEventId: "pause-first",
+      eventId: "resume-first", eventSequence: ++sequence,
+      reason: reason === "workflow_user_pause" ? "workflow_user_resume" : "explicit_continue", resumedAt: NOW });
+    // A fresh service has no live controller state. The persisted resume alone
+    // must correct the rail snapshot after a daemon restart.
+    const restarted = new AgenCDaemonRunInspectionService({ stateDatabasePaths: () => [paths], agencHome: home });
+    expect(restarted.status({ runId: WORKFLOW_RUN_ID })).toMatchObject({
+      status: "running", terminal: false, durableRun: { status: "suspended" },
+      statusSource: "run_lifecycle_epoch", workflow: { control: { state: "running" } },
+    });
+
+    // An older resume cannot hide a new suspension.
+    durability.recordRunSuspended({ runId: WORKFLOW_RUN_ID, epoch: 1, eventId: "pause-again",
+      eventSequence: ++sequence, reason, suspendedAt: NOW });
+    expect(restarted.status({ runId: WORKFLOW_RUN_ID })).toMatchObject({
+      status: reason === "workflow_user_pause" ? "paused" : "suspended", terminal: false,
+    });
+  });
+
+  it("does not infer a resume from a stale suspended rail without a canonical resume", () => {
+    seedWorkflowEffects();
+    upsertAgentRun(driver, { id: WORKFLOW_RUN_ID, objective: "Goal: fix it", status: "suspended",
+      startedAt: NOW, lastActiveAt: NOW, currentSessionId: WORKFLOW_RUN_ID });
+    expect(service.status({ runId: WORKFLOW_RUN_ID })).toMatchObject({ status: "suspended", terminal: false });
+  });
+
   it("keeps frozen requested bypass separate from the current live mode and omits unavailable authority", () => {
     seedDurableRuns();
     seedWorkflowEffects("bypassPermissions");
@@ -988,6 +1155,103 @@ describe("M5 workflow run inspection (additive fields)", () => {
     expect(terminal.terminal).toBe(true);
     expect(terminal.workflow).toMatchObject({ requestedPermissionMode: "bypassPermissions" });
     expect(terminal.workflow).not.toHaveProperty("effectivePermissionMode");
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it("shows a live stopped observation without fabricating a durable result or consulting closed session state", () => {
+    seedDurableRuns();
+    seedWorkflowEffects("bypassPermissions");
+    const observation: RunWorkflowRuntimeFailure = {
+      state: "stopped", reason: "terminal_persistence_failed", observedAt: NOW,
+      message: "Goal stopped, but its final status could not be saved.",
+      worktree: { path: "/worktrees/retained-goal", branch: "agenc/retained-goal" },
+      usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15, costUsd: 0.01 },
+    };
+    const unavailableSession = vi.fn(() => { throw new Error("session is closed"); });
+    const live = new AgenCDaemonRunInspectionService({
+      stateDatabasePaths: () => [paths], agencHome: home,
+      runtimeFailure: () => observation,
+      effectivePermissionMode: unavailableSession,
+      providerWait: unavailableSession,
+      pendingApprovals: unavailableSession,
+    });
+    const status = live.status({ runId: WORKFLOW_RUN_ID });
+    expect(status).toMatchObject({ status: "stopped", terminal: false, statusSource: "runtime_observation",
+      workflow: { runtimeFailure: observation }, pendingRequests: [] });
+    expect(status.workflow).not.toHaveProperty("effectivePermissionMode");
+    expect(status.workflow?.steps.every(step => step.providerWait === undefined)).toBe(true);
+    expect(unavailableSession).not.toHaveBeenCalled();
+    expect(() => live.result({ runId: WORKFLOW_RUN_ID })).toThrowError(
+      expect.objectContaining({ code: "RUN_NOT_TERMINAL" }),
+    );
+    expect(live.evidence({ runId: WORKFLOW_RUN_ID }).runId).toBe(WORKFLOW_RUN_ID);
+    expect(service.status({ runId: WORKFLOW_RUN_ID }).workflow).not.toHaveProperty("runtimeFailure");
+    const durability = new StateRunDurabilityRepository(driver);
+    durability.recordTerminalResult({ epoch: durability.currentEpoch(WORKFLOW_RUN_ID)!.epoch,
+      eventId: `evt-${++sequence}`, result: { runId: WORKFLOW_RUN_ID, status: "failed", exitCode: 1,
+        stopReason: "evidence_invalid", finalMessage: "Storage recovered", usage: null,
+        lastSequence: sequence, finishedAt: NOW } });
+    const recovered = live.status({ runId: WORKFLOW_RUN_ID });
+    expect(recovered).toMatchObject({ status: "failed", terminal: true, statusSource: "run_terminal_result" });
+    expect(recovered.workflow).not.toHaveProperty("runtimeFailure");
+    expect(live.result({ runId: WORKFLOW_RUN_ID })).toMatchObject({ terminal: true, output: { finalMessage: "Storage recovered" } });
+  });
+
+  it("keeps the stopped observation visible when a projection repair cannot write", () => {
+    seedWorkflowEffects();
+    const observation: RunWorkflowRuntimeFailure = { state: "stopped", reason: "terminal_persistence_failed",
+      observedAt: NOW, message: "Goal stopped, but its final status could not be saved." };
+    const recovery = vi.spyOn(journalRecovery, "recoverCanonicalRunJournalForRun")
+      .mockImplementation(() => { throw new Error("SQLITE_FULL"); });
+    try {
+      const live = new AgenCDaemonRunInspectionService({ stateDatabasePaths: () => [paths], runtimeFailure: () => observation });
+      expect(live.status({ runId: WORKFLOW_RUN_ID })).toMatchObject({ status: "stopped", terminal: false,
+        statusSource: "runtime_observation", workflow: { runtimeFailure: observation } });
+      // Ordinary inspection still reports the repair error instead of hiding it.
+      expect(() => service.status({ runId: WORKFLOW_RUN_ID })).toThrow("SQLITE_FULL");
+    } finally { recovery.mockRestore(); }
+  });
+
+  it("omits stale provider waits on ended steps, terminal runs, and offline inspection", () => {
+    seedWorkflowEffects();
+    const lookup = vi.fn(() => ({
+      cause: "provider_outage_wait" as const,
+      message: "The provider is unavailable. Retrying soon.",
+    }));
+    const live = new AgenCDaemonRunInspectionService({
+      stateDatabasePaths: () => [paths], providerWait: lookup,
+    });
+    expect(live.status({ runId: WORKFLOW_RUN_ID }).workflow!.steps.filter((step) => step.providerWait !== undefined))
+      .toHaveLength(1);
+    expect(lookup).toHaveBeenCalledExactlyOnceWith(WORKFLOW_RUN_ID, "workflow.plan");
+    expect(service.status({ runId: WORKFLOW_RUN_ID }).workflow!.steps.every((step) => step.providerWait === undefined)).toBe(true);
+    const durability = new StateRunDurabilityRepository(driver);
+    durability.completeEffect({
+      runId: WORKFLOW_RUN_ID, stepId: "workflow.plan", outcome: "committed",
+      effectBoundary: "crossed", eventId: `evt-${++sequence}`, eventSequence: sequence,
+      evidence: { stage: "workflow.plan", attempt: 1 }, completedAt: NOW,
+    });
+    lookup.mockClear();
+    expect(live.status({ runId: WORKFLOW_RUN_ID }).workflow!.steps.every((step) => step.providerWait === undefined)).toBe(true);
+    expect(lookup).not.toHaveBeenCalled();
+    // A terminal can precede cleanup of an in-flight child and its effect.
+    durability.beginEffect({
+      runId: WORKFLOW_RUN_ID, epoch: durability.currentEpoch(WORKFLOW_RUN_ID)!.epoch,
+      stepId: "workflow.implement", sessionId: `${WORKFLOW_RUN_ID}-session`,
+      toolName: "workflow.implement", recoveryCategory: "side-effecting",
+      intentDigest: `sha256:${"1".repeat(64)}`, eventId: `evt-${++sequence}`,
+      eventSequence: sequence, intentAt: NOW,
+    });
+    durability.recordTerminalResult({
+      epoch: durability.currentEpoch(WORKFLOW_RUN_ID)!.epoch,
+      eventId: `evt-${++sequence}`,
+      result: {
+        runId: WORKFLOW_RUN_ID, status: "cancelled", exitCode: 1,
+        stopReason: "user_cancelled", finalMessage: "cancelled", usage: null,
+        lastSequence: sequence, finishedAt: NOW,
+      },
+    });
+    expect(live.status({ runId: WORKFLOW_RUN_ID }).workflow!.steps.every((step) => step.providerWait === undefined)).toBe(true);
     expect(lookup).not.toHaveBeenCalled();
   });
 

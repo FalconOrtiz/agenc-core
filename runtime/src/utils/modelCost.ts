@@ -1,3 +1,4 @@
+import { legacyCacheCreationUsage } from "../llm/usage.js";
 import type { BetaUsage as Usage } from '@anthropic-ai/sdk/resources/beta/messages/messages.mjs'
 import { setHasUnknownModelCost } from '../bootstrap/state.js'
 import { isFastModeEnabled } from './fastMode.js'
@@ -15,6 +16,7 @@ import {
   AGENC_OPUS_5_5_CONFIG,
   AGENC_OPUS_5_CONFIG,
   AGENC_SONNET_5_CONFIG,
+  AGENC_SONNET_5_5_CONFIG,
   AGENC_OPUS_4_8_CONFIG,
   AGENC_OPUS_4_CONFIG,
   AGENC_SONNET_4_5_CONFIG,
@@ -31,6 +33,7 @@ export type ModelCosts = {
   inputTokens: number
   outputTokens: number
   promptCacheWriteTokens: number
+  promptCacheWrite1hTokens?: number
   promptCacheReadTokens: number
   webSearchRequests: number
 }
@@ -141,6 +144,15 @@ export const COST_HAIKU_45 = {
   webSearchRequests: 0.01,
 } as const satisfies ModelCosts
 
+export const COST_HAIKU_55 = {
+  inputTokens: 0.1, outputTokens: 0.5, promptCacheWriteTokens: 0.125,
+  promptCacheWrite1hTokens: 0.2, promptCacheReadTokens: 0.01, webSearchRequests: 0.01,
+} as const satisfies ModelCosts
+export const COST_HAIKU_55_LONG = {
+  inputTokens: 0.5, outputTokens: 2.5, promptCacheWriteTokens: 0.625,
+  promptCacheWrite1hTokens: 1, promptCacheReadTokens: 0.05, webSearchRequests: 0.01,
+} as const satisfies ModelCosts
+
 const DEFAULT_UNKNOWN_MODEL_COST = COST_TIER_5_25
 
 function firstPartyNameToCanonicalForCost(name: string): ModelShortName {
@@ -188,6 +200,7 @@ export function getOpus46CostTier(fastMode: boolean): ModelCosts {
 // Costs from https://agenc.tech/docs/en/about-agenc/pricing
 // Web search cost: $10 per 1000 requests = $0.01 per request
 export const MODEL_COSTS: Record<ModelShortName, ModelCosts> = {
+  "claude-haiku-5-5": COST_HAIKU_55,
   [firstPartyNameToCanonicalForCost(AGENC_3_5_HAIKU_CONFIG.firstParty)]:
     COST_HAIKU_35,
   [firstPartyNameToCanonicalForCost(AGENC_HAIKU_4_5_CONFIG.firstParty)]:
@@ -220,13 +233,15 @@ export const MODEL_COSTS: Record<ModelShortName, ModelCosts> = {
   // The current lineup (platform.claude.com, 2026-09-11): Fable 5.1 keeps
   // Fable's $10/$50, Opus 5 the modern Opus $5/$25, Sonnet 5 is $2/$10.
   [firstPartyNameToCanonicalForCost(AGENC_FABLE_5_1_CONFIG.firstParty)]:
-    COST_TIER_10_50,
+    { ...COST_TIER_10_50, promptCacheReadTokens: 0.25 },
   [firstPartyNameToCanonicalForCost(AGENC_OPUS_5_CONFIG.firstParty)]:
     COST_TIER_5_25,
   // Opus 5.5 (platform.claude.com, 2026-09-22): $4/$20, cache reads 0.05x.
   [firstPartyNameToCanonicalForCost(AGENC_OPUS_5_5_CONFIG.firstParty)]:
     COST_TIER_4_20,
   [firstPartyNameToCanonicalForCost(AGENC_SONNET_5_CONFIG.firstParty)]:
+    COST_TIER_2_10,
+  [firstPartyNameToCanonicalForCost(AGENC_SONNET_5_5_CONFIG.firstParty)]:
     COST_TIER_2_10,
 }
 
@@ -246,13 +261,15 @@ const FAST_MODE_COSTS: Readonly<Record<ModelShortName, ModelCosts | undefined>> 
  * Calculates the USD cost based on token usage and model cost configuration
  */
 function tokensToUSDCost(modelCosts: ModelCosts, usage: Usage): number {
+  const writes = usage.cache_creation_input_tokens ?? 0
+  const oneHour = Math.min(writes, Math.max(0, usage.cache_creation?.ephemeral_1h_input_tokens ?? 0))
   return (
     (usage.input_tokens / 1_000_000) * modelCosts.inputTokens +
     (usage.output_tokens / 1_000_000) * modelCosts.outputTokens +
     ((usage.cache_read_input_tokens ?? 0) / 1_000_000) *
       modelCosts.promptCacheReadTokens +
-    ((usage.cache_creation_input_tokens ?? 0) / 1_000_000) *
-      modelCosts.promptCacheWriteTokens +
+    ((writes - oneHour) / 1_000_000) * modelCosts.promptCacheWriteTokens +
+    (oneHour / 1_000_000) * (modelCosts.promptCacheWrite1hTokens ?? modelCosts.promptCacheWriteTokens) +
     (usage.server_tool_use?.web_search_requests ?? 0) *
       modelCosts.webSearchRequests
   )
@@ -260,6 +277,10 @@ function tokensToUSDCost(modelCosts: ModelCosts, usage: Usage): number {
 
 export function getModelCosts(model: string, usage: Usage): ModelCosts {
   const shortName = getCanonicalNameForCost(model)
+  if (shortName === 'claude-haiku-5-5') {
+    const prompt = usage.input_tokens + (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0)
+    return prompt > 100_000 ? COST_HAIKU_55_LONG : COST_HAIKU_55
+  }
 
   // A turn the API reports as served in fast mode bills at that model's
   // documented fast-mode rates.
@@ -311,6 +332,7 @@ export function calculateCostFromTokens(
     outputTokens: number
     cacheReadInputTokens: number
     cacheCreationInputTokens: number
+    cacheCreation1hInputTokens?: number
   },
 ): number {
   const usage: Usage = {
@@ -318,6 +340,7 @@ export function calculateCostFromTokens(
     output_tokens: tokens.outputTokens,
     cache_read_input_tokens: tokens.cacheReadInputTokens,
     cache_creation_input_tokens: tokens.cacheCreationInputTokens,
+    ...legacyCacheCreationUsage(tokens),
   } as Usage
   return calculateUSDCost(model, usage)
 }
@@ -346,6 +369,9 @@ export function formatModelPricing(costs: ModelCosts): string {
  */
 export function getModelPricingString(model: string): string | undefined {
   const shortName = getCanonicalNameForCost(model)
+  if (shortName === 'claude-haiku-5-5') {
+    return '$0.10/$0.50 per Mtok up to 100K prompt tokens; $0.50/$2.50 above 100K'
+  }
   const costs = MODEL_COSTS[shortName]
   if (!costs) return undefined
   return formatModelPricing(costs)

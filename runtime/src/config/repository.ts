@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
 import { findProjectRootSync } from "../session/session-store.js";
@@ -34,6 +35,10 @@ import {
   type McpServerConfig,
 } from "./schema.js";
 import { resolveProviderModelLayer } from "./provider-model-authority.js";
+import {
+  LOCAL_CONFIG_RELATIVE_PATH,
+  PROJECT_CONFIG_RELATIVE_PATH,
+} from "./project-config-paths.js";
 
 export const CANONICAL_CONFIG_VERSION = 2 as const;
 export const CANONICAL_CONFIG_VERSION_KEY = "config_version" as const;
@@ -67,6 +72,8 @@ export interface IgnoredConfigValue extends ConfigLayerSource {
 
 export interface ConfigLayerSnapshot extends ConfigLayerSource {
   readonly config: AgenCConfig;
+  /** Preserve literal selection intent after the layer gains a canonical pair. */
+  readonly modelSelectionSource?: "explicit" | "provider_default";
 }
 
 export interface McpLayerCandidate {
@@ -195,7 +202,85 @@ const V2_TOP_LEVEL_KEYS = new Set(
 );
 V2_TOP_LEVEL_KEYS.add(CANONICAL_CONFIG_VERSION_KEY);
 
+/**
+ * Tables retired with the AgenC account sign-in: `[auth]` (the sign-in
+ * backend, and the older managed model keys) and `[remote_control]` (phone
+ * remote control). A file that still has them loads; they are dropped.
+ */
+const RETIRED_SIGN_IN_TOP_LEVEL_KEYS: ReadonlySet<string> = new Set([
+  "auth",
+  "remote_control",
+]);
+
+/**
+ * The retired AgenC account provider. A file that still selects it loads: its
+ * `model_provider` and `model`, the same pair in a profile, and its
+ * `[providers.agenc]` table are dropped, so another layer or the default
+ * provider applies. Loading shows the retired-models notice once.
+ */
+const RETIRED_ACCOUNT_PROVIDER = "agenc";
+
+function isRetiredAccountProviderName(value: unknown): boolean {
+  return typeof value === "string" &&
+    value.trim().toLowerCase() === RETIRED_ACCOUNT_PROVIDER;
+}
+
+function isRetiredAccountModel(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  const model = value.trim().toLowerCase();
+  return model === RETIRED_ACCOUNT_PROVIDER ||
+    model.startsWith(`${RETIRED_ACCOUNT_PROVIDER}:`) ||
+    model.startsWith(`${RETIRED_ACCOUNT_PROVIDER}/`);
+}
+
+/** Drop a retired account selection from one table. Returns whether it held one. */
+function dropRetiredAccountSelection(table: Record<string, unknown>): boolean {
+  if (isRetiredAccountProviderName(table.model_provider)) {
+    delete table.model_provider;
+    delete table.model;
+    return true;
+  }
+  if (isRetiredAccountModel(table.model)) {
+    delete table.model;
+    return true;
+  }
+  return false;
+}
+
+/** Drop the retired account provider from a parsed file. Returns whether it was there. */
+function dropRetiredAccountProvider(raw: Record<string, unknown>): boolean {
+  let found = dropRetiredAccountSelection(raw);
+  if (isPlainRecord(raw.providers) && Object.hasOwn(raw.providers, RETIRED_ACCOUNT_PROVIDER)) {
+    const providers = cloneRecord(raw.providers);
+    delete providers[RETIRED_ACCOUNT_PROVIDER];
+    raw.providers = providers;
+    found = true;
+  }
+  if (isPlainRecord(raw.profiles)) {
+    const profiles = cloneRecord(raw.profiles);
+    for (const [name, profile] of Object.entries(profiles)) {
+      if (!isPlainRecord(profile)) continue;
+      const next = cloneRecord(profile);
+      if (dropRetiredAccountSelection(next)) {
+        profiles[name] = next;
+        found = true;
+      }
+    }
+    raw.profiles = profiles;
+  }
+  return found;
+}
+
 const REPOSITORY_SCOPES = new Set<ConfigScope>(["project", "local"]);
+
+/**
+ * The reason recorded for a repository key that only an untrusted project
+ * root drops. Project trust review reads exactly these records to tell the
+ * user what trusting the root would turn on.
+ */
+const UNTRUSTED_PROJECT_KEY_REASON =
+  "inactive until the canonical project root is trusted";
+
 const NON_OPERATOR_SCOPES = new Set<ConfigScope>([
   "default",
   "plugin",
@@ -279,6 +364,7 @@ export function validateStrictConfigDocument(
   const unknown = Object.keys(raw).filter(
     (key) =>
       !V2_TOP_LEVEL_KEYS.has(key) &&
+      !RETIRED_SIGN_IN_TOP_LEVEL_KEYS.has(key) &&
       // Retired pre-v2 spelling of the version key. A pre-v2 CLI still
       // installed on the machine re-emits it whenever IT writes the
       // shared config, and that one stray key was bricking every
@@ -297,6 +383,8 @@ export function validateStrictConfigDocument(
 
   const canonical = cloneRecord(raw);
   delete canonical[CANONICAL_CONFIG_VERSION_KEY];
+  for (const key of RETIRED_SIGN_IN_TOP_LEVEL_KEYS) delete canonical[key];
+  dropRetiredAccountProvider(canonical);
   canonical.configVersion = CANONICAL_CONFIG_VERSION;
   try {
     const normalized = normalizeRawConfig(canonical);
@@ -314,6 +402,9 @@ export function validateStrictConfigDocument(
     );
   }
 }
+
+const RETIRED_MODEL_ACCOUNT_LAYERS = new WeakSet<ConfigLayerSnapshot>();
+export const RETIRED_MODEL_ACCOUNT_NOTICE = "AgenC accounts no longer provide models. Use your own provider credentials or a local server.";
 
 export async function readStrictConfigLayer(
   path: string,
@@ -348,6 +439,12 @@ export async function readStrictConfigLayer(
     ...source(scope, label, path),
     config: validateStrictConfigDocument(parsed, path),
   });
+  if (
+    (isPlainRecord(parsed.auth) && ("managedKeys" in parsed.auth || "managed_keys" in parsed.auth)) ||
+    dropRetiredAccountProvider(cloneRecord(parsed))
+  ) {
+    RETIRED_MODEL_ACCOUNT_LAYERS.add(layer);
+  }
   STABLE_LAYER_IDENTITIES.set(layer, Object.freeze({
     path: resolve(path),
     resolvedPath: snapshot.resolvedPath,
@@ -561,6 +658,33 @@ function currentSandboxMode(config: AgenCConfig): unknown {
   return config.sandbox_mode;
 }
 
+/**
+ * Top-level keys of a repository layer that trusting its project root turns
+ * on: dropped while the root is untrusted and kept once it is trusted. Keys a
+ * repository can never set (providers, status line, plugins, ...) are left
+ * out, because trust does not activate them either.
+ */
+export function trustActivatedRepositoryKeys(
+  layer: ConfigLayerSnapshot,
+): string[] {
+  const untrusted: IgnoredConfigValue[] = [];
+  sanitizeRepositoryLayer({}, layer, false, untrusted);
+  const trusted: IgnoredConfigValue[] = [];
+  sanitizeRepositoryLayer({}, layer, true, trusted);
+  const droppedEvenWhenTrusted = new Set(trusted.map((entry) => entry.key));
+  return [
+    ...new Set(
+      untrusted
+        .filter(
+          (entry) =>
+            entry.reason === UNTRUSTED_PROJECT_KEY_REASON &&
+            !droppedEvenWhenTrusted.has(entry.key),
+        )
+        .map((entry) => entry.key),
+    ),
+  ].sort();
+}
+
 function sanitizeRepositoryLayer(
   base: AgenCConfig,
   layer: ConfigLayerSnapshot,
@@ -600,7 +724,7 @@ function sanitizeRepositoryLayer(
         key,
         layer,
         ignored,
-        "inactive until the canonical project root is trusted",
+        UNTRUSTED_PROJECT_KEY_REASON,
       );
     }
   }
@@ -631,7 +755,6 @@ function sanitizeRepositoryLayer(
   }
 
   for (const key of [
-    "auth",
     "agents",
     "profiles",
     "providers",
@@ -699,6 +822,7 @@ function sanitizeRepositoryLayer(
     const tools = raw.tools_config;
     for (const key of [
       "enabled_tools",
+      "web_search_provider",
       "web_search_endpoint",
       "web_search_endpoint_kind",
     ] as const) {
@@ -1155,8 +1279,13 @@ function mergeLayer(
     ignored,
     retainUntrustedProjectCommandHooks,
   );
+  const modelSelectionSource = layer.modelSelectionSource ?? (
+    safe.model !== undefined ? "explicit" :
+    safe.model_provider !== undefined && safe.model_provider !== base.model_provider ? "provider_default" : undefined
+  );
   const safeLayer = Object.freeze({
     ...layer,
+    ...(modelSelectionSource === undefined ? {} : { modelSelectionSource }),
     config: resolveProviderModelLayer(base, safe),
   });
   const merged = mergeConfigLayerSnapshots([safeLayer], base);
@@ -1263,6 +1392,25 @@ function diffLayer(
   return syntheticLayer(scope, label, normalizeRawConfig(patch));
 }
 
+function isSameDirectory(left: string, right: string): boolean {
+  try {
+    const a = statSync(left);
+    const b = statSync(right);
+    return a.isDirectory() && b.isDirectory() && a.dev === b.dev && a.ino === b.ino;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * True when a workspace's `.agenc` folder is the AgenC home itself, as in a
+ * session started in the home folder. That folder holds the user's own
+ * config, never repository settings.
+ */
+export function workspaceConfigDirIsAgenCHome(projectRoot: string, agencHome: string): boolean {
+  return isSameDirectory(join(projectRoot, ".agenc"), agencHome);
+}
+
 async function loadLayeredConfigInternal(
   options: LayeredConfigRepositoryOptions,
   includeWorkspaceLayers: boolean,
@@ -1283,10 +1431,15 @@ async function loadLayeredConfigInternal(
   const ignored: IgnoredConfigValue[] = [];
   const provenance: Record<string, ConfigProvenanceEntry> = {};
 
+  let retiredModelAccountNoticeShown = false;
   const registerPhysicalSource = (
     layer: ConfigLayerSnapshot | null,
   ): void => {
     if (layer?.path === undefined) return;
+    if (!retiredModelAccountNoticeShown && RETIRED_MODEL_ACCOUNT_LAYERS.has(layer)) {
+      retiredModelAccountNoticeShown = true;
+      (options.onWarn ?? console.warn)(RETIRED_MODEL_ACCOUNT_NOTICE);
+    }
     const identity = STABLE_LAYER_IDENTITIES.get(layer);
     if (identity === undefined) return;
     for (const existing of physicalSources) {
@@ -1376,9 +1529,15 @@ async function loadLayeredConfigInternal(
     managedConfigPath: managedPath,
     includeProjectInputs: includeWorkspaceLayers,
   });
-  const project = includeWorkspaceLayers
+  // A workspace at the user's home folder with the default AGENC_HOME has the
+  // AgenC home itself as <root>/.agenc, so its config.toml is the user layer.
+  // The AgenC home is never repository configuration: such a root has no
+  // project or local layer. Every other path collision still fails closed.
+  const workspaceLayersAreAgenCHome =
+    includeWorkspaceLayers && workspaceConfigDirIsAgenCHome(projectRoot, home.path);
+  const project = includeWorkspaceLayers && !workspaceLayersAreAgenCHome
     ? await readStrictConfigLayer(
-        join(projectRoot, ".agenc", "config.toml"),
+        join(projectRoot, ...PROJECT_CONFIG_RELATIVE_PATH),
         "project",
         "project config",
       )
@@ -1396,9 +1555,9 @@ async function loadLayeredConfigInternal(
     config = merged.config;
     sources.push(merged.source);
   }
-  const local = includeWorkspaceLayers
+  const local = includeWorkspaceLayers && !workspaceLayersAreAgenCHome
     ? await readStrictConfigLayer(
-        join(projectRoot, ".agenc", "config.local.toml"),
+        join(projectRoot, ...LOCAL_CONFIG_RELATIVE_PATH),
         "local",
         "local config",
       )
@@ -1438,7 +1597,11 @@ async function loadLayeredConfigInternal(
       hasProfileSelection ? ["model_provider", "model"] : [],
     );
     if (profile) {
-      const merged = mergeLayer(config, profile, true, provenance, ignored);
+      const merged = mergeLayer(config, { ...profile,
+        ...(hasProfileSelection ? { modelSelectionSource: selectedProfile?.model !== undefined ? "explicit" as const :
+          selectedProfile?.model_provider !== config.model_provider ? "provider_default" as const :
+          [...sources].reverse().find(layer => layer.modelSelectionSource !== undefined)?.modelSelectionSource ?? "explicit" as const } : {}),
+      }, true, provenance, ignored);
       config = merged.config;
       sources.push(merged.source);
     }
@@ -1456,7 +1619,11 @@ async function loadLayeredConfigInternal(
     hasEnvironmentSelection ? ["model_provider", "model"] : [],
   );
   if (environment) {
-    const merged = mergeLayer(config, environment, true, provenance, ignored);
+    const merged = mergeLayer(config, { ...environment,
+      ...(hasEnvironmentSelection ? { modelSelectionSource: env.AGENC_MODEL?.trim() ? "explicit" as const :
+        env.AGENC_PROVIDER?.trim() !== config.model_provider ? "provider_default" as const :
+        [...sources].reverse().find(layer => layer.modelSelectionSource !== undefined)?.modelSelectionSource ?? "explicit" as const } : {}),
+    }, true, provenance, ignored);
     config = merged.config;
     sources.push(merged.source);
   }
@@ -1488,7 +1655,7 @@ async function loadLayeredConfigInternal(
   }
 
   if (
-    config.model_provider === "gemini" &&
+    ["gemini", "venice", "ollama-cloud", "abliteration"].includes(config.model_provider ?? "") &&
     provenance.reasoning_effort?.scope === "default"
   ) {
     const { reasoning_effort: _defaultEffort, ...providerDefaults } = config;

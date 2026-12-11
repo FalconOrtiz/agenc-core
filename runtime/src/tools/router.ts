@@ -1,3 +1,11 @@
+import { prepareShellObservation } from "./side-effect-free-shell.js";
+import { sandboxModeRequiresPlatformIsolation } from "./runtimes/sandboxing.js";
+import { autoFixPostToolHookIsInactive } from "../services/autoFix/autoFixHook.js";
+import { toolStage, withToolTiming } from "./stage-timing.js";
+import { interruptedExecReport } from "./interrupted-exec-report.js";
+import { readPendingPhysicalSettlement } from "./physical-settlement.js";
+import { stripModelSuppliedAgenCInternalArgs } from "./internal-args.js";
+import { modelToolAliasTarget, resolveModelToolAlias } from "./model-tool-aliases.js";
 /**
  * Tool router: spec registry, tool-call construction, and dispatch.
  *
@@ -77,6 +85,7 @@ import {
   approvalDenialEndsTurn,
 } from "./orchestrator.js";
 import { LiveEffectMutationBlockedError } from "../budget/effect-settlement-supervisor.js";
+import { McpFilesystemApprovalRequiredError } from "./runtimes/mcp-filesystem-approval.js";
 import {
   executeToolDispatch,
   type ApprovalRequestFn,
@@ -94,7 +103,7 @@ import type {
   PostToolUseHook,
   PreToolUseHook,
 } from "./hooks.js";
-import { runPreToolUseHooks } from "./hooks.js";
+import { runPreToolUseHooks as untimedPreHooks } from "./hooks.js";
 import { isWorkflowApprovalSession } from "../permissions/approval-failure.js";
 import { clearApprovalResponseKey } from "../permissions/approval-response-key.js";
 import {
@@ -120,6 +129,7 @@ import {
   readToolRuntimeContext,
   type ToolRuntimeAttemptContext,
 } from "./runtimes/context.js";
+import { observeBoundTargets, withBoundTargets } from "./bound-targets.js";
 import {
   approvalRootForDispatch,
   filesystemRootsForDispatch,
@@ -130,9 +140,16 @@ import {
 } from "../elicitation/request-ledger-transfer.js";
 import { runAdmittedToolCall } from "../budget/admitted-tool-call.js";
 import {
+  sessionToolPolicyAllowsTool,
+  toolPolicyRefusalMessage,
+  type SessionToolPolicy,
+} from "../permissions/session-tool-policy.js";
+import {
   createWorkspaceOperationLifetime,
   runWithWorkspaceOperationLifetime,
 } from "../workspace/tool-operation-lifetime.js";
+
+const runPreToolUseHooks: typeof untimedPreHooks = (...args) => toolStage("hooks", () => untimedPreHooks(...args));
 
 export interface ToolCall {
   readonly toolName: ToolName;
@@ -181,6 +198,8 @@ export interface LiveToolDispatchOptions {
   readonly signal?: AbortSignal;
   readonly abortController?: AbortController;
   readonly source?: ToolCallSource;
+  /** Lifetime authority for effects outside an active model turn. */
+  readonly getActiveTurnId?: () => string | null;
   readonly approvalPolicy: ApprovalPolicy;
   readonly sandboxMode: SandboxMode;
   readonly execPolicy?: Policy;
@@ -217,6 +236,13 @@ export interface LiveToolDispatchOptions {
     idx: number,
   ) => void;
   readonly onHookAdditionalContext?: (contexts: readonly string[]) => void;
+  /**
+   * Set by the tool executor for a shell call it scheduled next to other calls
+   * of the same response because it classifies as read-only. If dispatch
+   * cannot run it on the read-only route (no-write, no-network sandbox), the
+   * ordinary run waits here until no other call of the batch executes.
+   */
+  readonly runAloneOffReadOnlyRoute?: <T>(run: () => Promise<T>) => Promise<T>;
 }
 
 export interface DirectToolDispatchOptions {
@@ -288,6 +314,12 @@ export interface ToolRouterOpts {
    * T9 wires from config.
    */
   readonly parallelMcpServerNames?: ReadonlySet<string>;
+  /**
+   * The session's tool allowlist. The specs it was applied to are already
+   * filtered; the router keeps it only to refuse a call to a tool outside it
+   * with an explicit message instead of "unknown tool".
+   */
+  readonly toolPolicy?: SessionToolPolicy;
 }
 
 /**
@@ -304,12 +336,14 @@ export interface ToolRouterFromConfigOpts {
   readonly discoverableTools?: ReadonlyArray<Tool>;
   readonly dynamicTools?: ReadonlyArray<Tool>;
   readonly parallelMcpServerNames?: ReadonlySet<string>;
+  readonly toolPolicy?: SessionToolPolicy;
 }
 
 export class ToolRouter {
   private readonly specs: ConfiguredToolSpec[];
   private readonly byName = new Map<string, ConfiguredToolSpec>();
   private readonly parallelMcpServerNames: ReadonlySet<string>;
+  private readonly toolPolicy: SessionToolPolicy | undefined;
 
   constructor(
     specs: ReadonlyArray<ConfiguredToolSpec>,
@@ -318,6 +352,14 @@ export class ToolRouter {
     this.specs = [...specs];
     for (const spec of this.specs) this.byName.set(spec.tool.name, spec);
     this.parallelMcpServerNames = opts.parallelMcpServerNames ?? new Set();
+    this.toolPolicy = opts.toolPolicy;
+  }
+
+  /** The error for a name no spec answers to: a policy refusal or unknown. */
+  private unknownToolError(name: string): string {
+    return sessionToolPolicyAllowsTool(this.toolPolicy, name)
+      ? `unknown tool: ${name}`
+      : toolPolicyRefusalMessage(name);
   }
 
   /**
@@ -379,9 +421,12 @@ export class ToolRouter {
       addTool(tool, { dynamic: true });
     }
 
-    const parallelOpts: ToolRouterOpts = opts.parallelMcpServerNames
-      ? { parallelMcpServerNames: opts.parallelMcpServerNames }
-      : {};
+    const parallelOpts: ToolRouterOpts = {
+      ...(opts.parallelMcpServerNames
+        ? { parallelMcpServerNames: opts.parallelMcpServerNames }
+        : {}),
+      ...(opts.toolPolicy !== undefined ? { toolPolicy: opts.toolPolicy } : {}),
+    };
     return new ToolRouter(Array.from(merged.values()), parallelOpts);
   }
 
@@ -530,11 +575,11 @@ export class ToolRouter {
     if (!spec) {
       return {
         content: JSON.stringify({
-          error: `unknown tool: ${
+          error: this.unknownToolError(
             invocation.toolName.namespace
               ? `${invocation.toolName.namespace}.${invocation.toolName.name}`
-              : invocation.toolName.name
-          }`,
+              : invocation.toolName.name,
+          ),
         }),
         isError: true,
       };
@@ -552,6 +597,7 @@ export class ToolRouter {
       const initialPreflight = preflightToolCall(spec.tool, executionArgs, invocation);
       if (initialPreflight !== null) return initialPreflight;
       let forcedApprovalReason: string | undefined;
+      let safetyCheckAsk = false;
       let permissionAlreadyAllowed = false;
       if (
         opts.canUseTool !== undefined &&
@@ -574,6 +620,7 @@ export class ToolRouter {
           executionArgs = permissionDecision.args;
           forcedApprovalReason =
             permissionDecision.message ?? "permission mode requested approval";
+          safetyCheckAsk = permissionDecision.decisionReason?.type === "safetyCheck";
         } else if (permissionDecision.kind === "allow") {
           executionArgs = permissionDecision.args;
           permissionAlreadyAllowed = true;
@@ -586,6 +633,9 @@ export class ToolRouter {
         nameDisplay(invocation.toolName),
         executionArgs,
       );
+      // Also before any prompt: the files this call reads or changes, so the
+      // tool acts only on the ones it was checked against.
+      const boundTargets = observeBoundTargets(spec.tool, executionArgs);
       const effectiveApprovalPolicy = permissionAlreadyAllowed
         ? "never"
         : forcedApprovalReason !== undefined
@@ -632,10 +682,12 @@ export class ToolRouter {
           ...(forcedApprovalReason !== undefined
             ? { retryReason: forcedApprovalReason }
             : {}),
+          ...(safetyCheckAsk ? { safetyCheck: true } : {}),
           ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
         },
         ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
         approvalPolicy: effectiveApprovalPolicy,
+        requestedApprovalPolicy: opts.approvalPolicy ?? directDispatchApprovalPolicy(invocation),
         sandboxMode: requestedSandboxMode,
         payload: executionPayload,
         ...(activeExecPolicy !== undefined
@@ -671,7 +723,7 @@ export class ToolRouter {
           directDispatchAttempt += 1;
           const executionPreflight = preflightToolCall(spec.tool, executionArgs, invocation);
           if (executionPreflight !== null) return executionPreflight;
-          const dispatchArgs = filesystemRootsForDispatch(
+          const dispatchArgs = withBoundTargets(filesystemRootsForDispatch(
             nameDisplay(invocation.toolName),
             executionArgs,
             {
@@ -680,7 +732,7 @@ export class ToolRouter {
               sandboxMode: sandbox,
               session: invocation.session,
             },
-          );
+          ), boundTargets);
           const dispatchPayload =
             dispatchArgs === executionArgs
               ? executionPayload
@@ -697,9 +749,11 @@ export class ToolRouter {
             runtimeCallContext,
             {
               approvalPolicy: effectiveApprovalPolicy,
+              requestedApprovalPolicy: opts.approvalPolicy ?? directDispatchApprovalPolicy(invocation),
               requestedSandboxMode,
               sandboxMode: sandbox,
               approvalResolved: dispatchContext.approvalResolved,
+              ...(dispatchContext.mcpNoFsWritesApproved === true ? { mcpNoFsWritesApproved: true } : {}),
               ...(dispatchContext.additionalPermissions !== undefined
                 ? {
                     additionalPermissions:
@@ -774,7 +828,7 @@ export class ToolRouter {
         },
       });
     } catch (err) {
-      return toolDispatchErrorResult(err, invocation.session);
+      return toolDispatchErrorResult(err, invocation.session, spec.tool.name);
     } finally {
       clearApprovalResponseKey(invocation.session, invocation.callId);
     }
@@ -808,6 +862,17 @@ export class ToolRouter {
     toolCall: LLMToolCall,
     opts: LiveToolDispatchOptions,
   ): Promise<ToolDispatchResult> {
+    return withToolTiming(opts.session, toolCall.id, toolCall.name, () =>
+      this.dispatchModelToolCallTimed(toolCall, opts));
+  }
+
+  private async dispatchModelToolCallTimed(
+    toolCall: LLMToolCall,
+    opts: LiveToolDispatchOptions,
+  ): Promise<ToolDispatchResult> {
+    const canonicalName = modelToolAliasTarget(toolCall.name) === undefined ? toolCall.name
+      : resolveModelToolAlias(toolCall.name, this.getSpecs().map(spec => spec.tool.name));
+    if (canonicalName !== toolCall.name) toolCall = { ...toolCall, name: canonicalName };
     const spec = this.findSpec(toolCall.name);
     if (spec === undefined) {
       return this.dispatchModelToolCallUnfenced(toolCall, opts);
@@ -836,7 +901,7 @@ export class ToolRouter {
     const spec = this.findSpec(toolCall.name);
     if (!spec) {
       return {
-        content: JSON.stringify({ error: `unknown tool: ${toolCall.name}` }),
+        content: JSON.stringify({ error: this.unknownToolError(toolCall.name) }),
         isError: true,
       };
     }
@@ -854,6 +919,7 @@ export class ToolRouter {
         callId: toolCall.id,
       });
       emitErrorEvent(opts.session.eventLog, toolCall.id, {
+            callId: toolCall.id,
         cause: "ledger_turn_non_read_only_tool_denied",
         message,
       });
@@ -905,6 +971,7 @@ export class ToolRouter {
     const initialPreflight = preflightToolCall(spec.tool, executionArgs, invocation, opts);
     if (initialPreflight !== null) return initialPreflight;
     let forcedApprovalReason: string | undefined;
+    let safetyCheckAsk = false;
     let preHookPermissionDecision: MergedHookPermissionDecision | undefined;
     let hookPermissionResult: HookPermissionResult | undefined;
     let prePreventContinuation: { readonly stopReason?: string } | undefined;
@@ -975,6 +1042,7 @@ export class ToolRouter {
           callId: toolCall.id,
         });
         emitErrorEvent(opts.session.eventLog, toolCall.id, {
+            callId: toolCall.id,
           cause: "pre_hook_denied",
           message,
         });
@@ -1047,6 +1115,7 @@ export class ToolRouter {
             );
           }
           emitErrorEvent(opts.session.eventLog, toolCall.id, {
+            callId: toolCall.id,
             cause:
               guardianPermissionDecision.source === "pre-tool-use-hook"
                 ? "permission_denied:hook"
@@ -1061,6 +1130,8 @@ export class ToolRouter {
           forcedApprovalReason =
             guardianPermissionDecision.message ??
             "permission mode requested approval";
+          safetyCheckAsk =
+            guardianPermissionDecision.decisionReason?.type === "safetyCheck";
           if (guardianPermissionDecision.source === "pre-tool-use-hook") {
             emitWarningEvent(
               opts.session.eventLog,
@@ -1088,6 +1159,9 @@ export class ToolRouter {
     if (approvalPreflight !== null) return approvalPreflight;
     // Fixed before any prompt: an approval grants this root and no other.
     const approvalRoot = approvalRootForDispatch(toolCall.name, executionArgs);
+    // Also before any prompt: the files this call reads or changes, so the
+    // tool acts only on the ones it was checked against.
+    const boundTargets = observeBoundTargets(spec.tool, executionArgs);
     const executionPayload = buildPayloadForArgs(routed.payload, executionArgs);
     const executionInvocation: ToolInvocation = {
       ...invocation,
@@ -1122,6 +1196,7 @@ export class ToolRouter {
       ...(forcedApprovalReason !== undefined
         ? { retryReason: forcedApprovalReason }
         : {}),
+      ...(safetyCheckAsk ? { safetyCheck: true } : {}),
     };
 
     const toolAbortController = new AbortController();
@@ -1192,8 +1267,12 @@ export class ToolRouter {
       const result = await orchestrateToolCall({
         tool: spec.tool,
         approvalCtx,
+        ...(opts.getActiveTurnId !== undefined
+          ? { getActiveTurnId: opts.getActiveTurnId }
+          : {}),
         ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
         approvalPolicy: effectiveApprovalPolicy,
+        requestedApprovalPolicy: opts.approvalPolicy,
         sandboxMode: opts.sandboxMode,
         payload: executionPayload,
         ...(activeExecPolicy !== undefined
@@ -1238,7 +1317,7 @@ export class ToolRouter {
           orchestrateDispatchAttempt += 1;
           const executionPreflight = preflightToolCall(spec.tool, executionArgs, invocation, opts);
           if (executionPreflight !== null) return executionPreflight;
-          const dispatchArgs = filesystemRootsForDispatch(
+          const dispatchArgs = withBoundTargets(filesystemRootsForDispatch(
             toolCall.name,
             executionArgs,
             {
@@ -1247,7 +1326,7 @@ export class ToolRouter {
               sandboxMode: sandbox,
               session: opts.session,
             },
-          );
+          ), boundTargets);
           const dispatchPayload =
             dispatchArgs === executionArgs
               ? executionPayload
@@ -1264,9 +1343,11 @@ export class ToolRouter {
             runtimeCallContext,
             {
               approvalPolicy: effectiveApprovalPolicy,
+              requestedApprovalPolicy: opts.approvalPolicy,
               requestedSandboxMode: opts.sandboxMode,
               sandboxMode: sandbox,
               approvalResolved: dispatchContext.approvalResolved,
+              ...(dispatchContext.mcpNoFsWritesApproved === true ? { mcpNoFsWritesApproved: true } : {}),
               ...(dispatchContext.additionalPermissions !== undefined
                 ? {
                     additionalPermissions:
@@ -1277,11 +1358,16 @@ export class ToolRouter {
               invocation: dispatchInvocation,
             },
           );
-          return runAdmittedToolCall({
+          const observationTool = await toolStage("sandbox_broker", () => prepareShellObservation(
+            spec.tool, dispatchArgs, opts.turn.cwd, opts.session.services.sandboxExecutionBroker,
+            { owner: opts.session, ordinaryPathSandboxed: sandboxModeRequiresPlatformIsolation(sandbox) }));
+          const executionTool = observationTool ?? spec.tool;
+          const admitted = () => runAdmittedToolCall({
             session: opts.session,
             turnId: opts.turn.subId,
             callId: toolCall.id,
-            tool: spec.tool,
+            tool: executionTool,
+            requireDurable: Boolean(opts.postHooks?.some(hook => !autoFixPostToolHookIsInactive(hook)) || opts.failureHooks?.length),
             args: dispatchArgs,
             signal: toolAbortController.signal,
             ...(orchestrateDispatchAttempt > 1
@@ -1291,7 +1377,7 @@ export class ToolRouter {
               executeToolDispatch(
                 rawDispatchOptions(dispatchRawArgs, {
                   ...withoutPermissionEvaluator(opts),
-                  tool: spec.tool,
+                  tool: executionTool,
                   parsedArgs: dispatchArgs,
                   invocation: dispatchInvocation,
                   preHooks: [],
@@ -1310,6 +1396,11 @@ export class ToolRouter {
                 }),
               ),
           });
+          // A call scheduled next to others as read-only that cannot take the
+          // read-only route may write: it runs only once nothing else runs.
+          return observationTool === undefined && opts.runAloneOffReadOnlyRoute !== undefined
+            ? opts.runAloneOffReadOnlyRoute(admitted)
+            : admitted();
         },
       });
       markLoadedToolNamesDiscovered(
@@ -1327,7 +1418,7 @@ export class ToolRouter {
       ) {
         opts.abortController.abort(err.message);
       }
-      return toolDispatchErrorResult(err, opts.session);
+      return toolDispatchErrorResult(err, opts.session, spec.tool.name);
     } finally {
       opts.signal?.removeEventListener("abort", forwardAbort);
       clearApprovalResponseKey(opts.session, toolCall.id);
@@ -1507,38 +1598,6 @@ function rawPayloadArguments(payload: ToolPayload): string {
   }
 }
 
-const AGENC_INTERNAL_ARG_PREFIX = "__agenc";
-
-/**
- * Drop every `__agenc*` key from model-supplied tool-call arguments.
- *
- * `__agenc*` keys (e.g. `__agencSessionAllowedRoots`, `__agencSessionId`)
- * are a TRUSTED INTERNAL channel the runtime injects post-approval to
- * scope filesystem confinement. A model that emits them directly could
- * widen its own allowed roots (audit #1/#2/#4). We strip them at the
- * dispatch boundary so the only `__agenc*` values that ever reach
- * `tool.execute` are those the runtime itself adds afterwards. Returns
- * the input untouched when there is nothing to strip.
- */
-function stripModelSuppliedAgenCInternalArgs(
-  input: Record<string, unknown>,
-): Record<string, unknown> {
-  let needsStrip = false;
-  for (const key of Object.keys(input)) {
-    if (key.startsWith(AGENC_INTERNAL_ARG_PREFIX)) {
-      needsStrip = true;
-      break;
-    }
-  }
-  if (!needsStrip) return input;
-  // Own data properties only: assigning a model's JSON `__proto__` key onto
-  // `{}` would make it the copy's prototype instead of an argument.
-  return Object.fromEntries(
-    Object.entries(input).filter(
-      ([key]) => !key.startsWith(AGENC_INTERNAL_ARG_PREFIX),
-    ),
-  );
-}
 
 function planFileContextForApproval(
   options: Pick<LiveToolDispatchOptions, "agencHome" | "session">,
@@ -1619,6 +1678,9 @@ function rawDispatchOptions(
     parsedArgs: opts.parsedArgs,
     signal: opts.abortController.signal,
     currentTurnId: opts.turn.subId,
+    ...(opts.getActiveTurnId !== undefined
+      ? { getActiveTurnId: opts.getActiveTurnId }
+      : {}),
     eventLog: opts.session.eventLog,
     subId: opts.subId,
     tool: opts.tool,
@@ -1794,6 +1856,7 @@ export function attachPreflightRuntimeContext(
       classification: call.classification,
     }, {
       approvalPolicy: params.approvalPolicy,
+      requestedApprovalPolicy: params.approvalPolicy,
       requestedSandboxMode: params.sandboxMode,
       sandboxMode: params.sandboxMode,
       approvalResolved: false,
@@ -1823,6 +1886,7 @@ function preflightToolCall(
   });
   if (result !== null) {
     emitErrorEvent(invocation.session.eventLog, invocation.callId, {
+      callId: invocation.callId,
       cause: "schema_validation_failed",
       message: result.content,
     });
@@ -1837,7 +1901,28 @@ function workflowPolicyDenial(session: Session, source: string): Partial<ToolDis
   } : {};
 }
 
-function toolDispatchErrorResult(err: unknown, session?: Session): ToolDispatchResult {
+async function toolDispatchErrorResult(err: unknown, session?: Session, toolName?: string): Promise<ToolDispatchResult> {
+  if (err instanceof McpFilesystemApprovalRequiredError) {
+    return {
+      content: JSON.stringify({ error: err.message, retryable: false, executed: false }),
+      isError: true,
+      preventContinuation: true,
+      metadata: { retryable: false, executed: false, mcpFilesystemApprovalRequired: err.message },
+    };
+  }
+  const pending = toolName === "exec_command" ? readPendingPhysicalSettlement<ToolDispatchResult>(err) : undefined;
+  if (pending?.callerStop === "abort") {
+    // The admission boundary has already installed its unknown-effect poison
+    // and physical observer. Waiting here cannot defer that safety gate.
+    let reportTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const receipt = await Promise.race([
+        pending.settlement.then(result => result, () => null),
+        new Promise<null>(resolve => { reportTimer = setTimeout(() => resolve(null), 1100); }),
+      ]);
+      err = interruptedExecReport(err, receipt) ?? err;
+    } finally { if (reportTimer !== undefined) clearTimeout(reportTimer); }
+  }
   if (err instanceof LiveEffectMutationBlockedError) {
     // The gate refused a side-effecting call because an earlier effect has an
     // unknown outcome. Unattended runs stop on the first refusal and every
@@ -1869,7 +1954,13 @@ function toolDispatchErrorResult(err: unknown, session?: Session): ToolDispatchR
         : {}),
       metadata: {
         ...(approvalDenialEndsTurn(err)
-          ? { approvalDenied: true, approvalDeniedStage: err.stage }
+          ? {
+              approvalDenied: true,
+              approvalDeniedStage: err.stage,
+              ...(err.sandboxRefusal !== undefined
+                ? { approvalDeniedSandboxRefusal: err.sandboxRefusal }
+                : {}),
+            }
           : {}),
         approvalFailure: {
           decision: err.decision.kind,
@@ -1916,7 +2007,10 @@ export function routerFromRegistry(
       : {}),
     ...(unavailable?.has(tool.name) === true ? { unavailable: true } : {}),
   }));
-  return new ToolRouter(specs, opts);
+  return new ToolRouter(specs, {
+    ...(registry.toolPolicy !== undefined ? { toolPolicy: registry.toolPolicy } : {}),
+    ...opts,
+  });
 }
 
 /**

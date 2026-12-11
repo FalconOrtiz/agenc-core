@@ -1,3 +1,7 @@
+import { dispatchChildCodeModeTool } from "../tools/code-mode/child-dispatch.js";
+import { runtimeOptionsForChildSession } from "../one-shot-fast-mode.js";
+import { childSessionAuthority } from "../session/session-authority.js";
+import { isEffectReviewRequired, waitForEffectReview } from "../session/effect-review-gate.js";
 /**
  * runAgent — drive one subagent's run-turn loop.
  *
@@ -17,14 +21,18 @@
  * @module
  */
 
-import { normalize } from "node:path";
+import { attachExecOwnerBinding } from "../unified-exec/process-ownership.js";
+import { isAbsolute, normalize, resolve as resolvePath } from "node:path";
 import { inheritBuiltinToolProvenance } from "../tools/builtin-provenance.js";
+import { bindExecEscalationDiscovery, bindExecSessionDiscovery } from "../tools/exec-session-discovery.js";
 import { SESSION_BOUND_TOOL_SURFACE, type SessionBoundToolSurface } from "../tools/session-bound-surface.js";
+import { createToolSearchTool } from "../tools/system/tool-search.js";
 import { SYSTEM_SEARCH_TOOLS_NAME } from "../tools/system/tool-search-name.js";
 import {
   SESSION_ADVERTISED_TOOL_NAMES_ARG,
   SESSION_TOOL_CATALOG_SCOPE_ARG,
 } from "../tools/system/coding-common.js";
+import type { ToolCatalogEntry } from "../tools/types.js";
 import { filesystemRootsForDispatch } from "../tools/filesystem-dispatch-roots.js";
 import { unavailableToolResult } from "../tools/router.js";
 import {
@@ -33,10 +41,15 @@ import {
 } from "../tools/runtimes/context.js";
 import { attachReadOnlyDelegationReadGuard } from "../permissions/readonly-read-guard.js";
 import { LRUCache } from "lru-cache";
+import type { ExecutionAdmissionClient } from "../budget/admission-client.js";
+import { recordChildRoutingOutcome } from "./child-routing.js";
+import { childRoutingSupervisorCanFallback } from "./child-routing-retries.js";
+import { childFailureAllowsFallback } from "./child-routing-fallback.js";
 import { registerChildApprovalSession, revokeChildApprovalSession } from "./child-approval-context.js";
 import { bindLiveAgentSession } from "./live-session.js";
 import { createInertMcpManager } from "../mcp-client/inert-manager.js";
 import { assembleBaseInstructionsForModel } from "../prompts/system-prompt.js";
+import { PROCESS_SESSION_TOOLS } from "../tools/rare-tool-deferral.js";
 import { usesLocalToolProfile } from "../llm/wire/capability-gating.js";
 import { createChildAbortController } from "../utils/abortController.js";
 import type {
@@ -76,15 +89,20 @@ import {
   inspectReadOnlyCommand,
   prepareReadOnlyInspectionInvocation,
 } from "../permissions/readonly-inspection.js";
+import { worktreeShellWriteRefusal } from "./worktree-shell-confinement.js";
+import type { WorktreeWriteConfinement } from "../sandbox/worktree-confinement.js";
+import { routineRunOptions } from "../session/runtime-options.js";
 import { DEFAULT_MAX_RESULT_SIZE_CHARS } from "../constants/toolLimits.js";
 import {
   toRuntimeTools,
   type RuntimeTool as AgentRuntimeTool,
 } from "../llm/runtime-tool-projection.js";
 import type {
+  LLMTool as ChildLLMTool,
   ToolRegistry,
   ToolDispatchResult,
 } from "./_deps/tool-registry.js";
+import { COMPACT_CORE_SWITCH_DISCOVERIES, COMPACT_CORE_TOOL_NAMES } from "../tools/light-profile.js";
 import {
   safeStringify,
   type Tool,
@@ -116,7 +134,7 @@ import {
   type TurnContext,
 } from "../session/turn-context.js";
 import type { ProviderSelection } from "../session/provider-service.js";
-import { assertChildExecutionPlan, assertPreparedChildMatchesPlan, consentGrantCoversPlan, type ChildExecutionPlan } from "./cross-provider.js";
+import { assertChildExecutionPlan, assertPreparedChildMatchesPlan, consentGrantCoversPlan, currentChildProvider, type ChildExecutionPlan } from "./cross-provider.js";
 import type { LiveAgent } from "./control.js";
 import {
   createMailboxMetadata,
@@ -152,7 +170,7 @@ import {
   isFinal,
   type AgentStatus,
 } from "./status.js";
-import { childDispatchCertainty, childTerminalOutcome, type ChildTerminalOutcome, type ChildTerminalReason } from "./child-terminal.js";
+import { childDispatchCertainty, childTerminalOutcome, classifyChildFailure, type ChildTerminalOutcome, type ChildTerminalReason } from "./child-terminal.js";
 import { asRecord } from "../utils/record.js";
 import {
   attachSandboxExecutionBroker,
@@ -166,7 +184,10 @@ import {
 import { disposeSandboxExecutionBroker } from "../sandbox/execution-lifecycle.js";
 import { runAdmittedToolCall } from "../budget/admitted-tool-call.js";
 import { AdmissionDeniedError } from "../budget/admission-client.js";
+import { findToolTurnValidationIssue } from "../llm/tool-turn-validator.js";
 import type { AssistantOutputStreamSink } from "../contracts/assistant-output-stream.js";
+
+import { CompletedTaskResults } from "./completed-task-results.js";
 
 const inspectionBrokers = new WeakMap<Session, Map<string, SandboxExecutionBrokerLike>>();
 
@@ -179,6 +200,7 @@ export interface RunAgentParams {
   readonly parent: Session;
   readonly initialMessages: ReadonlyArray<LLMMessage>;
   readonly taskPrompt: string;
+  readonly exactOutput?: boolean;
   readonly worktree?: WorktreeHandle;
   /** Tool allowlist — filters the parent's catalog. Default: all. */
   readonly toolAllowlist?: ReadonlyArray<string>;
@@ -223,8 +245,11 @@ export interface RunAgentParams {
    * same live agent instead of getting AGENT_NOT_FOUND.
    */
   readonly keepAlive?: boolean;
+  /** Unattended assignments on a reusable worker also need a terminal summary. */
+  readonly summarizeAtStepLimit?: boolean;
   /** Correlation id for the initial task. Follow-up assignments replace it. */
   readonly taskId?: string;
+  readonly initialTurnId?: string;
   /** Exact commit captured at the start of this worktree-backed run. */
   readonly worktreeBaseCommit?: string;
   /** Internal cleanup evidence, including receipts that cannot be persisted. */
@@ -601,6 +626,15 @@ export function wrapProviderForAgentSummary(
 ): LLMProvider {
   const wrapped: LLMProvider = {
     name: provider.name,
+    ...(provider.tokenCountCapability !== undefined
+      ? { tokenCountCapability: provider.tokenCountCapability }
+      : {}),
+    ...(provider.validateRequest !== undefined
+      ? { validateRequest: (messages, options) => provider.validateRequest!(messages, options) }
+      : {}),
+    ...(provider.projectRequestForAccounting !== undefined
+      ? { projectRequestForAccounting: (messages, options) => provider.projectRequestForAccounting!(messages, options) }
+      : {}),
     chat: (messages, options) => provider.chat(messages, options),
     healthCheck: () => provider.healthCheck(),
     chatStream(messages, onChunk, options) {
@@ -1052,16 +1086,17 @@ function truncateReceiptField(value: string): string {
 function projectTaskReceiptForParent(
   receipt: TaskTurnReceipt,
 ): TaskTurnReceipt {
+  const { message, ...rest } = receipt;
   return {
-    ...receipt,
+    ...rest,
     ...(receipt.terminal !== undefined ? { terminal: {
       ...receipt.terminal,
       completedWork: truncateReceiptField(receipt.terminal.completedWork),
       unfinishedWork: truncateReceiptField(receipt.terminal.unfinishedWork),
     } } : {}),
-    ...(receipt.message !== undefined
-      ? { message: truncateReceiptField(receipt.message) }
-      : {}),
+    // Larger final answers use result_ref; never publish broken JSON.
+    ...(message !== undefined && Buffer.byteLength(message, "utf8") <= MAX_PARENT_RECEIPT_FIELD_BYTES
+      ? { message } : {}),
     ...(receipt.reason !== undefined
       ? { reason: truncateReceiptField(receipt.reason) }
       : {}),
@@ -1243,6 +1278,8 @@ function sendSubagentNotificationToParent(params: {
       : undefined;
   const content = formatSubagentNotification({
     agentPath: params.live.agentPath,
+    ...(params.receipt?.outcome === "completed" && params.receipt.message !== undefined
+      ? { resultRef: { agent_id: params.live.agentId, turn_id: params.receipt.turnId } } : {}),
     status:
       projectedReceipt === undefined
         ? params.live.status.value
@@ -1645,7 +1682,7 @@ const followupTurnStateByParent = new WeakMap<Session, ParentFollowupState>();
 const PARENT_FOLLOWUP_COALESCE_MS = 200;
 const PARENT_FOLLOWUP_RETRY_MAX_MS = 5_000;
 
-function requestParentFollowupTurn(params: {
+export function requestParentFollowupTurn(params: {
   readonly live: LiveAgent;
   readonly parent: Session;
 }): void {
@@ -1694,7 +1731,15 @@ function requestParentFollowupTurn(params: {
         followupTurnStateByParent.delete(parent);
         return;
       }
+      if (parent.rolloutStore?.hasPendingEffectReviews?.()) {
+        void waitForEffectReview(parent).then((allowed) => {
+          if (allowed && followupTurnStateByParent.get(parent) === state) schedule();
+          else followupTurnStateByParent.delete(parent);
+        });
+        return;
+      }
       state.submitInFlight = true;
+      let reviewRequired = false;
       let transientSubmitFailure = false;
       let suppressed = false;
       void parent
@@ -1707,6 +1752,10 @@ function requestParentFollowupTurn(params: {
         .catch((err) => {
           const message = err instanceof Error ? err.message : String(err);
           if (message === "Session submit hook is not installed") return;
+          if (isEffectReviewRequired(err)) {
+            reviewRequired = true;
+            return;
+          }
           transientSubmitFailure = true;
           state.transientFailureCount += 1;
           if (!state.transientFailureWarningReported) {
@@ -1729,6 +1778,13 @@ function requestParentFollowupTurn(params: {
           if (followupTurnStateByParent.get(parent) !== state) return;
           if (parent.abortController.signal.aborted || suppressed || parent.stoppedByUserSinceLastPrompt || state.generation !== parent.userStopGeneration) {
             followupTurnStateByParent.delete(parent);
+            return;
+          }
+          if (reviewRequired) {
+            void waitForEffectReview(parent).then((allowed) => {
+              if (allowed && followupTurnStateByParent.get(parent) === state) schedule();
+              else followupTurnStateByParent.delete(parent);
+            });
             return;
           }
           if (transientSubmitFailure && parent.mailbox.hasPending()) {
@@ -2245,6 +2301,8 @@ export function buildFilteredRegistry(
   opts: {
     readonly allowlist?: ReadonlyArray<string>;
     readonly childConversationId: string;
+    /** Snapshot visibility and keep capability discovery owned by this child. */
+    readonly lightMode?: boolean;
     readonly executionConstraint?: ReadOnlyDelegationConstraint;
     readonly worktree?: WorktreeHandle;
     readonly disabledTools?: ReadonlySet<string>;
@@ -2277,9 +2335,98 @@ export function buildFilteredRegistry(
     (allowed === null || allowed.has(name));
   const eligibleTools = base.tools.filter((tool) => isEligible(tool.name));
   const toolCatalogScope: ReadonlySet<string> = new Set(eligibleTools.map((tool) => tool.name));
+  const discoveredToolNames = new Set<string>();
+  const initialTools = opts.lightMode === true
+    ? new Map(base.toLLMTools().filter(tool => isEligible(tool.function.name))
+        .map(tool => [tool.function.name as string, tool]))
+    : undefined;
+  if (initialTools !== undefined && !eligibleTools.some(tool => tool.name === SYSTEM_SEARCH_TOOLS_NAME)) {
+    // Explicit tool policies can remove discovery. Keep permitted tools usable
+    // without adding the forbidden search capability back into the session.
+    for (const tool of eligibleTools) initialTools.set(tool.name, {
+      type: "function",
+      function: { name: tool.name, description: tool.description, parameters: tool.inputSchema },
+    });
+  }
+  // What the parent presented at spawn without discovery (native DeepSeek
+  // Light's stable core catalog). When the child's own exec yield, escalation
+  // or search loads one of these, nothing is announced and its spawn-time form
+  // stays, so the child's cached prompt holds. A compact parent's core tools
+  // switch once, as the parent's would: a selection of a compact core tool or a
+  // discovery of exec_command (an escalation notice), FileRead or
+  // system.searchTools moves the child to the parent's full core schemas. A
+  // child of a parent that had already switched starts with those.
+  const stableInitial: ReadonlySet<string> = initialTools === undefined
+    ? new Set()
+    : new Set([...base.getStableCatalogToolNames?.() ?? []].filter(name => initialTools.has(name)));
+  const discoverToolNames = (names: readonly string[]): void => {
+    for (const name of names) {
+      if (toolCatalogScope.has(name)) discoveredToolNames.add(name);
+    }
+  };
+  const inheritedExpansion = base.isCoreCatalogExpanded?.() === true;
+  let coreSelected = false;
+  const coreExpanded = (): boolean => inheritedExpansion || coreSelected ||
+    COMPACT_CORE_SWITCH_DISCOVERIES.some(name => discoveredToolNames.has(name));
+  let expandedForms: ReadonlyMap<string, ChildLLMTool> | undefined;
+  const expandedCoreForms = (): ReadonlyMap<string, ChildLLMTool> => {
+    expandedForms ??= new Map((base.toExpandedCoreLLMTools?.() ?? [])
+      .map((tool: ChildLLMTool) => [tool.function.name as string, tool]));
+    return expandedForms;
+  };
+  // A live exec session exposes polling and termination to Light children;
+  // other children follow the standard deferral of all three process tools.
+  const execSessionToolNames: readonly string[] = opts.lightMode === true
+    ? ["write_stdin", "kill_process"]
+    : PROCESS_SESSION_TOOLS;
+  // A sandbox notice that tells the model to retry with sandbox_permissions
+  // loads exec_command's full schema. A Light child presents its own
+  // discoveries; other children present the parent registry's tools, whose
+  // exec_command reports the advice to that registry itself.
+  const execEscalationAdvised = opts.lightMode === true
+    ? { onExecEscalationAdvised: () => discoverToolNames(["exec_command"]) }
+    : {};
+  const localSearch = opts.lightMode === true ? createToolSearchTool({
+    allowedPaths: [],
+    persistenceRootDir: "",
+    compactResults: true,
+    getToolCatalog: () => eligibleTools.map((tool): ToolCatalogEntry => ({
+      name: tool.name,
+      description: tool.description,
+      inputSchema: tool.inputSchema,
+      metadata: {
+        family: tool.metadata?.family ?? tool.name.split(".")[0] ?? "tool",
+        source: tool.metadata?.source ?? "builtin",
+        hiddenByDefault: tool.metadata?.hiddenByDefault ?? false,
+        mutating: tool.metadata?.mutating ?? tool.requiresApproval === true,
+        deferred: !initialTools?.has(tool.name),
+        ...(tool.metadata?.keywords !== undefined ? { keywords: tool.metadata.keywords } : {}),
+        ...(tool.metadata?.preferredProfiles !== undefined ? { preferredProfiles: tool.metadata.preferredProfiles } : {}),
+      },
+    })),
+    onDiscoverTools: (names) => {
+      discoverToolNames(names);
+      if (names.some(name => COMPACT_CORE_TOOL_NAMES.has(name))) coreSelected = true;
+    },
+  }) : undefined;
+  const searchTools = localSearch === undefined ? undefined
+    : async (args: Record<string, unknown>) => {
+      Object.defineProperty(args, SESSION_ADVERTISED_TOOL_NAMES_ARG, {
+        value: Object.freeze([...advertisedNames()]),
+        enumerable: false,
+        configurable: true,
+      });
+      return localSearch.execute(args);
+    };
   const wrappedTools = eligibleTools
     .map((tool) => {
-      const wrapped = wrapToolForChild(tool, { ...opts, toolCatalogScope });
+      const wrapped = wrapToolForChild(tool, {
+        ...opts,
+        toolCatalogScope,
+        onExecSessionYielded: () => discoverToolNames(execSessionToolNames),
+        ...execEscalationAdvised,
+        ...(searchTools !== undefined ? { searchTools } : {}),
+      });
       const sessionSurface = (wrapped as Tool & {
         readonly [SESSION_BOUND_TOOL_SURFACE]?: SessionBoundToolSurface;
       })[SESSION_BOUND_TOOL_SURFACE];
@@ -2315,10 +2462,29 @@ export function buildFilteredRegistry(
         parameters: tool.inputSchema,
       },
     }));
-  const advertisedLLMTools = () => {
+  // Light children keep the parent's visible set from spawn time plus what
+  // their own search discovered; other children follow the parent's registry.
+  const visibleLLMTools = () => {
+    if (initialTools !== undefined) {
+      return fallbackAdvertisedTools().flatMap(tool => {
+        const name = tool.function.name;
+        const initial = initialTools.get(name);
+        if (initial !== undefined && stableInitial.has(name)) {
+          return [coreExpanded() && !inheritedExpansion ? expandedCoreForms().get(name) ?? initial : initial];
+        }
+        if (discoveredToolNames.has(name)) return [tool];
+        return initial === undefined ? [] : [initial];
+      });
+    }
     const advertised = base.toLLMTools();
-    const visible = (advertised.length === 0 ? fallbackAdvertisedTools() : advertised)
+    const visible = advertised.length === 0 ? fallbackAdvertisedTools() : advertised;
+    const names = new Set(visible.map(tool => tool.function.name));
+    return [...visible, ...fallbackAdvertisedTools().filter(tool =>
+      discoveredToolNames.has(tool.function.name) && !names.has(tool.function.name))]
       .filter((tool) => isEligible(tool.function.name as string));
+  };
+  const advertisedLLMTools = () => {
+    const visible = visibleLLMTools();
     const session = opts.getSession?.();
     if (session === undefined || session === null) return visible;
     return visible.map((tool) => {
@@ -2337,6 +2503,9 @@ export function buildFilteredRegistry(
 
   return {
     get tools() {
+      // Retain eligible implementations for nested discovery and execution;
+      // schemas and dispatch remain gated by this child's advertised names.
+      if (opts.lightMode === true) return wrappedTools;
       const names = advertisedNames();
       return wrappedTools.filter((tool) => names.has(tool.name));
     },
@@ -2345,6 +2514,25 @@ export function buildFilteredRegistry(
     },
     getUnavailableToolNames() {
       return unavailable;
+    },
+    ...(opts.lightMode === true ? {
+      getDiscoveredToolNames: () => discoveredToolNames,
+      getLoadedDeferredToolNames: () => stableInitial.size === 0
+        ? discoveredToolNames
+        : new Set([...discoveredToolNames].filter(name => !stableInitial.has(name))),
+      getStableCatalogToolNames: () => stableInitial,
+      isCoreCatalogExpanded: coreExpanded,
+      expandCoreCatalog: () => { coreSelected = true; },
+      toExpandedCoreLLMTools: () => {
+        const forms = expandedCoreForms();
+        return advertisedLLMTools().map(tool => stableInitial.has(tool.function.name as string)
+          ? forms.get(tool.function.name as string) ?? tool : tool);
+      },
+      discoverToolNames,
+    } : {}),
+    async dispatchCodeModeNestedTool(call): Promise<ToolDispatchResult> {
+      if (unavailable.has(call.name)) return unavailableToolResult(call.name);
+      return dispatchChildCodeModeTool(call, wrappedByName.get(call.name), opts.getSession?.());
     },
     async dispatch(toolCall): Promise<ToolDispatchResult> {
       if (unavailable.has(toolCall.name)) {
@@ -2406,6 +2594,8 @@ export function buildFilteredRegistry(
         const prepared = await prepareChildToolCall(baseTool, parsedArgs, {
           ...opts,
           toolCatalogScope,
+          onExecSessionYielded: () => discoverToolNames(execSessionToolNames),
+          ...execEscalationAdvised,
           ...(binding.policy !== undefined ? { childToolPolicy: binding.policy } : {}),
         });
         if ("result" in prepared) return prepared.result;
@@ -2727,7 +2917,32 @@ export function injectChildToolArgs(
   // Source tool closures may belong to the root registry, so fill defaults
   // from the current Session rather than retaining an ancestor wrapper.
   const executionCwd = opts.worktree?.path ?? childSession?.sessionConfiguration.cwd;
-  return withChildToolDefaultCwd(injectedArgs, toolName, executionCwd);
+  return withChildToolDefaultCwd(
+    withChildShellDirectory(injectedArgs, toolName, executionCwd),
+    toolName,
+    executionCwd,
+  );
+}
+
+/**
+ * A shell tool is the parent's and resolved a relative directory against the
+ * parent's workspace root: `workdir: "src"` ran a worktree child's command in
+ * the checkout's src. The directory is the child's.
+ */
+function withChildShellDirectory(
+  args: Record<string, unknown>,
+  toolName: string,
+  executionCwd: string | undefined,
+): Record<string, unknown> {
+  const field = CHILD_SHELL_TOOLS.has(toolName) ? WORKTREE_CWD_FIELD_BY_TOOL[toolName] : undefined;
+  const value = field === undefined ? undefined : args[field];
+  if (
+    field === undefined || executionCwd === undefined || typeof value !== "string" ||
+    value.trim().length === 0 || isAbsolute(value)
+  ) {
+    return args;
+  }
+  return { ...args, [field]: resolvePath(executionCwd, value) };
 }
 
 /** Path normalization only: permission review must not receive new authority. */
@@ -2765,6 +2980,9 @@ function withChildToolDefaultCwd(
 }
 
 const CHILD_FILE_CWD_TOOLS = new Set(["FileRead", "Write", "Edit", "MultiEdit"]);
+
+/** The shell tools: a worktree child's commands change files inside its worktree only. */
+const CHILD_SHELL_TOOLS = new Set(["exec_command", "write_stdin", "system.bash"]);
 
 /** Tools pinned to the child's worktree, and the argument that carries it. */
 export const WORKTREE_CWD_FIELD_BY_TOOL: Readonly<Record<string, string>> = {
@@ -2825,10 +3043,16 @@ function wrapToolForChild(
     readonly sandboxExecutionBroker?: SandboxExecutionBrokerLike;
     readonly getSession?: () => Session | null | undefined;
     readonly toolCatalogScope?: ReadonlySet<string>;
+    readonly searchTools?: Tool["execute"];
+    readonly onExecSessionYielded?: () => void;
+    readonly onExecEscalationAdvised?: () => void;
   },
 ): Tool {
   const inherited = childToolBindings.get(tool);
-  const source = inherited?.source ?? tool;
+  const original = inherited?.source ?? tool;
+  const source = opts.searchTools !== undefined && original.name === SYSTEM_SEARCH_TOOLS_NAME
+    ? inheritBuiltinToolProvenance(original, { ...original, execute: opts.searchTools })
+    : original;
   const parentPolicy = inherited?.policy;
   const currentPolicy = opts.childToolPolicy;
   const policy: ChildToolPolicy | undefined = parentPolicy === undefined
@@ -2841,8 +3065,23 @@ function wrapToolForChild(
         : parentPolicy(candidate, currentDecision.updatedInput ?? input);
     };
   const executionOpts = { ...opts, ...(policy !== undefined ? { childToolPolicy: policy } : {}) };
+  const confinedShell = CHILD_SHELL_TOOLS.has(source.name) &&
+    childWorktreeConfinement(opts) !== undefined;
   const wrapped = inheritBuiltinToolProvenance(source, {
     ...source,
+    // Before any approval is asked for and before each attempt: a worktree
+    // child's command that would change files outside its worktree is a
+    // recoverable input error, never a permission denial (a workflow child's
+    // denied approval ends the whole Goal run as policy_denied).
+    ...(confinedShell ? {
+      preflight(args: Readonly<Record<string, unknown>>) {
+        const refusal = childWorktreeShellRefusal(source.name, args, opts);
+        if (refusal !== undefined) {
+          return { code: "worktree_write_confinement", message: refusal };
+        }
+        return source.preflight?.(args) ?? null;
+      },
+    } : {}),
     ...(policy !== undefined || (source.checkPermissions !== undefined && CHILD_FILE_CWD_TOOLS.has(source.name)) ? {
       async checkPermissions(input, context) {
         if (input === null || typeof input !== "object" || Array.isArray(input)) {
@@ -2885,9 +3124,8 @@ function wrapToolForChild(
     } : {}),
     async execute(args) {
       const prepared = await prepareChildToolCall(source, args, executionOpts);
-      return "result" in prepared
-        ? prepared.result
-        : source.execute(prepared.args);
+      if ("result" in prepared) return prepared.result;
+      return source.execute(prepared.args);
     },
   });
   childToolBindings.set(wrapped, { source, ...(policy !== undefined ? { policy } : {}) });
@@ -2977,6 +3215,42 @@ function attachChildToolSearchScope(
   }
 }
 
+/** The worktree a child's commands write in: its own, or the one its caller works in. */
+function childWorktreeConfinement(opts: {
+  readonly worktree?: WorktreeHandle;
+  readonly sandboxExecutionBroker?: SandboxExecutionBrokerLike;
+}): WorktreeWriteConfinement | undefined {
+  if (opts.worktree !== undefined) {
+    return { worktree: opts.worktree.path, checkout: opts.worktree.gitRoot };
+  }
+  return opts.sandboxExecutionBroker?.worktreeConfinement;
+}
+
+/**
+ * Why a worktree child's shell call may not run: it would change files
+ * outside the worktree. The temp folder is the one its commands get as
+ * TMPDIR, picked the way runtimeSandboxForExec picks it.
+ */
+function childWorktreeShellRefusal(
+  toolName: string,
+  args: Readonly<Record<string, unknown>>,
+  opts: {
+    readonly worktree?: WorktreeHandle;
+    readonly sandboxExecutionBroker?: SandboxExecutionBrokerLike;
+    readonly getSession?: () => Session | null | undefined;
+  },
+): string | undefined {
+  if (!CHILD_SHELL_TOOLS.has(toolName)) return undefined;
+  const confinement = childWorktreeConfinement(opts);
+  if (confinement === undefined) return undefined;
+  const session = opts.getSession?.();
+  const routine = routineRunOptions(session);
+  const tempRoot = routine !== undefined
+    ? routine.scratchRoot ?? confinement.worktree
+    : session?.services.runtimeOptions?.sessionTempRoot;
+  return worktreeShellWriteRefusal(toolName, args, confinement, tempRoot);
+}
+
 async function prepareChildToolCall(
   tool: Tool,
   args: Record<string, unknown>,
@@ -2987,6 +3261,8 @@ async function prepareChildToolCall(
     readonly sandboxExecutionBroker?: SandboxExecutionBrokerLike;
     readonly getSession?: () => Session | null | undefined;
     readonly toolCatalogScope?: ReadonlySet<string>;
+    readonly onExecSessionYielded?: () => void;
+    readonly onExecEscalationAdvised?: () => void;
   },
 ): Promise<
   | { readonly args: Record<string, unknown> }
@@ -3019,7 +3295,7 @@ async function prepareChildToolCall(
   // error the model reads and recovers from: a deny at the permission check
   // would end a whole Goal run (a workflow child's denied approval is
   // WorkflowApprovalFailure, policy_denied).
-  const outsideWorktree = worktreeWriteRefusal(tool.name, policyResult.args, opts.worktree?.path);
+  const outsideWorktree = worktreeWriteRefusal(tool.name, policyResult.args, opts.worktree?.path, childSession);
   if (outsideWorktree !== undefined) {
     return { result: { content: safeStringify({ error: outsideWorktree }), isError: true, metadata: { childPolicyDenied: true } } };
   }
@@ -3028,6 +3304,12 @@ async function prepareChildToolCall(
     injectChildToolArgs(policyResult.args, tool.name, opts),
     childSession,
   );
+  // Checked again on the arguments that run, with the child's directory in
+  // place. The sandbox confines what a command line does not show.
+  const shellOutsideWorktree = childWorktreeShellRefusal(tool.name, childArgs, opts);
+  if (shellOutsideWorktree !== undefined) {
+    return { result: { content: safeStringify({ error: shellOutsideWorktree }), isError: true, metadata: { childPolicyDenied: true } } };
+  }
   // Policy replacement and signed child-argument copies omit non-enumerable
   // fields. Preserve the authenticated per-attempt grant, not model-provided
   // private keys, so the execution sink does not fall back to the base sandbox.
@@ -3046,6 +3328,7 @@ async function prepareChildToolCall(
       configurable: true,
     });
   }
+  attachExecOwnerBinding(childArgs, childSession?.unifiedExecOwnerBinding);
   if (tool.name === SYSTEM_SEARCH_TOOLS_NAME) {
     attachChildToolSearchScope(childArgs, advertisedToolNames, opts.toolCatalogScope);
   }
@@ -3079,6 +3362,15 @@ async function prepareChildToolCall(
     const runtimeSandbox = broker.runtimeSandbox("child_agent");
     if (runtimeSandbox === undefined) throw new Error("Read-only inspection requires platform isolation");
     attachReadOnlyInspectionInvocation(childArgs, prepareReadOnlyInspectionInvocation(inspected.invocation, runtimeSandbox));
+  }
+  if (tool.name === "exec_command" && opts.onExecSessionYielded !== undefined) {
+    // Both admitted registry dispatch and direct tool execution use this final
+    // argument object. Bind after every policy rewrite and authority injection.
+    bindExecSessionDiscovery(childArgs, opts.onExecSessionYielded);
+  }
+  if ((tool.name === "exec_command" || tool.name === "write_stdin") &&
+      opts.onExecEscalationAdvised !== undefined) {
+    bindExecEscalationDiscovery(childArgs, opts.onExecEscalationAdvised);
   }
   return { args: childArgs };
 }
@@ -3195,6 +3487,33 @@ function buildChildModelInfo(
     ...parentModelInfo,
     slug: sessionConfiguration.collaborationMode.model,
   };
+}
+
+/** Leading plain-text system messages of an inherited history that are not an invocation seed. */
+function leadingSystemMessageCount(history: readonly LLMMessage[]): number {
+  let count = 0;
+  while (count < history.length) {
+    const message = history[count]!;
+    if (message.role !== "system" || typeof message.content !== "string" ||
+        message.runtimeOnly?.agentInvocation !== undefined) break;
+    count += 1;
+  }
+  return count;
+}
+
+/**
+ * An inherited tool result carries the seal of the run that produced it (the
+ * parent's). The child's rollout accepts only results sealed for the child's
+ * own run, so the inherited copy drops the parent's seal and is sealed again
+ * when the child writes it. Nothing the provider receives changes.
+ */
+function withoutOtherRunToolResultSeal(message: LLMMessage, childRunId: string): LLMMessage {
+  const seal = message.runtimeOnly?.toolResultIntegrity;
+  if (seal === undefined || seal.runId === childRunId) return message;
+  const { toolResultIntegrity: _otherRunSeal, ...runtimeOnly } = message.runtimeOnly!;
+  if (Object.keys(runtimeOnly).length > 0) return { ...message, runtimeOnly };
+  const { runtimeOnly: _runtimeOnly, ...unsealed } = message;
+  return unsealed;
 }
 
 function splitInitialMessages(
@@ -3332,9 +3651,19 @@ function prepareChildSessionAuthority(
       ...(params.providerSelection !== undefined ? { crossProvider: true } : {}),
     },
   );
+  // A worktree child's commands write inside its worktree only; its
+  // descendants inherit that through their own forks.
   const sandboxExecutionBroker =
     params.parent.services.sandboxExecutionBroker?.forkForCwd(
       sessionConfiguration.cwd,
+      params.worktree !== undefined
+        ? {
+            worktreeConfinement: {
+              worktree: params.worktree.path,
+              checkout: params.worktree.gitRoot,
+            },
+          }
+        : {},
     );
   return {
     sessionConfiguration,
@@ -3342,12 +3671,20 @@ function prepareChildSessionAuthority(
   };
 }
 
-function buildChildSession(
+/** Construction failed before the caller could retain the child Session. */
+class ChildConstructionCleanupError extends AggregateError {
+  constructor(constructionError: unknown, cleanupError: unknown) {
+    super([constructionError, cleanupError], "child construction and exec cleanup failed");
+  }
+}
+
+async function buildChildSession(
   params: RunAgentParams,
   provider: LLMProvider,
   authority: ChildSessionAuthority,
   terminalResult: () => ChildRunTerminalResult,
-): ChildSession {
+  executionAdmission?: ExecutionAdmissionClient,
+): Promise<ChildSession> {
   const { sessionConfiguration, sandboxExecutionBroker } = authority;
   if (sandboxExecutionBroker !== undefined) {
     initializeForkedLspServerManager(
@@ -3358,6 +3695,7 @@ function buildChildSession(
   }
   let childSession: ChildSession | undefined;
   const registry = buildFilteredRegistry(params.parent.services.registry, {
+    lightMode: params.parent.services.runtimeOptions.lightMode === true,
     ...(params.live.metadata.executionConstraint !== undefined ? { executionConstraint: params.live.metadata.executionConstraint } : {}),
     allowlist:
       params.toolAllowlist ?? params.live.role.config.allowlist ?? undefined,
@@ -3377,146 +3715,144 @@ function buildChildSession(
     getSession: () => childSession,
   });
 
-  childSession = new ChildSession({
-    conversationId: params.live.agentId,
-    fileReadScope: params.parent.fileReadScope,
-    roleWorkspace: params.parent.roleWorkspace,
-    // A worktree changes execution cwd, never the role trust domain or its
-    // canonical executable catalog. Clone the complete parent envelope so a
-    // nested Agent call cannot silently fall back to built-ins/config roles.
-    agentDefinitions: {
-      agentRoleWorkspaceId: params.parent.agentDefinitions.agentRoleWorkspaceId,
-      activeAgents: [...params.parent.agentDefinitions.activeAgents],
-      ...(params.parent.agentDefinitions.allAgents !== undefined
-        ? { allAgents: [...params.parent.agentDefinitions.allAgents] }
-        : {}),
-      ...(params.parent.agentDefinitions.allowedAgentTypes !== undefined
-        ? {
-            allowedAgentTypes: [
-              ...params.parent.agentDefinitions.allowedAgentTypes,
-            ],
-          }
-        : {}),
-    },
-    initialState: {
-      sessionConfiguration: { ...sessionConfiguration, provider },
-      history: [],
-    },
-    features: params.parent.features,
-    mcpManagerOwnership: "borrowed",
-    services: {
-      ...params.parent.services,
-      readOnlyDelegation: params.live.metadata.executionConstraint,
-      provider,
-      // A provider service is session-owned. Do not let the parent's service
-      // survive the spread above and silently override the forked provider in
-      // the ChildSession constructor.
-      providerService: params.parent.providerService.forkForChild(provider, {
-        provider: params.providerSelection?.provider ??
-          params.parent.providerService.current().provider,
-        model: sessionConfiguration.collaborationMode.model,
-      }, params.plan?.crossProvider ? params.plan.route : undefined),
-      providerEnvironment: params.parent.providerService.environment(),
-      registry,
-      ...(params.parent.services.executionAdmission !== undefined
-        ? {
-            executionAdmission:
-              params.parent.services.executionAdmission.forSession({
-                runId: params.live.agentId,
-                sessionId: params.live.agentId,
-                parentRunId:
-                  params.parent.services.executionAdmission.scope.runId,
-                // Give each spawned child its OWN admission parent-scope (its
-                // agentId) instead of sharing the parent's single bucket. A
-                // shared scope capped the whole fan-out at `parent: 4`
-                // concurrent streams regardless of swarm size; per-child scopes
-                // let N workers actually run in parallel, bounded by the
-                // provider/workspace/global limits (the real backstop).
-                parentScopeId: params.live.agentId,
-              }),
-          }
-        : {}),
-      // A child has no independently owned MCP transport in this path. Never
-      // retain the parent's manager or its live tool closures under a forked
-      // sandbox authority; refresh is deliberately inert and local.
-      mcpManager: createInertMcpManager(),
-      lspManager: undefined,
-      ...(sandboxExecutionBroker !== undefined
-        ? { sandboxExecutionBroker }
-        : {}),
-      // Startup-prewarm handles are session-owned; sharing the parent's store
-      // lets a child consume or clear the parent's provider resources.
-      startupPrewarm: undefined,
-      querySource: params.querySource ?? params.parent.services.querySource,
-      ...(params.deferInteractiveApprovals !== undefined ? {
-        deferInteractiveApprovals: (toolName: string) => {
-          params.deferInteractiveApprovals!(toolName);
-          childSession?.abortController.abort("background maintenance requires approval");
-        },
-      } : {}),
-      // Permission mode is parent-owned live authority. Sharing the registry
-      // keeps persistent children from retaining a more permissive spawn-time
-      // snapshot after the parent downgrades the session.
-      permissionModeRegistry: params.parent.permissionModeRegistry,
-    },
-    jsRepl: params.parent.jsRepl,
-    config: buildChildConfig(params.parent, sessionConfiguration),
-    modelInfo: buildChildModelInfo(params.parent, sessionConfiguration, params.modelInfo),
-  });
-  params.live.configSnapshot = threadConfigSnapshot(
-    sessionConfiguration,
-  ) as unknown as Record<string, unknown>;
-  if (params.plan !== undefined) {
-    params.live.configSnapshot = {
-      ...params.live.configSnapshot,
-      provider: params.plan.destination.provider,
-      model: params.plan.destination.model,
-      reasoningEffort: params.plan.reasoningEffort,
-      executionPlan: params.plan,
-    };
-  }
-  if (params.providerSelection !== undefined) {
-    // TODO(phase 4): project provider/model and reconciled child cost into the
-    // protocol/native worker status together with the admission run ID.
-    params.live.configSnapshot = {
-      ...params.live.configSnapshot,
-      crossProvider: {
-        ...params.providerSelection,
-        policy: "user-or-managed-agents-v1",
-      },
-    };
-  }
-
+  const execOwnerBinding = params.parent.createChildExecLifetime?.(params.live.agentId)?.bind();
   try {
-    const childRolloutStore = mountChildRunJournal({
-      parent: params.parent,
-      child: childSession,
-      originator: "agenc-subagent",
-      terminalResult,
-      ...(params.plan !== undefined ? { destination: params.plan.destination } : {}),
+    childSession = new ChildSession({
+      conversationId: params.live.agentId,
+      unifiedExecOwnership: { kind: "borrowed", binding: execOwnerBinding },
+      fileReadScope: params.parent.fileReadScope,
+      roleWorkspace: params.parent.roleWorkspace,
+      // A worktree changes execution cwd, never the role trust domain or its
+      // canonical executable catalog. Clone the complete parent envelope so a
+      // nested Agent call cannot silently fall back to built-ins/config roles.
+      agentDefinitions: {
+        agentRoleWorkspaceId: params.parent.agentDefinitions.agentRoleWorkspaceId,
+        activeAgents: [...params.parent.agentDefinitions.activeAgents],
+        ...(params.parent.agentDefinitions.allAgents !== undefined
+          ? { allAgents: [...params.parent.agentDefinitions.allAgents] }
+          : {}),
+        ...(params.parent.agentDefinitions.allowedAgentTypes !== undefined
+          ? {
+              allowedAgentTypes: [
+                ...params.parent.agentDefinitions.allowedAgentTypes,
+              ],
+            }
+          : {}),
+      },
+      initialState: {
+        sessionConfiguration: { ...sessionConfiguration, provider },
+        history: [],
+      },
+      features: params.parent.features,
+      mcpManagerOwnership: "borrowed",
+      services: {
+        ...params.parent.services,
+        runtimeOptions: runtimeOptionsForChildSession(params.parent.services.runtimeOptions),
+        readOnlyDelegation: params.live.metadata.executionConstraint,
+        provider,
+        // A provider service is session-owned. Do not let the parent's service
+        // survive the spread above and silently override the forked provider in
+        // the ChildSession constructor.
+        providerService: params.parent.providerService.forkForChild(provider, {
+          provider: params.providerSelection?.provider ??
+            params.parent.providerService.current().provider,
+          model: sessionConfiguration.collaborationMode.model,
+        }, params.plan?.crossProvider ? params.plan.route : undefined),
+        // The child's own copy of its parent's tool authority, taken here at
+        // creation: its tools never fall back to the parent's at call time.
+        ...childSessionAuthority(params.parent),
+        registry,
+        // Explicitly shadow the inherited service even for admission-free embeds.
+        executionAdmission,
+        // A child has no independently owned MCP transport in this path. Never
+        // retain the parent's manager or its live tool closures under a forked
+        // sandbox authority; refresh is deliberately inert and local.
+        mcpManager: createInertMcpManager(),
+        lspManager: undefined,
+        ...(sandboxExecutionBroker !== undefined
+          ? { sandboxExecutionBroker }
+          : {}),
+        // Startup-prewarm handles are session-owned; sharing the parent's store
+        // lets a child consume or clear the parent's provider resources.
+        startupPrewarm: undefined,
+        querySource: params.querySource ?? params.parent.services.querySource,
+        ...(params.deferInteractiveApprovals !== undefined ? {
+          deferInteractiveApprovals: (toolName: string) => {
+            params.deferInteractiveApprovals!(toolName);
+            childSession?.abortController.abort("background maintenance requires approval");
+          },
+        } : {}),
+        // Permission mode is parent-owned live authority. Sharing the registry
+        // keeps persistent children from retaining a more permissive spawn-time
+        // snapshot after the parent downgrades the session.
+        permissionModeRegistry: params.parent.permissionModeRegistry,
+      },
+      jsRepl: params.parent.jsRepl,
+      config: buildChildConfig(params.parent, sessionConfiguration),
+      modelInfo: buildChildModelInfo(params.parent, sessionConfiguration, params.modelInfo),
     });
-    if (childRolloutStore) {
-      params.live.rolloutPath = childRolloutStore.rolloutPath;
+    params.live.configSnapshot = threadConfigSnapshot(
+      sessionConfiguration,
+    ) as unknown as Record<string, unknown>;
+    if (params.plan !== undefined) {
+      params.live.configSnapshot = {
+        ...params.live.configSnapshot,
+        provider: params.plan.destination.provider,
+        model: params.plan.destination.model,
+        reasoningEffort: params.plan.reasoningEffort,
+        executionPlan: params.plan,
+      };
     }
-  } catch (err) {
-    if (err instanceof TerminalRunEpochOpenError) throw err;
-    const requiresCanonicalJournal =
-      childSession.services.executionAdmission !== undefined ||
-      childSession.services.admissionRequired !== false;
-    if (!requiresCanonicalJournal) {
-      emitWarning(
-        params.parent.eventLog,
-        params.parent.nextInternalSubId(),
-        "subagent_rollout_init_failed",
-        err instanceof Error ? err.message : String(err),
-      );
-    } else {
-      throw err;
+    if (params.providerSelection !== undefined) {
+      // TODO(phase 4): project provider/model and reconciled child cost into the
+      // protocol/native worker status together with the admission run ID.
+      params.live.configSnapshot = {
+        ...params.live.configSnapshot,
+        crossProvider: {
+          ...params.providerSelection,
+          policy: "user-or-managed-agents-v1",
+        },
+      };
     }
-  }
 
-  registerChildApprovalSession(childSession, params.parent);
-  return childSession;
+    try {
+      const childRolloutStore = mountChildRunJournal({
+        parent: params.parent,
+        child: childSession,
+        originator: "agenc-subagent",
+        terminalResult,
+        ...(params.plan !== undefined ? { destination: params.plan.destination } : {}),
+      });
+      if (childRolloutStore) {
+        params.live.rolloutPath = childRolloutStore.rolloutPath;
+      }
+    } catch (err) {
+      if (err instanceof TerminalRunEpochOpenError) throw err;
+      const requiresCanonicalJournal =
+        childSession.services.executionAdmission !== undefined ||
+        childSession.services.admissionRequired !== false;
+      if (!requiresCanonicalJournal) {
+        emitWarning(
+          params.parent.eventLog,
+          params.parent.nextInternalSubId(),
+          "subagent_rollout_init_failed",
+          err instanceof Error ? err.message : String(err),
+        );
+      } else {
+        throw err;
+      }
+    }
+
+    registerChildApprovalSession(childSession, params.parent);
+    return childSession;
+  } catch (error) {
+    try {
+      await execOwnerBinding?.prepareForDurableClose();
+    } catch (cleanupError) {
+      throw new ChildConstructionCleanupError(error, cleanupError);
+    }
+    throw error;
+  }
 }
 
 /** A forked session must not carry the parent's model-specific base prompt. */
@@ -3555,18 +3891,48 @@ export async function* runAgent(
 ): AsyncGenerator<RunAgentProgressEvent, RunAgentResult, void> {
   const startedAt = Date.now();
   let revokeLiveSession: (() => void) | undefined;
-  let turnId: string = crypto.randomUUID();
+  let turnId: string = params.initialTurnId ?? crypto.randomUUID();
   const { live, parent } = params;
   let childSession: ChildSession | null = null;
+  let childConstructionCleanupError: ChildConstructionCleanupError | undefined;
+  let workerAdmission: ExecutionAdmissionClient | undefined;
+  let taskAdmission: ExecutionAdmissionClient | undefined;
+  let workerAdmissionReleased = false;
+  const releaseTaskAdmission = (): void => {
+    const previous = taskAdmission;
+    taskAdmission = undefined;
+    if (previous !== workerAdmission) previous?.release?.();
+  };
+  const releaseWorkerAdmission = (): void => {
+    releaseTaskAdmission();
+    if (!workerAdmissionReleased) {
+      workerAdmissionReleased = true;
+      workerAdmission?.release?.();
+    }
+  };
+  const bindTaskAdmission = (taskId: string | undefined, plan?: ChildExecutionPlan): void => {
+    const identity = taskId ?? plan?.task.id;
+    if (plan?.budgetAllocation?.maxCostUsd !== undefined && workerAdmission === undefined) {
+      throw new Error("child cost cap requires execution admission");
+    }
+    const next = workerAdmission === undefined || identity === undefined ? undefined :
+      workerAdmission.forSession({ sessionId: live.agentId, taskId: identity,
+        ...(plan?.budgetAllocation?.maxCostUsd !== undefined ? { maxCostUsd: plan.budgetAllocation.maxCostUsd } : {}),
+      });
+    releaseTaskAdmission();
+    taskAdmission = next;
+  };
   let ownedChildProvider: LLMProvider | null = null;
   let ownedPreparedProvider: LLMProvider | null = null;
   let unsubscribeCrossPolicy: (() => void) | null = null;
+  let crossPolicyWasRevoked = false;
   let childSandboxExecutionBroker: SandboxExecutionBrokerLike | undefined;
   let unsubscribeChildUsage: (() => void) | null = null;
   let forwardMergedAbort: (() => void) | null = null;
   let roleTimeoutHandle: ReturnType<typeof setTimeout> | null = null;
-  let currentTaskId = params.taskId;
+  let currentTaskId: string | undefined = params.taskId ?? turnId;
   let currentTaskText = params.taskPrompt;
+  let taskStartedAt = startedAt;
   let currentTurnReceiptCommitted = false;
   let currentCommittedReceipt: TaskTurnReceipt | undefined;
   let currentTurnToolCallCount = 0;
@@ -3578,6 +3944,26 @@ export async function* runAgent(
   let parentProjectionError: Error | undefined;
   let parentProjectionTurnId: string | undefined;
   let pendingPreconstructionReceipt: TaskTurnReceipt | undefined;
+  // Capture the parent's current task reader before a reusable parent moves
+  // its admission facade to another assignment. Prefer our stable run below.
+  const originalParentAdmission = parent.services.executionAdmission;
+  const readOriginalParentUsage = originalParentAdmission?.getUsageSummary?.bind(originalParentAdmission);
+  const knownWorkerCost = (): number | undefined => {
+    const direct = workerAdmission?.getDirectUsageSummary?.();
+    if (direct !== undefined) {
+      return direct.runId !== live.agentId || direct.hasUnknownCost ? undefined : direct.costUsd;
+    }
+    const summary = readOriginalParentUsage?.();
+    if (summary === undefined) return undefined;
+    const usage = summary.agents.find((agent) => agent.runId === live.agentId);
+    return usage?.hasUnknownCost ? undefined : usage?.costUsd ?? 0;
+  };
+  let taskStartingCost = knownWorkerCost();
+  const knownTaskCost = (): number | undefined => {
+    const current = knownWorkerCost();
+    return taskStartingCost === undefined || current === undefined || current < taskStartingCost
+      ? undefined : current - taskStartingCost;
+  };
   let pendingWorkerTerminal:
     | {
         readonly status: "completed";
@@ -3691,23 +4077,22 @@ export async function* runAgent(
       parent.services.provider.name;
     const model = params.plan?.destination.model ?? params.model ??
       live.role.config.model ?? parent.sessionConfiguration.collaborationMode.model;
-    const cost = parent.services.executionAdmission?.getUsageSummary?.().agents
-      .find((agent) => agent.runId === live.agentId);
+    const costUsd = receipt.outcome === "nack" ? 0 : knownTaskCost();
+    const terminal = receipt.terminal ?? childTerminalOutcome({
+      provider, model,
+      ...(receipt.terminalReason !== undefined ? { reason: receipt.terminalReason } :
+        receipt.outcome === "completed" ? { reason: "completed" as const } :
+          receipt.outcome === "interrupted" || receipt.outcome === "nack"
+            ? { reason: crossPolicyWasRevoked ? "policy_revoked" as const : "parent_cancelled" as const }
+            : { error: new Error(receipt.reason ?? receipt.message ?? "subagent failed") }),
+      ...(receipt.terminalRetryable !== undefined ? { retryable: receipt.terminalRetryable } : {}),
+      dispatch: receipt.outcome === "completed" ? "sent" : receipt.outcome === "nack" || childSession === null ? "not_sent" : "unknown",
+      completedWork: receipt.message ?? latestChildProgress,
+      unfinishedWork: receipt.outcome === "completed" && receipt.terminalReason !== "step_limit" ? "" : currentTaskText,
+    });
     let receiptToCommit: TaskTurnReceipt = {
       ...receipt,
-      terminal: receipt.terminal ?? childTerminalOutcome({
-        provider, model,
-        ...(receipt.terminalReason !== undefined ? { reason: receipt.terminalReason } :
-          receipt.outcome === "completed" ? { reason: "completed" as const } :
-            receipt.outcome === "interrupted" || receipt.outcome === "nack"
-              ? { reason: "parent_cancelled" as const }
-              : { error: new Error(receipt.reason ?? receipt.message ?? "subagent failed") }),
-        ...(receipt.terminalRetryable !== undefined ? { retryable: receipt.terminalRetryable } : {}),
-        dispatch: receipt.outcome === "completed" ? "sent" : childSession === null ? "not_sent" : "unknown",
-        completedWork: receipt.message ?? latestChildProgress,
-        unfinishedWork: receipt.outcome === "completed" ? "" : currentTaskText,
-        ...(cost !== undefined && !cost.hasUnknownCost ? { costUsd: cost.costUsd } : {}),
-      }),
+      terminal: { ...terminal, ...(costUsd !== undefined ? { costUsd } : {}) },
     };
     if (params.worktree !== undefined) {
       let evidence: WorktreeTurnEvidence;
@@ -3801,11 +4186,21 @@ export async function* runAgent(
     currentTurnReceiptCommitted = true;
     currentCommittedReceipt = receiptToCommit;
     currentReceiptWorktreeEvidence = receiptToCommit.worktreeEvidence;
+    if (receiptToCommit.outcome === "completed" && receiptToCommit.message !== undefined) {
+      (live.completedTaskResults ??= new CompletedTaskResults()).set(receiptToCommit.turnId, receiptToCommit.message);
+    }
     live.lastTaskReceipt = {
       turnId: receiptToCommit.turnId,
       outcome: receiptToCommit.outcome,
       ...(receiptToCommit.terminal !== undefined ? { terminal: receiptToCommit.terminal } : {}),
     };
+    if (receiptToCommit.terminal !== undefined) {
+      // Best-effort telemetry. The receipt never waits for this file.
+      void recordChildRoutingOutcome(parent, live.assignment?.executionPlan ?? live.metadata.executionPlan ?? params.plan, {
+        receiptId: `${live.agentId}:${receiptToCommit.turnId}`, terminal: receiptToCommit.terminal,
+        latencyMs: Math.max(0, Date.now() - taskStartedAt),
+      });
+    }
     if (
       receiptToCommit.taskId !== undefined &&
       live.assignment?.taskId === receiptToCommit.taskId
@@ -3862,10 +4257,6 @@ export async function* runAgent(
         dispatch: childSession === null ? "not_sent" : childDispatchCertainty(opts.error),
         completedWork: latestChildProgress,
         unfinishedWork: currentTaskText,
-        ...(parent.services.executionAdmission?.getUsageSummary?.().agents
-          .find((agent) => agent.runId === live.agentId && !agent.hasUnknownCost)?.costUsd !== undefined
-          ? { costUsd: parent.services.executionAdmission.getUsageSummary!().agents
-            .find((agent) => agent.runId === live.agentId)!.costUsd } : {}),
       }),
       toolCallCount: currentTurnToolCallCount,
     });
@@ -3950,7 +4341,7 @@ export async function* runAgent(
       params = {
         ...params,
         plan,
-        ...(plan.crossProvider && plan.budgetAllocation !== null
+        ...(plan.crossProvider && plan.budgetAllocation?.maxModelCalls !== undefined
           ? { maxTurns: Math.min(params.maxTurns ?? Number.POSITIVE_INFINITY,
               plan.budgetAllocation.maxModelCalls) } : {}),
         model: plan.route.model,
@@ -4059,7 +4450,6 @@ export async function* runAgent(
       await assertChildExecutionPlan(parent, params.plan);
       const prepared = await parent.providerService.prepareChild(params.providerSelection, undefined,
         { signal: merged.signal }, true,
-        params.plan.route.provider === "agenc" ? params.plan.destination : undefined,
         params.plan.destination);
       provider = prepared.binding.instance;
       ownedPreparedProvider = provider;
@@ -4069,10 +4459,9 @@ export async function* runAgent(
       }
       const crossPolicyRevoked = (config: AgenCConfig): boolean =>
         config.agents?.cross_provider_enabled !== true ||
-        !(config.agents.allowed_providers ?? []).includes(params.providerSelection!.provider) ||
-        (params.plan?.route.provider === "agenc" &&
-         !(config.agents.allowed_providers ?? []).includes(params.plan.destination.provider));
+        !(config.agents.allowed_providers ?? []).includes(params.providerSelection!.provider);
       const stopForPolicy = (): void => {
+        crossPolicyWasRevoked = true;
         live.abortController.abort("cross-provider subagent policy was disabled or provider removed");
       };
       // Also when a daemon reload refreshes only the [agents] section.
@@ -4159,12 +4548,17 @@ export async function* runAgent(
     const allowlist =
       params.toolAllowlist ?? live.role.config.allowlist ?? undefined;
     if (allowlist && allowlist.length > 0) {
-      emitWarning(
-        parent.eventLog,
-        parent.nextInternalSubId(),
-        "subagent_tool_allowlist",
-        `subagent ${live.agentPath} allowlist: ${allowlist.join(",")}`,
-      );
+      const notice = (): void => { emitWarning(
+          parent.eventLog,
+          parent.nextInternalSubId(),
+          "subagent_tool_allowlist",
+          `subagent ${live.agentPath} allowlist: ${allowlist.join(",")}`,
+        ); };
+      if (parent.rolloutStore !== null && parent.rolloutStore !== undefined) {
+        await parent.rolloutStore.withCanonicalBackgroundWork(notice);
+      } else {
+        notice();
+      }
     }
 
     let cacheSafeParamsCaptured = false;
@@ -4210,20 +4604,78 @@ export async function* runAgent(
     const childProvider = params.onCacheSafeParams
       ? wrapProviderForAgentSummary(childProviderBase, captureCacheSafeParams)
       : childProviderBase;
-    childSession = buildChildSession(
+    workerAdmission = parent.services.executionAdmission?.forSession({
+      runId: live.agentId, sessionId: live.agentId,
+      parentRunId: parent.services.executionAdmission.scope.runId,
+      // A child owns its concurrency bucket while inheriting the parent budget.
+      parentScopeId: live.agentId,
+    });
+    bindTaskAdmission(currentTaskId, params.plan);
+    // Session services are immutable. Keep a stable facade whose per-task
+    // methods resolve to the active durable allocation on reusable workers.
+    // Usage reports cover the whole worker run, as for any child: the child
+    // journal subscribes once, and a task's summary covers only that task.
+    const admission = workerAdmission === undefined ? undefined : new Proxy(workerAdmission, {
+      get(_target, property) {
+        if (property === "release") return releaseWorkerAdmission;
+        const current = property === "getUsageSummary" || property === "subscribeUsage" || property === "subscribeUsageSnapshot"
+          ? workerAdmission! : taskAdmission ?? workerAdmission!;
+        const member: unknown = Reflect.get(current, property, current);
+        return typeof member === "function" ? member.bind(current) : member;
+      },
+    });
+    childSession = await buildChildSession(
       params,
       childProvider,
       childAuthority,
       terminalResultForPendingWorker,
+      admission,
     );
+    if (childSession.rolloutStore !== null) {
+      const destination = params.plan?.destination ?? currentChildProvider(childSession);
+      childSession.emit({ id: childSession.nextInternalSubId(), msg: {
+        type: "subagent_task_admitted", payload: live.metadata.initialTaskAdmission?.turnId === turnId
+          ? live.metadata.initialTaskAdmission : {
+          agentId: live.agentId, agentPath: live.agentPath, turnId,
+          taskId: currentTaskId ?? turnId, author: parentAgentPathFor(live.agentPath),
+          taskText: currentTaskText, acceptedAt: startedAt,
+          provider: destination.provider, model: destination.model,
+        },
+      } }, { durable: true });
+    }
     await refreshChildBaseInstructions(parent, childSession, params.plan?.destination);
     revokeLiveSession = bindLiveAgentSession(live, childSession);
-    const {
-      history,
-      userMessage,
-      userMessageRuntimeOnly,
-      requiresInitialHistoryDurability,
-    } = splitInitialMessages(params.initialMessages, params.taskPrompt);
+    const initial = splitInitialMessages(params.initialMessages, params.taskPrompt);
+    const { userMessage, userMessageRuntimeOnly } = initial;
+    // A forked child starts from its parent's messages. Its compaction can only
+    // summarize records of its own rollout (the history it offers must be an
+    // ordered projection of its canonical history), so the inherited messages
+    // are written there before the first request, as an invocation seed is.
+    // System-shaped text ahead of them (a session memory child's copy of its
+    // parent's base instructions) is not history: the child session keeps it
+    // and every request frames it as before, so it is never stored or
+    // summarized away. A rollout takes only complete tool turns and no other
+    // system or developer messages: a fork that kept tool calls without their
+    // results (a fork read from the parent's rollout drops the results), one
+    // with instructions further in, or a child without a durable rollout keeps
+    // the inherited messages in memory only, as before.
+    const leadingSystem = leadingSystemMessageCount(initial.history);
+    const inherited = initial.history.slice(leadingSystem);
+    const persistInheritedHistory = inherited.length > 0 &&
+      childSession.rolloutStore !== null && childSession.rolloutStore !== undefined &&
+      !inherited.some((message) => message.role === "system" || message.role === "developer") &&
+      findToolTurnValidationIssue(inherited) === null;
+    const childRunId = childSession.conversationId;
+    if (persistInheritedHistory && leadingSystem > 0) {
+      childSession.setInheritedSystemHistory(
+        initial.history.slice(0, leadingSystem).map((message) => message.content as string),
+      );
+    }
+    const history = persistInheritedHistory
+      ? inherited.map((message) => withoutOtherRunToolResultSeal(message, childRunId))
+      : initial.history;
+    const requiresInitialHistoryDurability =
+      initial.requiresInitialHistoryDurability || persistInheritedHistory;
     const activeChildSession = childSession;
     let sawTokenCountThisTurn = false;
     unsubscribeChildUsage = activeChildSession.eventLog.subscribe((event) => {
@@ -4236,8 +4688,10 @@ export async function* runAgent(
         totalTokens ?? (promptTokens ?? 0) + (completionTokens ?? 0);
     });
     let nextUserMessage: string | readonly LLMContentPart[] = userMessage;
+    let exactOutput = params.exactOutput;
     let firstTurn = true;
     let assistantText = "";
+    let stoppedAtStepLimit = false;
     let toolCallCount = 0;
     const processChildMailbox = async (
       pending: DrainedChildMailbox,
@@ -4297,8 +4751,12 @@ export async function* runAgent(
         live.metadata.executionPlan?.task.text ??
         (typeof accepted.nextUserMessage === "string" ? accepted.nextUserMessage : currentTaskText);
       currentTaskId = accepted.taskId;
+      bindTaskAdmission(currentTaskId, live.assignment?.executionPlan ?? live.metadata.executionPlan);
+      taskStartedAt = Date.now();
+      exactOutput = live.assignment?.exactOutput ?? false;
       turnId = accepted.turnId ?? crypto.randomUUID();
       currentTurnReceiptCommitted = false;
+      taskStartingCost = knownWorkerCost();
       latestChildProgress = "";
       currentCommittedReceipt = undefined;
       currentTurnToolCallCount = 0;
@@ -4341,17 +4799,34 @@ export async function* runAgent(
       let stopReason:
         | "completed"
         | "max_turns"
+        | "task_budget"
         | "max_budget_usd"
         | "cancelled"
         | "error"
         | "empty_response"
         | "no_progress"
         | "effect_review_required"
+        | "exec_unavailable"
         | "deadline_reached"
         | "compact_failed" = "completed";
       let terminalError: unknown;
 
       const iter = childSession.runTurn(nextUserMessage, {
+        // Only while a live routing supervisor could still retry this task on
+        // another provider: no tool call yet, still in the spawning turn, and
+        // a failure it acts on. A stall keeps its stall retry. A restored
+        // child has no supervisor and keeps ordinary retries.
+        childRoutingOwnsRetries: (error) => {
+          const taskPlan = live.assignment?.executionPlan ?? live.metadata.executionPlan ?? params.plan;
+          return taskPlan?.routing !== undefined && taskPlan.task.id === currentTaskId &&
+            currentTurnToolCallCount === 0 && childRoutingSupervisorCanFallback(live) &&
+            childFailureAllowsFallback(classifyChildFailure(taskPlan.destination.provider, error));
+        },
+        exactOutput,
+        ...(!params.keepAlive || params.summarizeAtStepLimit ? { stepLimitWrapup: {
+          ...(params.plan?.budgetAllocation?.maxModelCalls !== undefined
+            ? { maxModelCalls: params.plan.budgetAllocation.maxModelCalls } : {}),
+        } } : {}),
         ctx: (() => {
           activeTurnContext =
             params.maxTurns !== undefined
@@ -4400,6 +4875,9 @@ export async function* runAgent(
             switch (step.value?.reason) {
               case "max_turns":
                 stopReason = "max_turns";
+                break;
+              case "task_budget":
+                stopReason = "task_budget";
                 break;
               case "max_budget_usd":
                 stopReason = "max_budget_usd";
@@ -4525,15 +5003,22 @@ export async function* runAgent(
 
       const boundedStop =
         stopReason === "max_turns" ||
+        stopReason === "task_budget" ||
         stopReason === "max_budget_usd" ||
         stopReason === "no_progress" ||
         stopReason === "effect_review_required" ||
+        stopReason === "exec_unavailable" ||
         stopReason === "deadline_reached" ||
         stopReason === "compact_failed" ||
         stopReason === "empty_response";
       const boundedTerminalReason: ChildTerminalReason | undefined =
+        stopReason === "max_turns" || stopReason === "task_budget" ? "step_limit" :
+        stopReason === "no_progress" ? "no_progress" :
         stopReason === "max_budget_usd" ? "cost_cap_reached" :
-        stopReason === "effect_review_required" ? "effect_outcome_unknown" :
+        // Both gates hold side-effecting tools until an earlier effect (here,
+        // a command's process cleanup) is settled; neither is the model's doing.
+        stopReason === "effect_review_required" || stopReason === "exec_unavailable"
+          ? "effect_outcome_unknown" :
         stopReason === "compact_failed" ? "context_insufficient" :
         stopReason === "empty_response" ? "model_refused" :
         boundedStop ? "timeout" : undefined;
@@ -4541,12 +5026,14 @@ export async function* runAgent(
       // outcome: the backstop's message already reached the transcript,
       // and the user must be able to keep prompting. Ending the run here
       // bricked the whole session after one capped turn. One-shot agents
-      // keep failing the run — there is nobody left to continue them.
+      // return a partial result after step-limit synthesis.
       let turnFailureMessage: string | undefined;
       if (stopReason === "error" || boundedStop) {
         let message: string;
         if (stopReason === "max_turns") {
           message = `subagent exceeded maxTurns${params.maxTurns !== undefined ? ` (${params.maxTurns})` : ""}`;
+        } else if (stopReason === "task_budget") {
+          message = assistantText || "subagent reached its task allocation";
         } else if (stopReason === "max_budget_usd") {
           message = "subagent reached the canonical session cost cap";
         } else if (stopReason === "no_progress") {
@@ -4559,6 +5046,10 @@ export async function* runAgent(
           message =
             assistantText ||
             "subagent stopped because a tool effect has an unknown outcome and needs operator review";
+        } else if (stopReason === "exec_unavailable") {
+          message =
+            assistantText ||
+            "subagent stopped because shell commands are paused: an earlier command's process cleanup is unproven";
         } else if (stopReason === "compact_failed") {
           message =
             (terminalError instanceof Error ? terminalError.message : undefined) ||
@@ -4574,7 +5065,9 @@ export async function* runAgent(
         }
         turnFailureMessage = message;
       }
-      if (stopReason === "error" || (boundedStop && !params.keepAlive)) {
+      stoppedAtStepLimit = stopReason === "max_turns" && (!params.keepAlive || params.summarizeAtStepLimit === true);
+      if (stoppedAtStepLimit) turnFailureMessage = undefined;
+      if (stopReason === "error" || (boundedStop && !params.keepAlive && !stoppedAtStepLimit)) {
         const message = turnFailureMessage ?? "subagent turn failed";
         const result = await finishErroredRun({
           message,
@@ -4651,7 +5144,7 @@ export async function* runAgent(
         const completedTaskId = currentTaskId;
         const receipt: TaskTurnReceipt = {
           ...taskCorrelation(),
-          outcome: boundedStop ? "errored" : "completed",
+          outcome: boundedStop && !stoppedAtStepLimit ? "errored" : "completed",
           ...(turnFailureMessage !== undefined ? { reason: turnFailureMessage } : {}),
           ...(boundedTerminalReason !== undefined ? { terminalReason: boundedTerminalReason } : {}),
           ...(boundedStop ? { terminalRetryable: false } : {}),
@@ -4685,6 +5178,7 @@ export async function* runAgent(
         if (committedReceipt === undefined) {
           throw new Error("committed task receipt payload is unavailable");
         }
+        releaseTaskAdmission();
         if (reuseBlockedReason === undefined) {
           live.status.markIdle(completedTurnId, currentCommittedReceipt?.terminal);
           pendingWorkerTerminal = turnFailureMessage !== undefined
@@ -4842,6 +5336,7 @@ export async function* runAgent(
       const receiptCommitted = await commitTaskReceipt({
         ...taskCorrelation(),
         outcome: "completed",
+        ...(stoppedAtStepLimit ? { terminalReason: "step_limit" as const, terminalRetryable: false } : {}),
         ...(assistantText ? { message: assistantText } : {}),
         toolCallCount: currentTurnToolCallCount,
       });
@@ -4884,6 +5379,13 @@ export async function* runAgent(
       toolCallCount,
     };
   } catch (err) {
+    if (err instanceof ChildConstructionCleanupError) {
+      // No child was returned, but its cleanup proof failed. Carry that fact to
+      // finally even when Stop also fired; neither a task receipt nor the
+      // fallback terminal may claim that this lifecycle has settled.
+      childConstructionCleanupError = err;
+      throw err;
+    }
     // Signal-abort-driven failures can surface as thrown errors from
     // the provider — prefer the interrupted outcome in that case.
     if (merged.signal.aborted) {
@@ -4943,6 +5445,9 @@ export async function* runAgent(
     if (acceptedNotStarted !== undefined && childSession !== null) {
       turnId = acceptedNotStarted.turnId;
       currentTaskId = acceptedNotStarted.taskId;
+      taskStartedAt = Date.now();
+      currentTaskText = acceptedNotStarted.taskText;
+      latestChildProgress = "";
       currentTurnReceiptCommitted = false;
       currentTurnToolCallCount = 0;
       const nackCommitted = await commitTaskReceipt({
@@ -4966,7 +5471,7 @@ export async function* runAgent(
     unsubscribeChildUsage?.();
     unsubscribeChildUsage = null;
     const cleanupErrors: unknown[] = [];
-    let durableCloseError: unknown;
+    let durableCloseError: unknown = childConstructionCleanupError;
     if (childSandboxExecutionBroker !== undefined) {
       try {
         await shutdownLspServerManager(childSandboxExecutionBroker);
@@ -4981,7 +5486,7 @@ export async function* runAgent(
       } catch (error) {
         durableCloseError = error;
       }
-    } else {
+    } else if (childConstructionCleanupError === undefined) {
       try {
         const rolloutPath = recordUnconstructedChildRunTerminal({
           parent,
@@ -5017,6 +5522,13 @@ export async function* runAgent(
             outcome: committedReceipt.outcome,
             ...(committedReceipt.terminal !== undefined ? { terminal: committedReceipt.terminal } : {}),
           };
+          if (committedReceipt.terminal !== undefined) {
+            // Best-effort telemetry. The receipt never waits for this file.
+            void recordChildRoutingOutcome(parent, live.metadata.executionPlan ?? params.plan, {
+              receiptId: `${live.agentId}:${committedReceipt.turnId}`, terminal: committedReceipt.terminal,
+              latencyMs: Math.max(0, Date.now() - taskStartedAt),
+            });
+          }
           if (
             committedReceipt.taskId !== undefined &&
             live.assignment?.taskId === committedReceipt.taskId
@@ -5041,6 +5553,11 @@ export async function* runAgent(
       } catch (error) {
         cleanupErrors.push(error);
       }
+    }
+    try {
+      releaseWorkerAdmission();
+    } catch (error) {
+      cleanupErrors.push(error);
     }
     const childInspectionBrokers = childSession === null ? undefined : inspectionBrokers.get(childSession);
     if (childInspectionBrokers !== undefined) {

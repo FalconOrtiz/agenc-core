@@ -39,6 +39,9 @@ obj/
 # Keys (CRITICAL - never commit private keys)
 /.wallet/
 *.json
+!/runtime/src/state/fresh-state-schema.sources.json
+!/runtime/src/llm/registry/openrouter-models.data.json
+!/runtime/src/llm/registry/openrouter-pricing.data.json
 !/plugins/*/.agenc-plugin/plugin.json
 !/runtime/tests/fnd/fixtures/**/*.json
 !/runtime/tests/fnd/red-probes/manifest.json
@@ -51,6 +54,10 @@ obj/
 !/runtime/src/eval-suites/suite-evidence-v1.schema.json
 !/runtime/benchmarks/compaction/held-out-corpus.v1.json
 !/runtime/benchmarks/compaction/offline-results.v1.json
+!/runtime/benchmarks/rejected-write-recovery/trigger-fixtures.json
+!/runtime/benchmarks/rejected-write-recovery/natural-fixtures.json
+!/runtime/benchmarks/rejected-write-recovery/protocol.json
+!/runtime/benchmarks/rejected-write-recovery/results.json
 !/runtime/src/eval-suites/trust-fixture-bundle-v1.schema.json
 !runtime/scripts/hermetic-docker-seccomp.json
 !.mcp.json

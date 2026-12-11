@@ -11,6 +11,17 @@ import {
 } from "./daemon-cli.js";
 
 describe("daemon child heap cap arg construction", () => {
+  it("does not copy provider credentials from the environment into daemon argv", () => {
+    const secret = "px-fake-provider-credential";
+    const args = buildAgenCDaemonChildNodeArgs("/entry.js", {
+      OPENAI_API_KEY: secret,
+      ANTHROPIC_API_KEY: secret,
+      DEEPSEEK_API_KEY: secret,
+    }, "/private-home");
+    expect(args.join("\0")).not.toContain(secret);
+    expect(args.slice(-4)).toEqual(["/entry.js", "daemon", "start", "--foreground"]);
+  });
+
   it("prepends a default --max-old-space-size ahead of the entrypoint", () => {
     const userHome = join(tmpdir(), "agenc-test-home");
     const args = buildAgenCDaemonChildNodeArgs(
@@ -22,6 +33,7 @@ describe("daemon child heap cap arg construction", () => {
       "--max-old-space-size=4096",
       "--heapsnapshot-near-heap-limit=1",
       `--diagnostic-dir=${join(userHome, ".agenc", "oom-snapshots")}`,
+      "--min-semi-space-size=16",
       "/path/to/agenc.js",
       "daemon",
       "start",
@@ -46,6 +58,23 @@ describe("daemon child heap cap arg construction", () => {
     expect(args).not.toContain("--heapsnapshot-near-heap-limit=1");
     expect(args.some((arg) => arg.startsWith("--diagnostic-dir="))).toBe(false);
     expect(args).toContain("/entry.js");
+  });
+
+  it("starts the young generation at 16 MB unless the operator sets a semi-space size", () => {
+    expect(buildAgenCDaemonChildNodeArgs("/entry.js", {})).toContain(
+      "--min-semi-space-size=16",
+    );
+    for (const nodeOptions of [
+      "--max-semi-space-size=8",
+      "--max_semi_space_size=8",
+      "--inspect --max_semi_space_size=8",
+    ]) {
+      const args = buildAgenCDaemonChildNodeArgs("/entry.js", {
+        NODE_OPTIONS: nodeOptions,
+      });
+      expect(args.some((arg) => arg.includes("semi-space-size"))).toBe(false);
+      expect(args).toContain("/entry.js");
+    }
   });
 
   it("honours the AGENC_DAEMON_MAX_OLD_SPACE_MB override", () => {
@@ -153,6 +182,7 @@ describe("daemon exit diagnostics", () => {
       proc: proc as never,
       now: () => "2026-09-06T02:33:20.000Z",
       exit,
+      memoryEvidence: () => ({ rssBytes: 4096, heapUsedBytes: 1024, maxRssKb: 8, cgroup: { oom_kill: 1 } }),
     });
 
     proc.emit("SIGTERM", "SIGTERM");
@@ -172,6 +202,10 @@ describe("daemon exit diagnostics", () => {
 
     proc.emit("exit", 1);
     expect(writes.at(-1)).toContain("process exit code=1");
+    expect(writes.some(line => line.includes('"signal":"SIGTERM"') && line.includes('"rssBytes":4096'))).toBe(true);
+    expect(writes.some(line => line.includes('"code":1') && line.includes('"oom_kill":1'))).toBe(true);
+    proc.emit("uncaughtException", new Error("Authorization: Bearer synthetic-test-token-123456789"));
+    expect(writes.at(-1)).not.toContain("synthetic-test-token-123456789");
 
     dispose();
     expect(proc.listenerCount("exit")).toBe(0);

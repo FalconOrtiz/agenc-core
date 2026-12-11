@@ -7,6 +7,9 @@
  * 3. Z.AI reasoning sessions prefer GLM-Image + ZAI_API_KEY.
  * 4. Any reasoning provider may use independent xAI credentials.
  * 5. Direct Grok sessions retain their session bearer/base URL compatibility.
+ * 6. OpenRouter and Venice sessions generate with their own key only
+ *    (OpenRouter's Image API, Venice's OpenAI-compatible image route); the
+ *    managed AgenC route never lends its credential to media.
  *
  * @module
  */
@@ -15,10 +18,7 @@ import { writeFile, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 
-import {
-  readProviderFactoryOptions,
-  readProviderIdentity,
-} from "../../llm/provider.js";
+import { readProviderIdentity } from "../../llm/provider.js";
 import {
   isDirectXaiInferenceHost,
   tryResolveXaiBearerTokenForBaseUrl,
@@ -28,6 +28,16 @@ import {
   resolveProviderBaseURLEnvironment,
 } from "../../llm/registry/provider-ingress.js";
 import type { Tool, ToolResult } from "../types.js";
+import { readInvokingSession } from "../runtimes/context.js";
+import {
+  isManagedProviderRoute,
+  resolveToolCallAuthority,
+  sessionApiKeyRoute,
+  sessionXaiRoute,
+  type ToolCallAuthority,
+  toolCallSession,
+  withToolCallTransport,
+} from "./session-provider-authority.js";
 import { createToolEffectDispositionEvidence } from "../effect-boundary.js";
 import { validationErrorToolResult } from "../results.js";
 import { safeStringify } from "../types.js";
@@ -36,6 +46,15 @@ import { redactSensitiveAPIText } from "../../errors/api.js";
 import type { AuthBackend } from "../../auth/backend.js";
 import { MANAGED_IMAGE_MODEL, MANAGED_IMAGE_TIMEOUT_MS } from "../../auth/image-generation.js";
 import { generateManagedImage } from "./managed-image.js";
+import {
+  cachedVeniceMediaModels,
+  loadVeniceMediaModels,
+  type VeniceListAuthority,
+  veniceDefaultTier,
+  veniceImagePrice,
+  veniceImageTier,
+  type VeniceMediaModel,
+} from "./venice-media-models.js";
 
 export interface ImagineImageToolOptions {
   readonly workspaceRoot: string;
@@ -184,6 +203,39 @@ const MAX_IMAGE_DOWNLOAD_BYTES = 20 * 1024 * 1024;
 const MAX_IMAGE_DOWNLOAD_REDIRECTS = 5;
 const ZAI_GLM_IMAGE_COST_USD = 0.015;
 const ZAI_COGVIEW_IMAGE_COST_USD = 0.01;
+const DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
+const DEFAULT_VENICE_BASE_URL = "https://api.venice.ai/api/v1";
+/**
+ * Reviewed OpenRouter image models and the highest per-image price any of
+ * their endpoints lists (USD; GET /api/v1/images/models/<id>/endpoints,
+ * 2026-10-20). The ceiling bounds admission; each response's `usage.cost`
+ * is what the call is charged.
+ */
+const OPENROUTER_IMAGE_MODELS: ReadonlyMap<string, number> = new Map([
+  // 0.008 at 768 px to 0.036 at 4K; 1K is 0.009.
+  ["black-forest-labs/flux-3-image-klein", 0.036],
+  ["recraft/recraft-v4.1-flash", 0.007],
+  ["qwen/qwen-image-2.1-turbo", 0.0184],
+  ["bytedance-seed/seedream-5-0-flash", 0.018],
+  // Billed per output token: about 0.039 for one 1K image.
+  ["google/gemini-2.5-flash-image", 0.06],
+]);
+const OPENROUTER_DEFAULT_IMAGE_MODEL = "black-forest-labs/flux-3-image-klein";
+/**
+ * Venice image models AgenC can price without the live list (USD per image;
+ * GET /api/v1/models?type=image, 2026-10-20). Any model in Venice's live
+ * list is accepted at its listed price (venice-media-models); these only
+ * answer while the list cannot be read. Venice substitutes its default model
+ * for an unknown name, so a name neither knows is never sent.
+ */
+const VENICE_IMAGE_MODELS: ReadonlyMap<string, number> = new Map([
+  ["z-image-turbo", 0.01],
+  ["venice-sd35", 0.01],
+  ["qwen-image-2-1-turbo", 0.02],
+  ["flux-2-pro", 0.03],
+  ["grok-imagine-image", 0.04],
+]);
+const VENICE_DEFAULT_IMAGE_MODEL = "z-image-turbo";
 
 type ImageBackend =
   | {
@@ -216,10 +268,20 @@ type ImageBackend =
       readonly kind: "minimax";
       readonly baseURL: string;
       readonly bearer: string;
+    }
+  | {
+      readonly kind: "openrouter";
+      readonly baseURL: string;
+      readonly bearer: string;
+    }
+  | {
+      readonly kind: "venice";
+      readonly baseURL: string;
+      readonly bearer: string;
     };
 
 type BackendResolution =
-  | { readonly backend: ImageBackend }
+  | { readonly backend: ImageBackend; readonly authority: ToolCallAuthority }
   | { readonly error: string };
 
 function withoutTrailingSlash(value: string): string {
@@ -259,6 +321,9 @@ const IMAGE_DOWNLOAD_HOSTS: Readonly<
   xai: ["x.ai"],
   openai: [],
   minimax: [],
+  // Both answer with base64 images and are never asked for a URL.
+  openrouter: [],
+  venice: [],
 });
 
 function validatedImageDownloadUrl(value: string, backend: ImageBackend): URL {
@@ -397,20 +462,20 @@ function zaiEnvironmentBackend(
 }
 
 /**
- * OpenAI images are reachable only with an API key. The ChatGPT OAuth grant
+ * OpenAI images are reachable only with an API key; the ChatGPT OAuth grant
  * this app can hold authorizes the Responses backend and not
- * `/images/generations`, so the session credential is never consulted here:
- * the canonical OPENAI_API_KEY ingress is the only authority for this route.
+ * `/images/generations`. This is the canonical OPENAI_API_KEY with its own
+ * OPENAI_BASE_URL (or OpenAI's default), one pair from one environment; an
+ * OpenAI session on an API key uses its own key and URL instead
+ * (resolveImageBackend).
  */
 function openaiEnvironmentBackend(
   env: NodeJS.ProcessEnv,
-  sessionBaseURL?: string,
 ): ImageBackend | undefined {
   const credential = resolveProviderApiKeyEnvironment("openai", env);
   if (credential === undefined) return undefined;
   const baseURL =
     resolveProviderBaseURLEnvironment("openai", env)?.value ??
-    sessionBaseURL ??
     DEFAULT_OPENAI_BASE_URL;
   try {
     new URL(baseURL);
@@ -445,13 +510,68 @@ function minimaxEnvironmentBackend(
 }
 
 /**
+ * An OpenRouter or Venice session's own image route: its own factory key
+ * with its own base URL, or, for a session without a factory key, that
+ * provider's canonical key with its canonical URL from the session's
+ * environment. The managed AgenC route (an OpenRouter-shaped gateway on
+ * AgenC's credential) is not a user key and gets no media backend here.
+ */
+function gatewayImageBackend(
+  kind: "openrouter" | "venice",
+  provider: unknown,
+  env: NodeJS.ProcessEnv,
+): ImageBackend | undefined {
+  if (isManagedProviderRoute(provider)) return undefined;
+  const defaultBaseURL = kind === "openrouter" ? DEFAULT_OPENROUTER_BASE_URL : DEFAULT_VENICE_BASE_URL;
+  const own = sessionApiKeyRoute(provider, defaultBaseURL);
+  if (own !== undefined) return { kind, ...own };
+  const credential = resolveProviderApiKeyEnvironment(kind, env);
+  if (credential === undefined) return undefined;
+  const baseURL = resolveProviderBaseURLEnvironment(kind, env)?.value ?? defaultBaseURL;
+  try {
+    new URL(baseURL);
+  } catch {
+    return undefined;
+  }
+  return { kind, baseURL: withoutTrailingSlash(baseURL), bearer: credential.value };
+}
+
+/**
  * Media credentials are intentionally independent from the reasoning
  * provider. A Meta/OpenAI/etc session key must never become an xAI bearer.
- * Direct Grok sessions retain their existing session-bearer compatibility.
+ * Every route comes from one session, the one making the call (`args`; a
+ * sub-agent runs its parent's tool): its own provider's credential and
+ * endpoint as its model calls use them, or a separate backend's key and URL
+ * from its own environment and credential home
+ * (session-provider-authority.ts). Nothing pairs its endpoint with another
+ * session's credential or falls back to the parent's.
  */
-function resolveImageBackend(opts: ImagineImageToolOptions): BackendResolution {
-  const env = opts.env ?? process.env;
-  const provider = opts.getSession()?.services?.provider;
+function resolveImageBackend(
+  opts: ImagineImageToolOptions,
+  args?: Readonly<Record<string, unknown>>,
+): BackendResolution {
+  const call = toolCallSession(readInvokingSession(args), opts.getSession);
+  const session = call.session;
+  const authority = resolveToolCallAuthority(
+    "ImagineImage", call, { env: opts.env, home: opts.home }, true,
+  );
+  if ("error" in authority) return authority;
+  // Present whenever the authority resolved (it was required above).
+  if (authority.credentialHome === undefined) {
+    return { error: "ImagineImage cannot run: this session has no credential home of its own." };
+  }
+  const resolution = resolveImageBackendWith(
+    authority, session?.services?.provider, authority.credentialHome,
+  );
+  return "backend" in resolution ? { backend: resolution.backend, authority } : resolution;
+}
+
+function resolveImageBackendWith(
+  authority: ToolCallAuthority,
+  provider: unknown,
+  home: HomeContext,
+): { readonly backend: ImageBackend } | { readonly error: string } {
+  const env = authority.environment;
   const providerIdentity = readProviderIdentity(provider as never);
   let oauthBaseUrlError: string | undefined;
   const metaCredential = resolveProviderApiKeyEnvironment("meta", env);
@@ -467,53 +587,34 @@ function resolveImageBackend(opts: ImagineImageToolOptions): BackendResolution {
     };
   };
 
+  // A QwenCloud session uses its own key with its own URL; one without a
+  // factory key uses the canonical key with its canonical URL.
   if (
     (providerIdentity === "qwen" || providerIdentity === "qwen-token-plan") &&
     provider !== undefined
   ) {
-    const factory = readProviderFactoryOptions(provider as never);
-    const environmentBackend = qwenEnvironmentBackend(providerIdentity, env);
-    const bearer =
-      typeof factory.apiKey === "string" && factory.apiKey.trim().length > 0
-        ? factory.apiKey.trim()
-        : environmentBackend?.bearer;
-    const baseURL = factory.baseURL ?? environmentBackend?.baseURL;
-    if (
-      bearer !== undefined &&
-      baseURL !== undefined &&
-      qwenApiOrigin(baseURL) !== undefined
-    ) {
-      return {
-        backend: {
-          kind: "qwen",
-          provider: providerIdentity,
-          baseURL: withoutTrailingSlash(baseURL),
-          bearer,
-        },
-      };
+    const own = sessionApiKeyRoute(
+      provider,
+      providerIdentity === "qwen" ? DEFAULT_QWEN_BASE_URL : DEFAULT_QWEN_TOKEN_PLAN_BASE_URL,
+    );
+    const backend: ImageBackend | undefined = own !== undefined
+      ? { kind: "qwen", provider: providerIdentity, ...own }
+      : qwenEnvironmentBackend(providerIdentity, env);
+    if (backend !== undefined && qwenApiOrigin(backend.baseURL) !== undefined) {
+      return { backend };
     }
   }
 
-  // A Z.AI reasoning session may reuse only its own factory credential (or
-  // canonical ZAI_API_KEY fallback). Never borrow a different provider's
-  // session bearer for the native image route.
+  // A Z.AI reasoning session may use only its own key with its own URL (or
+  // the canonical ZAI_API_KEY with its canonical URL). Never borrow a
+  // different provider's session bearer for the native image route.
   if (providerIdentity === "zai" && provider !== undefined) {
-    const factory = readProviderFactoryOptions(provider as never);
-    const environmentBackend = zaiEnvironmentBackend(env);
-    const bearer =
-      typeof factory.apiKey === "string" && factory.apiKey.trim().length > 0
-        ? factory.apiKey.trim()
-        : environmentBackend?.bearer;
-    const baseURL =
-      factory.baseURL ?? environmentBackend?.baseURL ?? DEFAULT_ZAI_BASE_URL;
-    if (bearer !== undefined && !isZaiCodingPlanBaseURL(baseURL)) {
-      return {
-        backend: {
-          kind: "zai",
-          baseURL: withoutTrailingSlash(baseURL),
-          bearer,
-        },
-      };
+    const own = sessionApiKeyRoute(provider, DEFAULT_ZAI_BASE_URL);
+    const backend: ImageBackend | undefined = own !== undefined
+      ? { kind: "zai", ...own }
+      : zaiEnvironmentBackend(env);
+    if (backend !== undefined && !isZaiCodingPlanBaseURL(backend.baseURL)) {
+      return { backend };
     }
   }
 
@@ -526,51 +627,59 @@ function resolveImageBackend(opts: ImagineImageToolOptions): BackendResolution {
   }
 
   // An OpenAI session generates with OpenAI, the same way a Qwen, Z.AI or
-  // Meta session uses its own native route. Only the API-key ingress can
-  // authorize it, so a session running on the ChatGPT OAuth grant alone
-  // falls through to the independent backends below.
+  // Meta session uses its own native route: with its own API key and URL.
+  // A ChatGPT sign-in does not authorize images, so a session on that grant
+  // uses the canonical OPENAI_API_KEY with OPENAI_BASE_URL (or OpenAI's
+  // default), never with the sign-in's URL, or falls through to the
+  // independent backends below.
   if (providerIdentity === "openai") {
-    const backend = openaiEnvironmentBackend(
-      env,
-      provider === undefined
-        ? undefined
-        : readProviderFactoryOptions(provider as never).baseURL,
-    );
+    const own = sessionApiKeyRoute(provider, DEFAULT_OPENAI_BASE_URL);
+    const backend: ImageBackend | undefined = own !== undefined
+      ? { kind: "openai", ...own }
+      : openaiEnvironmentBackend(env);
     if (backend !== undefined) return { backend };
   }
 
   if (providerIdentity === "minimax") {
-    const backend = minimaxEnvironmentBackend(env);
+    const own = sessionApiKeyRoute(provider, DEFAULT_MINIMAX_BASE_URL);
+    const backend: ImageBackend | undefined = own !== undefined
+      ? { kind: "minimax", ...own }
+      : minimaxEnvironmentBackend(env);
     if (backend !== undefined) return { backend };
   }
 
-  if (providerIdentity === "grok" && provider !== undefined) {
-    const factory = readProviderFactoryOptions(provider as never);
-    const sessionKey =
-      typeof factory.apiKey === "string" ? factory.apiKey : undefined;
-    const xaiResolution = tryResolveXaiBearerTokenForBaseUrl(
-      opts.home, env, factory.baseURL ?? DEFAULT_XAI_BASE_URL, sessionKey,
-    );
-    oauthBaseUrlError = xaiResolution.oauthBaseUrlError;
-    const bearer = xaiResolution.bearer;
-    if (bearer !== undefined) {
-      return {
-        backend: {
-          kind: "xai",
-          baseURL: withoutTrailingSlash(
-            factory.baseURL ?? DEFAULT_XAI_BASE_URL,
-          ),
-          bearer,
-        },
-      };
+  // An OpenRouter or Venice session generates with its own key and nobody
+  // else's; neither is offered to sessions of other providers.
+  if (
+    (providerIdentity === "openrouter" || providerIdentity === "venice") &&
+    provider !== undefined
+  ) {
+    const backend = gatewayImageBackend(providerIdentity, provider, env);
+    if (backend !== undefined) return { backend };
+  }
+
+  // A Grok session's xAI authority is its own: the sign-in or key its model
+  // calls use, with its own URL and selection. It never takes the
+  // independent xAI backend below, whose credential could be a different
+  // one (for example a stored sign-in when the session chose API-key billing).
+  const grokSession = providerIdentity === "grok" && provider !== undefined;
+  if (grokSession) {
+    const own = sessionXaiRoute(provider, DEFAULT_XAI_BASE_URL);
+    if (own !== undefined && "error" in own) {
+      oauthBaseUrlError = own.error;
+    } else if (own !== undefined) {
+      return { backend: { kind: "xai", baseURL: own.baseURL, bearer: own.bearer } };
     }
   }
 
-  // Without a usable Grok session key, use only independent xAI authority.
-  const xaiResolution = tryResolveXaiBearerTokenForBaseUrl(
-    opts.home, env,
-    resolveProviderBaseURLEnvironment("grok", env)?.value ?? DEFAULT_XAI_BASE_URL,
-  );
+  // Another provider's session uses only independent xAI authority, resolved
+  // from its own environment and credential home.
+  const xaiResolution: { readonly bearer?: string; readonly oauthBaseUrlError?: string } = grokSession
+    ? {}
+    : tryResolveXaiBearerTokenForBaseUrl(
+      home, env,
+      resolveProviderBaseURLEnvironment("grok", env)?.value ?? DEFAULT_XAI_BASE_URL,
+    );
   oauthBaseUrlError ??= xaiResolution.oauthBaseUrlError;
   const xaiBearer = xaiResolution.bearer;
   if (xaiBearer !== undefined) {
@@ -738,6 +847,16 @@ function zaiImageSize(model: string, aspectRatio: string | undefined): string {
   return sizes[normalizedAspect] ?? sizes["1:1"]!;
 }
 
+/** The file type the bytes declare (PNG, JPEG, WebP, GIF), if recognisable. */
+function imageExtensionFromBytes(bytes: Buffer): string | undefined {
+  if (bytes.length >= 8 && bytes.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "png";
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "jpg";
+  if (bytes.length >= 12 && bytes.subarray(0, 4).toString("latin1") === "RIFF" &&
+      bytes.subarray(8, 12).toString("latin1") === "WEBP") return "webp";
+  if (bytes.length >= 6 && /^GIF8[79]a$/.test(bytes.subarray(0, 6).toString("latin1"))) return "gif";
+  return undefined;
+}
+
 function extensionForImageContentType(
   contentType: string,
   fallback: string,
@@ -796,6 +915,10 @@ function defaultImageModel(backend: ImageBackend): string {
       return "gpt-image-2";
     case "minimax":
       return "image-01";
+    case "openrouter":
+      return OPENROUTER_DEFAULT_IMAGE_MODEL;
+    case "venice":
+      return VENICE_DEFAULT_IMAGE_MODEL;
     case "xai":
       return "grok-imagine-image";
   }
@@ -814,6 +937,10 @@ function imageBackendLabel(backend: ImageBackend): string {
       return "GPT Image";
     case "minimax":
       return "MiniMax image";
+    case "openrouter":
+      return "OpenRouter image";
+    case "venice":
+      return "Venice image";
     case "xai":
       return "Imagine";
   }
@@ -856,6 +983,12 @@ function defaultImageExtension(
     case "minimax":
       // MiniMax Image returns JPEG.
       return "jpg";
+    case "openrouter":
+      // Each image names its media_type; PNG when it does not.
+      return "png";
+    case "venice":
+      // Asked for PNG (output_format).
+      return "png";
     case "xai":
       return "jpg";
   }
@@ -866,6 +999,10 @@ function maxImagesPerRequest(backend: ImageBackend, model: string): number {
   if (backend.kind === "qwen") {
     return /^wan2\.7-image(?:-pro)?$/i.test(model) ? 4 : 6;
   }
+  // Venice generates one image per request; OpenRouter's reviewed models
+  // take at most four in one call.
+  if (backend.kind === "venice") return 1;
+  if (backend.kind === "openrouter") return 4;
   return backend.kind === "minimax" ? 9 : 10;
 }
 
@@ -919,7 +1056,8 @@ function decideImageQuality(
     }
     return { kind: "use", value: translated };
   }
-  // Meta, QwenCloud, MiniMax and xAI have no quality control at all.
+  // Meta, QwenCloud, MiniMax, xAI, OpenRouter's reviewed models and Venice
+  // have no quality control at all.
   return { kind: "ignore" };
 }
 
@@ -971,9 +1109,69 @@ function initialImageRequestBody(
           ? { aspect_ratio: aspectRatio }
           : {}),
       };
+    case "openrouter":
+      return {
+        model,
+        prompt,
+        n,
+        ...(aspectRatio !== undefined && aspectRatio !== "auto"
+          ? { aspect_ratio: aspectRatio }
+          : {}),
+      };
+    case "venice":
+      return {
+        model,
+        prompt,
+        n: 1,
+        size: orientedImageSize(aspectRatio),
+        output_format: "png",
+        response_format: "b64_json",
+      };
     case "xai":
       return { model, prompt, n, response_format: "b64_json" };
   }
+}
+
+/**
+ * The resolution tier a Venice image request from this tool lands in: the
+ * oriented sizes are all 1K-class, unless the model lists no 1K tier.
+ */
+function veniceRequestTier(model: VeniceMediaModel, aspectRatio: string | undefined): string {
+  const [width, height] = orientedImageSize(aspectRatio).split("x").map(Number);
+  const tier = veniceImageTier(width!, height!);
+  const tiers = model.constraints.resolutions;
+  return Array.isArray(tiers) && tiers.length > 0 && !tiers.includes(tier) ? veniceDefaultTier(model) : tier;
+}
+
+/** Whose Venice list a session's call reads: its endpoint, key and transport. */
+function veniceList(
+  backend: { readonly baseURL: string; readonly bearer: string },
+  authority: ToolCallAuthority,
+): VeniceListAuthority {
+  return { baseURL: backend.baseURL, bearer: backend.bearer, transport: authority.transportEnvironment };
+}
+
+/**
+ * The per-image price of an OpenRouter model (reviewed ceiling) or a Venice
+ * model (the session's own Venice list first, the reviewed table while it
+ * is unread).
+ */
+function gatewayImagePrice(
+  backend: ImageBackend,
+  authority: ToolCallAuthority,
+  model: string,
+  aspectRatio?: string,
+): number | undefined {
+  if (backend.kind === "openrouter") return OPENROUTER_IMAGE_MODELS.get(model);
+  if (backend.kind === "venice") {
+    const listed = cachedVeniceMediaModels(veniceList(backend, authority));
+    const live = listed?.get(model);
+    if (live !== undefined) {
+      return live.type === "image" ? veniceImagePrice(live, veniceRequestTier(live, aspectRatio)) : undefined;
+    }
+    return listed === undefined ? VENICE_IMAGE_MODELS.get(model) : undefined;
+  }
+  return undefined;
 }
 
 function imagineImageDescription(backend: ImageBackend | undefined): string {
@@ -992,8 +1190,12 @@ function imagineImageDescription(backend: ImageBackend | undefined): string {
       return "Generate images with OpenAI GPT Image and save them under the workspace. Select dimensions with aspect_ratio and detail with quality.";
     case "minimax":
       return "Generate up to nine images with MiniMax Image and save them under the workspace. Select dimensions with aspect_ratio; MiniMax does not accept a resolution tier.";
+    case "openrouter":
+      return "Generate up to four images with OpenRouter's Image API on this session's OpenRouter key and save them under the workspace. Select dimensions with aspect_ratio and resolution.";
+    case "venice":
+      return "Generate one image with any Venice image model on this session's Venice key and save it under the workspace. Select dimensions with aspect_ratio.";
     default:
-      return "Generate images with the configured QwenCloud, Meta, Z.AI, OpenAI, MiniMax, or xAI media backend and save them under the workspace.";
+      return "Generate images with the configured QwenCloud, Meta, Z.AI, OpenAI, MiniMax, OpenRouter, Venice, or xAI media backend and save them under the workspace.";
   }
 }
 
@@ -1121,6 +1323,38 @@ function imagineImageInputSchema(
         },
       });
       break;
+    case "openrouter":
+      Object.assign(properties, {
+        model: {
+          type: "string",
+          enum: [...OPENROUTER_IMAGE_MODELS.keys()],
+          description: `OpenRouter image model (default ${OPENROUTER_DEFAULT_IMAGE_MODEL}).`,
+        },
+        n: {
+          type: "integer",
+          minimum: 1,
+          maximum: 4,
+          description: "Number of images to generate, from 1 to 4 (default 1).",
+        },
+        aspect_ratio: aspectRatio,
+        resolution: {
+          type: "string",
+          enum: ["1k", "2k"],
+          description: "Output resolution tier (default: the model's own).",
+        },
+      });
+      break;
+    case "venice":
+      Object.assign(properties, {
+        model: {
+          type: "string",
+          description:
+            `A Venice image model id from Venice's model list (default ${VENICE_DEFAULT_IMAGE_MODEL}; ` +
+            `others include ${[...VENICE_IMAGE_MODELS.keys()].filter(id => id !== VENICE_DEFAULT_IMAGE_MODEL).join(", ")}).`,
+        },
+        aspect_ratio: aspectRatio,
+      });
+      break;
     case "xai":
       Object.assign(properties, {
         model: {
@@ -1205,7 +1439,18 @@ export function createImagineImageTool(opts: ImagineImageToolOptions): Tool {
       ? advertisedResolution.backend
       : undefined;
   const deferredUntilDiscovered =
-    opts.getSession() === null && !hasImagineImageBackend(opts);
+    opts.getSession() === null;
+  // Venice prices any model from its live list; read it now so a call's
+  // admission finds the price.
+  if (
+    advertisedResolution !== undefined && "backend" in advertisedResolution &&
+    advertisedBackend?.kind === "venice" &&
+    cachedVeniceMediaModels(veniceList(advertisedBackend, advertisedResolution.authority)) === undefined
+  ) {
+    void loadVeniceMediaModels(veniceList(advertisedBackend, advertisedResolution.authority),
+      withToolCallTransport(opts.fetchImpl ?? fetch, advertisedResolution.authority))
+      .catch(() => undefined);
+  }
   return {
     name: "ImagineImage",
     description: `${imagineImageDescription(advertisedBackend)} Set provider=agenc to use free managed images when your signed-in account has server-confirmed availability; image generation does not debit chat credits.`,
@@ -1233,8 +1478,31 @@ export function createImagineImageTool(opts: ImagineImageToolOptions): Tool {
       if (useManagedImages(opts, args)) return { maxInputTokens: 0, maxOutputTokens: 0, maxCostUsd: 0 };
       const resolution = resolveImageBackend(opts);
       const model = stringValue(args.model) ?? "glm-image";
+      const resolution = resolveImageBackend(opts, args);
+      const gateway = "backend" in resolution &&
+        (resolution.backend.kind === "openrouter" || resolution.backend.kind === "venice")
+        ? resolution.backend
+        : undefined;
+      const model = stringValue(args.model) ??
+        (gateway !== undefined ? defaultImageModel(gateway) : "glm-image");
+      const requestedImages = typeof args.n === "number" && Number.isFinite(args.n)
+        ? Math.max(1, Math.floor(args.n)) : 1;
+      if (
+        "backend" in resolution && gateway?.kind === "venice" &&
+        cachedVeniceMediaModels(veniceList(gateway, resolution.authority)) === undefined
+      ) {
+        void loadVeniceMediaModels(veniceList(gateway, resolution.authority),
+          withToolCallTransport(opts.fetchImpl ?? fetch, resolution.authority)).catch(() => undefined);
+      }
+      const gatewayPrice = gateway === undefined || !("backend" in resolution)
+        ? undefined
+        : gatewayImagePrice(gateway, resolution.authority, model, stringValue(args.aspect_ratio));
       const maxCostUsd =
-        "backend" in resolution && resolution.backend.kind === "zai"
+        gateway !== undefined
+          ? gatewayPrice === undefined
+            ? null
+            : gatewayPrice * Math.min(requestedImages, maxImagesPerRequest(gateway, model))
+          : "backend" in resolution && resolution.backend.kind === "zai"
           ? model === "glm-image"
             ? ZAI_GLM_IMAGE_COST_USD
             : model === "cogview-4-250304"
@@ -1257,11 +1525,14 @@ export function createImagineImageTool(opts: ImagineImageToolOptions): Tool {
         workspaceRoot: opts.workspaceRoot, args,
         ...(admittedSignal ? { signal: admittedSignal } : {}),
       });
-      const backendResolution = resolveImageBackend(opts);
+      const backendResolution = resolveImageBackend(opts, args);
       if ("error" in backendResolution) {
         return refusal({ error: backendResolution.error });
       }
       const { backend } = backendResolution;
+      // Every request below goes out through the calling session's own
+      // proxy, client certificate and CA trust.
+      const sessionFetch = withToolCallTransport(opts.fetchImpl ?? fetch, backendResolution.authority);
 
       const prompt = stringValue(args.prompt);
       if (!prompt) return refusal({ error: "prompt is required" });
@@ -1306,6 +1577,27 @@ export function createImagineImageTool(opts: ImagineImageToolOptions): Tool {
               error: `MiniMax image model must be one of ${[...MINIMAX_IMAGE_MODELS].join(", ")}`,
             });
         }
+      } else if (backend.kind === "openrouter") {
+        if (!OPENROUTER_IMAGE_MODELS.has(model)) {
+          return refusal({
+            error: `${imageBackendLabel(backend)} model must be one of ${[...OPENROUTER_IMAGE_MODELS.keys()].join(", ")}`,
+          });
+        }
+      } else if (backend.kind === "venice") {
+        // Venice's own list decides; the reviewed table answers only while
+        // the list cannot be read.
+        const listed = await loadVeniceMediaModels(
+          veniceList(backend, backendResolution.authority), sessionFetch, admittedSignal);
+        const live = listed?.get(model);
+        const known = listed === undefined ? VENICE_IMAGE_MODELS.has(model) : live?.type === "image";
+        if (!known || gatewayImagePrice(backend, backendResolution.authority, model, stringValue(args.aspect_ratio)) === undefined) {
+          const names = listed === undefined
+            ? [...VENICE_IMAGE_MODELS.keys()]
+            : [...listed.values()].filter(entry => entry.type === "image").map(entry => entry.id);
+          return refusal({
+            error: `${imageBackendLabel(backend)} model must be a priced Venice image model: ${names.join(", ")}`,
+          });
+        }
       } else if (
         model !== "grok-imagine-image" &&
         model !== "grok-imagine-image-2.0" &&
@@ -1349,10 +1641,12 @@ export function createImagineImageTool(opts: ImagineImageToolOptions): Tool {
         resolution !== undefined &&
         (backend.kind === "openai" ||
           backend.kind === "minimax" ||
-          backend.kind === "zai")
+          backend.kind === "zai" ||
+          backend.kind === "venice")
       ) {
         ignoredControls.push("resolution");
       }
+      if (backend.kind === "venice" && nRaw > 1) ignoredControls.push("n");
       // MiniMax takes a shorter list of ratios than this tool's shared
       // vocabulary; an unsupported one falls back to MiniMax's own default.
       const minimaxRejectsAspect =
@@ -1386,8 +1680,12 @@ export function createImagineImageTool(opts: ImagineImageToolOptions): Tool {
         if (aspect_ratio !== undefined) body.aspect_ratio = aspect_ratio;
         if (resolution !== undefined) body.resolution = resolution;
       }
+      // OpenRouter's normalized tiers are upper case (1K, 2K).
+      if (backend.kind === "openrouter" && resolution !== undefined) {
+        body.resolution = resolution.toUpperCase();
+      }
 
-      const fetchImpl = opts.fetchImpl ?? fetch;
+      const fetchImpl = sessionFetch;
       const timeoutSignal = AbortSignal.timeout(180_000);
       const requestSignal = admittedSignal
         ? AbortSignal.any([admittedSignal, timeoutSignal])
@@ -1396,7 +1694,9 @@ export function createImagineImageTool(opts: ImagineImageToolOptions): Tool {
         let endpoint =
           backend.kind === "minimax"
             ? `${backend.baseURL}/image_generation`
-            : `${backend.baseURL}/images/generations`;
+            : backend.kind === "openrouter"
+              ? `${backend.baseURL}/images`
+              : `${backend.baseURL}/images/generations`;
         const headers: Record<string, string> = {
           authorization: `Bearer ${backend.bearer}`,
           "content-type": "application/json",
@@ -1457,8 +1757,10 @@ export function createImagineImageTool(opts: ImagineImageToolOptions): Tool {
         });
         let payload = (await res.json()) as {
           data?:
-            | readonly { b64_json?: string; url?: string }[]
+            | readonly { b64_json?: string; url?: string; media_type?: string }[]
             | { image_base64?: readonly string[] };
+          // OpenRouter reports what the call cost (USD).
+          usage?: { cost?: number };
           error?: string | { message?: string };
           code?: string;
           message?: string;
@@ -1555,7 +1857,7 @@ export function createImagineImageTool(opts: ImagineImageToolOptions): Tool {
             }
           }
         }
-        const images: readonly { b64_json?: string; url?: string }[] =
+        const images: readonly { b64_json?: string; url?: string; media_type?: string }[] =
           backend.kind === "qwen"
             ? [
                 ...(payload.output?.choices ?? []).flatMap((choice) =>
@@ -1585,7 +1887,9 @@ export function createImagineImageTool(opts: ImagineImageToolOptions): Tool {
         await mkdir(outDir, { recursive: true });
         const paths: string[] = [];
         for (const image of images) {
-          let extension = defaultImageExtension(backend, payload.output_format);
+          let extension = image.media_type !== undefined
+            ? extensionForImageContentType(image.media_type, defaultImageExtension(backend, payload.output_format))
+            : defaultImageExtension(backend, payload.output_format);
           let bytes: Buffer | undefined;
           if ("b64_json" in image && image.b64_json) {
             bytes = Buffer.from(image.b64_json, "base64");
@@ -1606,6 +1910,9 @@ export function createImagineImageTool(opts: ImagineImageToolOptions): Tool {
             );
           }
           if (bytes !== undefined) {
+            // A provider can answer in another format than the one asked for
+            // (Venice's grok-imagine-image-quality returns JPEG for png).
+            extension = imageExtensionFromBytes(bytes) ?? extension;
             const filename = `imagine-${randomUUID()}.${extension}`;
             const path = join(outDir, filename);
             await writeFile(path, bytes, { signal: requestSignal });
@@ -1618,16 +1925,33 @@ export function createImagineImageTool(opts: ImagineImageToolOptions): Tool {
             true,
           );
         }
-        return json({
-          backend:
-            backend.kind === "qwen" ? backend.provider : backend.kind,
-          model,
-          paths,
-          path: paths[0],
-          n: paths.length,
-          // Named so the model can tell the user what it did not honour.
-          ...(ignoredControls.length > 0 ? { ignoredControls } : {}),
-        });
+        // OpenRouter charges what its response reports; Venice charges its
+        // published per-image price. Both are recorded with the call.
+        const price = gatewayImagePrice(backend, backendResolution.authority, model, aspect_ratio);
+        const reportedCost = typeof payload.usage?.cost === "number" &&
+          Number.isFinite(payload.usage.cost) && payload.usage.cost >= 0
+          ? payload.usage.cost : undefined;
+        const costUsd = backend.kind === "openrouter"
+          ? reportedCost ?? (price === undefined ? undefined : price * images.length)
+          : backend.kind === "venice" && price !== undefined
+            ? price * images.length
+            : undefined;
+        return {
+          ...json({
+            backend:
+              backend.kind === "qwen" ? backend.provider : backend.kind,
+            model,
+            paths,
+            path: paths[0],
+            n: paths.length,
+            ...(costUsd === undefined ? {} : { costUsd }),
+            // Named so the model can tell the user what it did not honour.
+            ...(ignoredControls.length > 0 ? { ignoredControls } : {}),
+          }),
+          ...(costUsd === undefined ? {} : {
+            admissionUsage: { inputTokens: 0, outputTokens: 0, costUsd },
+          }),
+        };
       } catch (error) {
         admittedSignal?.throwIfAborted();
         return json(

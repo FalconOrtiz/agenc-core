@@ -2,7 +2,7 @@ import React from 'react'
 import { inflateSync } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
 
-import { renderToString } from '../../../utils/staticRender.js'
+import { renderToAnsiString, renderToString } from '../../../utils/staticRender.js'
 import { Box, Text } from '../../ink.js'
 import { QueuedMessageProvider } from '../../context/QueuedMessageContext.js'
 import { stringWidth } from '../../ink/stringWidth.js'
@@ -27,63 +27,6 @@ import {
   WelcomeColdPanel,
 } from './primitives.js'
 
-const BRAILLE_ALPHA_THRESHOLD = 0.22
-const BRAILLE_DOT_BITS = [
-  [0x01, 0x08],
-  [0x02, 0x10],
-  [0x04, 0x20],
-  [0x40, 0x80],
-] as const
-
-function renderLogoBraille(
-  raster: Buffer,
-  columns: number,
-  rows: number,
-): readonly string[] {
-  const sampleColumns = columns * 2
-  const sampleRows = rows * 4
-
-  function sampleAlpha(sampleColumn: number, sampleRow: number): boolean {
-    const xStart = Math.floor(
-      (sampleColumn * AGENC_LOGO_RASTER_SIZE) / sampleColumns,
-    )
-    const xEnd = Math.floor(
-      ((sampleColumn + 1) * AGENC_LOGO_RASTER_SIZE) / sampleColumns,
-    )
-    const yStart = Math.floor(
-      (sampleRow * AGENC_LOGO_RASTER_SIZE) / sampleRows,
-    )
-    const yEnd = Math.floor(
-      ((sampleRow + 1) * AGENC_LOGO_RASTER_SIZE) / sampleRows,
-    )
-    let alpha = 0
-    let pixels = 0
-
-    for (let y = yStart; y < yEnd; y += 1) {
-      for (let x = xStart; x < xEnd; x += 1) {
-        alpha += raster[(y * AGENC_LOGO_RASTER_SIZE + x) * 4 + 3] ?? 0
-        pixels += 1
-      }
-    }
-
-    return alpha / (pixels * 255) >= BRAILLE_ALPHA_THRESHOLD
-  }
-
-  return Array.from({ length: rows }, (_, row) =>
-    Array.from({ length: columns }, (_, column) => {
-      let dots = 0
-      for (let dotRow = 0; dotRow < 4; dotRow += 1) {
-        for (let dotColumn = 0; dotColumn < 2; dotColumn += 1) {
-          if (sampleAlpha(column * 2 + dotColumn, row * 4 + dotRow)) {
-            dots |= BRAILLE_DOT_BITS[dotRow]![dotColumn]!
-          }
-        }
-      }
-      return String.fromCodePoint(0x2800 + dots)
-    }).join(''),
-  )
-}
-
 describe('v2 primitives', () => {
   it('renders the runtime-bound mode switcher state with the current mode selected', async () => {
     const output = await renderToString(
@@ -95,17 +38,19 @@ describe('v2 primitives', () => {
       96,
     )
 
-    expect(output).toContain('permission mode')
-    expect(output).toContain('default')
-    expect(output).toContain('acceptEdits')
-    expect(output).toContain('plan')
-    expect(output).toContain('auto')
-    expect(output).toContain('bypassPermissions')
-    expect(output).toContain('read-only · propose plans')
-    expect(output).toContain('bypassPermissions')
-    expect(output).toContain('shift+tab')
-    // The advertised digit range must match the number of visible modes.
-    expect(output).toContain('1–5 pick · ⇧⇥ cycle · esc')
+    expect(output).toContain('permissions')
+    expect(output).toContain('asks first')
+    expect(output).toContain('edits freely')
+    expect(output).toContain('plan only')
+    expect(output).toContain('auto approve')
+    expect(output).toContain('never asks')
+    expect(output).toContain('Reads and plans. Changes nothing.')
+    expect(output).toContain('now · plan only')
+    expect(output).toContain('shift+tab or option+m: next mode')
+    // Digits are not mode picks: nothing on the popup may suggest them.
+    expect(output).toContain('esc close')
+    expect(output).not.toContain('pick')
+    expect(output).not.toContain('[1]')
   })
 
   it('hides unavailable cycle targets', async () => {
@@ -118,12 +63,11 @@ describe('v2 primitives', () => {
       96,
     )
 
-    expect(output).toContain('acceptEdits')
-    expect(output).toContain('auto-accept file edits')
-    expect(output).not.toContain('auto-approve everything')
-    expect(output).not.toContain('bypassPermissions')
-    // The advertised digit range shrinks with the hidden modes.
-    expect(output).toContain('1–3 pick')
+    expect(output).toContain('edits freely')
+    expect(output).toContain('Edits without asking. Asks before')
+    expect(output).not.toContain('auto approve')
+    expect(output).not.toContain('never asks')
+    expect(output).not.toContain('pick')
   })
 
   it('renders body overlays without requiring modal content in chat flow', async () => {
@@ -167,27 +111,10 @@ describe('v2 primitives', () => {
   })
 
   it('renders the AURA cold-start welcome without chain hero state', async () => {
-    const output = await renderToString(
-      <WelcomeColdPanel
-        lastSession="12m ago · clean handoff"
-        recentSessions={[
-          { keyName: '1', title: 'swap-program', detail: '12m ago · main · clean' },
-          { keyName: '2', title: 'runtime coverage', detail: 'yesterday · tests' },
-          { keyName: '3', title: 'agent catalog', detail: '3d ago · review' },
-        ]}
-      />,
-      { columns: 120, rows: 24 },
-    )
+    const output = await renderToString(<WelcomeColdPanel />, { columns: 120, rows: 24 })
 
     expect(output).toContain(AGENC_LOGO_MARK_LINES[0])
     expect(output).not.toContain('a netrunner with hands on every file')
-    expect(output).toContain('workspace')
-    expect(output).toContain('model')
-    expect(output).toContain('last session')
-    expect(output).toContain('recent')
-    expect(output).toContain('[1] swap-program')
-    expect(output).toContain('[2] runtime coverage')
-    expect(output).toContain('[3] agent catalog')
     expect(output).not.toContain('STAKE')
     expect(output).not.toContain('18.40')
     expect(output).not.toContain('/claim')
@@ -206,21 +133,33 @@ describe('v2 primitives', () => {
     expect(raster.includes(Buffer.from([255, 255, 255, 255]))).toBe(true)
   })
 
-  it('derives both portable logo sizes from the official raster', () => {
-    const raster = inflateSync(
-      Buffer.from(AGENC_LOGO_RGBA_ZLIB_BASE64, 'base64'),
-    )
-
-    expect(AGENC_LOGO_MARK_LINES).toEqual(renderLogoBraille(raster, 16, 8))
-    expect(AGENC_LOGO_MARK_COMPACT_LINES).toEqual(
-      renderLogoBraille(raster, 14, 6),
-    )
-    expect(AGENC_LOGO_MARK_LINES.every(line => stringWidth(line) === 16)).toBe(
-      true,
-    )
-    expect(
-      AGENC_LOGO_MARK_COMPACT_LINES.every(line => stringWidth(line) === 14),
-    ).toBe(true)
+  it('preserves the selected Braille geometry and both portable logo sizes', () => {
+    // The clearer mark replaces the old 0.22 alpha-average preview. Pin all
+    // dots of the selected geometry; the exact RGBA raster is checked above.
+    expect(AGENC_LOGO_MARK_LINES).toEqual([
+      '⢀⣴⡷⠰⣿⠆⢾⣦⡀⠀⠀⢀⣴⡷⠰⣿⠆⢾⣦⡀',
+      '⢙⡋⠀⠀⠀⠀⠀⠙⢿⣦⣴⡿⠋⠀⠀⠀⠀⠀⢙⡋',
+      '⠻⠟⠀⠀⠀⠀⠀⢀⣼⣿⣿⣧⡀⠀⠀⠀⠀⠀⠻⠟',
+      '⠺⣷⣄⠀⠀⢀⣴⣿⠟⠁⠈⠻⣿⣦⡀⠀⠀⣠⣾⠗',
+      '⠀⠈⠻⣷⣶⣿⠟⠁⠀⠀⠀⠀⠈⠻⣿⣶⣾⠟⠁⠀',
+      '⠀⢀⣴⡿⠿⣿⣦⡀⠀⠀⠀⠀⢀⣴⣿⠿⢿⣦⡀⠀',
+      '⢴⡿⠋⠀⠀⠈⠻⣿⣦⡀⢀⣴⣿⠟⠁⠀⠀⠙⢿⡦',
+      '⣴⣦⠀⠀⠀⠀⠀⠈⢻⣿⣿⡟⠁⠀⠀⠀⠀⠀⣴⣦',
+      '⣨⣅⠀⠀⠀⠀⠀⣠⣾⠟⠻⣷⣄⠀⠀⠀⠀⠀⣨⣅',
+      '⠈⠻⡷⠰⣿⠆⢾⠟⠁⠀⠀⠈⠻⡷⠰⣿⠆⢾⠟⠁',
+    ])
+    expect(AGENC_LOGO_MARK_COMPACT_LINES).toEqual([
+      '⠴⠃⠚⠘⢷⣄⣠⡾⠃⠓⠘⠦',
+      '⣚⠀⠀⠀⣠⡿⢿⣄⠀⠀⠀⣓',
+      '⠙⢷⣤⡾⠋⠀⠀⠙⢷⣤⡾⠋',
+      '⣠⡾⠛⢷⣄⠀⠀⣠⡾⠛⢷⣄',
+      '⢭⠀⠀⠀⠙⣷⣾⠋⠀⠀⠀⡭',
+      '⠲⡄⢤⢠⡾⠋⠙⢷⡄⡤⢠⠖',
+    ])
+    expect(AGENC_LOGO_MARK_LINES).toHaveLength(10)
+    expect(AGENC_LOGO_MARK_COMPACT_LINES).toHaveLength(6)
+    expect(AGENC_LOGO_MARK_LINES.every(line => stringWidth(line) === 20)).toBe(true)
+    expect(AGENC_LOGO_MARK_COMPACT_LINES.every(line => stringWidth(line) === 12)).toBe(true)
   })
 
   it('detects Kitty directly but keeps multiplexers and other terminals on the fallback', () => {
@@ -251,102 +190,81 @@ describe('v2 primitives', () => {
       `s=160,v=160,c=${columns},r=${rows},i=16777215;`,
     )
     expect(upload).toMatch(/\x1b\\$/)
-    expect(columns).toBe(16)
+    expect(columns).toBe(20)
+    expect(rows).toBe(10)
     expect(placeholders).toHaveLength(rows)
     expect(placeholders.every(row => stringWidth(row) === columns)).toBe(true)
     expect(compactPlaceholders).toHaveLength(
       AGENC_LOGO_MARK_COMPACT_LINES.length,
     )
+    expect(compactPlaceholders.every(row => stringWidth(row) === 12)).toBe(true)
+    const maximumGrid = kittyLogoPlaceholderRows(20, 20)
+    expect(maximumGrid).toHaveLength(20)
+    expect(maximumGrid.every(row => stringWidth(row) === 20)).toBe(true)
+    expect(new Set(maximumGrid)).toHaveProperty('size', 20)
+    expect(() => kittyLogoPlaceholderRows(21, 20)).toThrow(RangeError)
+    expect(() => kittyLogoPlaceholderRows(20, 21)).toThrow(RangeError)
+    expect(() => kittyLogoPlaceholderRows(0, 10)).toThrow(RangeError)
   })
 
-  it('fabricates no session data when the caller has none', async () => {
-    // The production caller (Messages.tsx) only passes `model` — with no real
-    // recent-session feed the card and the last-session row must not render.
+  it.each([19, 20])('chooses the correct logo size at terminal height %i', async rows => {
+    const output = await renderToString(<WelcomeColdPanel />, { columns: 120, rows })
+    const expected = rows < 20 ? AGENC_LOGO_MARK_COMPACT_LINES : AGENC_LOGO_MARK_LINES
+    const other = rows < 20 ? AGENC_LOGO_MARK_LINES : AGENC_LOGO_MARK_COMPACT_LINES
+    expect(output).toContain(expected[0])
+    expect(output).not.toContain(other[0])
+  })
+
+  it('fabricates no session data and repeats no status fact', async () => {
+    // The folder, model and mode live in the status line under the prompt,
+    // and there is no real recent-session feed, so none of them render here.
     const output = await renderToString(<WelcomeColdPanel />, { columns: 120, rows: 24 })
 
     expect(output).toContain(AGENC_LOGO_MARK_LINES[0])
-    expect(output).toContain('workspace')
-    expect(output).toContain('model')
+    expect(output).not.toContain('workspace')
+    expect(output).not.toContain('model')
     expect(output).not.toContain('last session')
     expect(output).not.toContain('recent')
     expect(output).not.toContain('to resume')
-    expect(output).not.toContain('swap-program')
-    expect(output).not.toContain('12m ago')
   })
 
-  it('tells a new user how to start and that recent sessions resume', async () => {
-    const output = await renderToString(
-      <WelcomeColdPanel
-        recentSessions={[
-          { keyName: '1', title: 'swap-program', detail: '12m ago · main · clean' },
-          { keyName: '2', title: 'runtime coverage', detail: 'yesterday · tests' },
-          { keyName: '3', title: 'agent catalog', detail: '3d ago · review' },
-        ]}
-      />,
-      { columns: 120, rows: 24 },
-    )
+  it('tells a new user the keys in one line', async () => {
+    const output = await renderToString(<WelcomeColdPanel />, { columns: 120, rows: 24 })
 
-    // First-action guidance so the cold-start screen says HOW to begin.
-    expect(output).toContain('type a task and press')
-    expect(output).toContain('/ for commands')
-    expect(output).toContain('@ to attach')
-    expect(output).toContain('START HERE')
-    expect(output).toContain('COMMANDS')
-    expect(output).toContain('browse every action')
-    expect(output).toContain('ATTACH')
-    expect(output).toContain('add files to context')
-    expect(output).toContain('PERMISSIONS')
-    expect(output).toContain('choose how AgenC can act')
-    expect(output).toContain('TRANSCRIPT')
-    expect(output).toContain('inspect the full run')
-    expect(output).toContain('SHIFT+TAB')
-    expect(output).toContain('CTRL+O')
+    expect(output).toContain('/ commands')
+    expect(output).toContain('@ attach files')
+    expect(output).toContain('shift+tab change mode')
+    expect(output).toContain('? shortcuts')
+    expect(output).not.toContain('START HERE')
     expect(output).not.toContain('⇧')
-    // "? for shortcuts" moved out of this line: the composer footer already
-    // shows it, and the welcome screen was saying it twice.
-    expect(output).not.toContain('? for shortcuts')
-    // Resume affordance on the recent box so the [1]-[3] numbers read as shortcuts.
-    expect(output).toContain('press 1-3 to resume')
   })
 
   it('drops whole hint segments on a narrow pane instead of cutting mid-word', async () => {
     const output = await renderToString(<WelcomeColdPanel />, { columns: 44, rows: 24 })
 
-    expect(output).toContain(AGENC_LOGO_MARK_COMPACT_LINES[0])
-    expect(output).not.toContain(AGENC_LOGO_MARK_LINES[0])
+    expect(output).toContain(AGENC_LOGO_MARK_LINES[0])
+    expect(output).not.toContain(AGENC_LOGO_MARK_COMPACT_LINES[0])
     // The first segment always survives…
-    expect(output).toContain('type a task and press')
-    // …and narrower panes lose trailing segments whole: no mid-word ellipsis
-    // like "@ to atta…" (the literal regression this guards against).
-    expect(output).not.toMatch(/@ to att\S*…/)
+    expect(output).toContain('/ commands')
+    // …and narrower panes lose trailing segments whole, with no mid-word
+    // ellipsis.
+    expect(output).not.toContain('shift+tab')
+    expect(output).not.toContain('…')
   })
 
-  it('centers the compact mark above metadata and actions at 80 columns', async () => {
+  it('centers the full mark above the name and the keys at 80 columns', async () => {
     const output = await renderToString(<WelcomeColdPanel />, { columns: 80, rows: 30 })
     const lines = output.split(/\r?\n/u)
     const brandRowIndex = lines.findIndex(line =>
-      line.includes(AGENC_LOGO_MARK_COMPACT_LINES[0]),
+      line.includes(AGENC_LOGO_MARK_LINES[0]),
     )
-    const workspaceRowIndex = lines.findIndex(line => line.includes('workspace'))
-    const startRowIndex = lines.findIndex(line => line.includes('START HERE'))
+    const nameRowIndex = lines.findIndex(line => line.includes('agenc'))
+    const keysRowIndex = lines.findIndex(line => line.includes('/ commands'))
 
     expect(brandRowIndex).toBeGreaterThanOrEqual(0)
-    expect(lines[brandRowIndex]!.indexOf(AGENC_LOGO_MARK_COMPACT_LINES[0])).toBeGreaterThan(20)
-    expect(lines[brandRowIndex]).not.toContain('workspace')
-    expect(workspaceRowIndex).toBeGreaterThan(brandRowIndex)
-    expect(startRowIndex).toBeGreaterThan(workspaceRowIndex)
-  })
-
-  it('omits the resume affordance when there are no recent sessions', async () => {
-    const output = await renderToString(
-      <WelcomeColdPanel recentSessions={[]} />,
-      { columns: 120, rows: 24 },
-    )
-
-    expect(output).not.toContain('recent')
-    expect(output).not.toContain('to resume')
-    // Guidance still helps a brand-new user with no history.
-    expect(output).toContain('type a task and press')
+    expect(lines[brandRowIndex]!.indexOf(AGENC_LOGO_MARK_LINES[0])).toBeGreaterThan(20)
+    expect(nameRowIndex).toBeGreaterThan(brandRowIndex)
+    expect(keysRowIndex).toBeGreaterThan(nameRowIndex)
   })
 
   it('uses AURA lifecycle glyphs for plan rows', async () => {
@@ -397,9 +315,43 @@ describe('v2 primitives', () => {
 
     expect(output).toContain('item-18')
     expect(output).toContain('▌')
-    expect(output).toContain('scroll 16-22/30')
+    // 12 rows: 7 for the popup chrome and column headers, 5 for the list.
+    expect(output).toContain('scroll 17-21/30')
     expect(output).not.toContain('item-00')
     expect(output).not.toContain('item-29')
+  })
+
+  it('keeps the column headers and every windowed row on screen while a long list scrolls', async () => {
+    const rows = Array.from({ length: 30 }, (_, index) => ({
+      status: 'available',
+      name: `item-${String(index).padStart(2, '0')}`,
+    }))
+
+    const output = await renderToString(
+      <MenuModal
+        title="models"
+        count={`${rows.length}`}
+        columns={[12, 12]}
+        headers={['status', 'name']}
+        items={rows}
+        activeIndex={18}
+        footer={[{ keyName: 'enter', label: 'use' }]}
+        renderRow={row => [
+          <Text key="status">{row.status}</Text>,
+          <Text key="name">{row.name}</Text>,
+        ]}
+      />,
+      { columns: 100, rows: 20 },
+    )
+
+    expect(output).toMatch(/status\s+name/)
+    expect(output).toContain('scroll 13-25/30')
+    for (let index = 12; index <= 24; index += 1) {
+      expect(output).toContain(`item-${String(index).padStart(2, '0')}`)
+    }
+    expect(output).not.toContain('item-11')
+    expect(output).not.toContain('item-25')
+    expect(output.trimEnd().split('\n')).toHaveLength(20)
   })
 })
 
@@ -414,7 +366,8 @@ describe('Msg queued header marker', () => {
       { columns: 100, rows: 12 },
     )
 
-    expect(output).toContain('YOU')
+    // Labels render as written (lowercase), after the user's ❯ glyph.
+    expect(output).toContain('❯ you')
     expect(output).toContain('pending prompt body')
     // The neutral marker stands in for the missing per-item enqueue time.
     // (Body text deliberately avoids the word "queued" so this assertion is
@@ -438,28 +391,82 @@ describe('Msg queued header marker', () => {
   })
 })
 
-describe('Tool call header paren spacing', () => {
-  it('hugs the args with parens — no space on the inside of either paren', async () => {
+describe('Tool call header arg spacing', () => {
+  it('puts the args one space after the verb, with no parentheses', async () => {
     const output = await renderToString(
       <Tool kind="edit" label="Write" args="index.html" />,
       { columns: 100, rows: 12 },
     )
 
-    // Industry convention: `Tool(arg)` with the parens hugging the argument.
-    // Revert-sensitive: putting the `(`, args, and `)` back as separate
-    // children of the gap={1} row re-introduces `( index.html )` and fails
-    // both assertions (the negative one most directly).
-    expect(output).toContain('(index.html)')
-    expect(output).not.toContain('( index.html )')
-    // The single space between the bold tool label and the opening paren is
-    // still supplied by the row's gap — `Write (index.html)`.
-    expect(output).toContain('Write (index.html)')
+    // A finished step reads `● Wrote index.html`: static dot, past-tense
+    // verb, one space from the row's gap, then the bare args. Revert-sensitive:
+    // bringing the `(`/`)` wrappers back, or dropping the past tense, fails it.
+    expect(output).toContain('● Wrote index.html')
+    expect(output).not.toContain('(index.html)')
+    expect(output).not.toContain('Wrote  index.html')
+  })
+
+  it('says the step state with the static dot color only, never a state glyph', async () => {
+    const dot = async (state: 'queued' | 'running' | 'done' | 'failed') => {
+      const ansi = await renderToAnsiString(<Tool kind="bash" label="Run" state={state} args="ls" />, {
+        columns: 40,
+        rows: 5,
+        color: true,
+      })
+      expect(ansi).not.toMatch(/[✶✕◐○]/u)
+      // eslint-disable-next-line no-control-regex
+      return /(\x1b\[[0-9;]*m)●/u.exec(ansi)?.[1]
+    }
+    const done = await dot('done')
+    const failed = await dot('failed')
+    const running = await dot('running')
+    expect(done).toBeDefined()
+    expect(failed).toBeDefined()
+    expect(running).toBeDefined()
+    // Green done, red failed, gray while queued or running.
+    expect(new Set([done, failed, running]).size).toBe(3)
+    expect(await dot('queued')).toBe(running)
   })
 })
 
-describe('Msg role gutter', () => {
+describe('Msg role glyph', () => {
 
-  it('renders a full-height left gutter (no single-row ▮ marker)', async () => {
+  it('shows a sent prompt with no ❯, its text in the input column', async () => {
+    const output = await renderToString(
+      <Msg role="user">
+        <Text>hi there</Text>
+      </Msg>,
+      { columns: 100, rows: 12 },
+    )
+
+    // Owner request (2026-11-14): a sent message reads like the input box it
+    // came from, without the caret. The empty two-cell glyph slot keeps the
+    // text in the input's column.
+    expect(output).not.toContain('❯')
+    expect(output).toContain('  hi there')
+  })
+
+  it('keeps the ❯ on a labeled user item and on a queued preview', async () => {
+    const labeled = await renderToString(
+      <Msg role="user" label="command">
+        <Text>/review</Text>
+      </Msg>,
+      { columns: 100, rows: 12 },
+    )
+    expect(labeled).toContain('❯ command')
+
+    const queued = await renderToString(
+      <QueuedMessageProvider isFirst>
+        <Msg role="user">
+          <Text>pending body</Text>
+        </Msg>
+      </QueuedMessageProvider>,
+      { columns: 100, rows: 12 },
+    )
+    expect(queued).toContain('❯')
+  })
+
+  it('marks an agenc reply with a single ● glyph and hides its label', async () => {
     const output = await renderToString(
       <Msg role="agenc" label="agenc">
         <Text>body</Text>
@@ -467,15 +474,16 @@ describe('Msg role gutter', () => {
       { columns: 100, rows: 12 },
     )
 
-    // The role identity is a left border spanning the WHOLE message (header
-    // AND body rows), blockquote-style, with exactly one padding space before
-    // the label. Revert-sensitive: restoring the ▮ marker fails all three.
-    expect(output).toContain('│ AGENC')
-    expect(output).toContain('│ body')
+    // The speaker is a one-cell glyph column, not a left border, and AgenC's
+    // own name is not repeated on every reply. Revert-sensitive: restoring the
+    // `│` gutter, the ▮ marker, or the AGENC label fails these.
+    expect(output).toContain('● body')
+    expect(output).not.toContain('│')
     expect(output).not.toContain('▮')
+    expect(output.toLowerCase()).not.toContain('agenc')
   })
 
-  it('renders the system role with the same gutter treatment', async () => {
+  it('renders the system role with the ● glyph and a lowercase label', async () => {
     const output = await renderToString(
       <Msg role="system" label="system">
         <Text>body</Text>
@@ -483,7 +491,10 @@ describe('Msg role gutter', () => {
       { columns: 100, rows: 12 },
     )
 
-    expect(output).toContain('│ SYSTEM')
-    expect(output).not.toContain('∙ SYSTEM')
+    expect(output).toContain('● system')
+    // The body sits in the content column, two cells in under the glyph.
+    expect(output).toContain('\n  body')
+    expect(output).not.toContain('SYSTEM')
+    expect(output).not.toContain('│')
   })
 })

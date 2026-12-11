@@ -1,3 +1,4 @@
+import { publishedModelCatalogEntries } from "../llm/registry/published-model-catalog.js";
 import {
   BUILT_IN_PROVIDER_DEFAULT_MODELS,
   resolveProviderSlug,
@@ -6,7 +7,7 @@ import {
 } from "./resolve-provider.js";
 import type { AgenCConfig } from "./schema.js";
 import {
-  REGISTERED_MODEL_CATALOG,
+  registeredModelCatalogProviderIds,
   resolveRegisteredModelCatalogEntry,
 } from "../llm/registry/model-catalog.js";
 
@@ -30,7 +31,7 @@ function isRegisteredToOtherProvider(
     return false;
   }
   const owningProviders = new Set(
-    REGISTERED_MODEL_CATALOG.map((entry) => entry.provider),
+    registeredModelCatalogProviderIds(),
   );
   for (const owner of owningProviders) {
     if (resolveRegisteredModelCatalogEntry({ provider: owner, model }) !== undefined) {
@@ -80,5 +81,10 @@ export function configuredModelForProvider(
 export function defaultModelForProvider(provider: ProviderSlug): string {
   // The single source of truth for "which model is default" is
   // BUILT_IN_PROVIDER_DEFAULT_MODELS; every provider slug has an entry there.
-  return BUILT_IN_PROVIDER_DEFAULT_MODELS[provider];
+  const preferred = BUILT_IN_PROVIDER_DEFAULT_MODELS[provider];
+  if (provider === "openrouter") {
+    const models = publishedModelCatalogEntries(provider);
+    if (models?.length && !models.some(entry => entry.model === preferred)) return models[0]!.model;
+  }
+  return preferred;
 }

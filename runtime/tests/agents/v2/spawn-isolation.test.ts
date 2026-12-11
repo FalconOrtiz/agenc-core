@@ -118,6 +118,31 @@ describe("spawn_agent isolation", () => {
     mockDelegate.mockReset();
   });
 
+  it("hands a long referenced task to delegate verbatim using the caller's session", async () => {
+    const session = makeSession();
+    const task = ' Unicode 🐈 &amp; "quoted" \n'.repeat(2_000);
+    Object.assign(session, { currentRootHumanTurn: () => ({ turnId: "turn-1", text: `Parent\n<task>${task}</task>` }) });
+    mockDelegate.mockResolvedValue({ kind: "async_launched", thread: fakeThread(false) as never });
+    const result = await createSpawnAgentTool(makeOptions(session)).execute({
+      task_name: "worker", fork_turns: "none", exact_output: true,
+      message_ref: { source: "current_user_message", after: "<task>", before: "</task>" },
+    });
+    expect(result.isError).not.toBe(true);
+    expect(mockDelegate).toHaveBeenCalledOnce();
+    expect(mockDelegate.mock.calls[0]?.[0]).toMatchObject({ parent: session, taskPrompt: task, exactOutput: true });
+  });
+
+  it("rejects an invalid handoff before admission or child creation", async () => {
+    const session = makeSession();
+    Object.assign(session, { currentRootHumanTurn: () => null });
+    const result = await createSpawnAgentTool(makeOptions(session)).execute({
+      task_name: "worker", message_ref: { source: "current_user_message" },
+    });
+    expect(result.isError).toBe(true);
+    expect(result.content).toContain("no active human message");
+    expect(mockDelegate).not.toHaveBeenCalled();
+  });
+
   // Automatic choice is on, so a spawn needs no user message naming its provider.
   async function crossProviderFixture(allowed: readonly string[], enabled = true, activeProvider: "grok" | "deepseek" = "grok",
     agents: Partial<AgentsConfig> = {}) {
@@ -137,7 +162,8 @@ describe("spawn_agent isolation", () => {
         collaborationMode: { model: config.model },
       },
       config: { ...base.config, agents: config.agents },
-      providerService: { current: () => ({ provider: activeProvider, model: config.model }) },
+      providerService: { current: () => ({ provider: activeProvider, model: config.model }),
+        isChildProviderConnected: async ({ provider }: { provider: string }) => allowed.includes(provider) },
       services: {
         ...base.services,
         modelsManager,
@@ -154,6 +180,66 @@ describe("spawn_agent isolation", () => {
     } as unknown as Session;
     return { session, tool: createSpawnAgentTool(makeOptions(session)) };
   }
+
+  it("automatically selects a connected permitted model and returns an explanation and task cap", async () => {
+    const { tool } = await crossProviderFixture(["deepseek"]);
+    mockDelegate.mockResolvedValue({ kind: "async_launched", thread: fakeThread(false) as never });
+    // The parent model's 500k window cannot hold this context, so selection
+    // has to leave it.
+    const result = await tool.execute({ message: "Extract a short list of exports", task_name: "extractor", max_cost_usd: 0.5,
+      context_tokens: 600_000 });
+    expect(result.isError).not.toBe(true);
+    expect(JSON.parse(result.content)).toMatchObject({ provider: "deepseek", model: "deepseek-flash", routing_reason: expect.any(String) });
+    expect(mockDelegate.mock.calls[0]?.[0].plan).toMatchObject({
+      destination: { provider: "deepseek", model: "deepseek-flash" },
+      budgetAllocation: { maxCostUsd: 0.5 }, routing: { taskKind: "extraction" },
+    });
+  });
+
+  it("counts the parent's own model as a candidate without listing its provider", async () => {
+    const { session, tool } = await crossProviderFixture(["deepseek"]);
+    Object.assign(session.providerService, { isChildProviderConnected: async () => false });
+    mockDelegate.mockResolvedValue({ kind: "async_launched", thread: fakeThread(false) as never });
+    const result = await tool.execute({ message: "Extract names", task_name: "extractor" });
+    expect(result.isError).not.toBe(true);
+    expect(JSON.parse(result.content).routing_reason).toContain("grok/grok-4.6");
+    expect(mockDelegate.mock.calls[0]?.[0].plan).toMatchObject({ crossProvider: false,
+      destination: { provider: "grok", model: "grok-4.6" }, routing: { taskKind: "extraction" } });
+  });
+
+  it("keeps the parent model when no connected allowed model qualifies", async () => {
+    const { session, tool } = await crossProviderFixture(["deepseek"]);
+    Object.assign(session.providerService, { isChildProviderConnected: async () => false });
+    mockDelegate.mockResolvedValue({ kind: "async_launched", thread: fakeThread(false) as never });
+    // A hard reasoning task is above the parent model's quality prior.
+    const result = await tool.execute({ message: "Extract names", task_name: "extractor",
+      task_kind: "reasoning", complexity: "hard" });
+    expect(result.isError).not.toBe(true);
+    const content = JSON.parse(result.content) as { routing_reason: string; automatic_fallback?: string };
+    expect(content.routing_reason).toBe("No connected and allowed model meets this task's requirements. The child keeps your current model.");
+    expect(content.automatic_fallback).toBeUndefined();
+    expect(mockDelegate).toHaveBeenCalledOnce();
+    expect(mockDelegate.mock.calls[0]?.[0].plan).toBeUndefined();
+    expect(mockDelegate.mock.calls[0]?.[0].model).toBeUndefined();
+  });
+
+  it("still enforces a hard requirement when nothing qualifies", async () => {
+    const { session, tool } = await crossProviderFixture(["deepseek"]);
+    Object.assign(session.providerService, { isChildProviderConnected: async () => false });
+    const result = await tool.execute({ message: "Summarize these records", task_name: "reader", context_tokens: 50_000_000 });
+    expect(result.isError).toBe(true);
+    expect(result.content).toContain("cannot fit the required context");
+    expect(mockDelegate).not.toHaveBeenCalled();
+  });
+
+  it("keeps an explicit model override and permits explicit parent inheritance", async () => {
+    const { tool } = await crossProviderFixture(["deepseek"]);
+    mockDelegate.mockResolvedValue({ kind: "async_launched", thread: fakeThread(false) as never });
+    await tool.execute({ message: "Extract names", task_name: "manual", provider: "deepseek", model: "deepseek-v4-pro" });
+    expect(mockDelegate.mock.calls[0]?.[0].plan?.destination.model).toBe("deepseek-v4-pro");
+    await tool.execute({ message: "Extract names", task_name: "inherited", routing: "inherit" });
+    expect(mockDelegate.mock.calls[1]?.[0].plan).toBeUndefined();
+  });
 
   it("keeps cross-provider spawning off by default", async () => {
     const { tool } = await crossProviderFixture(["deepseek"], false);
@@ -254,7 +340,7 @@ describe("spawn_agent isolation", () => {
     const { session } = await crossProviderFixture(["openai"]);
     mockDelegate.mockResolvedValue({ kind: "async_launched", thread: fakeThread(false) as never });
     const result = await createSpawnAgentTool(makeOptions(session)).execute({
-      message: "research this", task_name: "researcher", tool_free: true,
+      message: "research this", task_name: "researcher", tool_free: true, routing: "inherit",
     });
     expect(result.isError).not.toBe(true);
     expect(mockDelegate.mock.calls[0]?.[0].toolAllowlist).toBeUndefined();
@@ -317,7 +403,7 @@ describe("spawn_agent isolation", () => {
   it("with automatic choice on, lists allowed models with their API prices", async () => {
     const { session } = await crossProviderFixture(["deepseek"]);
     const description = createSpawnAgentTool(makeOptions(session)).description;
-    expect(description).toContain("You may pick an allowed pair yourself");
+    expect(description).toContain("Omit provider and model for local automatic selection");
     expect(description).toContain("with API prices per 1M input/output tokens");
     expect(description).toMatch(/deepseek\/deepseek-v4-pro \$[\d.]+\/\$[\d.]+/u);
     expect(description).toContain("Sub-agents run at the lowest effort and standard speed;");
@@ -458,60 +544,14 @@ describe("spawn_agent isolation", () => {
     expect(mockDelegate).not.toHaveBeenCalled();
   });
 
-  /** A grok session that may reach DeepSeek through the managed AgenC route. */
-  async function managedRouteFixture(agents: Partial<AgentsConfig>) {
-    const fixture = await crossProviderFixture(["agenc", "deepseek"], true, "grok", agents);
-    const infer = vi.fn(async () => ({ provider: "deepseek", model: "deepseek-v4-pro" }));
-    Object.assign(fixture.session, { providerService: {
-      current: () => ({ provider: "grok", model: "grok-4.6" }),
-      resolveManagedChildDestination: infer,
-    } });
-    mockDelegate.mockResolvedValue({ kind: "async_launched", thread: fakeThread(false) as never });
-    const spawn = () => createSpawnAgentTool(makeOptions(fixture.session)).execute({
-      message: "review the docs", task_name: `reviewer_${mockDelegate.mock.calls.length}`, provider: "agenc", model: "agenc",
+  it("refuses the retired AgenC account provider as a child route without delegation", async () => {
+    const { session } = await crossProviderFixture(["agenc", "deepseek"], true, "grok", {});
+    const result = await createSpawnAgentTool(makeOptions(session)).execute({
+      message: "review the docs", task_name: "reviewer", provider: "agenc", model: "agenc",
     });
-    return { ...fixture, infer, spawn };
-  }
-
-  it("checks a managed AgenC child against the provider it resolves to", async () => {
-    const { session, infer, spawn } = await managedRouteFixture({ cross_provider_auto: false });
-    // "agenc" names this product, not the destination.
-    humanTurn(session, "update the agenc docs");
-    const refused = await spawn();
-    expect(refused.content).toContain('"code":"not_requested"');
-    expect(refused.content).toContain("deepseek");
-    expect(infer).toHaveBeenCalledOnce();
-    expect(mockDelegate).not.toHaveBeenCalled();
-
-    humanTurn(session, "have DeepSeek review the agenc docs");
-    const allowed = await spawn();
-    expect(allowed.isError).not.toBe(true);
-    expect(mockDelegate.mock.calls[0]?.[0].plan?.destination).toMatchObject({ provider: "deepseek", model: "deepseek-v4-pro" });
-  });
-
-  it("announces a managed AgenC child whose route consent is refused before it ends", async () => {
-    const { session, infer, spawn } = await managedRouteFixture({});
-    const events: Array<{ msg: { type: string; payload: Record<string, unknown> } }> = [];
-    Object.assign(session, { emit: (event: typeof events[number]) => events.push(event) });
-    Object.assign(session.services, { crossProviderConsent: { ownerSessionId: "conv-1", sessionEpoch: "test-interactive-session",
-      request: async () => ({ kind: "consent_denied" as const, reason: "User denied" }) } });
-    const result = await spawn();
     expect(result.isError).toBe(true);
-    expect(result.content).toContain("consent_denied");
-    expect(infer).not.toHaveBeenCalled();
-    expect(events.map((event) => event.msg.type)).toEqual(["collab_agent_spawn_begin", "collab_agent_spawn_end"]);
-  });
-
-  it("runs a managed AgenC child at its destination's limits, not the route's", async () => {
-    const { spawn } = await managedRouteFixture({ subagent_limits: { deepseek: { effort: "high" }, agenc: { effort: "max" } } });
-    expect((await spawn()).isError).not.toBe(true);
-    expect(mockDelegate.mock.calls[0]?.[0].plan).toMatchObject({
-      destination: { provider: "deepseek", model: "deepseek-v4-pro" }, reasoningEffort: "high",
-    });
-    const unset = await managedRouteFixture({ subagent_limits: { agenc: { effort: "max" } } });
-    mockDelegate.mockClear();
-    expect((await unset.spawn()).isError).not.toBe(true);
-    expect(mockDelegate.mock.calls[0]?.[0].plan?.reasoningEffort).toBe("low");
+    expect(result.content).toContain("Unknown provider `agenc`");
+    expect(mockDelegate).not.toHaveBeenCalled();
   });
 
   it("reports a role-selected destination and effort in spawn events and result", async () => {
@@ -752,7 +792,7 @@ describe("spawn_agent isolation", () => {
         modelsManager: new StaticModelsManager({ config, fallbackProvider: "deepseek" }),
         crossProviderConsent: { ownerSessionId: "conv-1", sessionEpoch: "epoch", request } } });
     mockDelegate.mockResolvedValue({ kind: "async_launched", thread: fakeThread(false) as never });
-    const result = await createSpawnAgentTool(fixture.opts).execute(fixture.args);
+    const result = await createSpawnAgentTool(fixture.opts).execute({ ...fixture.args, routing: "inherit" });
     expect(result.isError).not.toBe(true);
     expect(request).toHaveBeenCalledOnce();
     expect(mockDelegate.mock.calls[0]?.[0].plan).toMatchObject({ crossProvider: true,
@@ -898,6 +938,46 @@ describe("spawn_agent isolation", () => {
     expect(result.isError).toBe(true);
     expect(result.effectDisposition).toBeDefined();
     expect(mockDelegate).not.toHaveBeenCalled();
+  });
+
+  // An approval denial marks the session stopped until the next user message.
+  // A worker or an unattended root turn never sends one.
+  it("lets a worker spawn after an earlier approval denial set its stop flag", async () => {
+    const fixture = callerFixture();
+    Object.assign(fixture.child, { stoppedByUserSinceLastPrompt: true, userStopGeneration: 1 });
+    mockDelegate.mockResolvedValue({ kind: "async_launched", thread: fakeThread(false) as never });
+    const result = await createSpawnAgentTool(fixture.opts).execute(fixture.args);
+    expect(result.isError).not.toBe(true);
+    expect(result.content).not.toContain("invalid-runtime-identity");
+    expect(mockDelegate).toHaveBeenCalledOnce();
+    expect(() => mockDelegate.mock.calls[0]![0].assertParentSessionActive?.()).not.toThrow();
+    fixture.revoke();
+  });
+
+  it("lets an unattended root turn spawn after an earlier approval denial", async () => {
+    const session = makeSession();
+    Object.assign(session, { stoppedByUserSinceLastPrompt: true, userStopGeneration: 3,
+      activeTurn: { unsafePeek: () => ({ turnId: "goal-turn" }) } });
+    mockDelegate.mockResolvedValue({ kind: "async_launched", thread: fakeThread(false) as never });
+    const result = await createSpawnAgentTool(makeOptions(session)).execute({ message: "inspect", task_name: "worker" });
+    expect(result.isError).not.toBe(true);
+    expect(mockDelegate).toHaveBeenCalledOnce();
+  });
+
+  it("still refuses a spawn when the user stops during its awaits", async () => {
+    const fixture = callerFixture();
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const list = vi.spyOn(fixture.child.services.modelsManager, "listModels").mockImplementation(async () => { await pending; return [{ slug: "test-model" }] as never; });
+    const call = createSpawnAgentTool(fixture.opts).execute({ ...fixture.args, model: "test-model" });
+    await vi.waitFor(() => expect(list).toHaveBeenCalledOnce());
+    Object.assign(fixture.child, { stoppedByUserSinceLastPrompt: true, userStopGeneration: 1 });
+    release();
+    const result = await call;
+    expect(result.isError).toBe(true);
+    expect(result.content).toContain("invalid-runtime-identity");
+    expect(mockDelegate).not.toHaveBeenCalled();
+    fixture.revoke();
   });
 
   it("cannot bind a sibling's Session to another live agent", () => {

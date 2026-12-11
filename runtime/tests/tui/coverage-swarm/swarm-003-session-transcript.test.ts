@@ -280,13 +280,11 @@ describe("session transcript coverage swarm row 003", () => {
 
     const contents = systemContents(transcript);
 
-    expect(contents[0]).toContain("0 in");
-    expect(contents[0]).toContain("2 out");
-    expect(contents[0]).toContain("2 total");
-    expect(contents[0]).toContain("est.");
-    expect(contents[0]).not.toContain("unknown");
-    expect(contents[1]).toContain("Background agent running: word0 word1");
-    expect(contents[1]!.length).toBeLessThan(210);
+    // Sparse usage still normalizes into a finite cost, and adds no row.
+    expect(Number.isFinite(transcript.sessionCostUsd)).toBe(true);
+    expect(transcript.sessionCostUsd).toBeGreaterThanOrEqual(0);
+    expect(contents[0]).toContain("Background agent running: word0 word1");
+    expect(contents[0]!.length).toBeLessThan(210);
     expect(contents).toContain("Background agent completed");
     expect(contents).toContain("Background agent cancelled");
     expect(contents).toContain("Background agent custom-status");
@@ -324,7 +322,7 @@ describe("session transcript coverage swarm row 003", () => {
       "Realtime voice started",
       "Realtime error",
       "Realtime closed",
-      "[object Object]",
+      "Tool execution failed",
     ]);
     expect(transcript.streamingText).toBeNull();
   });
@@ -383,7 +381,7 @@ describe("session transcript coverage swarm row 003", () => {
       "compact text",
       "Error: slash command failed",
       "Error: content error",
-      '{\n  "kind": "weird",\n  "value": 9\n}',
+      "Tool execution failed (weird)",
     ]);
   });
 
@@ -524,9 +522,10 @@ describe("session transcript coverage swarm row 003", () => {
     expect(transcript.inProgressToolUseIDs).toEqual(new Set(["spawn-running"]));
     expect(transcript.messages).toMatchObject([
       {
+        // An interrupted agent has stopped working: a static row, no spinner.
         subtype: "collab_agent",
         title: "Spawned reviewer",
-        state: "running",
+        state: "info",
         details: expect.arrayContaining([
           "review the changes",
           "status: Interrupted - operator paused the worker",
@@ -541,27 +540,15 @@ describe("session transcript coverage swarm row 003", () => {
       },
       {
         subtype: "collab_agent",
-        title: "Sending input to shortid",
-        state: "running",
-        details: ["send status"],
-      },
-      {
-        subtype: "collab_agent",
-        title: "Sent input to shortid",
+        title: "Sent input to agent 2",
         state: "info",
         details: ["status: unavailable"],
       },
       {
         subtype: "collab_agent",
-        title: "Waiting for agents",
-        state: "running",
-        details: [],
-      },
-      {
-        subtype: "collab_agent",
         title: "Finished waiting",
         state: "error",
-        details: ["agent-a: Error - failed check", "agent-b: Shutdown"],
+        details: ["agent 3: Error - failed check", "agent 4: Shutdown"],
       },
     ]);
   });

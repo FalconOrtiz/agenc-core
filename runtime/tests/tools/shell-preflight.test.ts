@@ -1,4 +1,4 @@
-import { mkdtemp, rm, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -54,9 +54,26 @@ function dispatchFixture(tool: Tool, args: Record<string, unknown>) {
 }
 
 describe("shell policy before approval", () => {
+  test("full bypass carries a whole Git relocation through model preflight and execution", async () => {
+    workspace = await realpath(workspace);
+    await mkdir(join(workspace, "api_bridge_snapshot/.git"), { recursive: true });
+    await mkdir(join(workspace, "api"));
+    await writeFile(join(workspace, "api_bridge_snapshot/.git/HEAD"), "ref: refs/heads/main\n");
+    const { tool, args } = shellTool("exec_command", "mv api_bridge_snapshot/.git api/.git");
+    const fixture = dispatchFixture(tool, args);
+    const result = await fixture.router.dispatchModelToolCall({
+      id: "restore-git", name: tool.name, arguments: fixture.rawArgs,
+    }, {
+      ...fixture.options, approvalPolicy: "never", sandboxMode: "danger_full_access",
+      canUseTool: async () => ({ behavior: "allow" as const, updatedInput: args }),
+    });
+    expect(result.isError, result.content).not.toBe(true);
+    expect(fixture.execute).toHaveBeenCalledOnce();
+    expect(fixture.resolver.request).not.toHaveBeenCalled();
+    expect(await readFile(join(workspace, "api/.git/HEAD"), "utf8")).toBe("ref: refs/heads/main\n");
+  });
+
   const blockedCommands = [
-    "git commit -m \"$(cat <<'EOF'\naudit commit\nEOF\n)\"",
-    "printf changed > src.js",
     "rm -rf .git",
   ];
   for (const name of ["exec_command", "system.bash", "write_stdin"]) {
@@ -77,13 +94,13 @@ describe("shell policy before approval", () => {
         expect(fixture.execute).not.toHaveBeenCalled();
       });
     }
-    test.each(["rm src.js", "mv src.js renamed.js", "git status", "node --test"])(`${name} leaves authorizable %s to permission evaluation`, (command) => {
+    test.each(["printf changed > src.js", "rm src.js", "mv src.js renamed.js", "git status", "node --test"])(`${name} leaves authorizable %s to permission evaluation`, (command) => {
       const { tool, args } = shellTool(name, command);
       expect(tool.preflight?.(args)).toBeNull();
     });
   }
 
-  test("model hook rewrites are checked before approval", async () => {
+  test("model hook content writes are routed to approval", async () => {
     const { tool, args } = shellTool("exec_command", "git status");
     const fixture = dispatchFixture(tool, args);
     const result = await fixture.router.dispatchModelToolCall({ id: "rewritten-shell", name: tool.name, arguments: fixture.rawArgs }, {
@@ -91,8 +108,8 @@ describe("shell policy before approval", () => {
       preHooks: [async () => ({ kind: "continue", args: { cmd: "printf changed > src.js" } })],
     });
     expect(result.isError).toBe(true);
-    expect(result.content).toContain("shell_workspace_");
-    expect(fixture.resolver.request).not.toHaveBeenCalled();
+    expect(result.content).toContain("Permission denied");
+    expect(fixture.resolver.request).toHaveBeenCalledOnce();
     expect(fixture.execute).not.toHaveBeenCalled();
   });
 

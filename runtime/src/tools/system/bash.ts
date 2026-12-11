@@ -34,7 +34,7 @@ import { silentLogger } from "../../utils/logger.js";
 import type { Logger } from "../../utils/logger.js";
 import { classifyShellWorkspaceWritePolicy } from "../../llm/shell-write-policy.js";
 import { shellWorkspaceMutationPermission } from "./shell-mutation-permission.js";
-import { preflightShellWorkspaceWritePolicy } from "./shell-preflight.js";
+import { preflightSelfTermination, preflightShellWorkspaceWritePolicy } from "./shell-preflight.js";
 import { bashToolHasPermission } from "../../permissions/bash.js";
 import type { PermissionResult } from "../../permissions/types.js";
 import { buildRecoverableToolFailureMetadata } from "../result-metadata.js";
@@ -55,6 +55,9 @@ import {
 import { createToolEffectDispositionEvidence } from "../effect-boundary.js";
 import { resolveSessionTempRoot } from "../../session/runtime-options.js";
 import { wrapCommandForShell } from "../../utils/shell/commandExecution.js";
+import { readShellWrapperCode } from "../../utils/shell/wrapper-options.js";
+import { trackOwnShellChanges, type ShellCommandScope } from "./own-shell-changes.js";
+import { runtimeSandboxForExec } from "./exec-command.js";
 
 const SHELL_WRAPPER_COMMANDS = new Set([
   "bash",
@@ -66,7 +69,6 @@ const SHELL_WRAPPER_COMMANDS = new Set([
   "ksh",
   "tcsh",
 ]);
-const SHELL_WRAPPER_INLINE_FLAG_RE = /^-[A-Za-z]*c[A-Za-z]*$/;
 const SHELL_INPUT_EVALUATORS = new Set([
   ...SHELL_WRAPPER_COMMANDS,
   "ash",
@@ -266,11 +268,10 @@ function argsRequireShellSemantics(args: readonly string[]): boolean {
 }
 
 function validateDirectArgs(
-  command: string,
   args: readonly string[],
+  wrapperCode: readonly string[],
 ): string | undefined {
-  const shellWrapperScript = extractShellWrapperInlineScript(command, args);
-  if (typeof shellWrapperScript === "string") {
+  if (wrapperCode.length > 0) {
     return undefined;
   }
   if (!argsRequireShellSemantics(args)) {
@@ -609,19 +610,18 @@ export function validateShellCommand(
   return { allowed: true };
 }
 
-function extractShellWrapperInlineScript(
+/**
+ * Every text a direct shell wrapper invocation may run as code, read the way
+ * that shell reads its options (`readShellWrapperCode`). Empty for a wrapper
+ * that runs a script or reads stdin, undefined for a command that is not a
+ * shell wrapper.
+ */
+function shellWrapperCode(
   command: string,
   args: readonly string[],
-): string | undefined {
-  if (!SHELL_WRAPPER_COMMANDS.has(basename(command).toLowerCase())) {
-    return undefined;
-  }
-  for (let index = 0; index < args.length; index += 1) {
-    if (SHELL_WRAPPER_INLINE_FLAG_RE.test(args[index] ?? "")) {
-      return args[index + 1];
-    }
-  }
-  return undefined;
+): readonly string[] | undefined {
+  const shell = basename(command).toLowerCase();
+  return SHELL_WRAPPER_COMMANDS.has(shell) ? readShellWrapperCode(shell, args) : undefined;
 }
 
 /** Detect whether a command string requires shell interpretation. */
@@ -963,11 +963,11 @@ export function createBashTool(config?: BashToolConfig): Tool {
         const check = isCommandAllowed(command, denySet, allowSet, denyExclusionSet);
         if (!check.allowed) return failure(check.reason);
       }
-      const argsError = validateDirectArgs(command, directArgs);
+      const wrapperCode = shellWrapperCode(command, directArgs) ?? [];
+      const argsError = validateDirectArgs(directArgs, wrapperCode);
       if (argsError) return failure(argsError);
-      const wrapperScript = extractShellWrapperInlineScript(command, directArgs);
-      if (wrapperScript) {
-        const shellCheck = validateShellCommand(wrapperScript);
+      for (const code of wrapperCode) {
+        const shellCheck = validateShellCommand(code);
         if (!shellCheck.allowed) return failure(shellCheck.reason);
       }
     }
@@ -1091,6 +1091,8 @@ export function createBashTool(config?: BashToolConfig): Tool {
         return errorResult(prepared.message);
       }
       const { command, shellCommand } = prepared;
+      const selfTermination = preflightSelfTermination(rawArgs);
+      if (selfTermination !== null) return errorResult(selfTermination.message);
       const cwd = inspection?.cwd ?? prepared.cwd;
       const useShellMode = inspection === undefined && prepared.useShellMode;
       const execCommand = inspection?.program ?? (useShellMode ? shellPath : command);
@@ -1157,6 +1159,19 @@ export function createBashTool(config?: BashToolConfig): Tool {
       const useSpawnedWrapperMode =
         !useShellMode &&
         SHELL_WRAPPER_COMMANDS.has(basename(command).toLowerCase());
+      // The command text and the sandbox it runs in, for the changed-files
+      // attachment (own-shell-changes.ts). Without a sandbox to check, no file is
+      // credited to the command.
+      let ownShellScope: ShellCommandScope;
+      try {
+        ownShellScope = {
+          command: useShellMode ? shellCommand : [command, ...execArgs].join(" "),
+          cwd,
+          runtimeSandbox: inspection?.runtimeSandbox ?? runtimeSandboxForExec(rawArgs, defaultCwd),
+        };
+      } catch {
+        ownShellScope = { command: "", cwd, runtimeSandbox: undefined };
+      }
 
       /** TOOL-03: wrap final spawn program/args when platform isolation is required. */
       const withSandbox = (
@@ -1321,7 +1336,7 @@ export function createBashTool(config?: BashToolConfig): Tool {
           return Promise.resolve(emitEnd(sandboxed.error));
         }
         return observeEnd(
-          runSpawnedCommand({
+          trackOwnShellChanges(rawArgs, ownShellScope, () => runSpawnedCommand({
             spawnCommand: sandboxed.spawnCommand,
             cwd,
             timeout,
@@ -1335,7 +1350,7 @@ export function createBashTool(config?: BashToolConfig): Tool {
             cleanupDirectory: scriptArtifact.directory,
             ...(abortSignal !== undefined ? { signal: abortSignal } : {}),
             ...(onProgress !== undefined ? { onProgress } : {}),
-          }),
+          })),
         );
       }
 
@@ -1343,7 +1358,7 @@ export function createBashTool(config?: BashToolConfig): Tool {
         const sandboxed = withSandbox(execCommand, execArgs);
         if (!sandboxed.ok) return Promise.resolve(emitEnd(sandboxed.error));
         return observeEnd(
-          runSpawnedCommand({
+          trackOwnShellChanges(rawArgs, ownShellScope, () => runSpawnedCommand({
             spawnCommand: sandboxed.spawnCommand,
             cwd,
             timeout,
@@ -1356,7 +1371,7 @@ export function createBashTool(config?: BashToolConfig): Tool {
             shellMode: false,
             ...(abortSignal !== undefined ? { signal: abortSignal } : {}),
             ...(onProgress !== undefined ? { onProgress } : {}),
-          }),
+          })),
         );
       }
 
@@ -1365,7 +1380,7 @@ export function createBashTool(config?: BashToolConfig): Tool {
         return Promise.resolve(emitEnd(sandboxedDirect.error));
       }
       return observeEnd(
-        runSpawnedCommand({
+        trackOwnShellChanges(rawArgs, ownShellScope, () => runSpawnedCommand({
           spawnCommand: sandboxedDirect.spawnCommand,
           ...(inspection !== undefined ? { inspection } : {}),
           cwd,
@@ -1379,7 +1394,7 @@ export function createBashTool(config?: BashToolConfig): Tool {
           shellMode: false,
           ...(abortSignal !== undefined ? { signal: abortSignal } : {}),
           ...(onProgress !== undefined ? { onProgress } : {}),
-        }),
+        })),
       );
     },
   };

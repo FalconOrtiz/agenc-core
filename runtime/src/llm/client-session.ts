@@ -1,3 +1,6 @@
+import { currentSessionWriteBehind } from "../session/write-behind.js";
+import { oneShotFastModeActive } from "../one-shot-fast-mode.js";
+import { endpointMetadataFailureHandler } from "./endpoint-metadata-cache.js";
 /**
  * Turn-scoped provider HTTP session.
  *
@@ -172,6 +175,13 @@ export interface ProviderHttpStreamResponse
   readonly status: number;
   readonly headers: Headers;
   readonly url: string;
+}
+
+// Evidence is created only from a rejected opening Response, not from an
+// error thrown while consuming an accepted JSON/SSE body.
+const initialHttpRejections = new WeakSet<Error>();
+export function isInitialProviderHttpRejection(error: unknown): error is ProviderHttpError {
+  return error instanceof ProviderHttpError && initialHttpRejections.has(error);
 }
 
 export class ProviderHttpError extends Error {
@@ -740,7 +750,7 @@ async function createProviderHttpError(
   const retryAfterDirective = parseProviderRetryAfterDirective(
     response.headers,
   );
-  return new ProviderHttpError({
+  const error = new ProviderHttpError({
     providerName,
     status: response.status,
     headers: response.headers,
@@ -749,6 +759,8 @@ async function createProviderHttpError(
     message: errorMessageFromBody(response.status, errorBody),
     retryAfterDirective,
   });
+  initialHttpRejections.add(error);
+  return error;
 }
 
 function createMalformedProviderJsonError(args: {
@@ -1101,7 +1113,7 @@ export class ProviderHttpClientSession {
               if (next.done) return;
               // LLM-09: empty chunks still count as body progress for idle
               // watchdog (providers may send keepalives).
-              watchdog.kick();
+              watchdog.kick("bytes");
               if (!next.value || next.value.length === 0) continue;
               if (prepared.continuation) {
                 const decoded = decoder.decode(next.value, { stream: true });
@@ -1158,6 +1170,9 @@ export class ProviderHttpClientSession {
             throw materializeTransportError(session.config.providerName, transport);
           } finally {
             watchdog.stop();
+            // A consumer can reject an unfinished stream (for example runaway
+            // tool padding). Release the upstream body, not just its lock.
+            await reader.cancel().catch(() => undefined);
             reader.releaseLock();
             currentAttempt.attemptState.cleanup();
           }
@@ -1338,6 +1353,7 @@ export class ProviderHttpClientSession {
     attempt: number,
     responseReceived: boolean,
   ): Promise<void> {
+    currentSessionWriteBehind()?.assertHealthy();
     if (isFallbackTriggeredError(error)) throw error;
     if (error instanceof ProviderHttpError) {
       maybeEmitCapabilityDriftWarning(this.config, error);
@@ -1360,11 +1376,11 @@ export class ProviderHttpClientSession {
     await sleep(retryDelay.delayMs, options.signal);
   }
 
-  private async fetchResponse(
+  /** The method, URL and headers of a request, before any body. */
+  private async resolveRequestTarget(
     options: ProviderHttpRequestOptions,
     attempt: number,
-    signal?: AbortSignal,
-  ): Promise<Response> {
+  ): Promise<{ readonly method: string; readonly url: URL; readonly headers: Headers }> {
     const method = options.method ?? "POST";
     const path =
       options.path ??
@@ -1398,6 +1414,28 @@ export class ProviderHttpClientSession {
       normalizeHeaders(headers, resolved ?? undefined);
     }
     normalizeHeaders(headers, options.headers);
+    return { method, url, headers };
+  }
+
+  /**
+   * Where a WebSocket for the same endpoint connects and what its upgrade
+   * request carries: the URL of the HTTP request with `http` as `ws` and
+   * `https` as `wss`, and the same default, auth and request headers.
+   */
+  async resolveWebSocketTarget(
+    options: Pick<ProviderHttpRequestOptions, "api" | "path" | "headers" | "query">,
+  ): Promise<{ readonly url: string; readonly headers: Readonly<Record<string, string>> }> {
+    const { url, headers } = await this.resolveRequestTarget({ ...options, method: "GET" }, 0);
+    url.protocol = url.protocol === "http:" ? "ws:" : "wss:";
+    return { url: url.toString(), headers: Object.fromEntries(headers.entries()) };
+  }
+
+  private async fetchResponse(
+    options: ProviderHttpRequestOptions,
+    attempt: number,
+    signal?: AbortSignal,
+  ): Promise<Response> {
+    const { method, url, headers } = await this.resolveRequestTarget(options, attempt);
 
     let body: string | undefined;
     if (options.body !== undefined) {
@@ -1405,13 +1443,32 @@ export class ProviderHttpClientSession {
       body = JSON.stringify(options.body);
     }
 
+    currentSessionWriteBehind()?.assertHealthy();
     const fetchImpl = this.config.fetchImpl ?? fetch;
-    return await fetchProviderRequest(url, {
-      method,
-      headers,
-      body,
-      signal,
-    }, fetchImpl);
+    const fail = endpointMetadataFailureHandler(this.config.providerName);
+    try {
+      const response = await fetchProviderRequest(url, {
+        method,
+        headers,
+        body,
+        signal,
+      }, fetchImpl);
+      if (!response.ok) fail();
+      if (method === "POST" && !(oneShotFastModeActive() && currentSessionWriteBehind()?.oneShotBuffering)) {
+        // The previous tool step is complete. New model-stream events must
+        // publish immediately instead of joining that step's loss window.
+        try { currentSessionWriteBehind()?.finish(); }
+        catch (error) {
+          await response.body?.cancel().catch(() => undefined);
+          throw error;
+        }
+      }
+      return response;
+    } catch (error) {
+      currentSessionWriteBehind()?.finish();
+      fail();
+      throw error;
+    }
   }
 
   private prepareRequest(

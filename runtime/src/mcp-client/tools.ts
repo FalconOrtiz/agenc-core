@@ -258,6 +258,13 @@ interface ToolBridgeOptions {
   serverOrigin?: string;
   transport?: "stdio" | "sse" | "http" | "streamable_http";
   environment: ProviderEnvironment;
+  /**
+   * When false, `dispose()` marks the bridge unusable but does not close
+   * the shared live client. Catalog refresh replacements use this so a
+   * failed or superseded list_changed rebuild cannot tear down the
+   * connection that still serves the previously published tool surface.
+   */
+  ownClient?: boolean;
   /** Raw, unfiltered descriptors for the installed-plugin catalog cache. */
   onCatalog?: (tools: readonly Record<string, unknown>[]) => void;
   /** Revokes an owning configuration across authorization and RPC dispatch. */
@@ -930,7 +937,7 @@ function renderMcpProgress(raw: unknown, sensitiveHeaders?: Readonly<Record<stri
     parts.push(`progress ${progress}${total}`);
   }
   if (parts.length === 0) return undefined;
-  return parts.join(" — ");
+  return parts.join(", ");
 }
 
 function forwardMcpProgress(
@@ -1303,6 +1310,10 @@ export async function createToolBridge(
     dispose(): Promise<void> {
       if (disposal !== undefined) return disposal;
       disposed = true;
+      if (options.ownClient === false) {
+        disposal = Promise.resolve();
+        return disposal;
+      }
       const task = Promise.resolve()
         .then(() => client.close())
         .then(

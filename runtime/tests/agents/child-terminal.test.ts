@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
-import { LLMManagedAdmissionError, LLMMessageValidationError } from "../../src/llm/errors.js";
+import { LLMManagedAdmissionError, LLMMessageValidationError, LLMServerError, LLMStreamTruncatedError,
+  LLMTimeoutError } from "../../src/llm/errors.js";
+import { StreamModelError } from "../../src/phases/stream-model.js";
 import { AgentStatusTracker, formatSubagentNotification } from "../../src/agents/status.js";
 import { toListedAgentJson } from "../../src/agents/v2/common.js";
 import { isCanonicalEventPayload } from "../../src/state/recovery-journal-schema.js";
@@ -9,7 +11,7 @@ import type { Session } from "../../src/session/session.js";
 
 describe("child terminal failures", () => {
   const reasons = ["completed", "insufficient_funds", "rate_limited", "provider_unavailable",
-    "timeout", "auth_required", "model_unavailable", "context_insufficient",
+    "step_limit", "no_progress", "timeout", "auth_required", "model_unavailable", "context_insufficient",
     "tool_protocol_unreliable", "model_refused", "parent_cancelled", "policy_revoked",
     "resume_blocked", "cost_cap_reached", "effect_outcome_unknown", "consent_denied",
     "consent_unavailable"] as const;
@@ -20,10 +22,11 @@ describe("child terminal failures", () => {
       reason, dispatch: reason === "consent_denied" || reason === "consent_unavailable" ? "not_sent" : "sent",
       completedWork: "Read two files", unfinishedWork: reason === "completed" ? "" : "Run tests", costUsd: 0.02 });
     const status = new AgentStatusTracker();
-    status.markErrored("turn", reason, terminal);
+    if (reason === "step_limit") status.markCompleted("turn", terminal.completedWork, terminal);
+    else status.markErrored("turn", reason, terminal);
     expect(toListedAgentJson({ agentName: "/root/child", agentStatus: status.value }).terminal).toEqual(terminal);
     const notification = formatSubagentNotification({ agentPath: "/root/child", status: status.value,
-      receipt: { lifecycle: "turn", outcome: "errored", turn_id: "turn", tool_call_count: 2, terminal } });
+      receipt: { lifecycle: "turn", outcome: reason === "step_limit" ? "completed" : "errored", turn_id: "turn", tool_call_count: 2, terminal } });
     expect(JSON.parse(notification.slice("<subagent_notification>\n".length,
       -"\n</subagent_notification>".length)).receipt.terminal).toEqual(terminal);
     const session = { conversationId: "root-session", activeTurn: { unsafePeek: () => ({ turnId: "turn" }) },
@@ -94,6 +97,9 @@ describe("child terminal failures", () => {
   it.each([
     ["provider_unavailable", { status: 503 }],
     ["timeout", new Error("deadline_reached")],
+    ["no_progress", new Error("subagent stopped by the no-progress backstop")],
+    ["step_limit", new Error("subagent exceeded maxTurns (32)")],
+    ["no_progress", new Error("subagent stopped by the no-progress backstop")],
     ["auth_required", { status: 401 }],
     ["model_unavailable", { status: 404 }],
     ["context_insufficient", { status: 413 }],
@@ -107,6 +113,22 @@ describe("child terminal failures", () => {
   ] as const)("maps existing %s failure path", async (reason, error) => {
     const { classifyChildFailure } = await import("../../src/agents/child-terminal.js");
     expect(classifyChildFailure("openai", error).reason).toBe(reason);
+  });
+
+  it.each([
+    ["the child's role timeout", new Error("role_timeout after 60000ms"), "timeout", false],
+    ["a run deadline", new Error("deadline_reached"), "timeout", false],
+    ["a timeout no provider reported", new Error("tool call timed out"), "timeout", false],
+    ["an unclassified failure", new Error("subagent turn failed"), "provider_unavailable", false],
+    ["a provider timeout", new LLMTimeoutError("openai", 120_000), "timeout", true],
+    ["a gateway timeout", new LLMServerError("openai", 504, "Gateway Timeout"), "timeout", true],
+    ["a wrapped 503", new StreamModelError(new LLMServerError("openai", 503, "overloaded")), "provider_unavailable", true],
+    ["a truncated stream", new LLMStreamTruncatedError("openai", "stream ended early"), "provider_unavailable", true],
+    ["a dropped socket", new StreamModelError(Object.assign(new Error("socket hang up"), { code: "ECONNRESET" })), "provider_unavailable", true],
+    ["the stream idle watchdog", new StreamModelError(new Error("stream_idle: no data for 600000ms")), "provider_unavailable", true],
+  ] as const)("counts only provider failures as retryable: %s", async (_name, error, reason, retryable) => {
+    const { classifyChildFailure } = await import("../../src/agents/child-terminal.js");
+    expect(classifyChildFailure("openai", error)).toMatchObject({ reason, retryable });
   });
 
   it("preserves progress and dispatch certainty in the one terminal contract", async () => {

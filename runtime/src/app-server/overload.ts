@@ -27,8 +27,12 @@ export interface AgenCDaemonLimiterAdmission {
 }
 
 const DAEMON_CONTROL_METHODS = new Set<string>([
+  "print.admit",
+  "print.ack",
+  "print.cancel",
   "request.cancel",
   "run.cancel",
+  "run.pause",
   "session.cancelTurn",
   "session.processes.stop",
   "tool.cancel",
@@ -40,6 +44,8 @@ const DAEMON_PREEMPTIVE_METHODS = new Set<string>([
   "tool.approve",
   "tool.deny",
   "elicitation.respond",
+  // A client reconciles its prompts while a turn streams on the connection.
+  "elicitation.pending",
 ]);
 
 const DAEMON_PRIORITY_METHODS = new Set<string>([

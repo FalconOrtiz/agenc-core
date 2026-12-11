@@ -6,9 +6,9 @@
  * transport, host, and port defaults before opening real transports.
  */
 
+import "../../bootstrap/node-env.js";
 import type { Server } from "node:http";
-import { realpath, stat } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { join } from "node:path";
 import { cwd as processCwd } from "node:process";
 import type { Readable, Writable } from "node:stream";
 import {
@@ -20,10 +20,15 @@ import {
   createMemoryResourceProvider,
   createSkillPromptProvider,
 } from "./content-providers.js";
-import type { AgenCConfig, McpServerModeConfig } from "../../config/schema.js";
-import { VERSION } from "../../index.js";
+import type { ResolvedMcpServeDefaults } from "./defaults.js";
+import { MCP_SERVER_TOKEN_ENV, resolveMcpServerToken } from "./token.js";
+import { normalizeMcpSseLoopbackHost, resolveMcpServeWorkspace } from "./workspace.js";
+export { resolveMcpServeDefaults, type ResolvedMcpServeDefaults } from "./defaults.js";
+import { captureSecureStorageIngress } from "../../utils/secureStorage/home.js";
+import { VERSION } from "../../version.js";
 import { McpServerFramework } from "../../mcp-server/framework.js";
 import { McpHttpSseServerTransport } from "../../mcp-server/http-sse.js";
+import { normalizeMcpServerAllowedOrigins } from "../../mcp-server/origin.js";
 import { McpStdioServerTransport } from "../../mcp-server/stdio.js";
 import type {
   McpCallToolResult,
@@ -55,12 +60,27 @@ export interface McpServerStartOptions {
    * MCP can bind requests to a daemon session-owned admission identity.
    */
   readonly toolRegistry?: ToolRegistry;
+  /**
+   * SSE bearer token that the caller has already resolved. Foreground serve
+   * resolves it first because it prints it. When omitted, the token comes
+   * from `environment`.
+   */
+  readonly token?: string;
+  /**
+   * Environment captured at the runtime ingress. It supplies an explicit
+   * AGENC_MCP_SERVER_TOKEN, and otherwise selects the home whose native
+   * secure storage keeps the generated token. Defaults to the process
+   * environment.
+   */
+  readonly environment?: Readonly<Record<string, string | undefined>>;
 }
 
 export interface McpServerStartCommand {
   readonly transport: "stdio" | "sse";
   readonly host: string;
   readonly port: number;
+  /** Exact origins the SSE transport admits; none when omitted. */
+  readonly allowedOrigins?: readonly string[];
 }
 
 export interface StartedMcpSseServer {
@@ -70,16 +90,16 @@ export interface StartedMcpSseServer {
   readonly configuredPort: number;
   /** Prepare without applying; the returned synchronous swap cannot fail. */
   prepareContextReplacement(cwd: string): () => number;
+  /**
+   * Prepare a new origin allowlist without applying it. An entry that is not
+   * an exact origin throws here; the returned synchronous swap cannot fail
+   * and returns the number of sessions it revoked.
+   */
+  prepareAllowedOriginsReplacement(
+    allowedOrigins: readonly string[],
+  ): () => number;
   close(): Promise<void>;
   waitUntilClosed(): Promise<void>;
-}
-
-export interface ResolvedMcpServeDefaults {
-  readonly enabled: boolean;
-  readonly transport: "stdio" | "sse";
-  readonly host: string;
-  readonly port: number;
-  readonly workspace?: string;
 }
 
 export interface PreparedMcpSseServerReconfiguration {
@@ -104,80 +124,10 @@ export type ConfiguredMcpServerStartResult =
       readonly server: StartedMcpSseServer;
     };
 
-export function resolveMcpServeDefaults(
-  config: McpServerModeConfig | undefined,
-): ResolvedMcpServeDefaults {
-  const workspace = readMcpServeWorkspace(config?.workspace);
-  return {
-    enabled: config?.enabled === true,
-    transport: config?.transport === "sse" ? "sse" : "stdio",
-    host: readMcpServeHost(config?.host),
-    port: readMcpServePort(config?.port),
-    ...(workspace !== undefined ? { workspace } : {}),
-  };
-}
-
-export async function startMcpServerFromConfig(
-  config: Pick<AgenCConfig, "mcp"> | undefined,
-  options: McpServerStartOptions = {},
-): Promise<ConfiguredMcpServerStartResult> {
-  const defaults = resolveMcpServeDefaults(config?.mcp?.server);
-  if (!defaults.enabled) {
-    return { kind: "disabled", defaults };
-  }
-  if (defaults.transport === "stdio") {
-    return {
-      kind: "unsupported",
-      defaults,
-      reason: "MCP stdio transport requires foreground `agenc mcp serve`",
-    };
-  }
-
-  if (defaults.workspace === undefined) {
-    return {
-      kind: "unsupported",
-      defaults,
-      reason:
-        "daemon MCP autostart requires an explicit absolute mcp.server.workspace; " +
-        "use foreground `agenc mcp serve` from the target workspace otherwise",
-    };
-  }
-
-  const workspace = await resolveMcpServeWorkspace(defaults.workspace);
-  const server = await startMcpSseServe(defaults, {
-    ...options,
-    cwd: workspace,
-  });
-  return { kind: "started", defaults, server };
-}
-
-export async function prepareMcpSseServerReconfigurationFromConfig(
-  server: StartedMcpSseServer,
-  config: Pick<AgenCConfig, "mcp"> | undefined,
-): Promise<PreparedMcpSseServerReconfiguration> {
-  const defaults = resolveMcpServeDefaults(config?.mcp?.server);
-  if (!defaults.enabled || defaults.transport !== "sse") {
-    throw new Error(
-      "MCP SSE listener reconfiguration requires enabled SSE config",
-    );
-  }
-  const host = normalizeMcpSseLoopbackHost(defaults.host);
-  if (
-    host !== server.configuredHost ||
-    defaults.port !== server.configuredPort
-  ) {
-    throw new Error("MCP SSE listener binding changed and cannot be reused");
-  }
-  if (defaults.workspace === undefined) {
-    throw new Error(
-      "daemon MCP autostart requires an explicit absolute mcp.server.workspace",
-    );
-  }
-
-  const workspace = await resolveMcpServeWorkspace(defaults.workspace);
-  const apply = server.prepareContextReplacement(workspace);
-  return { defaults, apply };
-}
+export {
+  startMcpServerFromConfig,
+  prepareMcpSseServerReconfigurationFromConfig,
+} from "./configured-start.js";
 
 export async function runMcpStdioServe(
   io: McpServerStartIo,
@@ -201,10 +151,17 @@ export async function startMcpSseServe(
   command: McpServerStartCommand,
   options: McpServerStartOptions = {},
 ): Promise<StartedMcpSseServer> {
+  // Captured before the first await, like the workspace below, so a later
+  // change to the process environment cannot select another token or home.
+  const resolveToken = captureMcpSseTokenSource(options);
   const pinnedOptions = await pinMcpServerStartOptions(options);
   const host = normalizeMcpSseLoopbackHost(command.host);
+  // No token, no listener: the transport has no unauthenticated mode, and a
+  // token that cannot be resolved fails the start before anything is bound.
   const transport = new McpHttpSseServerTransport({
     serverFactory: createMcpFrameworkFactory(pinnedOptions),
+    token: resolveToken(),
+    allowedOrigins: command.allowedOrigins,
   });
   const server = transport.createNodeServer();
   await new Promise<void>((resolve, reject) => {
@@ -229,6 +186,10 @@ export async function startMcpSseServe(
         cwd,
       });
       return () => transport.replaceServerFactory(replacementFactory);
+    },
+    prepareAllowedOriginsReplacement(allowedOrigins) {
+      const replacement = normalizeMcpServerAllowedOrigins(allowedOrigins);
+      return () => transport.replaceAllowedOrigins(replacement);
     },
     close: closeMcpSseHttpServer(server, transport),
     waitUntilClosed: () =>
@@ -266,49 +227,21 @@ export function formatMcpSseServeUrl(host: string, port: number): string {
   return `http://${bracketedHost}:${port}/mcp`;
 }
 
-function readMcpServeHost(host: unknown): string {
-  return typeof host === "string" && host.trim().length > 0
-    ? host.trim()
-    : "127.0.0.1";
-}
-
-function readMcpServePort(port: unknown): number {
-  const valid =
-    typeof port === "number" &&
-    Number.isInteger(port) &&
-    port >= 0 &&
-    port <= 65_535;
-  return valid ? port : 3334;
-}
-
-function readMcpServeWorkspace(workspace: unknown): string | undefined {
-  return typeof workspace === "string" && workspace.trim().length > 0
-    ? workspace.trim()
-    : undefined;
-}
-
-async function resolveMcpServeWorkspace(workspace: string): Promise<string> {
-  if (!isAbsolute(workspace)) {
-    throw new Error("mcp.server.workspace must be an absolute filesystem path");
+function captureMcpSseTokenSource(
+  options: McpServerStartOptions,
+): () => string {
+  if (options.token !== undefined) {
+    const token = options.token;
+    return () => token;
   }
-  const canonical = await realpath(workspace).catch((error: unknown) => {
-    throw new Error(
-      `mcp.server.workspace cannot be resolved: ${formatMcpWorkspaceError(error)}`,
+  const ingress = captureSecureStorageIngress(
+    options.environment ?? process.env,
+  );
+  return () =>
+    resolveMcpServerToken(
+      ingress.home,
+      ingress.environment[MCP_SERVER_TOKEN_ENV],
     );
-  });
-  const workspaceStat = await stat(canonical).catch((error: unknown) => {
-    throw new Error(
-      `mcp.server.workspace cannot be inspected: ${formatMcpWorkspaceError(error)}`,
-    );
-  });
-  if (!workspaceStat.isDirectory()) {
-    throw new Error("mcp.server.workspace must resolve to a directory");
-  }
-  return canonical;
-}
-
-function formatMcpWorkspaceError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
 }
 
 async function pinMcpServerStartOptions(
@@ -319,14 +252,6 @@ async function pinMcpServerStartOptions(
   const requestedCwd = options.cwd ?? processCwd();
   const cwd = await resolveMcpServeWorkspace(requestedCwd);
   return { ...options, cwd };
-}
-
-function normalizeMcpSseLoopbackHost(host: string): string {
-  const trimmed = host.trim();
-  if (trimmed === "127.0.0.1" || trimmed === "localhost" || trimmed === "::1") {
-    return trimmed;
-  }
-  throw new Error("AgenC MCP SSE transport only binds to loopback hosts");
 }
 
 function createMcpFrameworkFactory(

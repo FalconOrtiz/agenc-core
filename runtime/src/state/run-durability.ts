@@ -1095,7 +1095,10 @@ export class StateRunDurabilityRepository {
           `run ${params.result.runId} epoch ${params.epoch} already has a different terminal result`,
         );
       }
-      if (this.getActiveSuspension(params.result.runId) !== undefined) {
+      const suspension = this.getActiveSuspension(params.result.runId);
+      // User cancellation may close a parked Goal without reopening a writer
+      // or spending budget. Every other terminal still requires active authority.
+      if (suspension !== undefined && !(suspension.reason === "workflow_user_pause" && params.result.status === "cancelled")) {
         throw conflict(
           "RUN_SUSPENSION_CONFLICT",
           `run ${params.result.runId} cannot become terminal while suspended`,
@@ -1565,13 +1568,10 @@ export class StateRunDurabilityRepository {
         if (reviewContent === existingContent) {
           return { applied: false, value: existing };
         }
-        if (
-          existing.reviewStatus === "pending" &&
-          resolution.workflowStatus !== "pending"
-        ) {
-          // A later authoritative/operator resolution may close a prior
-          // remains-unknown system observation. The canonical journal retains
-          // both events; this row is only the latest rebuildable projection.
+        if (existing.reviewStatus === "pending") {
+          // Later reviews may retain the block or close it. The canonical
+          // journal retains every observation and operator attestation;
+          // this row is only the latest rebuildable projection.
         } else {
           throw conflict(
             "RUN_EFFECT_REVIEW_CONFLICT",

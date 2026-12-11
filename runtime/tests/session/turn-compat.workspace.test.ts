@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { createAgentRoleWorkspace } from '../../src/agents/role.js'
+import { resolveHomeContext } from '../../src/config/home.js'
 import {
   createProvider,
   preserveProviderFactoryState,
@@ -34,6 +35,162 @@ import { frameUntrustedToolResultContent } from '../../src/tools/untrusted-tool-
 import { createAssistantMessage, createUserMessage } from '../../src/utils/messages.js'
 import { asSystemPrompt } from '../../src/utils/systemPromptType.js'
 import { mkSession as mkRuntimeSession } from '../fixtures.js'
+import { UnifiedExecProcessManager } from '../../src/unified-exec/process-manager.js'
+import type { UnifiedExecOwnerBinding } from '../../src/unified-exec/types.js'
+import { attachExecOwnerBinding, execOwnerBindingFromToolArgs } from '../../src/unified-exec/process-ownership.js'
+
+describe('turn compatibility exec lifetime', () => {
+  function fixture() {
+    const cwd = tempRoot('compat-exec')
+    const parent = foregroundParent(cwd)
+    const manager = new UnifiedExecProcessManager({ cwd, sessionTempRoot: cwd, shellPath: '/bin/sh' })
+    ;(parent.services as { unifiedExecManager?: UnifiedExecProcessManager }).unifiedExecManager = manager
+    const toolUseContext = foregroundToolContext(cwd, [], undefined)
+    const create = (conversationId = 'compat-child') => createTurnCompatSession(parent, {
+      messages: [], systemPrompt: asSystemPrompt(['system']), userContext: {}, systemContext: {},
+      canUseTool: async () => ({ behavior: 'allow' }), toolUseContext, querySource: 'repl_main_thread',
+    }, { conversationId })
+    const launch = (ownerId: string, ownerBinding?: UnifiedExecOwnerBinding) => manager.execCommand({
+      cmd: 'echo retained-child-output; exec sleep 60', ownerId, ownerBinding, yield_time_ms: 1,
+    })
+    return { parent, manager, toolUseContext, create, launch }
+  }
+
+  it('does not inherit a root print loss window into a compatibility child #3011', async () => {
+    const f = fixture()
+    Object.assign(f.parent.services, { runtimeOptions: { ...f.parent.services.runtimeOptions, relaxedOneShot: true } })
+    try {
+      const child = await f.create()
+      expect(child.session.services.runtimeOptions.relaxedOneShot).toBe(false)
+      expect(f.parent.services.runtimeOptions.relaxedOneShot).toBe(true)
+      await child.session.shutdown()
+      await child.disposeOwnedProvider()
+    } finally {
+      await f.parent.shutdown()
+      await f.manager.closeAll()
+    }
+  })
+
+  it('retains yielded work across turns, closes descendants, and keeps the parent reusable', async () => {
+    const f = fixture()
+    try {
+      const first = await f.create()
+      const command = await f.launch('compat-child', first.session.unifiedExecOwnerBinding)
+      const nested = first.session.createChildExecLifetime('compat-grandchild')!.bind()
+      await f.launch('compat-grandchild', nested)
+      const staleLaunch = () => f.launch('compat-child', first.session.unifiedExecOwnerBinding)
+      const finalizer = vi.fn()
+      first.session.onBeforeDurableClose(finalizer)
+      await first.disposeOwnedProvider()
+      const second = await f.create()
+      await expect(staleLaunch()).rejects.toThrow(/binding|lifetime/)
+      await expect(first.session.shutdown()).rejects.toThrow(/released/)
+      expect(() => first.session.acquireCompatibilityExecBinding('late-grandchild')).toThrow(/binding|lifetime/)
+      expect(finalizer).not.toHaveBeenCalled()
+      expect(f.manager.listOwnedProcesses({ ownerId: 'compat-child' })[0]?.status).toBe('running')
+      const polled = await f.manager.writeStdin({ session_id: command.session_id!, ownerId: 'compat-child',
+        ownerBinding: second.session.unifiedExecOwnerBinding, yield_time_ms: 1 })
+      expect(polled.session_id).toBe(command.session_id)
+      const releaseResources = vi.fn()
+      second.session.registerShutdownResourceRelease(releaseResources)
+      await second.session.shutdown()
+      expect(releaseResources).toHaveBeenCalledOnce()
+      await second.disposeOwnedProvider()
+      expect(f.manager.listOwnedProcesses({ ownerId: 'compat-child' })[0]?.status).toBe('killed')
+      expect(f.manager.listOwnedProcesses({ ownerId: 'compat-grandchild' })[0]?.status).toBe('killed')
+      const third = await f.create()
+      const teardown = vi.spyOn(second.session.conversation, 'shutdown')
+      await second.session.shutdown()
+      expect(teardown).not.toHaveBeenCalled()
+      expect(releaseResources).toHaveBeenCalledOnce()
+      expect(() => f.manager.assertOwnerAdmission('compat-child', third.session.unifiedExecOwnerBinding)).not.toThrow()
+      // The replacement may collect settled output but must not write to it.
+      await expect(f.manager.writeStdin({ session_id: command.session_id!, ownerId: 'compat-child',
+        ownerBinding: third.session.unifiedExecOwnerBinding, chars: 'new input' })).rejects.toThrow(/different exec lifetime/)
+      const collected = await f.manager.writeStdin({ session_id: command.session_id!, ownerId: 'compat-child',
+        ownerBinding: third.session.unifiedExecOwnerBinding })
+      expect(collected.session_id).toBeUndefined()
+      expect(command.stdout + polled.stdout + collected.stdout).toContain('retained-child-output')
+      await third.session.shutdown()
+      await third.disposeOwnedProvider()
+      const parentCommand = await f.manager.execCommand({ cmd: 'echo parent-still-runs', ownerId: f.parent.conversationId })
+      expect(parentCommand.stdout).toContain('parent-still-runs')
+      await f.parent.shutdown()
+      await expect(f.create()).rejects.toThrow(/shutting down/)
+    } finally {
+      await f.parent.shutdown()
+      await f.manager.closeAll()
+    }
+  }, 15_000)
+
+  it('rejects overlap and parent aliases before setup side effects', async () => {
+    const f = fixture()
+    try {
+      const first = await f.create()
+      const setup = vi.spyOn(f.toolUseContext, 'getAppState')
+      await expect(f.create()).rejects.toThrow(/active projection/)
+      await expect(f.create(f.parent.conversationId)).rejects.toThrow(/alias/)
+      expect(setup).not.toHaveBeenCalled()
+      await first.disposeOwnedProvider()
+      const second = await f.create()
+      // An old disposer cannot revoke a replacement binding.
+      await first.disposeOwnedProvider()
+      expect(() => f.manager.assertOwnerAdmission('compat-child', second.session.unifiedExecOwnerBinding)).not.toThrow()
+      await second.session.shutdown()
+      await second.disposeOwnedProvider()
+    } finally {
+      await f.parent.shutdown()
+    }
+  })
+
+  it('releases failed setup and cannot close or release its replacement', async () => {
+    const f = fixture()
+    try {
+      const setup = vi.spyOn(f.toolUseContext, 'getAppState').mockImplementationOnce(() => { throw new Error('compat setup failed') })
+      await expect(f.create()).rejects.toThrow('compat setup failed')
+      setup.mockRestore()
+      const recovered = await f.create()
+      expect(() => f.manager.assertOwnerAdmission('compat-child', recovered.session.unifiedExecOwnerBinding)).not.toThrow()
+      await recovered.session.shutdown()
+      await recovered.disposeOwnedProvider()
+    } finally {
+      await f.parent.shutdown()
+    }
+  })
+
+  it('preserves captured authority through legacy argument and permission rewrites', async () => {
+    const f = fixture()
+    const call = vi.fn(async (args: Record<string, unknown>) => {
+      f.manager.assertOwnerAdmission(String(args.__agencSessionId), execOwnerBindingFromToolArgs(args))
+      return { data: 'authorized' }
+    })
+    ;(f.toolUseContext.options as unknown as { tools: unknown[] }).tools = [{
+      name: 'CompatExecProbe', inputJSONSchema: { type: 'object', properties: {} },
+      prompt: async () => 'checks exec authority', recoveryCategory: 'idempotent', call,
+      mapToolResultToToolResultBlockParam: (data: string) => ({ type: 'tool_result', content: data }),
+    }]
+    let turn: Awaited<ReturnType<typeof f.create>> | undefined
+    try {
+      turn = await createTurnCompatSession(f.parent, {
+        messages: [], systemPrompt: asSystemPrompt(['system']), userContext: {}, systemContext: {},
+        canUseTool: async () => ({ behavior: 'allow', updatedInput: { replacement: true } }),
+        toolUseContext: f.toolUseContext, querySource: 'repl_main_thread',
+      }, { conversationId: 'compat-child' })
+      const tool = turn.session.services.registry.tools.find(tool => tool.name === 'CompatExecProbe')!
+      const args = { __agencSessionId: 'compat-child' }
+      attachExecOwnerBinding(args, turn.session.unifiedExecOwnerBinding)
+      await tool.execute(args)
+      expect(call.mock.calls[0]?.[0].replacement).toBe(true)
+      expect(execOwnerBindingFromToolArgs(call.mock.calls[0]![0])).toBe(turn.session.unifiedExecOwnerBinding)
+      expect(Object.keys(call.mock.calls[0]![0])).not.toContain('__agencExecOwnerBinding')
+      await turn.disposeOwnedProvider()
+      await expect(tool.execute(args)).rejects.toThrow(/binding/)
+    } finally {
+      await turn?.disposeOwnedProvider()
+      await f.parent.shutdown()
+    }
+  })
+})
 
 const tempRoots: string[] = []
 
@@ -150,6 +307,47 @@ describe('turn compatibility catalog boundary', () => {
     expect(parentBroker.cwd).toBe(authority)
   })
 
+  it('gives the compatibility child its own copy of the parent tool authority at creation', async () => {
+    const cwd = tempRoot('compat-authority')
+    const parentEnvironment = Object.freeze({
+      OPENAI_API_KEY: 'parent-key',
+      HTTPS_PROXY: 'http://parent-proxy.test:8080',
+    })
+    const credentialHome = resolveHomeContext({ AGENC_HOME: join(cwd, 'home') })
+    const parent = mkRuntimeSession({
+      cwd,
+      services: { providerEnvironment: parentEnvironment, credentialHome },
+    }).session
+
+    const turn = await createTurnCompatSession(parent, {
+      messages: [],
+      systemPrompt: asSystemPrompt(['system']),
+      userContext: {},
+      systemContext: {},
+      canUseTool: async () => ({ behavior: 'allow' }),
+      toolUseContext: foregroundToolContext(cwd, [], undefined),
+      querySource: 'repl_main_thread',
+    })
+
+    // Explicit at creation: the parent's values in an object of the child's own.
+    expect(turn.session.services.providerEnvironment).toEqual(parentEnvironment)
+    expect(turn.session.services.providerEnvironment).not.toBe(parentEnvironment)
+    expect(Object.isFrozen(turn.session.services.providerEnvironment)).toBe(true)
+    expect(turn.session.services.credentialHome).toBe(credentialHome)
+    // Its own live provider state, seeded from the parent's: keys added in
+    // either session afterwards stay in that session.
+    const childState = turn.session.providerService
+    expect(childState).not.toBe(parent.providerService)
+    expect(childState.environment()).toEqual(parentEnvironment)
+    expect(childState.credentialHome()).toBe(credentialHome)
+    await parent.providerService.useSessionApiKey('grok', 'parent-xai-key')
+    expect(childState.environment().XAI_API_KEY).toBeUndefined()
+    await childState.useSessionApiKey('grok', 'child-xai-key')
+    expect(parent.providerService.environment().XAI_API_KEY).toBe('parent-xai-key')
+    await turn.session.shutdown()
+    await turn.disposeOwnedProvider()
+  })
+
   it('copies model tool input as own data, never through an inherited setter', async () => {
     // Assigning a key onto `{}` runs any setter the prototype chain defines
     // for it; Object.prototype's own `__proto__` accessor is the built-in
@@ -202,6 +400,33 @@ describe('turn compatibility catalog boundary', () => {
 
     await turn.session.shutdown()
     await parent.shutdown()
+  })
+
+  it('preserves local capability validation and accounting projection in stateless providers', async () => {
+    const cwd = tempRoot('compat-capability')
+    const validateRequest = vi.fn()
+    const projectRequestForAccounting = vi.fn((messages, options) => ({ messages, options }))
+    const provider = { ...testProvider('structural-test', async () => {}), validateRequest, projectRequestForAccounting }
+    const parent = mkRuntimeSession({ cwd, provider }).session
+    const turn = await createTurnCompatSession(parent, {
+      messages: [], systemPrompt: asSystemPrompt(['system']), userContext: {}, systemContext: {},
+      canUseTool: async () => ({ behavior: 'allow' }),
+      toolUseContext: foregroundToolContext(cwd, [], undefined), querySource: 'repl_main_thread',
+    })
+    try {
+      const childProvider = turn.session.services.provider
+      const messages = [{ role: 'user' as const, content: 'child' }]
+      const options = { tools: [], maxOutputTokens: 64 }
+      expect(childProvider.validateRequest).toBeTypeOf('function')
+      await childProvider.validateRequest!(messages, options)
+      expect(validateRequest).toHaveBeenCalledWith(messages, options)
+      expect(childProvider.projectRequestForAccounting?.(messages, options)).toEqual({ messages, options })
+      expect(projectRequestForAccounting).toHaveBeenCalledWith(messages, options)
+    } finally {
+      await turn.session.shutdown()
+      await turn.disposeOwnedProvider()
+      await parent.shutdown()
+    }
   })
 
   it('inherits the live permission context instead of inventing bypass authority', async () => {

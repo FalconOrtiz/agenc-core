@@ -8,7 +8,13 @@
  * `agenc agent logs <id>` prints the local persisted transcript.
  */
 
+import { setAgenCTuiAttachmentIds } from "../tui/update-relaunch-state.js";
 import { createConnection } from "node:net";
+import { setTimeout as delay } from "node:timers/promises";
+import {
+  createStartupRestoreWait,
+  STARTUP_RESTORE_PROGRESS_METHOD,
+} from "./startup-restore-progress.js";
 import { readFile } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { cwd as processCwd } from "node:process";
@@ -21,7 +27,7 @@ import {
   readAgenCDaemonSpawnStderrTail,
   resolveAgenCDaemonCookiePath,
   resolveAgenCDaemonSocketPath,
-} from "./daemon-cli.js";
+} from "./daemon-control.js";
 import { resolveAgenCDaemonRequestTimeoutMs } from "./daemon-request-policy.js";
 import {
   AGENC_DAEMON_PROTOCOL_VERSION,
@@ -101,6 +107,8 @@ export interface AgenCJsonLineDaemonRequestClient {
 
 export interface AgenCDaemonRequestOptions {
   readonly signal?: AbortSignal;
+  /** Use only the current transport; do not start or join shared reconnection. */
+  readonly reconnect?: boolean;
 }
 
 /** A daemon response that proves the server returned a JSON-RPC error. */
@@ -123,6 +131,8 @@ export interface AgenCDaemonTuiConnectionState {
 
 export interface AgenCJsonLineDaemonTuiClient extends AgenCJsonLineDaemonRequestClient {
   supportsMethod?(method: string): boolean;
+  /** Whether the connected daemon advertised `capability` (other than methods). */
+  supportsCapability?(capability: string): boolean;
   subscribeToNotifications(cb: (event: JsonObject) => void): () => void;
   subscribeToSessionEvents(
     sessionId: string,
@@ -161,6 +171,17 @@ export interface AgenCJsonLineDaemonClientOptions {
   readonly userHome?: string;
 }
 
+/** @internal Invocation-local authority guard for the fresh print connection. */
+export interface AgenCDaemonClientStartupGuard {
+  /** Preserve the control probe's deadline until the first agent is admitted. */
+  readinessTimeoutMs(): number | undefined;
+  initialized(client: AgenCJsonLineDaemonTuiClient, result: AgenCDaemonResultByMethod["initialize"]): void;
+  canReconnect(): boolean;
+  /** Synchronous: runs after ensureConnected and immediately before dispatch. */
+  beforeRequest(client: AgenCJsonLineDaemonTuiClient, method: AgenCDaemonMethod): void;
+  afterRequest(client: AgenCJsonLineDaemonTuiClient, method: AgenCDaemonMethod): void;
+}
+
 // 30s default: most RPCs return in milliseconds, but agent.create blocks on
 // the runtime bootstrap (provider init, MCP startup, sandbox/permission registry,
 // rollout file open, child-process spawn). On a cold daemon under realistic load
@@ -190,9 +211,17 @@ const MAX_DAEMON_CLIENT_BUFFER_BYTES = 16 * 1024 * 1024;
 // tools, approvals, or collaboration workers make progress. Explicit aborts,
 // request.cancel, socket closure, and daemon shutdown still terminate them.
 const UNBOUNDED_DAEMON_METHODS: ReadonlySet<AgenCDaemonKnownMethod> = new Set([
+  // Large cold resumes include source validation and runtime restoration.
+  // The daemon's bounded scans, cancellation and socket lifetime own this
+  // operation; a 30s client timer must not abandon a legitimate load.
+  "agent.create",
   // Both message methods await the full daemon turn before responding.
   "message.send",
   "message.stream",
+  // Mode changes retain FIFO order with turns and ordinary writes. Their
+  // response can legitimately wait for the entire preceding turn, while
+  // cancellation stays available on the connection's control lane.
+  "session.setPermissionMode",
   // Compact and rewind can run model summarization over large transcripts.
   "session.partialCompactFromMessage",
   "session.rollbackCompaction",
@@ -387,6 +416,7 @@ export function createAgenCJsonLineDaemonRequestClient(
 
 export async function createConnectedAgenCJsonLineDaemonTuiClient(
   options: AgenCJsonLineDaemonClientOptions = {},
+  startupGuard?: AgenCDaemonClientStartupGuard,
 ): Promise<AgenCJsonLineDaemonTuiClient> {
   const socketPath =
     options.socketPath ??
@@ -405,6 +435,7 @@ export async function createConnectedAgenCJsonLineDaemonTuiClient(
   return createReconnectableDaemonTuiClient({
     socketPath,
     timeoutMs,
+    startupGuard,
     initializeParams: {
       protocolVersion: AGENC_DAEMON_PROTOCOL_VERSION,
       protocol: { version: AGENC_DAEMON_PROTOCOL_VERSION },
@@ -415,13 +446,78 @@ export async function createConnectedAgenCJsonLineDaemonTuiClient(
   });
 }
 
+/**
+ * The oldest daemon protocol the TUI, and the daemon requests it makes
+ * through this module, drive. Every surface they need exists there; what they
+ * use from later versions is optional and gated by capability (1.35: a
+ * skill's settings on `message.stream`). A daemon that refuses this client's
+ * own version, but speaks this one or a later one, is initialized again at
+ * the daemon's version.
+ */
+export const AGENC_TUI_MINIMUM_DAEMON_PROTOCOL_VERSION = "1.34.0" as const;
+
+function parseDaemonProtocolMinor(
+  version: unknown,
+): { readonly major: number; readonly minor: number } | undefined {
+  if (typeof version !== "string") return undefined;
+  const match = /^(\d+)\.(\d+)(?:\.\d+)?$/u.exec(version);
+  return match === null
+    ? undefined
+    : { major: Number(match[1]), minor: Number(match[2]) };
+}
+
+/**
+ * The older daemon protocol to initialize at again after `error`, or
+ * undefined when the refusal was for another reason or the daemon is older
+ * than {@link AGENC_TUI_MINIMUM_DAEMON_PROTOCOL_VERSION}.
+ */
+export function olderSupportedDaemonProtocolVersion(error: unknown): string | undefined {
+  if (!(error instanceof AgenCDaemonResponseError) || !isRecord(error.data)) {
+    return undefined;
+  }
+  if (error.data.code !== "PROTOCOL_VERSION_UNSUPPORTED") return undefined;
+  const serverVersion = error.data.serverVersion;
+  const server = parseDaemonProtocolMinor(serverVersion);
+  const minimum = parseDaemonProtocolMinor(AGENC_TUI_MINIMUM_DAEMON_PROTOCOL_VERSION)!;
+  const own = parseDaemonProtocolMinor(AGENC_DAEMON_PROTOCOL_VERSION)!;
+  if (
+    server === undefined ||
+    server.major !== own.major ||
+    server.minor < minimum.minor ||
+    server.minor >= own.minor
+  ) {
+    return undefined;
+  }
+  return serverVersion as string;
+}
+
+/** `initialize` at this client's protocol, or at an older daemon's it supports. */
+async function initializeDaemonConnection(
+  client: Pick<AgenCJsonLineDaemonTuiClient, "request">,
+  params: JsonObject,
+): Promise<AgenCDaemonResultByMethod["initialize"]> {
+  try {
+    return await client.request("initialize", params);
+  } catch (error) {
+    const olderVersion = olderSupportedDaemonProtocolVersion(error);
+    if (olderVersion === undefined) throw error;
+    return client.request("initialize", {
+      ...params,
+      protocolVersion: olderVersion,
+      protocol: { version: olderVersion },
+    });
+  }
+}
+
 async function createReconnectableDaemonTuiClient(options: {
   readonly socketPath: string;
   readonly timeoutMs: number;
   readonly initializeParams: JsonObject;
+  readonly startupGuard?: AgenCDaemonClientStartupGuard;
 }): Promise<AgenCJsonLineDaemonTuiClient> {
   const { socketPath, timeoutMs, initializeParams } = options;
   let advertisedMethods = new Set<string>();
+  let advertisedCapabilities = new Set<string>();
   const sessionListeners = new Map<string, Set<(event: JsonObject) => void>>();
   // Mirror the persistent client's pre-subscribe buffer so agent.attach
   // replay that arrives before the TUI wires subscribeToSessionEvents is not
@@ -434,6 +530,21 @@ async function createReconnectableDaemonTuiClient(options: {
   // session this client attached to, keyed by sessionId, so the reconnect path
   // can re-register the route on the new connection.
   const sessionAttachReplay = new Map<string, JsonObject>();
+  // This client's daemon attachment per session. A TUI updating itself
+  // reports them so a deferred restart exempts exactly these and no other
+  // client on the same conversation.
+  const attachmentIdsBySession = new Map<string, string>();
+  const publishAttachmentIds = (): void => {
+    setAgenCTuiAttachmentIds([...new Set(attachmentIdsBySession.values())]);
+  };
+  const rememberAttachmentId = (sessionIds: readonly string[], result: unknown): void => {
+    const attachmentId = isJsonObject(result as JsonValue | undefined)
+      ? (result as JsonObject).attachmentId
+      : undefined;
+    if (typeof attachmentId !== "string" || attachmentId.length === 0) return;
+    for (const sessionId of sessionIds) attachmentIdsBySession.set(sessionId, attachmentId);
+    publishAttachmentIds();
+  };
   const notificationListeners = new Set<(event: JsonObject) => void>();
   const connectionStateListeners = new Set<
     (state: AgenCDaemonTuiConnectionState) => void
@@ -538,6 +649,7 @@ async function createReconnectableDaemonTuiClient(options: {
     for (const sessionId of sessionIds) {
       sessionAttachReplay.set(sessionId, { sessionId, clientId });
     }
+    rememberAttachmentId(sessionIds, result);
   };
   // gaphunt3 #2: re-issue `session.attach` for every previously-attached
   // session on the fresh socket so the daemon multiplexer re-registers this
@@ -548,7 +660,10 @@ async function createReconnectableDaemonTuiClient(options: {
   ): Promise<void> => {
     for (const attachParams of sessionAttachReplay.values()) {
       try {
-        await nextClient.request("session.attach", attachParams);
+        const result = await nextClient.request("session.attach", attachParams);
+        if (typeof attachParams.sessionId === "string") {
+          rememberAttachmentId([attachParams.sessionId], result);
+        }
       } catch {
         // A re-attach may legitimately fail (e.g. the session was terminated
         // while we were disconnected, or the daemon still considers the
@@ -562,14 +677,23 @@ async function createReconnectableDaemonTuiClient(options: {
       const nextClient = await connectPersistentDaemonClient(
         socketPath,
         timeoutMs,
+        options.startupGuard?.readinessTimeoutMs,
       );
       let nextMethods: string[] = [];
+      let nextCapabilities: string[] = [];
       try {
-        const initialized = await nextClient.request("initialize", initializeParams);
-        const methods = isRecord(initialized.capabilities)
-          ? initialized.capabilities[AGENC_DAEMON_METHOD_CAPABILITIES_KEY]
+        const initialized = await initializeDaemonConnection(nextClient, initializeParams);
+        options.startupGuard?.initialized(nextClient, initialized);
+        const capabilities = isRecord(initialized.capabilities)
+          ? initialized.capabilities
           : undefined;
+        const methods = capabilities?.[AGENC_DAEMON_METHOD_CAPABILITIES_KEY];
         if (isRecord(methods)) nextMethods = Object.keys(methods).filter(method => methods[method] === true);
+        if (capabilities !== undefined) {
+          nextCapabilities = Object.keys(capabilities).filter((capability) =>
+            capability !== AGENC_DAEMON_METHOD_CAPABILITIES_KEY &&
+            capabilities[capability] === true);
+        }
         await reattachSessions(nextClient);
       } catch (error) {
         await nextClient.close().catch(() => {});
@@ -580,6 +704,7 @@ async function createReconnectableDaemonTuiClient(options: {
         throw new Error("Daemon connection is closed");
       }
       advertisedMethods = new Set(nextMethods);
+      advertisedCapabilities = new Set(nextCapabilities);
       attachInnerClient(nextClient);
       return nextClient;
     };
@@ -616,6 +741,9 @@ async function createReconnectableDaemonTuiClient(options: {
     if (current?.getConnectionState().status === "connected") {
       return current;
     }
+    if (options.startupGuard !== undefined && !options.startupGuard.canReconnect()) {
+      throw new Error("Daemon startup connection changed before admission");
+    }
     if (reconnecting !== null) return reconnecting;
     const staleClient = innerClient;
     detachInnerClient();
@@ -629,12 +757,21 @@ async function createReconnectableDaemonTuiClient(options: {
 
   const client: AgenCJsonLineDaemonTuiClient = {
     supportsMethod: (method) => !closedByClient && advertisedMethods.has(method),
+    supportsCapability: (capability) =>
+      !closedByClient && advertisedCapabilities.has(capability),
     request: async (method, params = {}, requestOptions = {}) => {
       if (requestOptions.signal?.aborted === true) {
         throw new Error("Daemon request cancelled");
       }
-      const current = await ensureConnected();
+      const current = requestOptions.reconnect === false
+        ? innerClient
+        : await ensureConnected();
+      if (closedByClient || current === null || current.getConnectionState().status !== "connected") {
+        throw new Error("Daemon connection is disconnected");
+      }
+      options.startupGuard?.beforeRequest(current, method);
       const result = await current.request(method, params, requestOptions);
+      options.startupGuard?.afterRequest(current, method);
       // gaphunt3 #2: record the daemon-side session attachments this client
       // established so a later reconnect can replay `session.attach` and
       // recover event routing. Both `agent.attach` (whose result carries the
@@ -649,6 +786,7 @@ async function createReconnectableDaemonTuiClient(options: {
         // gaphunt3 #2: stop replaying attaches for a session the client has
         // intentionally left, so reconnect does not silently re-attach it.
         sessionAttachReplay.delete(params.sessionId);
+        if (attachmentIdsBySession.delete(params.sessionId)) publishAttachmentIds();
       }
       return result;
     },
@@ -693,6 +831,8 @@ async function createReconnectableDaemonTuiClient(options: {
     close: async () => {
       if (closedByClient) return;
       closedByClient = true;
+      attachmentIdsBySession.clear();
+      publishAttachmentIds();
       const current = innerClient;
       detachInnerClient();
       innerClient = null;
@@ -706,7 +846,10 @@ async function createReconnectableDaemonTuiClient(options: {
     },
   };
 
-  await ensureConnected();
+  // The canonical identity probe has one bounded connection/response attempt.
+  // Do not turn authentication or invalid identity failures into TUI retries.
+  if (options.startupGuard !== undefined) await connectAndInitializeOnce();
+  else await ensureConnected();
   return client;
 }
 
@@ -1013,8 +1156,12 @@ function requestTimeoutMsForMethod(
 function connectPersistentDaemonClient(
   socketPath: string,
   timeoutMs: number,
+  readinessTimeoutMs?: () => number | undefined,
 ): Promise<AgenCJsonLineDaemonTuiClient> {
   return new Promise((resolve, reject) => {
+    const initialReadinessTimeout = readinessTimeoutMs?.();
+    const initializeDeadline = initialReadinessTimeout === undefined
+      ? undefined : Date.now() + initialReadinessTimeout;
     const socket = createConnection(socketPath);
     const pending = new Map<
       RequestId,
@@ -1022,6 +1169,7 @@ function connectPersistentDaemonClient(
         readonly resolve: (value: unknown) => void;
         readonly reject: (error: Error) => void;
         readonly timeout: ReturnType<typeof setTimeout> | null;
+        readonly startupRestore?: (remaining: number) => void;
       }
     >();
     const sessionListeners = new Map<
@@ -1043,7 +1191,7 @@ function connectPersistentDaemonClient(
     const timeout = setTimeout(() => {
       reject(new Error(`Timed out connecting to daemon at ${socketPath}`));
       socket.destroy();
-    }, timeoutMs);
+    }, initialReadinessTimeout ?? timeoutMs);
 
     const failPending = (error: Error) => {
       for (const waiter of pending.values()) {
@@ -1112,9 +1260,21 @@ function connectPersistentDaemonClient(
           };
           const sendAbortCancel = (): void => {
             sendCancel(String(options.signal?.reason ?? "request.cancel"));
+            // Work streams keep waiting for their terminal event after cancel.
+            // Bounded control RPCs must release their waiter even if the peer
+            // cannot acknowledge cancellation (notably terminal agent.stop).
+            if (!UNBOUNDED_DAEMON_METHODS.has(method)) {
+              const waiter = pending.get(id);
+              pending.delete(id);
+              waiter?.reject(new Error("Daemon request cancelled"));
+            }
           };
-          const requestTimeoutMs = requestTimeoutMsForMethod(method, timeoutMs);
-          const requestTimeout =
+          const pingTimeoutMs = method === "health.ping" ? readinessTimeoutMs?.() : undefined;
+          const requestTimeoutMs = method === "initialize" && initializeDeadline !== undefined
+            ? Math.max(1, initializeDeadline - Date.now())
+            : pingTimeoutMs ?? requestTimeoutMsForMethod(method, timeoutMs);
+          let requestTimeout: ReturnType<typeof setTimeout> | null = null;
+          const armRequestTimeout = () =>
             requestTimeoutMs === null
               ? null
               : setTimeout(() => {
@@ -1130,18 +1290,40 @@ function connectPersistentDaemonClient(
                     ),
                   );
                 }, requestTimeoutMs);
+          requestTimeout = armRequestTimeout();
+          const restoreWait = createStartupRestoreWait({
+            write: line => { process.stderr.write(line); },
+            timedOut: () => {
+              sendCancel("startup session restore timeout");
+              pending.delete(id);
+              removeAbortListener?.();
+              requestReject(new Error(
+                "Timed out reopening the session after 120 seconds. Try resuming it again.",
+              ));
+            },
+          });
           pending.set(id, {
             resolve: (value) => {
+              restoreWait.close();
               if (requestTimeout !== null) clearTimeout(requestTimeout);
               removeAbortListener?.();
               requestResolve(value);
             },
             reject: (error) => {
+              restoreWait.close();
               if (requestTimeout !== null) clearTimeout(requestTimeout);
               removeAbortListener?.();
               requestReject(error);
             },
-            timeout: requestTimeout,
+            get timeout() { return requestTimeout; },
+            startupRestore: (remaining) => {
+              const state = restoreWait.update(remaining);
+              if (state === undefined) return;
+              if (requestTimeout !== null) clearTimeout(requestTimeout);
+              // Restore waiting has its own bound. Once it finishes, turns
+              // retain their existing unbounded execution/cancellation rules.
+              requestTimeout = state === "finished" ? armRequestTimeout() : null;
+            },
           });
           options.signal?.addEventListener("abort", sendAbortCancel, {
             once: true,
@@ -1271,6 +1453,7 @@ function handlePersistentDaemonMessage(
       readonly resolve: (value: unknown) => void;
       readonly reject: (error: Error) => void;
       readonly timeout: ReturnType<typeof setTimeout> | null;
+      readonly startupRestore?: (remaining: number) => void;
     }
   >,
   sessionListeners: Map<string, Set<(event: JsonObject) => void>>,
@@ -1279,6 +1462,14 @@ function handlePersistentDaemonMessage(
 ): void {
   const message = JSON.parse(line) as JsonValue;
   if (!isJsonObject(message)) return;
+  if (message.method === STARTUP_RESTORE_PROGRESS_METHOD && isRecord(message.params)) {
+    const { requestId, remaining } = message.params;
+    if ((typeof requestId === "string" || typeof requestId === "number") &&
+        typeof remaining === "number" && Number.isSafeInteger(remaining) && remaining >= 0) {
+      pending.get(requestId)?.startupRestore?.(remaining);
+    }
+    return;
+  }
   if (typeof message.id === "string" || typeof message.id === "number") {
     const waiter = pending.get(message.id);
     if (waiter === undefined) return;
@@ -1484,6 +1675,9 @@ export function defaultEnsureDaemonReady(
  */
 function withDaemonStartupLogContext(error: unknown): Error {
   const base = error instanceof Error ? error : new Error(String(error));
+  // A daemon answer is not a connection failure, and wrapping it would drop
+  // its code and data.
+  if (base instanceof AgenCDaemonResponseError) return base;
   if (!/ECONNREFUSED|ENOENT/.test(base.message)) return base;
   if (base.message.includes("daemon startup log:")) return base;
   const stderrTail = readAgenCDaemonSpawnStderrTail();
@@ -1524,16 +1718,21 @@ async function requestDaemonInner<Method extends AgenCDaemonMethod>(
   signal?: AbortSignal,
 ): Promise<AgenCDaemonResultByMethod[Method]> {
   const resolvedAuthCookie = await authCookie;
+  if (signal?.aborted) throw new Error("Daemon request cancelled");
+  const initializeParams = (version: string): JsonObject => ({
+    protocolVersion: version,
+    protocol: { version },
+    clientName: "agenc-agent-cli",
+    authCookie: resolvedAuthCookie,
+    capabilities: {},
+  });
   if (UNBOUNDED_DAEMON_METHODS.has(method)) {
     const client = await connectPersistentDaemonClient(socketPath, timeoutMs);
     try {
-      await client.request("initialize", {
-        protocolVersion: AGENC_DAEMON_PROTOCOL_VERSION,
-        protocol: { version: AGENC_DAEMON_PROTOCOL_VERSION },
-        clientName: "agenc-agent-cli",
-        authCookie: resolvedAuthCookie,
-        capabilities: {},
-      });
+      await initializeDaemonConnection(
+        client,
+        initializeParams(AGENC_DAEMON_PROTOCOL_VERSION),
+      );
       return await client.request(
         method,
         params,
@@ -1543,18 +1742,12 @@ async function requestDaemonInner<Method extends AgenCDaemonMethod>(
       await client.close();
     }
   }
-  const responses = await sendJsonLineRequestWithRetry(socketPath, timeoutMs, [
+  const batch = (version: string): JsonObject[] => [
     {
       jsonrpc: JSON_RPC_VERSION,
       id: 1,
       method: "initialize",
-      params: {
-        protocolVersion: AGENC_DAEMON_PROTOCOL_VERSION,
-        protocol: { version: AGENC_DAEMON_PROTOCOL_VERSION },
-        clientName: "agenc-agent-cli",
-        authCookie: resolvedAuthCookie,
-        capabilities: {},
-      },
+      params: initializeParams(version),
     },
     {
       jsonrpc: JSON_RPC_VERSION,
@@ -1562,19 +1755,42 @@ async function requestDaemonInner<Method extends AgenCDaemonMethod>(
       method,
       params,
     },
-  ]);
+  ];
+  let responses = await sendJsonLineRequestWithRetry(
+    socketPath,
+    timeoutMs,
+    batch(AGENC_DAEMON_PROTOCOL_VERSION),
+    signal,
+  );
+  // An older daemon refuses this client's protocol at `initialize`, so the
+  // request after it never ran: send both again at the daemon's version.
+  const refusedInitialize = responses[0];
+  const olderVersion = refusedInitialize !== undefined && isErrorResponse(refusedInitialize)
+    ? olderSupportedDaemonProtocolVersion(new AgenCDaemonResponseError(refusedInitialize.error))
+    : undefined;
+  if (olderVersion !== undefined) {
+    responses = await sendJsonLineRequestWithRetry(
+      socketPath,
+      timeoutMs,
+      batch(olderVersion),
+      signal,
+    );
+  }
   const [initializeResponse, response] = responses;
   if (initializeResponse === undefined) {
     throw new Error("daemon did not return an initialize response");
   }
+  // Keep the daemon's code and data, exactly like the persistent client:
+  // callers branch on them (a cold resume that races a startup restore gets
+  // CANONICAL_SESSION_ALREADY_ACTIVE and attaches to the restored agent).
   if (isErrorResponse(initializeResponse)) {
-    throw new Error(initializeResponse.error.message);
+    throw new AgenCDaemonResponseError(initializeResponse.error);
   }
   if (response === undefined) {
     throw new Error(`daemon did not return an ${method} response`);
   }
   if (isErrorResponse(response)) {
-    throw new Error(response.error.message);
+    throw new AgenCDaemonResponseError(response.error);
   }
   return resultFromDaemonResponse<Method>(response);
 }
@@ -1600,20 +1816,27 @@ async function sendJsonLineRequestWithRetry(
   socketPath: string,
   timeoutMs: number,
   requests: readonly object[],
+  signal?: AbortSignal,
 ): Promise<readonly AgenCDaemonResponse[]> {
   const deadline = Date.now() + timeoutMs;
   let lastError: unknown = null;
   while (Date.now() <= deadline) {
+    if (signal?.aborted) throw new Error("Daemon request cancelled");
     try {
       return await sendJsonLineRequest(
         socketPath,
         Math.max(1, deadline - Date.now()),
         requests,
+        signal,
       );
     } catch (error) {
       lastError = error;
       if (!isRetryableDaemonConnectError(error) || !isSafeToRetry(error)) break;
-      await sleep(25);
+      try {
+        await delay(Math.min(25, Math.max(0, deadline - Date.now())), undefined, { signal });
+      } catch {
+        throw new Error("Daemon request cancelled");
+      }
     }
   }
   throw asError(lastError ?? `Timed out waiting for daemon at ${socketPath}`);
@@ -1623,7 +1846,9 @@ function sendJsonLineRequest(
   socketPath: string,
   timeoutMs: number,
   requests: readonly object[],
+  signal?: AbortSignal,
 ): Promise<readonly AgenCDaemonResponse[]> {
+  if (signal?.aborted) return Promise.reject(new Error("Daemon request cancelled"));
   let encodedRequests: readonly string[];
   try {
     encodedRequests = requests.map((request) =>
@@ -1651,6 +1876,7 @@ function sendJsonLineRequest(
       if (settled) return;
       settled = true;
       clearTimeout(timeout);
+      signal?.removeEventListener("abort", onAbort);
       socket.destroy();
       if (error !== null) {
         reject(markRetrySafety(error, nextRequestIndex === 0));
@@ -1659,17 +1885,21 @@ function sendJsonLineRequest(
       resolve(responseList!);
     };
     const writeNextRequest = () => {
+      if (settled) return;
       const encodedRequest = encodedRequests[nextRequestIndex];
       if (encodedRequest === undefined) return;
       nextRequestIndex += 1;
       socket.write(encodedRequest);
     };
+    const onAbort = () => finish(new Error("Daemon request cancelled"));
+    signal?.addEventListener("abort", onAbort, { once: true });
 
     socket.setEncoding("utf8");
     socket.once("connect", () => {
       writeNextRequest();
     });
     socket.on("data", (chunk) => {
+      if (settled) return;
       buffer += chunk;
       while (true) {
         const newline = buffer.indexOf("\n");
@@ -1816,8 +2046,4 @@ function markRetrySafety(error: Error, retryableBeforeWrite: boolean): Error {
   (error as Error & { retryableBeforeWrite?: boolean }).retryableBeforeWrite =
     retryableBeforeWrite;
   return error;
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }

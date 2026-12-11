@@ -1,3 +1,6 @@
+import { oneShotFastModeActive } from "../one-shot-fast-mode.js";
+import { currentSessionWriteBehind } from "../session/write-behind.js";
+import { promoteOneShotRun, withOneShotWriteScope } from "../durability/one-shot-durability.js";
 import { randomUUID } from "node:crypto";
 
 import type {
@@ -7,8 +10,10 @@ import type {
   AdmissionJournalEvent,
   AdmissionLease,
   AdmissionReconcileResult,
+  AdmissionToolCharges,
   AdmissionUsage,
   AdmissionUsageSummary,
+  AdmissionUsageSnapshot,
   PersistedAdmissionRecord,
   RuntimeAdmissionRequest,
 } from "./admission-types.js";
@@ -29,6 +34,7 @@ import { DEFAULT_ADMISSION_CONCURRENCY_LIMITS } from "./admission-config.js";
 import {
   ExecutionAdmissionRepository,
   type AdmissionRunUsageSummary,
+  type CapturedUncappedAdmission,
   type PersistedAdmissionReservation,
 } from "../state/execution-admission.js";
 import {
@@ -48,6 +54,12 @@ import { recoverExecutionAdmissionCanonicalJournals } from "../state/execution-a
 
 const DEFAULT_QUEUE_AGING_MS = 30_000;
 const JOURNAL_PAGE_SIZE = 1_000;
+/**
+ * Journal events whose transaction cannot change the usage summary: `queued`
+ * inserts a job without a reservation, and `dispatched` moves a reservation
+ * from `reserved` to `dispatched`, which the summary counts identically.
+ */
+const USAGE_NEUTRAL_JOURNAL_EVENTS: ReadonlySet<string> = new Set(["queued", "dispatched"]);
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
 interface DeadlineTimer {
@@ -60,6 +72,7 @@ interface WorkspaceBinding {
   readonly driver: StateSqliteDriver;
   readonly repository: ExecutionAdmissionRepository;
   readonly aliases: Set<string>;
+  readonly canonicalRecoveredRuns: Set<string>;
   lastJournalSequence: number;
   clientRefs: number;
 }
@@ -67,10 +80,12 @@ interface WorkspaceBinding {
 interface UsageSubscription {
   readonly binding: ClientBinding;
   readonly listener: (summary: AdmissionUsageSummary) => void;
+  readonly snapshotListener?: (snapshot: AdmissionUsageSnapshot) => void;
   signature: string;
 }
 
 interface ActiveCapacity {
+  readonly observation?: true;
   readonly reservationId: string;
   readonly key: string;
   readonly binding: WorkspaceBinding;
@@ -100,7 +115,9 @@ interface PendingAdmission {
 interface ClientBudgetState {
   readonly scopes: readonly AdmissionBudgetScope[];
   readonly runAllocationKey: string;
+  readonly taskAllocationKey?: string;
   /** Durable root-agent identity for cumulative calendar-window caps. */
+  readonly operatorTokenCeiling?: number;
   readonly periodIdentity: string;
   readonly periodPolicy?: Pick<
     ExecutionAdmissionBudgetPolicy,
@@ -191,6 +208,8 @@ export class ExecutionAdmissionKernel {
   readonly #scheduler = new AsyncLock<void>(undefined);
   readonly #byStatePath = new Map<string, WorkspaceBinding>();
   readonly #knownPaths = new Map<string, StateDatabasePaths>();
+  readonly #unrecoveredPaths = new Set<string>();
+  #lazyCanonicalRecovery = false;
   readonly #journalCursors = new Map<string, number>();
   readonly #byWorkspace = new Map<string, WorkspaceBinding>();
   /**
@@ -213,12 +232,75 @@ export class ExecutionAdmissionKernel {
   >();
   readonly #criticalListeners = new Map<
     string,
-    Set<(event: AdmissionJournalEvent) => void>
+    Map<(event: AdmissionJournalEvent) => void, (() => void) | undefined>
   >();
   readonly #usageListeners = new Map<WorkspaceBinding, Set<UsageSubscription>>();
   #limits: AdmissionConcurrencyLimits;
   #drainScheduled = false;
   #closed = false;
+  readonly #captured = new Map<string, { binding: WorkspaceBinding; record: CapturedUncappedAdmission; revision: string }>();
+  #flushingCaptured = false;
+
+  #flushCaptured(binding?: WorkspaceBinding): void {
+    if (this.#flushingCaptured || this.#captured.size === 0) return;
+    this.#flushingCaptured = true;
+    try {
+      const groups = new Map<WorkspaceBinding, CapturedUncappedAdmission[]>();
+      for (const entry of this.#captured.values()) {
+        if (binding && entry.binding !== binding) continue;
+        const records = groups.get(entry.binding) ?? [];
+        records.push(entry.record); groups.set(entry.binding, records);
+      }
+      for (const [workspace, records] of groups) {
+        const owners = new Map<string, CapturedUncappedAdmission[]>();
+        for (const record of records) {
+          const runId = record.request.step.runId;
+          const owned = owners.get(runId) ?? []; owned.push(record); owners.set(runId, owned);
+        }
+        for (const [runId, owned] of owners) {
+          withOneShotWriteScope(workspace.paths.projectDir, runId,
+            () => workspace.repository.persistCapturedUncapped(owned));
+          for (const record of owned) this.#captured.delete(record.reservation.reservationId);
+        }
+        this.#publishNewJournal(workspace);
+      }
+    } finally { this.#flushingCaptured = false; }
+  }
+
+  #capturedReservation(reservationId: string) {
+    const entry = this.#captured.get(reservationId);
+    if (entry && entry.revision !== entry.binding.repository.uncappedPolicyRevision) {
+      this.#flushCaptured(entry.binding);
+      return undefined;
+    }
+    return entry;
+  }
+
+  #captureUncapped(binding: ClientBinding, input: AdmissionAcquireInput, signal?: AbortSignal): AdmissionLease | undefined {
+    const queue = currentSessionWriteBehind();
+    const scope = binding.scope;
+    if (!oneShotFastModeActive() || !queue?.oneShotBuffering || queue.draining || this.#pending.size || signal?.aborted ||
+        (this.#listeners.get(scope.runId)?.size ?? 0) > 0 ||
+        [...(this.#usageListeners.get(binding.workspace) ?? [])].some(listener => listener.snapshotListener === undefined) ||
+        scope.hasHardCostCap || scope.hasHardTokenCap || scope.maxCostUsd !== undefined || scope.maxTokens !== undefined ||
+        scope.maxModelCalls !== undefined ||
+        !binding.workspace.driver.isRelaxedOneShotRun(scope.runId)) return;
+    queue.assertHealthy();
+    const request = requestFor(binding, input, this.#now());
+    if (!this.#hasCapacity(request)) return;
+    const revision = binding.workspace.repository.uncappedPolicyRevision;
+    for (const entry of this.#captured.values()) {
+      if (entry.binding === binding.workspace && (entry.revision !== revision ||
+          admissionRecordKey(entry.record.request.step) === admissionRecordKey(request.step))) return;
+    }
+    const record = binding.workspace.repository.captureUncappedModel(request);
+    if (!record || revision !== binding.workspace.repository.uncappedPolicyRevision) return;
+    const { request: normalized, reservation } = record;
+    this.#captured.set(reservation.reservationId, { binding: binding.workspace, record, revision });
+    queue.enqueue("captured-model-admission", () => this.#flushCaptured(binding.workspace));
+    return this.#activateGrant(binding.workspace, { decision: "allow", reservation, request: normalized }, signal);
+  }
+
 
   constructor(options: ExecutionAdmissionKernelOptions) {
     this.#agencHome = options.agencHome;
@@ -305,6 +387,19 @@ export class ExecutionAdmissionKernel {
     };
   }
 
+  /** Discover idle projects without opening or migrating their databases.
+   * Every route through #registerPaths still recovers a project before use.
+   */
+  deferExistingState(): void {
+    this.#assertOpen();
+    this.#lazyCanonicalRecovery = true;
+    for (const paths of discoverStateDatabasePaths(this.#agencHome)) {
+      if (this.#knownPaths.has(paths.stateDbPath)) continue;
+      this.#knownPaths.set(paths.stateDbPath, paths);
+      this.#unrecoveredPaths.add(paths.stateDbPath);
+    }
+  }
+
   bindClient(
     options: BindExecutionAdmissionClientOptions,
   ): ExecutionAdmissionClient {
@@ -316,10 +411,17 @@ export class ExecutionAdmissionKernel {
         ? { projectRootMarkers: options.projectRootMarkers }
         : {}),
     });
+    this.#flushCaptured();
     const workspaceId = options.workspaceId ?? paths.projectDir;
     const workspace = this.#registerPaths(paths, workspaceId);
     workspace.clientRefs += 1;
     try {
+      if (this.#lazyCanonicalRecovery) {
+        if (!workspace.canonicalRecoveredRuns.has(options.scope.runId)) {
+          this.#recoverCanonicalJournals(workspace, options.scope.runId);
+          workspace.canonicalRecoveredRuns.add(options.scope.runId);
+        }
+      }
       this.#bindRunWorkspace(options.scope.runId, workspace);
       const deadlineAt = workspace.repository.bindRunDeadline(
         options.scope.runId,
@@ -371,13 +473,15 @@ export class ExecutionAdmissionKernel {
         this.cancelRun(options.scope.runId, "deadline_expired");
       }
       const proposedBudget = rootBudgetState(scope, options.budget);
-      const maxCostUsd = workspace.repository.bindRunCostLimit(
+      const persistedCaps = workspace.repository.bindRunBudgetLimits(
         scope.runId,
         proposedBudget.scopes[0]!,
       );
       const effectiveScope: AdmissionClientScope = {
         ...scope,
-        ...(maxCostUsd !== undefined ? { maxCostUsd, hasHardCostCap: true } : {}),
+        ...persistedCaps,
+        ...(persistedCaps.maxCostUsd !== undefined ? { hasHardCostCap: true } : {}),
+        ...(persistedCaps.maxTokens !== undefined ? { hasHardTokenCap: true } : {}),
       };
       const budget = rootBudgetState(effectiveScope, options.budget);
       return new KernelAdmissionClient(this, {
@@ -392,9 +496,31 @@ export class ExecutionAdmissionKernel {
   }
 
   releaseClient(binding: WorkspaceBinding): void {
+    this.#flushCaptured(binding);
     if (binding.clientRefs === 0) return;
     binding.clientRefs -= 1;
     this.#evictIdleBinding(binding);
+  }
+
+  setTaskTokenBudget(binding: ClientBinding, tokens: number): number {
+    if (!Number.isSafeInteger(tokens) || tokens < 0) throw new TypeError("Invalid task token allowance");
+    if (binding.scope.parentRunId !== undefined || binding.scope.taskId !== undefined) {
+      throw new Error("Only a root session can change its task token allowance");
+    }
+    this.#flushCaptured(binding.workspace);
+    const effective = minimumDefined(tokens === 0 ? undefined : tokens, binding.budget.operatorTokenCeiling);
+    binding.workspace.repository.setRootTaskTokenBudget(binding.scope.runId, binding.budget.runAllocationKey, effective);
+    // Child bindings share these ancestor objects; their own caps stay intact.
+    const rootScope = binding.budget.scopes.find(scope => scope.key === binding.budget.runAllocationKey)!;
+    const mutable = rootScope as { maxTokens?: number };
+    if (effective === undefined) delete mutable.maxTokens;
+    else mutable.maxTokens = effective;
+    const scope = binding.scope as { maxTokens?: number; hasHardTokenCap?: boolean };
+    scope.hasHardTokenCap = effective !== undefined || binding.budget.periodPolicy?.dailyTokens !== undefined || binding.budget.periodPolicy?.monthlyTokens !== undefined;
+    if (effective === undefined) delete scope.maxTokens;
+    else scope.maxTokens = effective;
+    this.#scheduleDrain();
+    return effective ?? 0;
   }
 
   updateLimits(limits: AdmissionConcurrencyLimits): void {
@@ -408,12 +534,13 @@ export class ExecutionAdmissionKernel {
     input: AdmissionAcquireInput,
   ): AdmissionAttempt {
     this.#assertOpen();
+    this.#flushCaptured(binding.workspace);
     const request = requestFor(binding, input, this.#now());
-    const attempt = binding.workspace.repository.enqueue(request, {
-      ownerId: this.#ownerId,
-      ownerPid: this.#ownerPid,
-      attached: true,
-    });
+    if (request.kind === "spawn") promoteOneShotRun(request.step.runId);
+    const attempt = withOneShotWriteScope(binding.workspace.paths.projectDir, request.step.runId,
+      () => binding.workspace.repository.enqueue(request, {
+        ownerId: this.#ownerId, ownerPid: this.#ownerPid, attached: true,
+      }));
     this.#publishNewJournal(binding.workspace);
     return attempt;
   }
@@ -423,10 +550,16 @@ export class ExecutionAdmissionKernel {
     input: AdmissionAcquireInput,
     signal?: AbortSignal,
   ): Promise<AdmissionLease> {
+    this.#assertOpen();
+    const captured = this.#captureUncapped(binding, input, signal);
+    if (captured) return Promise.resolve(captured);
     const attempt = this.admit(binding, input);
     if (attempt.decision.decision === "deny") {
       return Promise.reject(
-        new AdmissionDeniedError(attempt.decision.reason ?? "denied"),
+        new AdmissionDeniedError(
+          attempt.decision.reason ?? "denied",
+          admissionDenialDecision(attempt.record),
+        ),
       );
     }
     if (attempt.decision.decision === "approval_required") {
@@ -485,6 +618,42 @@ export class ExecutionAdmissionKernel {
     return this.#attachPending(pending, signal);
   }
 
+  tryAcquireObservation(binding: ClientBinding, input: AdmissionAcquireInput, signal?: AbortSignal):
+    { readonly signal: AbortSignal; release(): void } | undefined {
+    this.#assertOpen();
+    if (input.kind !== "tool_exec" || input.maxInputTokens !== 0 || input.maxOutputTokens !== 0 || input.maxCostUsd !== 0) {
+      throw new TypeError("observations must be uncharged local tool calls");
+    }
+    signal?.throwIfAborted();
+    const request = requestFor(binding, input, this.#now());
+    const denial = binding.workspace.repository.observationDenial(request);
+    if (denial !== undefined) throw new AdmissionDeniedError(denial, "cancelled");
+    // Saturated calls use the existing durable fair queue rather than growing
+    // an unbounded second queue. Observations count against the same limits.
+    if (!this.#hasCapacity(request) || this.#pending.size > 0) return undefined;
+    const reservationId = `observation:${this.#id()}`;
+    const controller = new AbortController();
+    const active: ActiveCapacity = {
+      observation: true, reservationId, key: admissionRecordKey(request.step),
+      binding: binding.workspace, runId: request.step.runId,
+      ...(request.step.parentRunId !== undefined ? { parentRunId: request.step.parentRunId } : {}),
+      workspaceId: request.workspaceId, sessionId: request.sessionId,
+      parentScopeId: request.parentScopeId ?? request.sessionId, controller,
+      ...(signal !== undefined ? { sourceSignal: signal } : {}),
+    };
+    this.#active.set(reservationId, active);
+    active.onSourceAbort = () => this.#abortActive(active, signal?.reason);
+    signal?.addEventListener("abort", active.onSourceAbort, { once: true });
+    if (request.deadlineAt !== undefined) active.deadlineTimer = scheduleAt(
+      Date.parse(request.deadlineAt), this.#now,
+      () => this.#abortActive(active, new AdmissionDeniedError("deadline_expired", "cancelled")),
+    );
+    return { signal: controller.signal, release: () => {
+      this.#finishCapacity(reservationId);
+      this.#scheduleDrain();
+    } };
+  }
+
   markDispatched(
     reservationId: string,
     evidence: AdmissionDispatchEvidence,
@@ -496,11 +665,19 @@ export class ExecutionAdmissionKernel {
         "cancelled",
       );
     }
+    const captured = this.#capturedReservation(reservationId);
+    if (captured && !captured.record.dispatch && !captured.record.settlement) {
+      captured.record.dispatch = captured.binding.repository.normalizeCapturedDispatch({ dispatchedAt: evidence.timestamp ?? this.#timestamp(),
+        ...(evidence.providerRequestId !== undefined ? { providerRequestId: evidence.providerRequestId } : {}),
+        details: { ...(evidence.details ?? {}), boundary: evidence.boundary } });
+      return;
+    }
     const found = this.#findReservation(reservationId);
     if (found === undefined) {
       throw new AdmissionDeniedError("reservation_not_found");
     }
-    const record = found.binding.repository.markDispatched(reservationId, {
+    const record = withOneShotWriteScope(found.binding.paths.projectDir, found.reservation.reservation.step.runId,
+      () => found.binding.repository.markDispatched(reservationId, {
       ...(evidence.timestamp !== undefined
         ? { dispatchedAt: evidence.timestamp }
         : {}),
@@ -511,7 +688,7 @@ export class ExecutionAdmissionKernel {
         ...(evidence.details ?? {}),
         boundary: evidence.boundary,
       },
-    });
+    }));
     this.#publishNewJournal(found.binding);
     if (record.status !== "running") {
       const error = new AdmissionDeniedError(
@@ -531,8 +708,16 @@ export class ExecutionAdmissionKernel {
     reservationId: string,
     usage: AdmissionUsage,
   ): AdmissionReconcileResult {
+    const captured = this.#capturedReservation(reservationId);
+    if (captured && !captured.record.settlement) {
+      const normalized = captured.binding.repository.normalizeCapturedUsage(usage);
+      captured.record.settlement = { input: { kind: "reported", usage: normalized }, at: this.#timestamp() };
+      this.#finishCapacity(reservationId); this.#scheduleDrain();
+      return { applied: true, outcome: normalized.costUsd === null ? "held_unknown" : "reconciled" };
+    }
     const found = this.#requireReservation(reservationId);
-    const reconciled = reconcileAdmissionAndRunTree(
+    const reconciled = withOneShotWriteScope(found.binding.paths.projectDir, found.reservation.reservation.step.runId,
+      () => reconcileAdmissionAndRunTree(
       found.binding.driver,
       found.binding.repository,
       {
@@ -540,7 +725,7 @@ export class ExecutionAdmissionKernel {
         input: { kind: "reported", usage },
         reconciledAt: this.#timestamp(),
       },
-    );
+    ));
     const result = reconciled.admission;
     this.#finishCapacity(reservationId);
     this.#publishNewJournal(found.binding);
@@ -559,6 +744,13 @@ export class ExecutionAdmissionKernel {
   }
 
   holdUnknown(reservationId: string, reason: string): void {
+    const captured = this.#capturedReservation(reservationId);
+    if (captured && !captured.record.settlement) {
+      if (!reason.trim()) throw new Error("empty admission settlement reason");
+      captured.record.settlement = { input: { kind: "unknown", reason }, at: this.#timestamp() };
+      this.#finishCapacity(reservationId); this.#scheduleDrain();
+      return;
+    }
     const found = this.#requireReservation(reservationId);
     found.binding.repository.holdUnknown(reservationId, reason);
     this.#finishCapacity(reservationId);
@@ -567,6 +759,13 @@ export class ExecutionAdmissionKernel {
   }
 
   void(reservationId: string, reason: string): void {
+    const captured = this.#capturedReservation(reservationId);
+    if (captured && !captured.record.settlement) {
+      if (!reason.trim()) throw new Error("empty admission settlement reason");
+      captured.record.settlement = { input: { kind: "void", reason }, at: this.#timestamp() };
+      this.#finishCapacity(reservationId); this.#scheduleDrain();
+      return;
+    }
     const found = this.#requireReservation(reservationId);
     found.binding.repository.void(reservationId, reason);
     this.#finishCapacity(reservationId);
@@ -586,6 +785,7 @@ export class ExecutionAdmissionKernel {
     binding: ClientBinding,
     event: Parameters<ExecutionAdmissionClient["recordFallback"]>[0],
   ): void {
+    this.#flushCaptured(binding.workspace);
     const key = admissionRecordKey({
       runId: binding.scope.runId,
       stepId: stepIdFor(binding, event.stepId),
@@ -632,6 +832,8 @@ export class ExecutionAdmissionKernel {
     options: Parameters<ExecutionAdmissionClient["forSession"]>[0],
   ): ExecutionAdmissionClient {
     this.#assertOpen();
+    this.#flushCaptured(binding.workspace);
+    validateChildAllocation(options);
     binding.workspace.clientRefs += 1;
     try {
       const runId = options.runId ?? binding.scope.runId;
@@ -651,11 +853,51 @@ export class ExecutionAdmissionKernel {
         runId,
         earliestDeadline(binding.scope.deadlineAt, options.deadlineAt),
       );
+      const runAllocationKey = allocationKey(runId);
+      const taskId = options.taskId ?? (createsChildRun ? undefined : binding.scope.taskId);
+      // A new assignment replaces only this worker's task allocation. Parent
+      // task scopes remain ancestors of any child spawned for that assignment.
+      const scopes = createsChildRun ? [...binding.budget.scopes] :
+        binding.budget.scopes.filter((entry) => entry.key !== binding.budget.taskAllocationKey && entry.key !== runAllocationKey);
+      const previousRun = createsChildRun ? undefined : binding.budget.scopes.find((entry) => entry.key === runAllocationKey);
+      const runScope = {
+        ...(previousRun ?? {}),
+        key: runAllocationKey,
+        // The durable parent is the spawning run, never its current task. A
+        // restart rebinds the child while that run is idle or on another
+        // task. The task cap still applies: the scopes above include it.
+        ...(createsChildRun ? { parentKey: binding.budget.runAllocationKey } : {}),
+        ...(taskId === undefined && options.maxCostUsd !== undefined ? { maxCostUsd: options.maxCostUsd } : {}),
+        ...(taskId === undefined && options.maxTokens !== undefined ? { maxTokens: options.maxTokens } : {}),
+        ...(taskId === undefined && options.maxModelCalls !== undefined ? { maxModelCalls: options.maxModelCalls } : {}),
+      };
+      scopes.push({ ...runScope, ...binding.workspace.repository.bindRunBudgetLimits(runId, runScope) });
+      const taskAllocationKey = taskId === undefined ? undefined : `task:${JSON.stringify([runId, taskId])}`;
+      if (taskAllocationKey !== undefined) {
+        const taskScope = { key: taskAllocationKey, parentKey: runAllocationKey,
+          ...(options.maxCostUsd !== undefined ? { maxCostUsd: options.maxCostUsd } : {}),
+          ...(options.maxTokens !== undefined ? { maxTokens: options.maxTokens } : {}),
+          ...(options.maxModelCalls !== undefined ? { maxModelCalls: options.maxModelCalls } : {}),
+        };
+        scopes.push({ ...taskScope, ...binding.workspace.repository.bindRunBudgetLimits(runId, taskScope) });
+      }
+      const { maxCostUsd: _oldCost, maxTokens: _oldTokens, maxModelCalls: _oldCalls, taskId: _oldTask,
+        hasHardCostCap: _oldCostCap, hasHardTokenCap: _oldTokenCap, ...baseScope } = binding.scope;
+      const maxCostUsd = minimumDefined(...scopes.map((entry) => entry.maxCostUsd));
+      const maxTokens = minimumDefined(...scopes.map((entry) => entry.maxTokens));
+      const maxModelCalls = minimumDefined(...scopes.map((entry) => entry.maxModelCalls));
+      const period = binding.budget.periodPolicy;
       const scope: AdmissionClientScope = {
-        ...binding.scope,
+        ...baseScope,
         runId,
         sessionId: options.sessionId,
         parentRunId,
+        ...(taskId !== undefined ? { taskId } : {}),
+        ...(maxCostUsd !== undefined ? { maxCostUsd } : {}),
+        ...(maxTokens !== undefined ? { maxTokens } : {}),
+        ...(maxModelCalls !== undefined ? { maxModelCalls } : {}),
+        ...(maxCostUsd !== undefined || period?.dailyUsd !== undefined || period?.monthlyUsd !== undefined ? { hasHardCostCap: true } : {}),
+        ...(maxTokens !== undefined || period?.dailyTokens !== undefined || period?.monthlyTokens !== undefined ? { hasHardTokenCap: true } : {}),
         ...(options.parentScopeId !== undefined
           ? { parentScopeId: options.parentScopeId }
           : {}),
@@ -664,25 +906,19 @@ export class ExecutionAdmissionKernel {
       if (deadlineAt !== undefined && deadlineAt <= this.#timestamp()) {
         this.cancelRun(runId, "deadline_expired");
       }
-      const runAllocationKey = allocationKey(runId);
-      const budget: ClientBudgetState = createsChildRun
-        ? {
-            ...binding.budget,
-            scopes: [
-              ...binding.budget.scopes,
-              {
-                key: runAllocationKey,
-                parentKey: binding.budget.runAllocationKey,
-              },
-            ],
-            runAllocationKey,
-          }
-        : binding.budget;
+      const { taskAllocationKey: _oldTaskKey, ...baseBudget } = binding.budget;
+      const budget: ClientBudgetState = { ...baseBudget, scopes, runAllocationKey,
+        ...(taskAllocationKey !== undefined ? { taskAllocationKey } : {}),
+      };
+      // A same-run client for another session scopes its steps by that
+      // session id, written as one JSON string like a task id
+      // (stepIdFor), so a colon in the id cannot shift where the step it
+      // scopes begins (admission-types.ts isToolModelCallStep).
       const stepPrefix = createsChildRun
         ? undefined
         : options.sessionId === binding.scope.sessionId
           ? binding.stepPrefix
-          : `${binding.stepPrefix ?? ""}session:${options.sessionId}:`;
+          : `${binding.stepPrefix ?? ""}session:${JSON.stringify(options.sessionId)}:`;
       return new KernelAdmissionClient(this, {
         workspace: binding.workspace,
         scope,
@@ -695,12 +931,47 @@ export class ExecutionAdmissionKernel {
     }
   }
 
+  getTaskBudgetUsage(binding: ClientBinding): { tokens: number; calls: number } {
+    this.#assertOpen();
+    return binding.workspace.repository.getTaskBudgetUsage(binding.budget.runAllocationKey);
+  }
+
   getUsageSummary(binding: ClientBinding): AdmissionUsageSummary {
     this.#assertOpen();
+    this.#flushCaptured(binding.workspace);
     return binding.workspace.repository.getUsageSummary(
       binding.scope.runId,
-      binding.budget.runAllocationKey,
+      binding.budget.taskAllocationKey ?? binding.budget.runAllocationKey,
     );
+  }
+
+  getRemainingCostUsd(binding: ClientBinding): number | undefined {
+    this.#assertOpen();
+    this.#flushCaptured(binding.workspace);
+    const now = this.#now();
+    const scopes = [...budgetScopesFor(binding.budget, now)];
+    const keys = new Set(scopes.map(scope => scope.key));
+    const day = now.toISOString().slice(0, 10);
+    // Existing calendar allocations remain authoritative after config edits.
+    for (const [period, window] of [["day", day], ["month", day.slice(0, 7)]] as const) {
+      const key = admissionPeriodScopeKey(binding.budget.periodIdentity, period, window);
+      if (!keys.has(key)) scopes.push({ key });
+    }
+    return binding.workspace.repository.getRemainingCostUsd(scopes);
+  }
+
+  getDirectUsageSummary(binding: ClientBinding): AdmissionUsageSummary {
+    this.#assertOpen();
+    this.#flushCaptured(binding.workspace);
+    return binding.workspace.repository.getUsageSummary(binding.scope.runId,
+      binding.budget.taskAllocationKey ?? binding.budget.runAllocationKey, true);
+  }
+
+  getDirectToolCharges(binding: ClientBinding): AdmissionToolCharges {
+    this.#assertOpen();
+    this.#flushCaptured(binding.workspace);
+    return binding.workspace.repository.getToolCharges(binding.scope.runId,
+      binding.budget.taskAllocationKey ?? binding.budget.runAllocationKey);
   }
 
   subscribeUsage(
@@ -722,10 +993,29 @@ export class ExecutionAdmissionKernel {
     };
   }
 
+  subscribeUsageSnapshot(binding: ClientBinding, listener: (snapshot: AdmissionUsageSnapshot) => void): () => void {
+    this.#flushCaptured(binding.workspace);
+    const snapshot = binding.workspace.repository.captureUsageSummary(
+      binding.scope.runId, binding.budget.taskAllocationKey ?? binding.budget.runAllocationKey,
+    );
+    const subscription: UsageSubscription = {
+      binding, listener: () => {}, snapshotListener: listener, signature: snapshot.signature,
+    };
+    const listeners = this.#usageListeners.get(binding.workspace) ?? new Set();
+    listeners.add(subscription);
+    this.#usageListeners.set(binding.workspace, listeners);
+    return () => {
+      listeners.delete(subscription);
+      if (listeners.size === 0) this.#usageListeners.delete(binding.workspace);
+      binding.workspace.repository.releaseUsageSnapshot(binding.scope.runId, binding.budget.taskAllocationKey ?? binding.budget.runAllocationKey);
+    };
+  }
+
   subscribe(
     runId: string,
     listener: (event: AdmissionJournalEvent) => void,
   ): () => void {
+    this.#flushCaptured();
     const listeners = this.#listeners.get(runId) ?? new Set();
     listeners.add(listener);
     this.#listeners.set(runId, listeners);
@@ -738,9 +1028,11 @@ export class ExecutionAdmissionKernel {
   subscribeCritical(
     runId: string,
     listener: (event: AdmissionJournalEvent) => void,
+    beforeObserve?: () => void,
   ): () => void {
-    const listeners = this.#criticalListeners.get(runId) ?? new Set();
-    listeners.add(listener);
+    const listeners = this.#criticalListeners.get(runId) ?? new Map();
+    // Preserve the original Set's listener identity and unsubscribe semantics.
+    if (!listeners.has(listener)) listeners.set(listener, beforeObserve);
     this.#criticalListeners.set(runId, listeners);
     return () => {
       listeners.delete(listener);
@@ -755,6 +1047,7 @@ export class ExecutionAdmissionKernel {
       readonly limit?: number;
     } = {},
   ): readonly AdmissionJournalEvent[] {
+    this.#flushCaptured(binding.workspace);
     return binding.workspace.repository.listJournal({
       runId: binding.scope.runId,
       ...(options.afterSequence !== undefined
@@ -792,6 +1085,21 @@ export class ExecutionAdmissionKernel {
         total.costUsd += summary.costUsd;
       }
       return total;
+    });
+  }
+
+  /** Read the final admission evidence without reclassifying legacy stop codes. */
+  getLatestJournalEventByRunId(runId: string): AdmissionJournalEvent | undefined {
+    this.#assertOpen();
+    return this.#withBindingsForRun(runId, (bindings) => {
+      let latest: AdmissionJournalEvent | undefined;
+      for (const binding of bindings) {
+        const event = binding.repository.getLatestJournalEvent(runId);
+        if (event !== undefined && (latest === undefined || event.timestamp > latest.timestamp)) {
+          latest = event;
+        }
+      }
+      return latest;
     });
   }
 
@@ -926,6 +1234,7 @@ export class ExecutionAdmissionKernel {
   }
 
   close(): void {
+    this.#flushCaptured();
     if (this.#closed) return;
     this.#closed = true;
     for (const pending of this.#pending.values()) {
@@ -938,10 +1247,12 @@ export class ExecutionAdmissionKernel {
       );
     }
     for (const active of this.#active.values()) {
-      active.binding.repository.cancelStep(active.key, {
-        reason: "admission_kernel_closed",
-      });
-      this.#publishNewJournal(active.binding);
+      if (!active.observation) {
+        active.binding.repository.cancelStep(active.key, {
+          reason: "admission_kernel_closed",
+        });
+        this.#publishNewJournal(active.binding);
+      }
       this.#abortAndReleaseActive(
         active,
         new AdmissionDeniedError("admission_kernel_closed", "cancelled"),
@@ -973,7 +1284,8 @@ export class ExecutionAdmissionKernel {
       this.#byWorkspace.set(workspaceAlias, existing);
       return existing;
     }
-    const driver = openStateDatabasePaths(paths);
+    // Admission and recovery use state only; retain its eager FULL connection.
+    const driver = openStateDatabasePaths(paths, undefined, { deferLogs: true, eagerAdmissionState: true });
     const binding: WorkspaceBinding = {
       workspaceId: paths.projectDir,
       paths,
@@ -985,6 +1297,7 @@ export class ExecutionAdmissionKernel {
         ownerPid: this.#ownerPid,
       }),
       aliases: new Set([workspaceAlias, paths.projectDir]),
+      canonicalRecoveredRuns: new Set(),
       lastJournalSequence: this.#journalCursors.get(paths.stateDbPath) ?? 0,
       clientRefs: 0,
     };
@@ -1004,15 +1317,16 @@ export class ExecutionAdmissionKernel {
           this.#staleRunBindingSkips += 1;
         }
       }
-      if (recover) {
+      if (recover || this.#unrecoveredPaths.has(paths.stateDbPath)) {
         // A newly discovered workspace is recovered before its first admission.
         binding.repository.recover({
           now: this.#timestamp(),
           activeOwnerIds: new Set([this.#ownerId]),
         });
-        this.#recoverCanonicalJournals(binding);
+        if (!this.#lazyCanonicalRecovery) this.#recoverCanonicalJournals(binding);
         this.#hydrateQueued(binding);
         this.#publishNewJournal(binding);
+        this.#unrecoveredPaths.delete(paths.stateDbPath);
       }
       this.#knownPaths.set(paths.stateDbPath, paths);
       return binding;
@@ -1022,13 +1336,12 @@ export class ExecutionAdmissionKernel {
     }
   }
 
-  #recoverCanonicalJournals(binding: WorkspaceBinding): void {
+  #recoverCanonicalJournals(binding: WorkspaceBinding, runId?: string): void {
     recoverExecutionAdmissionCanonicalJournals(
       binding.driver,
       binding.repository,
-      this.#canonicalProjectionEpoch === undefined
-        ? {}
-        : { canonicalProjectionEpoch: this.#canonicalProjectionEpoch },
+      { ...(this.#canonicalProjectionEpoch !== undefined ? { canonicalProjectionEpoch: this.#canonicalProjectionEpoch } : {}),
+        ...(runId !== undefined ? { runId } : {}) },
     );
   }
 
@@ -1049,6 +1362,7 @@ export class ExecutionAdmissionKernel {
     runId: string,
     operation: (bindings: readonly WorkspaceBinding[]) => T,
   ): T {
+    this.#flushCaptured();
     const statePath = this.#runStatePath.get(runId)?.statePath;
     const paths = statePath === undefined ? undefined : this.#knownPaths.get(statePath);
     if (paths === undefined) return this.#withKnownBindings(operation);
@@ -1191,13 +1505,11 @@ export class ExecutionAdmissionKernel {
       // but it is not a reservation commit and must not be labelled as one in
       // crash-injection evidence.
       hitM4DurabilityFailpoint("before_reservation_commit");
-      const result = entry.binding.repository.claim({
-        key: entry.key,
-        ownerId: this.#ownerId,
-        ownerPid: this.#ownerPid,
-        attached: true,
-        now: this.#timestamp(),
-      });
+      const result = withOneShotWriteScope(entry.binding.paths.projectDir, entry.record.request.step.runId,
+        () => entry.binding.repository.claim({
+          key: entry.key, ownerId: this.#ownerId, ownerPid: this.#ownerPid,
+          attached: true, now: this.#timestamp(),
+        }));
       if (result.kind === "claimed") {
         // The reservation is committed while no live lease or journal
         // subscriber has been notified yet. Restart must recover solely from
@@ -1218,7 +1530,13 @@ export class ExecutionAdmissionKernel {
       }
       if (result.kind === "not_claimed") {
         this.#pending.delete(entry.key);
-        this.#settlePending(entry, new AdmissionDeniedError(result.reason));
+        this.#settlePending(
+          entry,
+          new AdmissionDeniedError(
+            result.reason,
+            admissionDenialDecision(result.record),
+          ),
+        );
         madeProgress = true;
       }
     }
@@ -1329,6 +1647,8 @@ export class ExecutionAdmissionKernel {
   #cancelActiveStep(reservationId: string, reason: string): void {
     const active = this.#active.get(reservationId);
     if (active === undefined) return;
+    try { this.#flushCaptured(active.binding); }
+    catch (error) { this.#abortActive(active, error); throw error; }
     active.binding.repository.cancelStep(active.key, { reason });
     this.#publishNewJournal(active.binding);
     this.#abortActive(active, new AdmissionDeniedError(reason, "cancelled"));
@@ -1469,6 +1789,7 @@ export class ExecutionAdmissionKernel {
         readonly reservation: PersistedAdmissionReservation;
       }
     | undefined {
+    this.#flushCaptured(this.#captured.get(reservationId)?.binding);
     const active = this.#active.get(reservationId);
     if (active !== undefined) {
       const reservation =
@@ -1497,6 +1818,18 @@ export class ExecutionAdmissionKernel {
 
   #publishUsage(binding: WorkspaceBinding): void {
     for (const subscription of this.#usageListeners.get(binding) ?? []) {
+      if (subscription.snapshotListener !== undefined) {
+        const client = subscription.binding;
+        const snapshot = binding.repository.captureUsageSummary(
+          client.scope.runId, client.budget.taskAllocationKey ?? client.budget.runAllocationKey,
+        );
+        if (snapshot.signature === subscription.signature) continue;
+        // Canonical observer failures are session failures, including queue
+        // failure. Never swallow them like best-effort display observers.
+        subscription.snapshotListener(snapshot);
+        subscription.signature = snapshot.signature;
+        continue;
+      }
       try {
         const summary = this.getUsageSummary(subscription.binding);
         const signature = JSON.stringify({ ...summary, sequence: 0 });
@@ -1508,38 +1841,74 @@ export class ExecutionAdmissionKernel {
   }
 
   #publishNewJournal(binding: WorkspaceBinding): void {
+    // This connection's own commits, when they are exactly the rows after the
+    // cursor, are projected without reading them back. Otherwise the table is
+    // read as before.
+    const committed = binding.repository.takeCommittedJournal(
+      binding.lastJournalSequence,
+    );
+    if (committed !== undefined) {
+      this.#projectJournal(binding, committed, true);
+      return;
+    }
     while (true) {
       const events = binding.repository.listJournal({
         afterSequence: binding.lastJournalSequence,
         limit: JOURNAL_PAGE_SIZE,
       });
       if (events.length === 0) return;
-      for (const event of events) {
-        // Admission SQLite has already committed at this point. Canonical
-        // journal projection is nevertheless a physical-work boundary: a
-        // critical listener must fsync the event before acquire/dispatch may
-        // continue. Keep the cursor on this event when that append fails so a
-        // later call can retry the idempotent projection.
-        hitM4DurabilityFailpoint(
-          "after_admission_sqlite_commit_before_canonical_append",
-        );
-        for (const listener of this.#criticalListeners.get(event.runId) ?? []) {
-          listener(event);
-        }
-        binding.lastJournalSequence = Math.max(
-          binding.lastJournalSequence,
-          event.sequence,
-        );
-        for (const listener of this.#listeners.get(event.runId) ?? []) {
-          try {
-            listener(event);
-          } catch {
-            // Observers never get to roll back a committed admission event.
-          }
-        }
-        this.#publishUsage(binding);
-      }
+      this.#projectJournal(binding, events, false);
       if (events.length < JOURNAL_PAGE_SIZE) return;
+    }
+  }
+
+  #projectJournal(
+    binding: WorkspaceBinding,
+    events: readonly AdmissionJournalEvent[],
+    ownCommits: boolean,
+  ): void {
+    // Usage is read from SQLite, which the loop does not change unless a
+    // listener writes through this repository. For a batch of this
+    // connection's own commits the summary is therefore recomputed only when
+    // the batch holds a usage-changing event, at the same event where it was
+    // first recomputed before, and again only after a further write. Rows read
+    // from the table may come from other writers and keep the per-event read.
+    const usageMayChange = !ownCommits ||
+      events.some((event) => !USAGE_NEUTRAL_JOURNAL_EVENTS.has(event.event));
+    let usageRevision: number | undefined;
+    for (const event of events) {
+      // Admission SQLite has committed. The session may queue its canonical
+      // projection until send; ordinary observers must still see the event
+      // after that projection is published. Keep the cursor on this event
+      // when synchronous capture or an observer barrier fails.
+      hitM4DurabilityFailpoint(
+        "after_admission_sqlite_commit_before_canonical_append",
+      );
+      const projections = this.#criticalListeners.get(event.runId);
+      for (const listener of projections?.keys() ?? []) listener(event);
+      if ((this.#listeners.get(event.runId)?.size ?? 0) > 0) {
+        for (const beforeObserve of projections?.values() ?? []) beforeObserve?.();
+      }
+      binding.lastJournalSequence = Math.max(
+        binding.lastJournalSequence,
+        event.sequence,
+      );
+      for (const listener of this.#listeners.get(event.runId) ?? []) {
+        try {
+          listener(event);
+        } catch {
+          // Observers never get to roll back a committed admission event.
+        }
+      }
+      if (!ownCommits) {
+        this.#publishUsage(binding);
+        continue;
+      }
+      if (!usageMayChange) continue;
+      const revision = binding.repository.writeRevision;
+      if (revision === usageRevision) continue;
+      usageRevision = revision;
+      this.#publishUsage(binding);
     }
   }
 
@@ -1568,8 +1937,17 @@ class KernelAdmissionClient implements ExecutionAdmissionClient {
     this.releaseClient?.();
   }
 
+  setTaskTokenBudget(tokens: number): number {
+    return this.kernel.setTaskTokenBudget(this.binding, tokens);
+  }
+
   get scope(): AdmissionClientScope {
     return this.binding.scope;
+  }
+
+  tryAcquireObservation(input: AdmissionAcquireInput, signal?: AbortSignal):
+    { readonly signal: AbortSignal; release(): void } | undefined {
+    return this.kernel.tryAcquireObservation(this.binding, input, signal);
   }
 
   acquire(
@@ -1633,18 +2011,39 @@ class KernelAdmissionClient implements ExecutionAdmissionClient {
     return this.kernel.subscribe(this.scope.runId, listener);
   }
 
+  getTaskBudgetUsage(): { tokens: number; calls: number } {
+    return this.kernel.getTaskBudgetUsage(this.binding);
+  }
+
   getUsageSummary(): AdmissionUsageSummary {
     return this.kernel.getUsageSummary(this.binding);
+  }
+
+  getRemainingCostUsd(): number | undefined {
+    return this.kernel.getRemainingCostUsd(this.binding);
+  }
+
+  getDirectUsageSummary(): AdmissionUsageSummary {
+    return this.kernel.getDirectUsageSummary(this.binding);
+  }
+
+  getDirectToolCharges(): AdmissionToolCharges {
+    return this.kernel.getDirectToolCharges(this.binding);
   }
 
   subscribeUsage(listener: (summary: AdmissionUsageSummary) => void): () => void {
     return this.kernel.subscribeUsage(this.binding, listener);
   }
 
+  subscribeUsageSnapshot(listener: (snapshot: AdmissionUsageSnapshot) => void): () => void {
+    return this.kernel.subscribeUsageSnapshot(this.binding, listener);
+  }
+
   subscribeCritical(
     listener: (event: AdmissionJournalEvent) => void,
+    beforeObserve?: () => void,
   ): () => void {
-    return this.kernel.subscribeCritical(this.scope.runId, listener);
+    return this.kernel.subscribeCritical(this.scope.runId, listener, beforeObserve);
   }
 
   replayJournal(options?: {
@@ -1699,6 +2098,7 @@ function requestFor(
     ...(input.approvalRequired !== undefined
       ? { approvalRequired: input.approvalRequired }
       : {}),
+    ...(input.costEstimated === true ? { costEstimated: true } : {}),
     ...(input.denialReason !== undefined
       ? { denialReason: input.denialReason }
       : {}),
@@ -1706,9 +2106,25 @@ function requestFor(
 }
 
 function stepIdFor(binding: ClientBinding, stepId: string): string {
-  return binding.stepPrefix === undefined
+  const sessionStep = binding.stepPrefix === undefined
     ? stepId
     : `${binding.stepPrefix}${stepId}`;
+  return binding.scope.taskId === undefined ? sessionStep : `task:${JSON.stringify(binding.scope.taskId)}:${sessionStep}`;
+}
+
+function validateChildAllocation(options: Parameters<ExecutionAdmissionClient["forSession"]>[0]): void {
+  if (options.maxCostUsd !== undefined && (!Number.isFinite(options.maxCostUsd) || options.maxCostUsd < 0)) {
+    throw new AdmissionDeniedError("admission_child_cost_limit_invalid");
+  }
+  if (options.maxTokens !== undefined && (!Number.isSafeInteger(options.maxTokens) || options.maxTokens < 0)) {
+    throw new AdmissionDeniedError("admission_child_token_limit_invalid");
+  }
+  if (options.maxModelCalls !== undefined && (!Number.isSafeInteger(options.maxModelCalls) || options.maxModelCalls < 0)) {
+    throw new AdmissionDeniedError("admission_child_call_limit_invalid");
+  }
+  if (options.taskId !== undefined && (typeof options.taskId !== "string" || options.taskId.trim().length === 0)) {
+    throw new AdmissionDeniedError("admission_child_task_identity_invalid");
+  }
 }
 
 function rootBudgetState(
@@ -1723,11 +2139,13 @@ function rootBudgetState(
     key: runAllocationKey,
     ...(runMaxCostUsd !== undefined ? { maxCostUsd: runMaxCostUsd } : {}),
     ...(runMaxTokens !== undefined ? { maxTokens: runMaxTokens } : {}),
+    ...(scope.maxModelCalls !== undefined ? { maxModelCalls: scope.maxModelCalls } : {}),
   });
   const periodPolicy = periodPolicyFor(policy);
   return {
     scopes,
     runAllocationKey,
+    ...(policy?.runMaxTokens !== undefined ? { operatorTokenCeiling: policy.runMaxTokens } : {}),
     periodIdentity: scope.budgetIdentity,
     ...(periodPolicy !== undefined ? { periodPolicy } : {}),
   };
@@ -1891,6 +2309,20 @@ function scheduleAt(
       timer = undefined;
     },
   };
+}
+
+function admissionDenialDecision(
+  record: PersistedAdmissionRecord,
+): "deny" | "cancelled" {
+  // The durable AdmissionDecision vocabulary encodes cancellations as deny.
+  // Restore their cause before consumers classify a denial as budget failure.
+  return record.status === "cancelled" ||
+    (record.reason === "parent_cancel_locked" &&
+      record.parentLockCause === "cancellation") ||
+    record.reason?.startsWith("cancelled_before_dispatch:") === true ||
+    record.reason?.startsWith("cancelled_after_dispatch:") === true
+    ? "cancelled"
+    : "deny";
 }
 
 function normalizePositiveInteger(

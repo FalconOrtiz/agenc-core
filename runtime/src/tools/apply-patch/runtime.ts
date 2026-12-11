@@ -11,9 +11,12 @@
  *     allowed roots used by AgenC's file tools.
  */
 
+import { readBeforeWriteMessage } from "../system/read-before-write.js";
+import { mayProvePrintedRead, provePrintedRead } from "../system/printed-read-proof.js";
+import { mayProveOwnShellWrite, proveOwnShellWrite } from "../system/own-shell-changes.js";
 import { open, stat } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
-import { structuredPatch } from "diff";
+import { loadDiff } from "../../utils/lazy-runtime-packages.js";
 
 import {
   dropSessionReadSnapshot,
@@ -28,7 +31,9 @@ import { parsePatch } from "./parser.js";
 import {
   ApplyPatchMatchWorkBudget,
   prepareSeekCorpus,
+  seekExactSequenceMatches,
   seekPreparedSequence,
+  type PreparedSeekCorpus,
   type SeekSequenceControl,
 } from "./seek-sequence.js";
 import { assertApplyPatchActive } from "./control.js";
@@ -52,12 +57,9 @@ import {
   type ApplyPatchHunk,
   type UpdateFileChunk,
 } from "./types.js";
-import {
-  captureWorkspaceFilePathTransactionGuard,
-  WorkspaceFileMutationPreEffectConflictError,
-  type WorkspaceFilePathExpectedState,
-  type WorkspaceFilePathTransactionGuard,
-} from "../../workspace/file-mutation-transaction.js";
+import { type WorkspaceFilePathExpectedState, type WorkspaceFilePathTransactionGuard } from "../../workspace/file-mutation-transaction.js";
+import { WorkspaceFileMutationPreEffectConflictError } from "../../workspace/file-mutation-evidence.js";
+import { captureWorkspaceFilePathTransactionGuard } from "../../workspace/lazy-file-mutation.js";
 
 type ApplyPatchObservedPathState =
   | { readonly kind: "content"; readonly content: string }
@@ -121,9 +123,6 @@ export interface ApplyPatchResult {
 // partial offset/limit read authorizes it; only an absent read or a
 // synthetic partial view is rejected), and it must not have drifted on
 // disk since that read.
-const READ_BEFORE_WRITE_ERROR =
-  "File has not been read yet. Read it first before writing to it.";
-
 const FILE_UNEXPECTEDLY_MODIFIED_ERROR =
   "File has been modified since read, either by the user or by a linter. Read it again before attempting to write it.";
 
@@ -222,14 +221,37 @@ async function resolveSafePath(
   return safe.resolved;
 }
 
+/** File-order planning found no place for a later hunk's expected lines. */
+class LaterHunkNotFoundError extends ApplyPatchRuntimeError {
+  constructor(path: string, readonly chunk: UpdateFileChunk) {
+    super(`Failed to find expected lines in ${path}:\n${chunk.oldLines.join("\n")}`);
+  }
+}
+
 function computeReplacements(
   originalLines: readonly string[],
   path: string,
   chunks: readonly UpdateFileChunk[],
   control: SeekSequenceControl,
 ): readonly Replacement[] {
-  const replacements: Replacement[] = [];
   const corpus = prepareSeekCorpus(originalLines, control);
+  try {
+    return computeOrderedReplacements(originalLines, corpus, path, chunks, control);
+  } catch (error) {
+    if (!(error instanceof LaterHunkNotFoundError)) throw error;
+    return computeUnorderedReplacements(corpus, path, chunks, control, error);
+  }
+}
+
+/** Hunks in file order: each one is searched from where the previous one ended. */
+function computeOrderedReplacements(
+  originalLines: readonly string[],
+  corpus: PreparedSeekCorpus,
+  path: string,
+  chunks: readonly UpdateFileChunk[],
+  control: SeekSequenceControl,
+): readonly Replacement[] {
+  const replacements: Replacement[] = [];
   let lineIndex = 0;
 
   for (const chunk of chunks) {
@@ -291,6 +313,7 @@ function computeReplacements(
     }
 
     if (found === null) {
+      if (replacements.length > 0) throw new LaterHunkNotFoundError(path, chunk);
       throw new ApplyPatchRuntimeError(
         `Failed to find expected lines in ${path}:\n${chunk.oldLines.join("\n")}`,
       );
@@ -305,6 +328,83 @@ function computeReplacements(
   }
 
   return replacements;
+}
+
+/**
+ * Models can list independent hunks in reasoning order instead of file order.
+ * When file-order planning fails, the file is planned again without order, but
+ * only when every hunk is a plain replacement whose expected lines occur
+ * exactly once in the original file. A hunk with an @@ context line, a pure
+ * insertion or an end-of-file marker depends on its position, and another
+ * hunk may have replaced its context line, so such a patch is rejected.
+ * Two hunks whose expected lines overlap are rejected by name, before any
+ * write.
+ */
+function computeUnorderedReplacements(
+  corpus: PreparedSeekCorpus,
+  path: string,
+  chunks: readonly UpdateFileChunk[],
+  control: SeekSequenceControl,
+  orderedError: LaterHunkNotFoundError,
+): readonly Replacement[] {
+  // No order can place a hunk whose expected lines occur nowhere exactly (a
+  // stale hunk in an in-order patch), so it keeps the file-order error.
+  const failed = orderedError.chunk.oldLines;
+  if (seekExactSequenceMatches(corpus, failed, 1, control).length === 0 &&
+      (failed.at(-1) !== "" || seekExactSequenceMatches(corpus, failed.slice(0, -1), 1, control).length === 0)) {
+    throw orderedError;
+  }
+  if (chunks.some((chunk) => chunk.changeContext !== null || chunk.oldLines.length === 0 || chunk.isEndOfFile)) {
+    throw new ApplyPatchRuntimeError(
+      `Failed to find expected lines in ${path} after the previous hunk. Hunks with @@ context lines, insertions ` +
+        `or an end-of-file marker must be listed in file order:\n${orderedError.chunk.oldLines.join("\n")}`,
+    );
+  }
+  const placed = chunks.map((chunk, hunk): { readonly hunk: number; readonly replacement: Replacement } => {
+    assertApplyPatchActive(control, "replacement planning");
+    let pattern = chunk.oldLines;
+    let newSlice = chunk.newLines;
+    let matches = seekExactSequenceMatches(corpus, pattern, 2, control);
+    // As in file order, drop a trailing blank line only when the full expected
+    // lines match nowhere, not even with whitespace tolerance; otherwise the
+    // shorter text could land away from the lines the hunk was written for.
+    if (matches.length === 0 && pattern.at(-1) === "" &&
+        seekPreparedSequence(corpus, pattern, 0, false, control) === null) {
+      pattern = pattern.slice(0, -1);
+      if (newSlice.at(-1) === "") newSlice = newSlice.slice(0, -1);
+      matches = seekExactSequenceMatches(corpus, pattern, 2, control);
+    }
+    if (matches.length > 1) {
+      throw new ApplyPatchRuntimeError(
+        `Expected lines in ${path} match several places. When hunks are not in file order, add context lines so ` +
+          `each hunk matches one place:\n${chunk.oldLines.join("\n")}`,
+      );
+    }
+    if (matches.length === 0) {
+      // The hunk that file order could not place keeps the plain message.
+      throw new ApplyPatchRuntimeError(chunk === orderedError.chunk
+        ? orderedError.message
+        : `Failed to find expected lines in ${path} exactly. When hunks are not in file order, each must match ` +
+          `the file text exactly once:\n${chunk.oldLines.join("\n")}`);
+    }
+    return { hunk, replacement: { startIndex: matches[0]!, oldLength: pattern.length, newLines: newSlice } };
+  });
+  placed.sort((left, right) => left.replacement.startIndex - right.replacement.startIndex);
+  for (let index = 1; index < placed.length; index += 1) {
+    const [earlier, later] = [placed[index - 1]!, placed[index]!];
+    if (later.replacement.startIndex >= earlier.replacement.startIndex + earlier.replacement.oldLength) continue;
+    const [first, second] = earlier.hunk < later.hunk ? [earlier, later] : [later, earlier];
+    const lines = (replacement: Replacement): string => replacement.oldLength === 1
+      ? `line ${replacement.startIndex + 1}`
+      : `lines ${replacement.startIndex + 1}-${replacement.startIndex + replacement.oldLength}`;
+    throw new ApplyPatchRuntimeError(
+      `Hunks ${first.hunk + 1} and ${second.hunk + 1} of the update to ${path} change the same lines: hunk ` +
+        `${first.hunk + 1} expects ${lines(first.replacement)} and hunk ${second.hunk + 1} expects ` +
+        `${lines(second.replacement)}. Merge them into one hunk.\nHunk ${first.hunk + 1}:\n` +
+        `${chunks[first.hunk]!.oldLines.join("\n")}\nHunk ${second.hunk + 1}:\n${chunks[second.hunk]!.oldLines.join("\n")}`,
+    );
+  }
+  return placed.map(({ replacement }) => replacement);
 }
 
 async function readFileToUpdate(
@@ -399,7 +499,7 @@ function unifiedPatchBody(
   afterText: string,
   context: number,
 ): string {
-  const patch = structuredPatch(
+  const patch = loadDiff().structuredPatch(
     path,
     path,
     beforeText,
@@ -525,7 +625,7 @@ async function assertReadBeforeWriteGate(
 
   const recordedSnapshot = getSessionReadSnapshot(sessionId, pathAbs);
   if (!isAuthorizingSessionRead(recordedSnapshot)) {
-    throw new ApplyPatchRuntimeError(READ_BEFORE_WRITE_ERROR);
+    throw new ApplyPatchRuntimeError(readBeforeWriteMessage([pathAbs]));
   }
 
   const recordedTs = recordedSnapshot?.timestamp;
@@ -797,6 +897,29 @@ async function applyHunksToFilesInner(
     string,
     { readonly deleted: boolean; readonly content: string }
   >();
+  const proveReadIfNeeded = async (pathAbs: string): Promise<void> => {
+    const sessionId = opts.sessionId;
+    if (
+      sessionId !== undefined &&
+      !isAuthorizingSessionRead(getSessionReadSnapshot(sessionId, pathAbs)) &&
+      mayProvePrintedRead(sessionId, pathAbs)
+    ) {
+      // As with Edit/Write, a whole file already shown through the shell
+      // counts as read. Prove it before loading the transaction's input
+      // bytes so the ordinary drift gate still catches later changes.
+      await provePrintedRead(sessionId, pathAbs, opts.allowedPaths, opts.rawArgs ?? {});
+      assertApplyPatchActive(control, "printed-read validation");
+    }
+    if (
+      sessionId !== undefined &&
+      !isAuthorizingSessionRead(getSessionReadSnapshot(sessionId, pathAbs)) &&
+      mayProveOwnShellWrite(sessionId, pathAbs)
+    ) {
+      // So does a file a command of the session made and left as is.
+      await proveOwnShellWrite(sessionId, pathAbs, opts.allowedPaths, opts.rawArgs ?? {});
+      assertApplyPatchActive(control, "created-file validation");
+    }
+  };
   const planRead = async (pathAbs: string): Promise<string> => {
     assertApplyPatchActive(control, "source reading");
     const pending = overlay.get(pathAbs);
@@ -808,6 +931,7 @@ async function applyHunksToFilesInner(
       }
       return pending.content;
     }
+    await proveReadIfNeeded(pathAbs);
     const content = await readFileToUpdate(pathAbs, control);
     assertApplyPatchActive(control, "source reading");
     return content;
@@ -823,6 +947,7 @@ async function applyHunksToFilesInner(
         : { existed: true, content: pending.content };
     }
     try {
+      await proveReadIfNeeded(pathAbs);
       const bytes = await readBoundedFile(pathAbs, control);
       assertApplyPatchActive(control, "source reading");
       const content = decodeApplyPatchFile(bytes, pathAbs);
@@ -862,6 +987,12 @@ async function applyHunksToFilesInner(
       }
       parseTextDocument(hunk.contents, hunk.path, control);
       const before = await planReadStateIfPresent(pathAbs);
+      // Add File over an existing file replaces it, as Write does, so it needs the same read gate.
+      // A path that does not exist yet stays a plain create.
+      if (before.existed) {
+        await assertReadBeforeWriteGate(opts.sessionId, pathAbs, before.content);
+        assertApplyPatchActive(control, "read-before-write validation");
+      }
       plannedOps.push({
         kind: "write",
         path: pathAbs,
@@ -938,6 +1069,11 @@ async function applyHunksToFilesInner(
       writePathAbs === pathAbs
         ? { existed: true, content: currentContents }
         : await planReadStateIfPresent(writePathAbs);
+    // A move onto an existing file replaces that file too; reading only the source is not enough.
+    if (writePathAbs !== pathAbs && destinationBefore.existed) {
+      await assertReadBeforeWriteGate(opts.sessionId, writePathAbs, destinationBefore.content);
+      assertApplyPatchActive(control, "read-before-write validation");
+    }
     plannedOps.push({
       kind: "write",
       path: writePathAbs,

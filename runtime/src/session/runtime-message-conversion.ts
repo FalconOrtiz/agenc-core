@@ -32,6 +32,7 @@ export type AgenCMessageRole =
 export interface AgenCMessage {
   readonly role: AgenCMessageRole;
   readonly content: string | readonly LLMContentPart[];
+  readonly providerContextHistory?: LLMMessage["providerContextHistory"];
   readonly providerReasoningContent?: string;
   readonly providerReasoningProvenance?: NonNullable<LLMMessage["providerReasoningProvenance"]>;
   readonly toolCallId?: string;
@@ -50,6 +51,7 @@ export type AgenCRuntimeMessage = Omit<
   readonly originalRole?: AgenCMessage["role"];
   readonly toolCallId?: string;
   readonly toolName?: string;
+  readonly providerContextHistory?: LLMMessage["providerContextHistory"];
   readonly providerReasoningContent?: string;
   readonly providerReasoningProvenance?: NonNullable<LLMMessage["providerReasoningProvenance"]>;
   readonly toolCalls?: readonly {
@@ -66,6 +68,10 @@ export type AgenCRuntimeMessage = Omit<
 };
 
 type RuntimeOnlyProjectionSource = {
+  readonly responseItemId?: string;
+  readonly userMessageId?: string;
+  readonly compactionHistory?: NonNullable<LLMMessage["runtimeOnly"]>["compactionHistory"];
+  readonly toolResultIsError?: true;
   readonly toolResultIntegrity?: NonNullable<
     NonNullable<LLMMessage["runtimeOnly"]>["toolResultIntegrity"]
   >;
@@ -126,6 +132,19 @@ export function fromAgenCRuntimeMessages(
   return converted;
 }
 
+/** The same wire projection when a caller has proved compaction is a no-op. */
+export function projectUncompactedLlmMessages(messages: readonly LLMMessage[]): LLMMessage[] {
+  const converted = messages.map(message => ({
+    role: message.role,
+    content: typeof message.content === "string" ? message.content
+      : fromRuntimeMessageContent(toRuntimeMessageContent(message.content)),
+    // The runtime's system envelope does not carry tool calls.
+    ...projectRuntimeWireFields(message.role === "system" ? { ...message, toolCalls: undefined } : message),
+  }));
+  validateAgentInvocationMessageSequence(converted);
+  return converted;
+}
+
 /**
  * Project one runtime message back into an `LLMMessage`, or `null` when the
  * message carries no recognizable role. Messages written by
@@ -170,6 +189,7 @@ function toAgenCMessage(message: LLMMessage): AgenCMessage {
   return {
     role: message.role,
     content: cloneLlmContent(message.content),
+    ...(message.providerContextHistory !== undefined ? { providerContextHistory: structuredClone(message.providerContextHistory) } : {}),
     ...(message.providerReasoningContent !== undefined
       ? { providerReasoningContent: message.providerReasoningContent }
       : {}),
@@ -201,9 +221,11 @@ function toAgenCRuntimeWireRole(
  * same call on its next iteration.
  */
 function projectRuntimeWireFields(
-  message: AgenCRuntimeMessage,
+  message: Pick<AgenCRuntimeMessage, "providerContextHistory" | "providerReasoningContent" | "providerReasoningProvenance" |
+    "toolCalls" | "toolCallId" | "toolName" | "phase" | "runtimeOnly">,
 ): Omit<LLMMessage, "role" | "content"> {
   return {
+    ...(message.providerContextHistory !== undefined ? { providerContextHistory: structuredClone(message.providerContextHistory) } : {}),
     ...(message.providerReasoningContent !== undefined
       ? { providerReasoningContent: message.providerReasoningContent }
       : {}),
@@ -296,12 +318,28 @@ export function projectRuntimeOnly(
 ): Pick<LLMMessage, "runtimeOnly"> {
   if (
     runtimeOnly?.toolResultIntegrity === undefined &&
-    runtimeOnly?.agentInvocation === undefined
+    runtimeOnly?.agentInvocation === undefined &&
+    runtimeOnly?.responseItemId === undefined &&
+    runtimeOnly?.userMessageId === undefined &&
+    runtimeOnly?.compactionHistory === undefined &&
+    runtimeOnly?.toolResultIsError !== true
   ) {
     return {};
   }
   return {
     runtimeOnly: {
+      ...(runtimeOnly.responseItemId !== undefined
+        ? { responseItemId: runtimeOnly.responseItemId }
+        : {}),
+      ...(runtimeOnly.userMessageId !== undefined
+        ? { userMessageId: runtimeOnly.userMessageId }
+        : {}),
+      ...(runtimeOnly.compactionHistory !== undefined
+        ? { compactionHistory: runtimeOnly.compactionHistory }
+        : {}),
+      ...(runtimeOnly.toolResultIsError === true
+        ? { toolResultIsError: true as const }
+        : {}),
       ...(runtimeOnly.toolResultIntegrity !== undefined
         ? { toolResultIntegrity: runtimeOnly.toolResultIntegrity }
         : {}),

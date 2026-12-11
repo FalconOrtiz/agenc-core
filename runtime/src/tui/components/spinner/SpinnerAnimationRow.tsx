@@ -1,4 +1,3 @@
-import figures from 'figures';
 import * as React from 'react';
 
 import type { InProcessTeammateTaskState } from '../../../tasks/InProcessTeammateTask/types.js';
@@ -9,17 +8,18 @@ import { Box, Text } from '../../ink.js';
 import { stringWidth } from '../../ink/stringWidth.js';
 import { Byline } from '../design-system/Byline.js';
 import FullWidthRow from '../design-system/FullWidthRow.js';
-import { AgenCActivityMark } from './AgenCActivityMark.js';
+import ThemedText from '../design-system/ThemedText.js';
+import { WAVE_PREFIX_WIDTH, WaveDots } from './WaveDots.js';
 import type { SpinnerMode } from './types.js';
 import { computeSpinnerMessageMaxWidth, truncateSpinnerText } from './utils.js';
 
 const SEP_WIDTH = stringWidth(' · ');
-const THINKING_BARE_WIDTH = stringWidth('thinking');
 // Show the elapsed timer + token counter almost immediately (Claude Code
 // parity): 30s felt like the indicator was frozen/slow on every normal turn.
 // The tok/s rate keeps its own ≥20-token/≥5s floor, so early reads show the
 // timer and raw token count without a noisy rate.
-const SHOW_TOKENS_AFTER_MS = 3_000;
+// The elapsed time shows from the first second so the line never looks idle.
+const SHOW_TOKENS_AFTER_MS = 1_000;
 // After this long with no new token, surface a heartbeat note so a slow model
 // reads as "alive but slow" instead of "hung". A healthy model streams tokens
 // every fraction of a second, so this only fires on genuinely slow turns.
@@ -219,13 +219,9 @@ export type SpinnerAnimationRowProps = {
   leaderIsIdle?: boolean;
   thinkingStatus: 'thinking' | number | null;
   effortSuffix: string;
+  streamQuietWarning?: string | null;
   showLeaderTokenStats?: boolean;
 };
-
-function statusGlyph(mode: SpinnerMode, hasActiveTools: boolean): string {
-  if (hasActiveTools || mode === 'tool-use' || mode === 'tool-input') return '◐';
-  return mode === 'requesting' ? figures.arrowUp : figures.arrowDown;
-}
 
 export function SpinnerAnimationRow({
   mode,
@@ -233,7 +229,7 @@ export function SpinnerAnimationRow({
   hasActiveTools,
   responseLengthRef,
   message,
-  messageColor,
+  overrideColor,
   loadingStartTimeRef,
   totalPausedMsRef,
   pauseStartTimeRef,
@@ -244,7 +240,7 @@ export function SpinnerAnimationRow({
   teammateTokens,
   foregroundedTeammate,
   thinkingStatus,
-  effortSuffix,
+  streamQuietWarning,
   showLeaderTokenStats = true,
 }: SpinnerAnimationRowProps): React.ReactNode {
   // Whole-second wall clock with a live tick, so the elapsed timer and the
@@ -273,9 +269,7 @@ export function SpinnerAnimationRow({
   // Singular when exactly one token so the counter never reads "1 tokens".
   const tokenNoun = totalTokens === 1 ? 'token' : 'tokens';
   const tokensLabel = `${tokenCount} ${tokenNoun}`;
-  const tokensText = hasRunningTeammates
-    ? tokensLabel
-    : `${figures.arrowDown} ${tokensLabel}`;
+  const tokensText = tokensLabel;
   const tokensWidth = stringWidth(tokensText);
   const timerText = formatDuration(elapsedTimeMs);
   const timerWidth = stringWidth(timerText);
@@ -294,10 +288,16 @@ export function SpinnerAnimationRow({
     loadingStartTimeRef.current,
     !toolsRunning,
   );
-  // Show the heartbeat once the turn has been waiting on a token long enough to
-  // look stuck — but not while "thinking" is already explaining the silence.
-  const stallNoteText =
+  const quietWarningText =
     trackLiveness &&
+    !hasRunningTeammates &&
+    !toolsRunning &&
+    streamQuietWarning
+      ? streamQuietWarning
+      : null;
+  const stallNoteText =
+    quietWarningText ??
+    (trackLiveness &&
     !hasRunningTeammates &&
     thinkingStatus !== 'thinking' &&
     elapsedTimeMs > STALL_NOTE_AFTER_MS
@@ -307,22 +307,22 @@ export function SpinnerAnimationRow({
           ratePerSec,
           toolsRunning,
         })
-      : null;
+      : null);
   const showStallNote = stallNoteText !== null;
   const stallNoteWidth = stallNoteText ? stringWidth(stallNoteText) : 0;
   const rateText = ratePerSec > 0 ? formatRate(ratePerSec) : null;
 
   let thinkingText =
     thinkingStatus === 'thinking'
-      ? `thinking${effortSuffix}`
+      ? 'thinking'
       : typeof thinkingStatus === 'number'
         ? `thought for ${Math.max(1, Math.round(thinkingStatus / 1000))}s`
         : null;
   let thinkingWidthValue = thinkingText ? stringWidth(thinkingText) : 0;
 
-  // Two cells for the 4×4 Braille activity matrix plus one stable gap before
-  // the phase label.
-  const messageWidth = stringWidth(visibleMessage) + 3;
+  // Two cells of inset (the marker column of the rows above), the wave mark
+  // and its space before the verb, two cells after it.
+  const messageWidth = stringWidth(visibleMessage) + 2 + WAVE_PREFIX_WIDTH + 2;
   const wantsThinking = thinkingStatus !== null;
   // The stall note is itself a liveness signal, so surface the timer/tokens
   // alongside it even before the usual 30s threshold.
@@ -332,42 +332,36 @@ export function SpinnerAnimationRow({
     (showLeaderTokenStats && (elapsedTimeMs > SHOW_TOKENS_AFTER_MS || showStallNote));
   const availableSpace = columns - messageWidth - 5;
   let showThinking = wantsThinking && availableSpace > thinkingWidthValue;
-  if (!showThinking && wantsThinking && thinkingStatus === 'thinking' && effortSuffix) {
-    if (availableSpace > THINKING_BARE_WIDTH) {
-      thinkingText = 'thinking';
-      thinkingWidthValue = THINKING_BARE_WIDTH;
-      showThinking = true;
-    }
-  }
 
+
+  const warningWidth = quietWarningText ? stallNoteWidth + SEP_WIDTH : 0;
+  const statusSpace = Math.max(0, availableSpace - warningWidth);
   const usedAfterThinking = showThinking ? thinkingWidthValue + SEP_WIDTH : 0;
-  const showTimer = wantsTimerAndTokens && availableSpace > usedAfterThinking + timerWidth;
+  const showTimer = wantsTimerAndTokens && statusSpace > usedAfterThinking + timerWidth;
   const usedAfterTimer = usedAfterThinking + (showTimer ? timerWidth + SEP_WIDTH : 0);
-  const showTokens = wantsTimerAndTokens && totalTokens > 0 && availableSpace > usedAfterTimer + tokensWidth;
+  const showTokens = wantsTimerAndTokens && totalTokens > 0 && statusSpace > usedAfterTimer + tokensWidth;
   // Only append the rate when it actually fits next to the token count.
   const usedAfterTokens = usedAfterTimer + (showTokens ? tokensWidth + SEP_WIDTH : 0);
   const rateSuffix = showTokens && rateText ? ` · ${rateText}` : '';
   const showRate =
-    rateSuffix !== '' && availableSpace > usedAfterTokens + stringWidth(rateSuffix);
+    rateSuffix !== '' && statusSpace > usedAfterTokens + stringWidth(rateSuffix);
   const usedAfterRate = usedAfterTokens + (showRate ? stringWidth(rateSuffix) : 0);
   const fitStallNote =
-    stallNoteText !== null && availableSpace > usedAfterRate + stallNoteWidth + SEP_WIDTH;
-  const thinkingOnly = showThinking && thinkingStatus === 'thinking' && !spinnerSuffix && !showTimer && !showTokens;
+    quietWarningText !== null ||
+    (stallNoteText !== null && availableSpace > usedAfterRate + stallNoteWidth + SEP_WIDTH);
+  const thinkingOnly = showThinking && thinkingStatus === 'thinking' && !spinnerSuffix && !showTimer && !showTokens && !quietWarningText;
 
   const parts = [
-    ...(spinnerSuffix ? [<Text dimColor key="suffix">{spinnerSuffix}</Text>] : []),
-    ...(showTimer ? [<Text dimColor key="elapsedTime">{timerText}</Text>] : []),
+    ...(spinnerSuffix ? [<ThemedText color="text3" key="suffix">{spinnerSuffix}</ThemedText>] : []),
+    ...(showTimer ? [<ThemedText color="text3" key="elapsedTime">{timerText}</ThemedText>] : []),
     ...(showTokens ? [
-      <Box flexDirection="row" key="tokens">
-        {!hasRunningTeammates && <SpinnerModeGlyph mode={mode} />}
-        <Text dimColor>{tokensLabel}{showRate ? rateSuffix : ''}</Text>
-      </Box>,
+      <ThemedText color="text3" key="tokens">{tokensLabel}{showRate ? rateSuffix : ''}</ThemedText>,
     ] : []),
     ...(fitStallNote && stallNoteText ? [
       <Text color="warning" key="stall">{stallNoteText}</Text>,
     ] : []),
     ...(showThinking && thinkingText ? [
-      <Text dimColor key="thinking">{thinkingOnly ? `(${thinkingText})` : thinkingText}</Text>,
+      <ThemedText color="text3" key="thinking">{thinkingOnly ? `(${thinkingText})` : thinkingText}</ThemedText>,
     ] : []),
   ];
   // Claude Code parity: the leader's byline ends with the interrupt
@@ -376,9 +370,9 @@ export function SpinnerAnimationRow({
   if (
     !thinkingOnly &&
     parts.length > 0 &&
-    availableSpace > usedAfterRate + ESC_HINT_WIDTH + SEP_WIDTH
+    (quietWarningText !== null || availableSpace > usedAfterRate + ESC_HINT_WIDTH + SEP_WIDTH)
   ) {
-    parts.push(<Text dimColor key="esc">{ESC_HINT_TEXT}</Text>);
+    parts.push(<ThemedText color="text3" key="esc">{ESC_HINT_TEXT}</ThemedText>);
   }
 
   const status =
@@ -402,38 +396,23 @@ export function SpinnerAnimationRow({
         </>
       ) : (
         <>
-          <Text dimColor>{' ('}</Text>
+          <Text dimColor>{'  '}</Text>
           <Byline>{parts}</Byline>
-          <Text dimColor>)</Text>
         </>
       )
     ) : null;
 
   return (
     <FullWidthRow>
-      <Box flexDirection="row" flexWrap="wrap" marginTop={1}>
-        <Box flexWrap="wrap" height={1} width={3}>
-          {hasActiveTools || mode === 'tool-use' || mode === 'tool-input' ? (
-            <AgenCActivityMark color={messageColor} reducedMotion={reducedMotion} />
-          ) : (
-            <Text color={messageColor}>{statusGlyph(mode, hasActiveTools)}</Text>
-          )}
-        </Box>
-        <Text color={messageColor}>{visibleMessage}</Text>
+      {/* Three dots, the first in the marker column of the rows above, light
+          up left to right while the turn is in flight; the verb holds still. */}
+      <Box flexDirection="row" flexWrap="wrap" marginTop={1} paddingLeft={2}>
+        <WaveDots reducedMotion={reducedMotion} />
+        <Text> </Text>
+        <ThemedText color={overrideColor ?? 'text2'}>{visibleMessage}</ThemedText>
         {status}
       </Box>
     </FullWidthRow>
   );
 }
 
-function SpinnerModeGlyph({ mode }: { mode: SpinnerMode }): React.ReactNode {
-  switch (mode) {
-    case 'tool-input':
-    case 'tool-use':
-    case 'responding':
-    case 'thinking':
-      return <Box width={2}><Text dimColor>{figures.arrowDown}</Text></Box>;
-    case 'requesting':
-      return <Box width={2}><Text dimColor>{figures.arrowUp}</Text></Box>;
-  }
-}

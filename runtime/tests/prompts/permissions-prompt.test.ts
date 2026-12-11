@@ -13,6 +13,7 @@
 import { describe, expect, test } from "vitest";
 
 import {
+  APPROVAL_POLICY_BYPASS_ESCALATION,
   APPROVAL_POLICY_NEVER,
   APPROVAL_POLICY_ON_FAILURE,
   APPROVAL_POLICY_ON_REQUEST,
@@ -176,6 +177,44 @@ describe("getPermissionsSection", () => {
     expect(out).toContain("Approval policy is currently never");
   });
 
+  // The orchestrator grants a bypass session's require_escalated request
+  // without asking. Saying it is rejected made a model give up on opening a
+  // page in the browser and start the browser's binary inside the sandbox.
+  test("bypass in a workspace-write sandbox says a request to leave it is granted, and for what", () => {
+    const out = permissionsSection("bypassPermissions")!;
+    expect(out).toContain(APPROVAL_POLICY_BYPASS_ESCALATION.replace(/\n+$/, ""));
+    expect(out).not.toContain(APPROVAL_POLICY_NEVER.replace(/\n+$/, ""));
+    expect(out).toContain("granted without asking");
+    expect(out).toContain("only for a GUI app (open, xdg-open, osascript)");
+    expect(out).toContain("network access the sandbox blocks");
+    expect(out).toContain("`sandbox_permissions` with the value `\"require_escalated\"`");
+    expect(out).toContain("Keep file changes inside the workspace");
+    expect(out).toContain("such as starting an app's binary directly");
+    // exec_command's notice for protected .git metadata offers one retry of
+    // the operation the user asked for; the mode's text must allow it.
+    expect(out).toContain("one retry of an operation the user explicitly asked for that the sandbox refused on a protected path, such as a git command on protected .git metadata");
+    expect(out).toContain("do not write protected files another way");
+    // An escalated command skips the shell write guards: the text must not
+    // invite escalating writes.
+    expect(out).not.toMatch(/write the sandbox forbids/u);
+    expect(out).toContain("tool calls are pre-approved");
+  });
+
+  test("a bypass worktree child keeps the never text: its escalation stays in the worktree", () => {
+    const out = getPermissionsSection(ctxForMode("bypassPermissions"), WORKSPACE_AUTHORITY, { escalationConfined: true })!;
+    expect(out).toContain(APPROVAL_POLICY_NEVER.replace(/\n+$/, ""));
+    expect(out).not.toContain(APPROVAL_POLICY_BYPASS_ESCALATION.replace(/\n+$/, ""));
+  });
+
+  test.each(["read_only", "external_sandbox"] as const)("bypass in a %s sandbox keeps the never text", (sandboxPolicy) => {
+    const out = getPermissionsSection(ctxForMode("bypassPermissions"), {
+      sandboxPolicy,
+      networkSandboxPolicy: { enabled: false },
+    })!;
+    expect(out).toContain(APPROVAL_POLICY_NEVER.replace(/\n+$/, ""));
+    expect(out).not.toContain(APPROVAL_POLICY_BYPASS_ESCALATION.replace(/\n+$/, ""));
+  });
+
   test("combined dangerous authority reports the effective unrestricted sandbox", () => {
     const out = getPermissionsSection(ctxForMode("bypassPermissions"), {
       sandboxPolicy: "danger_full_access",
@@ -183,7 +222,36 @@ describe("getPermissionsSection", () => {
     });
     expect(out).toContain("`sandbox_mode` is `danger-full-access`");
     expect(out).toContain("Network access is enabled.");
+    // No sandbox to leave: the never text stays as it was.
+    expect(out).toContain(APPROVAL_POLICY_NEVER.replace(/\n+$/, ""));
+    expect(out).not.toContain(APPROVAL_POLICY_BYPASS_ESCALATION.replace(/\n+$/, ""));
   });
+
+  // --dangerously-bypass-approvals-and-sandbox (and --bypass-approvals on a host
+  // with no sandbox) drops the sandbox but keeps the configured workspace-write
+  // network policy. Nothing blocks the network then; the text said "restricted"
+  // and DeepSeek stopped instead of installing what a task needed.
+  test("danger-full-access says the network is enabled whatever the configured policy says", () => {
+    for (const mode of ["bypassPermissions", "default", "acceptEdits", "plan"] as const) {
+      const out = getPermissionsSection(ctxForMode(mode), {
+        sandboxPolicy: "danger_full_access",
+        networkSandboxPolicy: { enabled: false },
+      })!;
+      expect(out).toContain("No filesystem sandboxing - all commands are permitted. Network access is enabled.");
+      expect(out).not.toContain("Network access is restricted");
+    }
+  });
+
+  test("an external sandbox decides the network itself unless the policy enables it", () => {
+    const out = (enabled: boolean) => getPermissionsSection(ctxForMode("default"), {
+      sandboxPolicy: "external_sandbox",
+      networkSandboxPolicy: { enabled },
+    })!;
+    expect(out(false)).toContain("AgenC does not widen or replace that sandbox. Network access is set by that sandbox.");
+    expect(out(false)).not.toContain("Network access is restricted");
+    expect(out(true)).toContain("Network access is enabled.");
+  });
+
 
   test("bypassPermissions mode → appends the autonomy note that waives tool prompts but not care", () => {
     const out = permissionsSection("bypassPermissions");
@@ -255,6 +323,8 @@ describe("getPermissionsSection", () => {
       expect(out).toContain("only inside the routine's workspace");
       expect(out).not.toContain("ask one question with AskUserQuestion");
       expect(permissionsSection(mode)).not.toContain("nobody attached");
+      // A routine never leaves its sandbox, whatever its mode.
+      expect(out).not.toContain(APPROVAL_POLICY_BYPASS_ESCALATION.replace(/\n+$/, ""));
     },
   );
 

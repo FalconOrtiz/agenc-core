@@ -10,6 +10,10 @@ import {
 } from "../../src/contracts/additional-working-directories.js";
 import { MAX_WHISPER_WAV_BYTES, WHISPER_LANGUAGES } from "../../src/audio/whisper.js";
 import {
+  MAX_SESSION_TOOL_POLICY_TOOLS,
+  sessionToolPolicyIssue,
+} from "../../src/permissions/session-tool-policy.js";
+import {
   AGENC_DAEMON_PROTOCOL_PACKAGE_NAME,
   AGENC_DAEMON_PROTOCOL_PUBLISH_TARGET,
   AGENC_DAEMON_PROTOCOL_SCHEMA_EXPORT,
@@ -34,6 +38,7 @@ import {
 
 interface ProtocolSchema {
   readonly $id: string;
+  readonly "x-agenc-protocol-version": string;
   readonly definitions: {
     readonly AgenCDaemonRequest: object;
     readonly [name: string]: object;
@@ -76,6 +81,10 @@ const expectedMethods = [
   "telegram.agents.pair.cancel",
   "initialize",
   "request.cancel",
+  "print.invoke",
+  "print.admit",
+  "print.ack",
+  "print.cancel",
   "agent.create",
   "agent.list",
   "agent.attach",
@@ -86,6 +95,8 @@ const expectedMethods = [
   "run.replay",
   "run.evidence",
   "run.cancel",
+  "run.pause",
+  "run.resume",
   "run.start",
   "routine.capabilities",
   "routine.list",
@@ -96,6 +107,7 @@ const expectedMethods = [
   "routine.run",
   "routine.runs",
   "routine.cancel",
+  "routine.session.prepare.respond",
   "csvJob.review.list",
   "csvJob.review.show",
   "csvJob.review.resolve",
@@ -108,12 +120,17 @@ const expectedMethods = [
   "session.snapshot",
   "session.processes.list",
   "session.processes.stop",
+  "session.goal",
   "session.transcript",
   "session.transcript.v2",
+  "session.artifact.read",
   "session.cancelTurn",
   "session.resolveToolCall",
   "session.mcp.status",
   "session.mcp.addServer",
+  "plugin.settings.get",
+  "plugin.settings.set",
+  "plugin.settings.reset",
   "message.send",
   "message.stream",
   "thread/realtime/start",
@@ -125,6 +142,7 @@ const expectedMethods = [
   "tool.deny",
   "tool.cancel",
   "elicitation.respond",
+  "elicitation.pending",
   "permission.list",
   "project.trustStatus",
   "project.trust",
@@ -138,13 +156,17 @@ const expectedMethods = [
   "health.stats",
   "daemon.reload",
   "daemon.shutdown",
+  "daemon.shutdownIfIdle",
   "auth.login",
   "auth.whoami",
   "auth.logout",
 ] as const;
 
 const expectedNotifications = [
+  "print.admission",
+  "print.output",
   "routine.updated",
+  "routine.session.prepare",
   "commandExec.outputDelta",
   "event.message_chunk",
   "event.tool_request",
@@ -169,24 +191,6 @@ const expectedInternalMethods = [
   "audio.whisper.status",
   "audio.whisper.install",
   "audio.whisper.transcribe",
-  "workspace.editor.acquire",
-  "workspace.editor.sync",
-  "workspace.editor.staleAuthority.refresh",
-  "workspace.editor.heartbeat",
-  "workspace.editor.release",
-  "workspace.editor.topology.reserve",
-  "workspace.editor.topology.complete",
-  "workspace.editor.topology.release",
-  "workspace.editor.topology.recovered.list",
-  "workspace.editor.topology.recovered.resolve",
-  "workspace.editor.proposal.get",
-  "workspace.editor.proposal.status",
-  "workspace.editor.proposal.apply",
-  "workspace.editor.proposal.discard",
-  "workspace.editor.changes.list",
-  "workspace.editor.predict",
-  "workspace.editor.cancelPrediction",
-  "workspace.editor.predictionFeedback",
   "session.partialCompactFromMessage",
   "session.rollbackCompaction",
   "session.extendCompactionRollbackRetention",
@@ -194,6 +198,7 @@ const expectedInternalMethods = [
   "session.previewFileRewind",
   "session.rewindFilesToMessage",
   "session.shell.execute",
+  "session.setProviderKey",
   "session.setModel",
   "session.setPermissionMode",
   "session.permissions.mutateRule",
@@ -244,7 +249,7 @@ function compileDefinitionValidator(
 
 describe("AgenC daemon protocol surface", () => {
   it("defines the current live attach-settings contract", () => {
-    expect(AGENC_DAEMON_PROTOCOL_VERSION).toBe("1.13.0");
+    expect(AGENC_DAEMON_PROTOCOL_VERSION).toBe("1.36.0");
 
     const status: AgenCDaemonInternalResultByMethod["session.hooks.status"] = {
       sessionId: "session-bare",
@@ -343,17 +348,6 @@ describe("AgenC daemon protocol surface", () => {
         code: "MESSAGE_NOT_FOUND",
         message: "missing",
       };
-    const proposalStatus: AgenCDaemonInternalResultByMethod["workspace.editor.proposal.status"] =
-      {
-        status: "committed",
-        proposalId: "proposal-contract",
-        path: "/workspace/main.ts",
-        source: "file_edit",
-        baseContentSha256: "a".repeat(64),
-        afterContentSha256: "b".repeat(64),
-        baseChangedtick: 4,
-        bufferHandle: 7,
-      };
     const permissionRuleMutation: AgenCDaemonInternalResultByMethod["session.permissions.mutateRule"] =
       {
         sessionId: "session_contract",
@@ -380,7 +374,6 @@ describe("AgenC daemon protocol surface", () => {
 
     expect(partial.ok).toBe(true);
     expect(rewind.message).toBe("missing");
-    expect(proposalStatus.status).toBe("committed");
     expect(permissionRuleMutation.sessionRules.allow).toEqual([
       "system.bash(ls)",
     ]);
@@ -391,6 +384,7 @@ describe("AgenC daemon protocol surface", () => {
     const schema = readProtocolSchema();
 
     expect(schema.$id).toBe(AGENC_DAEMON_PROTOCOL_SCHEMA_ID);
+    expect(schema["x-agenc-protocol-version"]).toBe(AGENC_DAEMON_PROTOCOL_VERSION);
     expect(schema["x-agenc-package"]).toEqual({
       name: AGENC_DAEMON_PROTOCOL_PACKAGE_NAME,
       export: AGENC_DAEMON_PROTOCOL_SCHEMA_EXPORT,
@@ -505,6 +499,59 @@ describe("AgenC daemon protocol surface", () => {
     );
   });
 
+  it("publishes the agent.create toolPolicy schema with the daemon's own limits", () => {
+    const schema = readProtocolSchema();
+    const validatePolicy = compileDefinitionValidator(schema, "AgentToolPolicy");
+    const validateCreate = compileDefinitionValidator(schema, "AgentCreateParams");
+    const corpus: readonly unknown[] = [
+      { enabledTools: ["FileRead"] },
+      { enabledTools: ["FileRead", "mcp.desktop.read_file"], frozenPermissionMode: true, deferMcpTools: false },
+      { enabledTools: ["mcp.plugin:srv.tool-1"], deferMcpTools: false },
+      // MCP tools that deferral would leave unreachable, and the ways out.
+      { enabledTools: ["mcp.plugin:srv.tool-1"] },
+      { enabledTools: ["FileRead"], deferMcpTools: true },
+      { enabledTools: ["FileRead", "system.searchTools"], deferMcpTools: true },
+      { enabledTools: ["mcp.plugin:srv.tool-1", "system.searchTools"] },
+      // Bundled skills: Skill:<name> needs the Skill tool, and the installer is never allowed.
+      { enabledTools: ["Skill", "Skill:browser-automation"] },
+      { enabledTools: ["FileRead", "Skill:browser-automation"] },
+      { enabledTools: ["Skill", "Skill:"] },
+      { enabledTools: ["Skill", "Skill:agenc-marketplace-kit-installer"] },
+      { enabledTools: [] },
+      { enabledTools: ["FileRead", "FileRead"] },
+      { enabledTools: ["File Read"] },
+      { enabledTools: [""] },
+      { enabledTools: [".x"] },
+      { enabledTools: ["x".repeat(128)] },
+      { enabledTools: ["x".repeat(129)] },
+      { enabledTools: Array.from({ length: 256 }, (_, i) => `t${i}`) },
+      { enabledTools: Array.from({ length: 257 }, (_, i) => `t${i}`) },
+      { enabledTools: ["FileRead"], frozenPermissionMode: "yes" },
+      { enabledTools: ["FileRead"], deferMcpTools: 1 },
+      { enabledTools: ["FileRead"], other: true },
+      { frozenPermissionMode: true },
+      {},
+      ["FileRead"],
+    ];
+    for (const candidate of corpus) {
+      expect(validatePolicy(candidate), JSON.stringify(candidate).slice(0, 80)).toBe(
+        sessionToolPolicyIssue(candidate) === undefined,
+      );
+    }
+    // The cross-field rules are published, not only enforced by the daemon.
+    expect(validatePolicy({ enabledTools: ["mcp.plugin:srv.tool-1"] })).toBe(false);
+    expect(validatePolicy({ enabledTools: ["FileRead"], deferMcpTools: true })).toBe(false);
+    expect(validatePolicy({ enabledTools: ["mcp.plugin:srv.tool-1", "system.searchTools"] })).toBe(true);
+    expect(validatePolicy({ enabledTools: ["Skill", "Skill:browser-automation"] })).toBe(true);
+    expect(validatePolicy({ enabledTools: ["FileRead", "Skill:browser-automation"] })).toBe(false);
+    expect(
+      validatePolicy({ enabledTools: ["Skill", "Skill:agenc-marketplace-kit-installer"] }),
+    ).toBe(false);
+    expect(validateCreate({ cwd: "/work", toolPolicy: { enabledTools: ["FileRead"] } })).toBe(true);
+    expect(validateCreate({ cwd: "/work", toolPolicy: { enabledTools: [] } })).toBe(false);
+    expect(MAX_SESSION_TOOL_POLICY_TOOLS).toBe(256);
+  });
+
   it("keeps the published protocol-1.0 tool-resolution request compatible", () => {
     const validate = compileRequestValidator(readProtocolSchema());
     const request = (id: string, params: Record<string, unknown>) => ({
@@ -566,6 +613,39 @@ describe("AgenC daemon protocol surface", () => {
       expect(
         validate(request("attestation-invalid", { sessionId: "session_1", toolCallId: "call_v2", ...params })),
       ).toBe(false);
+    }
+
+    // Protocol 1.20: the exact recorded attempt rides on the evidence and
+    // attestation shapes only, and carries exactly its four fields.
+    const attempt = { runId: "conv-1", stepId: "tool:turn-2:call_v2", unknownEventId: "event:41", unknownSequence: 41 };
+    const evidence = { sessionId: "session_1", toolCallId: "call_v2", disposition: "confirmed_no_effect", evidenceRef: "ticket:INC-14", evidenceSha256: "a".repeat(64) };
+    expect(validate(request("attempt-evidence", { ...evidence, attempt })), JSON.stringify(validate.errors)).toBe(true);
+    expect(
+      validate(request("attempt-attestation", { sessionId: "session_1", toolCallId: "call_v2", disposition: "remains_unknown", attestation: "operator", attempt })),
+      JSON.stringify(validate.errors),
+    ).toBe(true);
+    for (const params of [
+      { sessionId: "session_1", toolCallId: "call_v2", attempt },
+      { ...evidence, attempt: { ...attempt, callId: "call_v2" } },
+      { ...evidence, attempt: { runId: "conv-1", stepId: "tool:turn-2:call_v2", unknownEventId: "event:41" } },
+      { ...evidence, attempt: { ...attempt, unknownSequence: 0 } },
+      { ...evidence, attempt: { ...attempt, unknownSequence: 1.5 } },
+    ]) {
+      expect(validate(request("attempt-invalid", params))).toBe(false);
+    }
+  });
+
+  it("accepts an owning child session for effect review without widening unrelated request fields", () => {
+    const validate = compileRequestValidator(readProtocolSchema());
+    for (const review of [
+      { toolCallId: "child-call" },
+      { toolCallId: "child-call", disposition: "confirmed_no_effect", attestation: "operator" },
+      { toolCallId: "child-call", disposition: "confirmed_no_effect", evidenceRef: "receipt:child", evidenceSha256: "a".repeat(64) },
+    ]) {
+      const request = { jsonrpc: JSON_RPC_VERSION, id: "review-child", method: "session.resolveToolCall",
+        params: { sessionId: "attached-parent", effectSessionId: "owning-child", ...review } };
+      expect(validate(request), JSON.stringify(validate.errors)).toBe(true);
+      expect(validate({ ...request, params: { ...request.params, effectSessionId: "" } })).toBe(false);
     }
   });
 
@@ -733,9 +813,52 @@ describe("AgenC daemon protocol surface", () => {
     }
   });
 
+  it("requires bounded pause identity and exact resume identity without accepting budget resets", () => {
+    const validate = compileRequestValidator(readProtocolSchema());
+    const request = (method: string, params: unknown) => ({ jsonrpc: JSON_RPC_VERSION, id: "control", method, params });
+    expect(validate(request("run.pause", { runId: "run-1" }))).toBe(false);
+    expect(validate(request("run.pause", { runId: "run-1", requestId: "x".repeat(129) }))).toBe(false);
+    expect(validate(request("run.pause", { runId: "run-1", requestId: "pause-1", maxCostUsd: 20 }))).toBe(false);
+    expect(validate(request("run.resume", { runId: "run-1" }))).toBe(false);
+    expect(validate(request("run.resume", { runId: "run-1", suspensionId: "../pause" }))).toBe(false);
+    expect(validate(request("run.resume", { runId: "run-1", suspensionId: "pause:1", deadline: "later" }))).toBe(false);
+  });
+
+  it("matches every advertised request to exactly one schema envelope", () => {
+    const schema = readProtocolSchema();
+    const union = schema.definitions.AgenCDaemonRequest as { oneOf: { $ref: string }[] };
+    const methods = union.oneOf.map(({ $ref }) => {
+      const definition = schema.definitions[$ref.split("/").at(-1)!] as { properties: { method: { const: string } } };
+      return definition.properties.method.const;
+    });
+    expect(methods.slice().sort()).toEqual([...expectedMethods].sort());
+    expect(new Set(methods).size).toBe(methods.length);
+  });
+
+  it("publishes existing session process and session goal request contracts", () => {
+    const validate = compileRequestValidator(readProtocolSchema());
+    const request = (method: string, params: unknown) => ({ jsonrpc: JSON_RPC_VERSION, id: "session", method, params });
+    expect(validate(request("session.processes.list", { sessionId: "s1" }))).toBe(true);
+    expect(validate(request("session.processes.stop", { sessionId: "s1", taskId: "task-1" }))).toBe(true);
+    expect(validate(request("session.processes.stop", { sessionId: "s1" }))).toBe(false);
+    expect(validate(request("session.processes.stop", { sessionId: "s1", taskId: "x".repeat(129) }))).toBe(false);
+    for (const action of ["get", "clear", "pause", "resume"]) {
+      expect(validate(request("session.goal", { sessionId: "s1", action }))).toBe(true);
+      expect(validate(request("session.goal", { sessionId: "s1", action, request: {} }))).toBe(false);
+    }
+    const goal = { objective: "Fix the test", verify: [{ label: "unit", script: "npm test" }], noVerify: false, maxRounds: 3, maxCostUsd: 1 };
+    expect(validate(request("session.goal", { sessionId: "s1", action: "set", request: goal }))).toBe(true);
+    expect(validate(request("session.goal", { sessionId: "s1", action: "set" }))).toBe(false);
+    for (const invalid of [{ objective: " " }, { verify: Array(9).fill({ label: "unit", script: "npm test" }) }, { maxRounds: 0 }, { maxCostUsd: 0 }]) {
+      expect(validate(request("session.goal", { sessionId: "s1", action: "set", request: { ...goal, ...invalid } }))).toBe(false);
+    }
+  });
+
   it("validates all request-bearing methods through the published schema", () => {
     const validate = compileRequestValidator(readProtocolSchema());
     const samples: readonly AgenCDaemonRequest[] = [
+      { jsonrpc: JSON_RPC_VERSION, id: "pause", method: "run.pause", params: { runId: "run-1", requestId: "pause-1" } },
+      { jsonrpc: JSON_RPC_VERSION, id: "resume", method: "run.resume", params: { runId: "run-1", suspensionId: "pause:1", envOverrides: { DEEPSEEK_API_KEY: "test-only" } } },
       {
         jsonrpc: JSON_RPC_VERSION,
         id: 1,
@@ -1151,6 +1274,12 @@ describe("AgenC daemon protocol surface", () => {
         jsonrpc: JSON_RPC_VERSION,
         id: "daemon-shutdown",
         method: "daemon.shutdown",
+        params: { instanceId: "daemon-instance-1" },
+      },
+      {
+        jsonrpc: JSON_RPC_VERSION,
+        id: "daemon-shutdown-if-idle",
+        method: "daemon.shutdownIfIdle",
         params: { instanceId: "daemon-instance-1" },
       },
       {

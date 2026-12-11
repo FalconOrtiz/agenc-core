@@ -1,9 +1,11 @@
+import { AgenCDaemonRunInspectionError } from "./run-inspection-error.js";
+export { AgenCDaemonRunInspectionError, type AgenCDaemonRunInspectionErrorCode } from "./run-inspection-error.js";
 import { ALL_PERMISSION_MODES, type InternalPermissionMode } from "../types/permissions.js";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
-import Database from "better-sqlite3";
+import { openSqliteDatabase } from "../state/sqlite-engine.js";
 import type BetterSqlite3 from "better-sqlite3";
 
 import type {
@@ -20,6 +22,7 @@ import type {
   RunStatusResult,
   RunWorkflowArtifactPointer,
   RunWorkflowStatus,
+  RunWorkflowRuntimeFailure,
 } from "./protocol/index.js";
 import type {
   RunArtifactPointer,
@@ -29,6 +32,7 @@ import { isTerminalAgentRunStatus } from "../state/run-cancellation.js";
 import type {
   DurableRunEffect,
   DurableRunTerminalRecord,
+  DurableRunSuspension,
 } from "../state/run-durability.js";
 import type { EffectOutcome } from "../contracts/run-contracts.js";
 import type { ToolRecoveryCategory } from "../tools/types.js";
@@ -44,26 +48,13 @@ import { projectWorkflowStatus } from "./workflow/status-projection.js";
 export const DEFAULT_RUN_REPLAY_LIMIT = 100;
 export const MAX_RUN_REPLAY_LIMIT = 200;
 
-export type AgenCDaemonRunInspectionErrorCode =
-  | "INVALID_ARGUMENT"
-  | "RUN_ID_AMBIGUOUS"
-  | "RUN_NOT_FOUND"
-  | "RUN_NOT_TERMINAL";
-
-export class AgenCDaemonRunInspectionError extends Error {
-  readonly code: AgenCDaemonRunInspectionErrorCode;
-
-  constructor(code: AgenCDaemonRunInspectionErrorCode, message: string) {
-    super(message);
-    this.name = "AgenCDaemonRunInspectionError";
-    this.code = code;
-  }
-}
-
 export interface AgenCDaemonRunInspectionOptions {
   /** Read only from an already-owned live workflow session; never open or resume it. */
+  readonly providerWait?: (runId: string, stepId: string) => import("../recovery/provider-wait.js").ProviderWait | undefined;
   readonly effectivePermissionMode?: (runId: string) => InternalPermissionMode | undefined;
   readonly pendingApprovals?: (runId: string) => readonly import("./protocol/index.js").PendingToolApproval[];
+  /** Live stop observation only. Never used as a durable result or evidence source. */
+  readonly runtimeFailure?: (runId: string) => RunWorkflowRuntimeFailure | undefined;
   /**
    * Fresh discovery on every request keeps projects created after daemon
    * startup visible. Callers should return only state DBs owned by this
@@ -131,6 +122,7 @@ interface ReservationAggregateRow {
   readonly actual_tokens: number;
   readonly actual_cost_nanos: number;
   readonly unpriced_actual_count: number;
+  readonly estimated_count: number;
   readonly used_tokens: number;
   readonly held_tokens: number;
   readonly used_cost_nanos: number;
@@ -170,43 +162,59 @@ const NANO_USD_PER_USD = 1_000_000_000;
 const MAX_RUN_TREE_IDS = 1_000;
 
 /**
- * Read-only implementation of the first public run introspection slice.
- *
- * Deliberately narrow: the existing `agent_runs` row is the terminal-run
- * authority and the existing execution-admission journal is the replay and
- * evidence source. This service does not synthesize an M4 workflow journal or
- * a terminal assistant payload that was never persisted.
+ * Inspect persisted runs, repairing their rebuildable SQLite projections from
+ * the canonical journal before serving status, output, replay or evidence.
+ * Reads never resume execution or synthesize an unpersisted terminal payload.
  */
 export class AgenCDaemonRunInspectionService {
+  readonly #providerWait: AgenCDaemonRunInspectionOptions["providerWait"];
   readonly #effectivePermissionMode: AgenCDaemonRunInspectionOptions["effectivePermissionMode"];
   readonly #pendingApprovals: AgenCDaemonRunInspectionOptions["pendingApprovals"];
+  readonly #runtimeFailure: AgenCDaemonRunInspectionOptions["runtimeFailure"];
   readonly #stateDatabasePaths: () => readonly StateDatabasePaths[];
   readonly #agencHome: string | undefined;
 
   constructor(options: AgenCDaemonRunInspectionOptions) {
+    this.#providerWait = options.providerWait;
     this.#effectivePermissionMode = options.effectivePermissionMode;
     this.#pendingApprovals = options.pendingApprovals;
+    this.#runtimeFailure = options.runtimeFailure;
     this.#stateDatabasePaths = options.stateDatabasePaths;
     this.#agencHome = options.agencHome;
   }
 
   status(params: RunStatusParams): RunStatusResult {
     const runId = normalizeRunId(params.runId, "run.status");
-    const located = this.#locate(runId);
-    refreshRunJournalProjection(located.paths, runId);
+    const observedStop = this.#runtimeFailure?.(runId) !== undefined;
+    const located = this.#locate(runId, observedStop);
+    this.#refreshStatusProjection(located.paths, runId, observedStop);
     const result = withReadonlyStateDatabase(located.paths, (db) =>
       buildRunStatus(db, located, runId),
     );
-    const mode = result.workflow !== undefined && !result.terminal
+    const runtimeFailure = result.workflow !== undefined && !result.terminal
+      ? this.#runtimeFailure?.(runId) : undefined;
+    const mode = result.workflow !== undefined && !result.terminal && runtimeFailure === undefined
       ? this.#effectivePermissionMode?.(runId)
       : undefined;
     return {
       ...result,
-      ...(mode !== undefined && (ALL_PERMISSION_MODES as readonly string[]).includes(mode)
-        ? { workflow: { ...result.workflow!, effectivePermissionMode: mode } }
-        : {}),
+      ...(runtimeFailure !== undefined ? { status: "stopped", statusSource: "runtime_observation" as const } : {}),
+      ...(result.workflow !== undefined ? {
+        workflow: {
+          ...result.workflow,
+          ...(runtimeFailure !== undefined ? { runtimeFailure } : {}),
+          ...(mode !== undefined && (ALL_PERMISSION_MODES as readonly string[]).includes(mode)
+            ? { effectivePermissionMode: mode } : {}),
+          steps: result.workflow.steps.map((step) => {
+            const providerWait = !result.terminal && runtimeFailure === undefined && step.status === "running"
+              ? this.#providerWait?.(runId, step.stepId)
+              : undefined;
+            return { ...step, ...(providerWait !== undefined ? { providerWait: { ...providerWait } } : {}) };
+          }),
+        },
+      } : {}),
       ...(this.#pendingApprovals !== undefined
-        ? { pendingRequests: result.terminal ? [] : this.#pendingApprovals(runId) }
+        ? { pendingRequests: result.terminal || runtimeFailure !== undefined ? [] : this.#pendingApprovals(runId) }
         : {}),
     };
   }
@@ -376,7 +384,16 @@ export class AgenCDaemonRunInspectionService {
     });
   }
 
-  #locate(runId: string): LocatedRun {
+  #refreshStatusProjection(paths: StateDatabasePaths, runId: string, observedStop: boolean): void {
+    try { refreshRunJournalProjection(paths, runId); }
+    catch (error) {
+      // A known storage failure may prevent rebuilding the durable projection.
+      // Serve its last readable state plus the explicit live stop observation.
+      if (!observedStop) throw error;
+    }
+  }
+
+  #locate(runId: string, observedStop = false): LocatedRun {
     const matches: (LocatedRun & { readonly canonical: boolean; readonly hasAdmission: boolean })[] = [];
     const discovered: StateDatabasePaths[] = [];
     const seen = new Set<string>();
@@ -405,7 +422,7 @@ export class AgenCDaemonRunInspectionService {
     if (canonicalMatches.length === 0 && matches.length === 1) return matches[0]!;
     if (canonicalMatches.length !== 1) throw ambiguousRunOwner(runId);
     const canonical = canonicalMatches[0]!;
-    refreshRunJournalProjection(canonical.paths, runId);
+    this.#refreshStatusProjection(canonical.paths, runId, observedStop);
     const authority = withReadonlyStateDatabase(canonical.paths, (db) => readRunAdmissionAuthority(db, runId));
     if (matches.length === 1 && authority.owner === undefined) return canonical;
     const admissionMatches = matches.filter((match) => match.hasAdmission);
@@ -560,11 +577,19 @@ function buildRunStatus(
   const workflow = workflowStatusProjection(db, runId, durableTerminal);
   const reopenedWithoutTerminal =
     currentLifecycleEpoch !== undefined && durableTerminal === undefined;
+  const reviewNeeded = tableExists(db, "run_effects") && db.prepare(
+    `SELECT 1 FROM run_effects WHERE session_id = ? AND review_status = 'pending'
+       AND recovery_category IN ('side-effecting', 'interactive') LIMIT 1`,
+  ).get(runId) !== undefined;
+  const staleLegacyStatus = reopenedWithoutTerminal && run !== undefined && (
+    isTerminalAgentRunStatus(run.status) ||
+    (run.status === "suspended" && latestSuspensionResumed(db, runId, currentLifecycleEpoch))
+  );
   return {
     runId,
     status:
-      durableTerminal?.status ??
-      (reopenedWithoutTerminal && run !== undefined && isTerminalAgentRunStatus(run.status)
+      (reviewNeeded ? "review_needed" : durableTerminal?.status) ??
+      (workflow?.control?.state === "paused" ? "paused" : staleLegacyStatus
         ? "running"
         : run?.status ?? "admission_only"),
     terminal:
@@ -718,11 +743,22 @@ function workflowStatusProjection(
   const projected = projectWorkflowStatus({
     runId,
     effects,
+    suspensions: tableExists(db, "run_suspensions") ? db.prepare<[string], DurableRunSuspension>(`
+      SELECT run_id AS runId, epoch, suspension_event_id AS eventId,
+        suspension_sequence AS suspensionSequence, reason, suspended_at AS suspendedAt,
+        resume_event_id AS resumeEventId, resume_sequence AS resumeSequence,
+        resume_reason AS resumeReason, resumed_at AS resumedAt
+      FROM run_suspensions WHERE run_id = ? ORDER BY suspension_sequence ASC
+    `).all(runId).map(row => Object.fromEntries(Object.entries(row).filter(([, value]) => value !== null)) as unknown as DurableRunSuspension) : [],
     ...(terminal !== undefined
       ? { terminal: durableTerminalRecordFromRow(terminal) }
       : {}),
   });
   return {
+    control: projected.control,
+    ...(projected.completedResult !== undefined ? { completedResult: projected.completedResult } : {}),
+    ...(projected.continuationOf !== undefined ? { continuationOf: { ...projected.continuationOf,
+      sourceUsage: projected.continuationOf.sourceUsage === null ? null : { ...projected.continuationOf.sourceUsage } } } : {}),
     steps: projected.steps.map((step) => ({
       stepId: step.stepId,
       stage: step.stage,
@@ -999,6 +1035,7 @@ function admissionSummary(
                   COALESCE(SUM(CASE WHEN actual_tokens IS NOT NULL
                     AND actual_cost_nanos IS NULL THEN 1 ELSE 0 END), 0)
                     AS unpriced_actual_count,
+                  SUM(CASE WHEN resolution_reason = 'estimated_model_price' THEN 1 ELSE 0 END) AS estimated_count,
                   COALESCE(SUM(CASE
                     WHEN status IN ('reserved', 'dispatched')
                       THEN reserved_tokens ELSE 0 END), 0) AS held_tokens,
@@ -1062,6 +1099,7 @@ function admissionSummary(
     reservedCostUsd: nanosToUsd(reservationAggregate.reserved_cost_nanos),
     actualTokens: reservationAggregate.actual_tokens,
     actualCostUsd: nanosToUsd(reservationAggregate.actual_cost_nanos),
+    ...(reservationAggregate.estimated_count > 0 ? { costEstimated: true } : {}),
     unpricedActualReservationCount: reservationAggregate.unpriced_actual_count,
     allocationCount: allocationAggregate.count,
     usedTokens: reservationAggregate.used_tokens,
@@ -1147,6 +1185,21 @@ function readCurrentLifecycleEpoch(
     .get(runId)?.epoch;
 }
 
+/** A same-epoch resume supersedes the legacy rail's suspended snapshot. */
+function latestSuspensionResumed(
+  db: BetterSqlite3.Database,
+  runId: string,
+  epoch: number,
+): boolean {
+  if (!tableExists(db, "run_suspensions")) return false;
+  const latest = db.prepare<[string, number], { readonly resume_event_id: string | null }>(`
+    SELECT resume_event_id FROM run_suspensions
+    WHERE run_id = ? AND epoch = ?
+    ORDER BY suspension_sequence DESC LIMIT 1
+  `).get(runId, epoch);
+  return latest !== undefined && latest.resume_event_id !== null;
+}
+
 function parseRunUsage(
   json: string | null,
 ): Extract<RunResultResult["output"], { readonly available: true }>["usage"] {
@@ -1156,6 +1209,8 @@ function parseRunUsage(
     readonly outputTokens?: unknown;
     readonly totalTokens?: unknown;
     readonly costUsd?: unknown;
+    readonly costKnown?: unknown;
+    readonly costEstimated?: unknown;
   };
   if (
     typeof value.inputTokens !== "number" ||
@@ -1174,6 +1229,10 @@ function parseRunUsage(
     outputTokens: value.outputTokens,
     totalTokens: value.totalTokens,
     costUsd: value.costUsd,
+    ...(typeof value.costKnown === "boolean" ? { costKnown: value.costKnown } : {}),
+    ...(typeof value.costEstimated === "boolean"
+      ? { costEstimated: value.costEstimated }
+      : {}),
   };
 }
 
@@ -1405,6 +1464,7 @@ function emptyReservationAggregate(): ReservationAggregateRow {
     actual_tokens: 0,
     actual_cost_nanos: 0,
     unpriced_actual_count: 0,
+    estimated_count: 0,
     used_tokens: 0,
     held_tokens: 0,
     used_cost_nanos: 0,
@@ -1457,9 +1517,17 @@ function refreshRunJournalProjection(
     // the projection as it stands and persist no deferral, since an active
     // run_recovery_deferred row would exclude the run from recovery at the
     // next daemon start ("pending operator recovery action").
-    recoverCanonicalRunJournalForRun(driver, runId, {
-      strict: { liveSourceDeferral: "skip" },
+    const recovered = recoverCanonicalRunJournalForRun(driver, runId, {
+      strict: { liveSourceDeferral: "skip", projectionFailure: "throw" },
     });
+    if (recovered.exclusion !== undefined && recovered.exclusion.reasonCode !== "source_not_quiescent") {
+      throw new Error(`Cannot inspect run ${runId}: ${recovered.exclusion.safeDetail}`);
+    }
+  } catch (error) {
+    // A detached failure can already be durable when a failed journal append
+    // later drains during shutdown. Keep that honest terminal visible even if
+    // its journal cannot be reconciled; never fall back to a nonterminal row.
+    if (!withReadonlyStateDatabase(paths, db => readCurrentTerminalResult(db, runId) !== undefined)) throw error;
   } finally {
     driver.close();
   }
@@ -1469,7 +1537,7 @@ function withReadonlyStateDatabase<T>(
   paths: StateDatabasePaths,
   fn: (db: BetterSqlite3.Database) => T,
 ): T {
-  const db = new Database(paths.stateDbPath, {
+  const db = openSqliteDatabase(paths.stateDbPath, {
     readonly: true,
     fileMustExist: true,
   });

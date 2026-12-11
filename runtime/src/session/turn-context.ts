@@ -32,6 +32,11 @@ import type {
   NetworkPolicyDecider,
 } from "../sandbox/network-policy.js";
 import type { PendingWorktreeState } from "./pending-worktree.js";
+import {
+  SKILL_TURN_MODEL_DEFAULT_EFFORT,
+  skillInvocationRecord,
+  type TurnSkillInvocation,
+} from "./skill-invocation.js";
 import type { RunInstructionEvidence } from "../prompts/instruction-evidence.js";
 import type { CompactionConfig, CompletionGateConfig, DurableTurnsConfig, GoalConfig } from "../config/schema.js";
 
@@ -83,6 +88,12 @@ export interface ModelInfo {
   readonly defaultReasoningSummary: ReasoningSummary;
   readonly truncationPolicy: TruncationPolicy;
   readonly supportsToolUse?: boolean;
+  readonly supportsImageInput?: boolean;
+  readonly supportsReasoning?: boolean;
+  readonly privacy?: "private" | "anonymized";
+  readonly isDefault?: boolean;
+  /** Unknown for anonymized routes; only documented private routes set true. */
+  readonly zeroDataRetention?: boolean;
   readonly supportsParallelToolCalls?: boolean;
   readonly modelMessages?: ModelMessages;
   readonly supportsPersonality?: boolean;
@@ -357,9 +368,23 @@ export interface SessionConfiguration {
    * `sandbox.allow_gpu`). Kernel attack surface — off by default.
    */
   readonly sandboxAllowGpu?: boolean;
+  readonly sandboxAllowLocalBinding?: boolean;
+  readonly sandboxPersistentSession?: boolean;
   readonly collaborationMode: CollaborationMode;
+  /**
+   * True once the session's reasoning effort was cleared on purpose
+   * (`/effort default`, or a model switch that dropped a level the new model
+   * does not accept). Requests then carry no level, so each model runs at its
+   * own default, and the configured `reasoning_effort` does not refill it.
+   * Setting a level clears this.
+   */
+  readonly reasoningEffortCleared?: boolean;
   readonly personality?: Personality;
   readonly modelVerbosity?: "low" | "medium" | "high";
+  /** Session-only override; null means use inheritedModelVerbosity. */
+  readonly modelVerbosityOverride?: "low" | "medium" | "high" | null;
+  /** Config value retained while a session override is active. */
+  readonly inheritedModelVerbosity?: "low" | "medium" | "high";
   readonly modelReasoningSummary?: ReasoningSummary;
   readonly serviceTier?: string;
   readonly approvalsReviewer?: string;
@@ -462,6 +487,8 @@ export type SessionSource =
 
 /** The original config blob (large). */
 export interface Config {
+  readonly bypassFastMode?: boolean;
+  readonly reasoningCapPolicy?: "off" | "streak2";
   readonly agents?: import("../config/schema.js").AgentsConfig;
   readonly model: string;
   readonly modelVerbosity?: "low" | "medium" | "high";
@@ -507,6 +534,9 @@ export interface Config {
   readonly maxTurns?: number;
   /** Canonical per-session USD cap; checked before every sampling iteration. */
   readonly maxBudgetUsd?: number;
+  readonly taskTokenBudget?: number;
+  readonly taskMaxCalls?: number;
+  readonly experimentalTaskBudgetProgress?: string;
   /** Canonical durable checkpoint/resume policy captured for this session. */
   readonly durableTurns?: DurableTurnsConfig;
   /** Completion gate policy for non-interactive verification rounds. */
@@ -613,9 +643,14 @@ export interface TurnContext {
 
   /** Reasoning summary mode. */
   readonly reasoningSummary: ReasoningSummary;
+  /** Preserve explicit summary choices when an opt-in provider experiment changes its default. */
+  readonly reasoningSummaryIsDefault?: true;
 
   /** Provider-facing output verbosity hint. */
   readonly modelVerbosity?: "low" | "medium" | "high";
+
+  /** Effective response detail for prompt fallback routes, including inherited config. */
+  readonly responseDetailOverride?: "low" | "medium" | "high" | null;
 
   /** Provider-facing service-tier hint. */
   readonly serviceTier?: string;
@@ -665,6 +700,10 @@ export interface TurnContext {
 
   /** Network sandbox split policy. */
   readonly networkSandboxPolicy: NetworkSandboxPolicy;
+
+  /** Trusted opt-in for isolated local servers. */
+  readonly sandboxAllowLocalBinding?: boolean;
+  readonly sandboxPersistentSession?: boolean;
 
   /** Optional managed-network proxy. */
   readonly network?: NetworkProxy;
@@ -729,6 +768,13 @@ export interface TurnContext {
    * the live registry value.
    */
   readonly permissionMode: PermissionMode;
+
+  /**
+   * Settings of the skill the user started this turn with (`$name` or
+   * `/name`): the model its requests name and the allow rules its tool calls
+   * get. Absent on every other turn.
+   */
+  readonly skillInvocation?: TurnSkillInvocation;
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -778,6 +824,9 @@ export function toTurnContextItem(ctx: TurnContext): TurnContextItem {
     developerInstructions: ctx.developerInstructions,
     finalOutputJsonSchema: ctx.finalOutputJsonSchema,
     truncationPolicy: ctx.truncationPolicy,
+    ...(ctx.skillInvocation !== undefined
+      ? { skillInvocation: skillInvocationRecord(ctx.skillInvocation) }
+      : {}),
   };
 }
 
@@ -1284,7 +1333,12 @@ export function buildTurnContext(opts: BuildTurnContextOptions): TurnContext {
     modelProviderId: providerBinding.provider,
     reasoningEffort,
     reasoningSummary,
+    ...(sc.modelReasoningSummary === undefined ? { reasoningSummaryIsDefault: true as const } : {}),
     modelVerbosity: sc.modelVerbosity,
+    // Clearing the runtime override restores the configured level. Prompt
+    // assembly and the concrete wire adapter decide whether to use this
+    // fallback or the provider's native verbosity parameter, never both.
+    responseDetailOverride: sc.modelVerbosityOverride ?? sc.modelVerbosity,
     serviceTier: sc.serviceTier,
     sessionSource: sc.sessionSource,
     environment: opts.environment,
@@ -1302,6 +1356,8 @@ export function buildTurnContext(opts: BuildTurnContextOptions): TurnContext {
     sandboxPolicy: sc.sandboxPolicy,
     fileSystemSandboxPolicy: sc.fileSystemSandboxPolicy,
     networkSandboxPolicy: sc.networkSandboxPolicy,
+    ...(sc.sandboxAllowLocalBinding === true ? { sandboxAllowLocalBinding: true } : {}),
+    ...(sc.sandboxPersistentSession === false ? { sandboxPersistentSession: false } : {}),
     network: opts.network,
     windowsSandboxLevel: sc.windowsSandboxLevel,
     shellEnvironmentPolicy: frozenConfig.permissions.shellEnvironmentPolicy,
@@ -1452,6 +1508,83 @@ export function newDefaultTurnWithSubId(
     ...(session.jsRepl !== undefined ? { jsRepl: session.jsRepl } : {}),
     ...(permissionMode !== undefined ? { permissionMode } : {}),
   });
+}
+
+/** What a skill turn changes relative to the session's defaults. */
+export interface SkillInvocationTurnOverrides {
+  /** The admitted settings, effort included (`invocation.effort`). */
+  readonly invocation: TurnSkillInvocation;
+  /** Metadata of `invocation.model`; required with it. */
+  readonly modelInfo?: ModelInfo;
+}
+
+/**
+ * Build the context of a turn the user started by invoking a skill.
+ *
+ * It is the session's default turn with the skill's model and effort in the
+ * per-turn configuration snapshot, and the skill's admitted settings on
+ * `skillInvocation`. The session itself is only read: its configuration,
+ * provider binding and permission rules stay as they are, so the next turn
+ * runs on them again.
+ */
+export function newSkillInvocationTurnWithSubId(
+  session: SessionForTurn,
+  subId: string,
+  overrides: SkillInvocationTurnOverrides,
+): TurnContext {
+  const model = overrides.invocation.model;
+  if (model !== undefined && overrides.modelInfo === undefined) {
+    throw new Error("a skill turn on another model requires that model's metadata");
+  }
+  const configuration = session.sessionConfiguration;
+  const { reasoningEffort: sessionEffort, ...collaborationMode } =
+    configuration.collaborationMode;
+  // The model-default marker stays on `skillInvocation`, which the request's
+  // effort resolution reads, so no configured level refills the turn.
+  const effort = overrides.invocation.effort;
+  const reasoningEffort =
+    effort === undefined
+      ? sessionEffort
+      : effort === SKILL_TURN_MODEL_DEFAULT_EFFORT
+        ? undefined
+        : effort;
+  const sessionConfiguration: SessionConfiguration = {
+    ...configuration,
+    collaborationMode: {
+      ...collaborationMode,
+      ...(model !== undefined ? { model } : {}),
+      ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+    },
+  };
+  const view: SessionForTurn = {
+    conversationId: session.conversationId,
+    sessionConfiguration,
+    config: session.config,
+    modelInfo: overrides.modelInfo ?? session.modelInfo,
+    provider: session.provider,
+    ...(session.providerBinding !== undefined
+      ? { providerBinding: session.providerBinding }
+      : {}),
+    ...(session.authManager !== undefined
+      ? { authManager: session.authManager }
+      : {}),
+    ...(session.environment !== undefined
+      ? { environment: session.environment }
+      : {}),
+    ...(session.network !== undefined ? { network: session.network } : {}),
+    ...(session.jsRepl !== undefined ? { jsRepl: session.jsRepl } : {}),
+    ...(session.pendingWorktreeState !== undefined
+      ? { pendingWorktreeState: session.pendingWorktreeState }
+      : {}),
+    ...(session.permissionModeRegistry !== undefined
+      ? { permissionModeRegistry: session.permissionModeRegistry }
+      : {}),
+    nextInternalSubId: () => session.nextInternalSubId(),
+  };
+  return {
+    ...newDefaultTurnWithSubId(view, subId),
+    skillInvocation: overrides.invocation,
+  };
 }
 
 /**

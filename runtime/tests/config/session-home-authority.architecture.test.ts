@@ -22,7 +22,6 @@ describe("session home authority architecture", () => {
     const ingress = new Set([
       "bin/agenc-main.ts",
       "bin/mcp-cli.ts",
-      "bin/remote-cli.ts",
       "utils/agencInChrome/mcpServer.ts",
       "utils/envUtils.ts",
     ]);
@@ -83,10 +82,11 @@ describe("session home authority architecture", () => {
       expect(source(name), name).not.toMatch(/process\.env(?:\.|\[)["']?TMPDIR/u)
     }
 
-    const sandboxEngine = source("sandbox/engine/index.ts")
-    expect(sandboxEngine).toContain("readonly sessionTempRoot: string")
-    expect(sandboxEngine).not.toContain("resolveSessionTempRoot")
-    expect(sandboxEngine).not.toMatch(/process\.env(?:\.|\[)["']?TMPDIR/u)
+    for (const name of ["sandbox/engine/index.ts", "sandbox/engine/policy.ts"]) {
+      expect(source(name), name).not.toContain("resolveSessionTempRoot")
+      expect(source(name), name).not.toMatch(/process\.env(?:\.|\[)["']?TMPDIR/u)
+    }
+    expect(source("sandbox/engine/policy.ts")).toContain("readonly sessionTempRoot: string")
     const sandboxManager = source("sandbox/engine/manager.ts")
     expect(sandboxManager).toContain("sessionTempRoot: string")
     expect(sandboxManager).not.toContain("resolveSessionTempRoot")
@@ -203,7 +203,10 @@ describe("session home authority architecture", () => {
     expect(spawnUtils).toContain("getAgenCHomeDir()")
     expect(spawnUtils).toContain("Object.entries(selection.environment)")
     expect(spawnUtils).toContain("requireCurrentRuntimeSession(")
-    expect(spawnUtils).toContain("'-i'")
+    // The teammate starts from an empty environment and reads its exports from
+    // a private, single-use launch file instead of command-line arguments.
+    expect(spawnUtils).toContain("env -i -- /bin/sh")
+    expect(spawnUtils).toContain("{ mode: 0o600, flag: 'wx' }")
     expect(spawnUtils).not.toContain("process.env[key]")
   });
 
@@ -327,9 +330,8 @@ describe("session home authority architecture", () => {
     expect(`${filesystem}\n${trust}`).not.toContain("process.env.AGENC_WORKSPACE")
   });
 
-  test("keeps slash auth on captured config, provider, and home authority", () => {
+  test("keeps slash provider sign-in on captured config, provider, and home authority", () => {
     const authSources = [
-      source("commands/auth.tsx"),
       source("commands/openai-auth.tsx"),
       source("commands/xai-auth.tsx"),
     ];
@@ -339,6 +341,5 @@ describe("session home authority architecture", () => {
       expect(auth).toContain("requireCommandConfigStore(ctx)")
       expect(auth).toContain("providerEnvironmentFromCommandContext(ctx)")
     }
-    expect(authSources[0]).toContain("configStore.homeContext.path")
   });
 });

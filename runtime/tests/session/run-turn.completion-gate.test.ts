@@ -7,7 +7,7 @@ import {
 } from "../../src/app-server/background-agent-runner/daemon-events.js";
 import type { ActiveBackgroundAgent } from "../../src/app-server/background-agent-runner/shared.js";
 import { classifyTurnTerminal } from "../../src/contracts/turn-terminal.js";
-import type { LLMMessage, LLMResponse } from "../../src/llm/types.js";
+import type { LLMChatOptions, LLMMessage, LLMResponse } from "../../src/llm/types.js";
 import type { PhaseEvent } from "../../src/phases/events.js";
 import { runTurn } from "../../src/session/run-turn.js";
 import { resolveAgentRuntimeOptions } from "../../src/session/runtime-options.js";
@@ -24,6 +24,15 @@ import { drain, mkCtx, mkProvider, mkSession } from "../fixtures.js";
 
 const TASK = "Create /app/out.txt containing the word done and make the tests pass";
 
+/** The work step's result, with the metadata a production Write result carries. */
+const WROTE_OUT_TXT: ToolResult = {
+  content: "Wrote /app/out.txt",
+  isError: false,
+  metadata: {
+    ui: { kind: "file_mutation", filePath: "/app/out.txt", operation: "create", additions: 1, removals: 0 },
+  },
+};
+
 function toolStep(id: string): Partial<LLMResponse> {
   return {
     content: "",
@@ -38,9 +47,11 @@ function textStep(content: string): Partial<LLMResponse> {
 
 function scriptedProvider(script: readonly Partial<LLMResponse>[]) {
   const requests: LLMMessage[][] = [];
+  const options: (LLMChatOptions | undefined)[] = [];
   const provider = mkProvider();
   let index = 0;
-  provider.chatStream = async (messages): Promise<LLMResponse> => {
+  provider.chatStream = async (messages, _onChunk, opts): Promise<LLMResponse> => {
+    options.push(opts);
     requests.push(messages.map((message) => ({ ...message })));
     const step = script[Math.min(index, script.length - 1)] ?? {};
     index += 1;
@@ -53,7 +64,7 @@ function scriptedProvider(script: readonly Partial<LLMResponse>[]) {
       ...step,
     };
   };
-  return { provider, requests };
+  return { provider, requests, options };
 }
 
 function toolRegistry(
@@ -103,6 +114,13 @@ function headlessSession(
       runtimeOptions: resolveAgentRuntimeOptions({}, { nonInteractive }),
     },
   });
+}
+
+/** Exact-output turns are checked only with `completion_gate.exact_output = "verify"`. */
+function verifyExactCtx(): ReturnType<typeof mkCtx> {
+  const ctx = mkCtx();
+  return { ...ctx, config: { ...(ctx.config as Record<string, unknown>),
+    completionGate: { exact_output: "verify" } } } as typeof ctx;
 }
 
 function gatePayloads(events: readonly Event[]) {
@@ -179,6 +197,234 @@ async function exhaustGate(maxRounds: number) {
 }
 
 describe("completion gate in the turn loop", () => {
+  test.each([
+    { provider: "deepseek", model: "deepseek-flash", levels: ["low", "high", "max"] as const },
+    { provider: "openai", model: "gpt-6-luna", levels: ["low", "high", "max"] as const },
+  ])("keeps the normal output ceiling for $provider reasoning verification and recovery", async ({ provider: providerName, model, levels }) => {
+    const { provider, requests, options } = scriptedProvider([
+      toolStep("work"), textStep("Done."),
+      { ...textStep("Verification partly complete"), finishReason: "length" },
+      ...Array.from({ length: 8 }, (_, i) => toolStep(`verify-${i}`)),
+    ]);
+    Object.defineProperty(provider, "name", { value: providerName });
+    const { session } = headlessSession(provider, true);
+    const ctx = mkCtx();
+    await collect(session, { ...ctx, modelProviderId: providerName, reasoningEffort: "max",
+      modelInfo: { ...ctx.modelInfo, slug: model, supportedReasoningLevels: levels,
+        maxOutputTokens: 64_000, maxOutputTokensUpperLimit: 393_216, maxOutputTokensCappedDefault: true } });
+    expect(options.slice(2).length).toBeGreaterThan(1);
+    expect(options.slice(2).every(option => option?.maxOutputTokens === 64_000)).toBe(true);
+    expect(requests[3]?.some(message => message.content === "Verification partly complete")).toBe(true);
+    expect(requests).toHaveLength(8);
+  });
+
+  test("verification respects lower output limits and caps recovery requests", async () => {
+    const {provider, requests, options} = scriptedProvider([
+      toolStep("work"), textStep("Done."),
+      {...textStep("Unfinished verification"), finishReason: "length"},
+    ]);
+    const {session} = headlessSession(provider, true);
+    const ctx = mkCtx();
+    await collect(session, {...ctx, modelInfo: {...ctx.modelInfo, maxOutputTokens: 1024}});
+    expect(options[2]?.maxOutputTokens).toBe(1024);
+    expect(requests.length).toBeLessThanOrEqual(8);
+    expect(options.slice(2).every(option => (option?.maxOutputTokens ?? Infinity) <= 1024)).toBe(true);
+  });
+
+  test("a capped non-reasoning gate keeps paid partial output when escalation would hit the same ceiling", async () => {
+    const { provider, requests, options } = scriptedProvider([
+      toolStep("work"), textStep("Done."),
+      { ...textStep("Paid verification fragment"), finishReason: "length" },
+      ...Array.from({ length: 8 }, (_, i) => toolStep(`verify-${i}`)),
+    ]);
+    const { session } = headlessSession(provider, true);
+    const ctx = mkCtx();
+    await collect(session, { ...ctx, modelInfo: { ...ctx.modelInfo,
+      supportedReasoningLevels: [], supportsReasoning: false,
+      maxOutputTokens: 32_000, maxOutputTokensUpperLimit: 64_000, maxOutputTokensCappedDefault: true,
+    } });
+    expect(options[2]?.maxOutputTokens).toBe(8192);
+    expect(options[3]?.maxOutputTokens).toBe(8192);
+    expect(requests[3]?.some(message => message.content === "Paid verification fragment")).toBe(true);
+  });
+
+  test("bounds tool-only verification continuations and every gated output request", async () => {
+    const { provider, requests, options } = scriptedProvider([
+      toolStep("work"), textStep("Done."),
+      ...Array.from({ length: 10 }, (_, i) => toolStep(`verify-${i}`)),
+    ]);
+    const { session, events } = headlessSession(provider, true);
+    await collect(session);
+    expect(requests).toHaveLength(8); // two work samples plus six gate samples
+    expect(options.slice(2).every(option => option?.maxOutputTokens === 8192)).toBe(true);
+    expect(gateWarnings(events).at(-1)?.message).toContain("sample limit");
+    const terminal = events.map(event => classifyTurnTerminal(event.msg)).find(item => item !== undefined);
+    expect(terminal?.outcome).not.toBe("completed");
+  });
+
+  test("finishes a tool-backed data answer without a new model request", async () => {
+    const task = "Look up current stock using the inventory service. Return JSON with available.";
+    const final = '{"available":137}';
+    const { provider, requests } = scriptedProvider([toolStep("lookup"), textStep(final)]);
+    const { registry, execute } = queuedToolRegistry([{ content: final, isError: false }]);
+    const { session, events } = headlessSession(provider, true, registry);
+    await drain(runTurn(session, mkCtx(), task));
+    expect(requests).toHaveLength(2);
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(gatePayloads(events)).toEqual([
+      expect.objectContaining({ outcome: "skipped", reason: "answer_only", round: 0 }),
+    ]);
+    expectCompletedTurn(events);
+    expect(isCanonicalEventPayload("completion_gate", gatePayloads(events)[0])).toBe(true);
+    const terminal = events.map(event => classifyTurnTerminal(event.msg)).find(item => item?.outcome === "completed");
+    expect(terminal?.message).toBe(final);
+  });
+
+  test.each(["turn", "session"] as const)("preserves explicit %s exact output after tool work", async (scope) => {
+    const task = "Read the file and report its values.";
+    const exact = ' {"text":"quotes \\" and 🐈", "items": [1,2]} \n';
+    expect(() => JSON.parse(exact)).not.toThrow();
+    const { provider, requests } = scriptedProvider([toolStep("work-1"), textStep(exact)]);
+    const { session, events } = headlessSession(provider, true);
+    const phases = [];
+    if (scope === "session") Object.assign(session.services, {
+      runtimeOptions: resolveAgentRuntimeOptions({}, { nonInteractive: true, exactOutput: true }),
+    });
+    for await (const phase of runTurn(session, mkCtx(), task,
+      scope === "turn" ? { exactOutput: true } : {})) phases.push(phase);
+    expect(requests).toHaveLength(2);
+    expect(gatePayloads(events)).toEqual([]);
+    expectCompletedTurn(events);
+    const terminal = events.map(event => classifyTurnTerminal(event.msg)).find(item => item?.outcome === "completed");
+    expect(terminal?.message).toBe(exact);
+  });
+
+  test.each(["turn", "session"] as const)("completion_gate.exact_output = verify checks explicit %s exact output after tool work and keeps its final bytes", async (scope) => {
+    const task = "Read the file and report its values.";
+    const exact = ' {"text":"quotes \\" and 🐈", "items": [1,2]} \n';
+    expect(() => JSON.parse(exact)).not.toThrow();
+    const review = "- [x] /app/out.txt values: completion_probe showed /app/out.txt contains done";
+    const { provider, requests } = scriptedProvider([
+      toolStep("work-1"), textStep(exact), toolStep("verify-1"), textStep(review),
+    ]);
+    const { session, events, state } = headlessSession(provider, true);
+    const phases: PhaseEvent[] = [];
+    if (scope === "session") Object.assign(session.services, {
+      runtimeOptions: resolveAgentRuntimeOptions({}, { nonInteractive: true, exactOutput: true }),
+    });
+    for await (const phase of runTurn(session, verifyExactCtx(), task,
+      scope === "turn" ? { exactOutput: true } : {})) phases.push(phase);
+    // The check ran: one request, a tool-backed review, no request for a new answer.
+    expect(requests).toHaveLength(4);
+    expect(lastUserText(requests[2] ?? [])).toContain('<completion_gate round="1" of="3">');
+    expect(lastUserText(requests[2] ?? [])).toContain("the caller receives your earlier final answer unchanged");
+    expect(gatePayloads(events)).toEqual([
+      expect.objectContaining({ outcome: "injected", reason: "initial", round: 1 }),
+      expect.objectContaining({ outcome: "verified", reason: "verified_with_tools", round: 1 }),
+    ]);
+    for (const payload of gatePayloads(events)) {
+      expect(isCanonicalEventPayload("completion_gate", payload)).toBe(true);
+    }
+    expectCompletedTurn(events);
+    // The final answer is the model's own answer, byte for byte; the review is internal.
+    const terminal = events.map(event => classifyTurnTerminal(event.msg)).find(item => item?.outcome === "completed");
+    expect(terminal?.message).toBe(exact);
+    expect(phases.at(-1)).toMatchObject({ type: "turn_complete", content: exact, stopReason: "completed" });
+    expect(state.history).toContainEqual(expect.objectContaining({ role: "assistant", content: review }));
+    // No event kind beyond what the same gated turn emits with text output.
+    const text = scriptedProvider([toolStep("work-1"), textStep(exact), toolStep("verify-1"), textStep(review)]);
+    const textRun = headlessSession(text.provider, true);
+    await drain(runTurn(textRun.session, mkCtx(), task));
+    const textTypes = new Set(textRun.events.map(event => event.msg.type));
+    expect([...new Set(events.map(event => event.msg.type))].filter(type => !textTypes.has(type))).toEqual([]);
+    const textTerminal = textRun.events.map(event => classifyTurnTerminal(event.msg)).find(item => item?.outcome === "completed");
+    expect(textTerminal?.message).toBe(review);
+  });
+
+  test.each(["turn", "session"] as const)("completion_gate.exact_output = skip keeps %s exact output unchecked", async (scope) => {
+    const task = "Read the file and report its values.";
+    const exact = ' {"text":"quotes \\" and 🐈", "items": [1,2]} \n';
+    const { provider, requests } = scriptedProvider([toolStep("work-1"), textStep(exact)]);
+    const { session, events } = headlessSession(provider, true);
+    const phases = [];
+    if (scope === "session") Object.assign(session.services, {
+      runtimeOptions: resolveAgentRuntimeOptions({}, { nonInteractive: true, exactOutput: true }),
+    });
+    const ctx = mkCtx();
+    const skip = { ...ctx, config: { ...(ctx.config as Record<string, unknown>), completionGate: { exact_output: "skip" } } } as typeof ctx;
+    for await (const phase of runTurn(session, skip, task,
+      scope === "turn" ? { exactOutput: true } : {})) phases.push(phase);
+    expect(requests).toHaveLength(2);
+    expect(gatePayloads(events)).toEqual([]);
+    expectCompletedTurn(events);
+    const terminal = events.map(event => classifyTurnTerminal(event.msg)).find(item => item?.outcome === "completed");
+    expect(terminal?.message).toBe(exact);
+  });
+
+  test("an exact-output review that says the answer changed ends with the corrected answer", async () => {
+    const task = "Count the TODO lines in /app/out.txt and reply with JSON only.";
+    const first = '{"count":12}';
+    const corrected = '{"count":13}';
+    const { provider, requests } = scriptedProvider([
+      toolStep("work-1"), textStep(first), toolStep("verify-1"),
+      textStep("- [ ] count: completion_probe on /app/out.txt shows 13, not 12\n<final_answer_changed/>"),
+      toolStep("verify-2"),
+      textStep("- [x] count 13: completion_probe on /app/out.txt\n<final_answer_changed/>"),
+      textStep(corrected),
+    ]);
+    const { session, events } = headlessSession(provider, true);
+    await drain(runTurn(session, verifyExactCtx(), task, { exactOutput: true }));
+    expect(requests).toHaveLength(7);
+    expect(lastUserText(requests[6] ?? [])).toContain('<completion_gate final_answer="requested">');
+    expect(gatePayloads(events)).toEqual([
+      expect.objectContaining({ outcome: "injected", reason: "initial", round: 1 }),
+      expect.objectContaining({ outcome: "injected", reason: "unmet_items", round: 2 }),
+      expect.objectContaining({ outcome: "verified", reason: "verified_with_tools", round: 2 }),
+    ]);
+    expectCompletedTurn(events);
+    const terminal = events.map(event => classifyTurnTerminal(event.msg)).find(item => item?.outcome === "completed");
+    expect(terminal?.message).toBe(corrected);
+  });
+
+  test("an exact-output turn whose review uses up its samples completes with the held answer", async () => {
+    const exact = '{"ok":true}';
+    const { provider, requests } = scriptedProvider([
+      toolStep("work"), textStep(exact),
+      ...Array.from({ length: 10 }, (_, i) => toolStep(`verify-${i}`)),
+    ]);
+    const { session, events } = headlessSession(provider, true);
+    const phases: PhaseEvent[] = [];
+    for await (const phase of runTurn(session, verifyExactCtx(), TASK, { exactOutput: true })) phases.push(phase);
+    expect(requests).toHaveLength(8); // two work samples plus six gate samples
+    expect(gateWarnings(events).at(-1)?.message).toContain("sample limit");
+    expectCompletedTurn(events);
+    const terminal = events.map(event => classifyTurnTerminal(event.msg)).find(item => item?.outcome === "completed");
+    expect(terminal?.message).toBe(exact);
+    expect(phases.at(-1)).toMatchObject({ type: "turn_complete", content: exact, stopReason: "completed" });
+  });
+
+  test.each([
+    ["ordinary JSON request", "Return JSON only."],
+    ["coordinated instruction", "Fix the bug and return JSON only."],
+    ["emphasized instruction", "**Return JSON only.**"],
+    ["verbatim instruction", "Return the child's final answer verbatim."],
+    ["quoted example", "```text\nReturn JSON only.\n```"],
+  ])("keeps completion verification for %s", async (_name, example) => {
+    const { provider, requests } = scriptedProvider([
+      toolStep("work-1"), textStep("Done."), toolStep("verify-1"),
+      textStep("- [x] /app/out.txt contains done: cat showed done\n- [x] tests: pytest, 3 passed"),
+    ]);
+    const { session, events } = headlessSession(provider, true);
+    await drain(runTurn(session, mkCtx(), `${TASK}.\n${example}`));
+    expect(requests).toHaveLength(4);
+    expect(lastUserText(requests[2] ?? [])).toContain('<completion_gate round="1"');
+    expect(gatePayloads(events)).toEqual([
+      expect.objectContaining({ outcome: "injected", reason: "initial" }),
+      expect.objectContaining({ outcome: "verified", reason: "verified_with_tools" }),
+    ]);
+    expectCompletedTurn(events);
+  });
+
   test("a non-interactive turn is asked to verify once and accepted after a tool-backed answer", async () => {
     const { provider, requests } = scriptedProvider([
       toolStep("work-1"),
@@ -214,6 +460,30 @@ describe("completion gate in the turn loop", () => {
     ).toBe(true);
   });
 
+  test("a first answer that cites a check run after the last change completes without a request", async () => {
+    const { provider, requests } = scriptedProvider([
+      toolStep("read-1"),
+      toolStep("write-1"),
+      toolStep("check-1"),
+      textStep("- [x] /app/out.txt contains done: cat printed done\n- [x] tests pass: pytest printed 3 passed"),
+    ]);
+    const { registry } = queuedToolRegistry([
+      { content: "def main():\n    return 0", isError: false },
+      WROTE_OUT_TXT,
+      { content: "$ cat /app/out.txt\ndone\n$ pytest\n3 passed", isError: false, metadata: { exitCode: 0 } },
+    ]);
+    const { session, events, state } = headlessSession(provider, true, registry);
+    const phases = await collect(session);
+
+    expect(requests).toHaveLength(4);
+    expect(gatePayloads(events)).toEqual([
+      expect.objectContaining({ outcome: "verified", reason: "verified_with_tools", round: 0 }),
+    ]);
+    expect(state.history.some((message) => String(message.content).includes("<completion_gate"))).toBe(false);
+    expect(phases.at(-1)).toMatchObject({ type: "turn_complete", stopReason: "completed" });
+    expectCompletedTurn(events);
+  });
+
   test("a failed verification tool cannot back a checked claim, but a later successful check can", async () => {
     const failedClaim = "- [x] /app/out.txt contains done: checked the file\n- [x] tests pass";
     const verifiedAnswer = "- [x] /app/out.txt contains done: cat showed done\n- [x] tests: pytest, 3 passed";
@@ -226,7 +496,7 @@ describe("completion gate in the turn loop", () => {
       textStep(verifiedAnswer),
     ]);
     const { registry, execute } = queuedToolRegistry([
-      { content: "Wrote /app/out.txt", isError: false },
+      WROTE_OUT_TXT,
       { content: "Verification command failed", isError: true },
       { content: "/app/out.txt contains done; pytest 3 passed", isError: false },
     ]);
@@ -351,9 +621,8 @@ describe("completion gate in the turn loop", () => {
 
     // Successful local smoke work does not establish that the oracle is absent,
     // so the gate re-asks instead of settling and the leftover reaches the cap.
-    // The model keeps re-checking the item it can verify, which is what keeps
-    // the outcome partial: a final round with no work leaves nothing verified
-    // since the latest request and is reported as exhausted instead.
+    // The item the model can verify stays verified because no workspace change
+    // followed its check, which is what keeps the outcome partial.
     expect(requests).toHaveLength(8);
     expect(gatePayloads(events)).toEqual([
       ...unavailablePromptedPrefix(unavailable),
@@ -458,10 +727,10 @@ describe("completion gate in the turn loop", () => {
     expect(requests).toHaveLength(4);
     expect(lastUserText(requests[2] ?? [])).toContain('<completion_gate round="1" of="2">');
     expect(lastUserText(requests[3] ?? [])).toContain('<completion_gate round="2" of="2">');
-    expect(lastUserText(requests[3] ?? [])).toContain("successful");
+    expect(lastUserText(requests[3] ?? [])).toContain("did not provide a valid acceptance checklist");
     expect(gatePayloads(events).map((payload) => [payload.outcome, payload.reason])).toEqual([
       ["injected", "initial"],
-      ["injected", "no_verification"],
+      ["injected", "no_checklist"],
       ["exhausted", "rounds_exhausted"],
     ]);
     expect(phases.at(-1)).toMatchObject({ type: "turn_complete", stopReason: "completed" });
@@ -471,6 +740,27 @@ describe("completion gate in the turn loop", () => {
       cause: "completion_gate_exhausted",
       message: "completion gate exhausted after 2 rounds; the final answer was not verified",
     }]);
+  });
+
+  test.each([
+    ["answers the second request the same way without a tool", 2, []],
+    ["runs a tool, then answers the second request the same way", 3, [toolStep("probe-1")]],
+  ])("a model that %s gets %i gate requests", async (_name, rounds, between) => {
+    const { provider, requests } = scriptedProvider([
+      toolStep("work-1"), textStep("Done."), textStep("Done."), ...between, textStep("Done."),
+    ]);
+    const { session, events } = headlessSession(provider, true);
+    await collect(session);
+
+    // the work sample, the first answer, one answer per request, and the tool step
+    expect(requests).toHaveLength(2 + rounds + between.length);
+    expect(
+      (requests.at(-1) ?? []).filter((message) => String(message.content).includes("<completion_gate")),
+    ).toHaveLength(rounds);
+    expect(gatePayloads(events).at(-1)).toMatchObject({
+      outcome: "exhausted", reason: "rounds_exhausted", round: rounds, maxRounds: 3,
+    });
+    expectCompletedTurn(events);
   });
 
   test("a fresh agent projects the real exhaustion warning with its canonical turn scope", async () => {
@@ -578,11 +868,16 @@ describe("completion gate in the turn loop", () => {
     const state = buildInitialTurnState(mkCtx(), { role: "user", content: TASK });
     expect(toCheckpointSlice(state)).not.toHaveProperty("completionGateRound");
     state.completionGateRound = 2;
+    state.completionGateSampleStart = 7;
     expect(toCheckpointSlice(state).completionGateRound).toBe(2);
+    // The last request is runtime-only: a resumed turn asks once more.
+    state.completionGateLastRequest = { reason: "no_checklist", unmetItems: [], unlinkedItems: [] };
+    expect(toCheckpointSlice(state)).not.toHaveProperty("completionGateLastRequest");
 
     const restored = buildInitialTurnState(mkCtx(), { role: "user", content: TASK });
     restoreFromCheckpoint(restored, { ...toCheckpointSlice(state), completionGateRound: 2 });
     expect(restored.completionGateRound).toBe(2);
+    expect(restored.completionGateSampleStart).toBe(7);
   });
 
   test("the event schema rejects a payload without its required fields", () => {

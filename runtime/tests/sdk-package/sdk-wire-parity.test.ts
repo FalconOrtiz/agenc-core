@@ -12,12 +12,33 @@ const generatedPath = resolve(
 );
 
 describe("SDK wire parity compiler", () => {
+  // One parity compile, as in the helper-defaults case.
+  it("exposes nested estimated-cost flags in both generated transcript types", () => {
+    const result = checkSdkWireParity({
+      consumerSource: `
+import type { SessionTranscriptV2Event as WireEvent } from "../packages/agenc-sdk/src/protocol-wire.generated.js";
+import type { SessionTranscriptV2Event as TranscriptEvent } from "../packages/agenc-sdk/src/transcript-v2.generated.js";
+type WireModel = NonNullable<WireEvent["payload"]["models"]>[number];
+type WireAgent = NonNullable<WireEvent["payload"]["agents"]>[number];
+type TranscriptModel = NonNullable<TranscriptEvent["payload"]["models"]>[number];
+type TranscriptAgent = NonNullable<TranscriptEvent["payload"]["agents"]>[number];
+type WireModelEstimate = RequireTrue<Equal<WireModel["costEstimated"], boolean | undefined>>;
+type WireAgentEstimate = RequireTrue<Equal<WireAgent["costEstimated"], boolean | undefined>>;
+type TranscriptModelEstimate = RequireTrue<Equal<TranscriptModel["costEstimated"], boolean | undefined>>;
+type TranscriptAgentEstimate = RequireTrue<Equal<TranscriptAgent["costEstimated"], boolean | undefined>>;
+`,
+    });
+    expect(result.diagnostics).toEqual([]);
+    expect(result.matches).toBe(true);
+  }, 60_000);
+
   it("includes projected run terminals in the generated status event type", async () => {
     const generated = await readFile(generatedPath, "utf8");
     const status = generated.split("export interface EventAgentStatusParams")[1]?.split("export interface EventSessionEventParams")[0];
     expect(status).toContain('readonly type: "turn_started" | "turn_complete" | "turn_aborted" | "run_terminal";');
   });
 
+  // Two parity compiles (stale, then regenerated), each as long as a single-compile case.
   it("rejects optional, required and nested producer drift until regeneration", async () => {
     const original = await readFile(protocolPath, "utf8");
     const mutated = original
@@ -56,7 +77,7 @@ describe("SDK wire parity compiler", () => {
     });
     expect(refreshed.diagnostics).toEqual([]);
     expect(refreshed.matches).toBe(true);
-  }, 60_000);
+  }, 120_000);
 
   it("type-checks helper defaults and rejects missing or invalid wire payloads", () => {
     const result = checkSdkWireParity({
@@ -74,10 +95,10 @@ client.request("csvJob.review.list", { jobId: "job", cwd: "/workspace" });
 client.request("health.ping");
 client.request("health.ping", {});
 // The daemon groups several method names into one request-union member.
-client.request("remote.status", {});
+client.request("telegram.capabilities", {});
 client.request("telegram.status", {});
 client.request("routine.list");
-const grouped: AgencDaemonRequest<"remote.status"> = { jsonrpc: "2.0", id: 2, method: "remote.status", params: {} };
+const grouped: AgencDaemonRequest<"telegram.status"> = { jsonrpc: "2.0", id: 2, method: "telegram.status", params: {} };
 const result = client.request("run.status", { runId: "run" });
 type InferenceMatches = RequireTrue<Equal<typeof result, Promise<AgencResultByMethod["run.status"]>>>;
 // @ts-expect-error Required payload cannot be omitted.
@@ -103,7 +124,7 @@ const valid: AgencDaemonRequest<"health.ping"> = { jsonrpc: "2.0", id: 1, method
     });
     expect(result.diagnostics).toEqual([]);
     expect(result.matches).toBe(true);
-  }, 30_000);
+  }, 60_000);
 
   it("generates a deterministic standalone closure without internal RPC methods", async () => {
     const rendered = await renderSdkWireTypes(protocolPath);

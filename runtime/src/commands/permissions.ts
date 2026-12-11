@@ -64,6 +64,7 @@ import {
 import {
   addPermissionRulesToConfig,
   deletePermissionRule,
+  applyPermissionRulesSnapshot,
   loadPermissionRulesSnapshot,
   type DiskEnv,
 } from "../permissions/settings.js";
@@ -73,9 +74,8 @@ import {
   type SlashCommandContext,
   type SlashCommandResult,
 } from "./types.js";
-import {
-  openPermissionsMenu,
-  type PermissionsMenuController,
+import type {
+  PermissionsMenuController,
 } from "./permissions-menu.js";
 import {
   configStoreFromCommandContext,
@@ -387,6 +387,27 @@ export function parseRuleArgs(
 // add / remove
 // ---------------------------------------------------------------------------
 
+async function reconcilePersistedRuleChange(
+  registry: PermissionModeRegistry,
+  ctx: SlashCommandContext,
+  env: DiskEnv,
+  operation: DaemonPermissionRuleOperation,
+  behavior: PermissionBehavior,
+  rule: string,
+): Promise<void> {
+  // Persistence happens after the first live mutation. Repeat the idempotent
+  // mutation to hydrate the daemon's saved sources before reporting success.
+  const daemonMutate = daemonPermissionRuleMutationFn(ctx);
+  if (daemonMutate !== null) await daemonMutate({ operation, behavior, rule });
+  const snapshot = await loadPermissionRulesSnapshot(env);
+  await registry.transact((current) => ({
+    next: applyPermissionRulesSnapshot(current, daemonMutate === null ? snapshot : {
+      ...snapshot, bypassPermissionsModeDisabled: false, disableAutoMode: false,
+    }),
+    result: () => undefined,
+  }));
+}
+
 async function addRuleFromCommand(
   argsRaw: string,
   registry: PermissionModeRegistry,
@@ -430,7 +451,7 @@ async function addRuleFromCommand(
   if (persistTo) {
     if (behavior === "allow" && persistTo !== "userSettings") {
       persistNote =
-        " (session only — repository files cannot store permission approvals)";
+        " (session only: repository files cannot store permission approvals)";
     } else {
       const wrote = await addPermissionRulesToConfig({
         destination: persistTo,
@@ -438,9 +459,12 @@ async function addRuleFromCommand(
         rules: [ruleValue],
         env: persistenceEnv!,
       });
+      if (wrote) {
+        await reconcilePersistedRuleChange(registry, ctx, persistenceEnv!, "add", behavior, display);
+      }
       persistNote = wrote
         ? ` (persisted to ${persistTo})`
-        : ` (persist skipped — managed settings or no writable target)`;
+        : ` (persist skipped: managed settings or no writable target)`;
     }
   }
 
@@ -495,6 +519,7 @@ async function removeRuleFromCommand(
       rule,
       env: persistenceEnv!,
     });
+    await reconcilePersistedRuleChange(registry, ctx, persistenceEnv!, "remove", behavior, display);
     persistNote = removed
       ? ` (deleted from ${persistTo})`
       : ` (not found in ${persistTo})`;
@@ -737,7 +762,7 @@ async function handleAcceptBypassSubcommand(
   // proceed with the bypass activation in this session.
   let persistNote = "";
   if (configStore === null) {
-    persistNote = " (persist skipped — runtime-state authority unavailable)";
+    persistNote = " (persist skipped: runtime-state authority unavailable)";
   } else {
     try {
       recordBypassPermissionsConsent(
@@ -824,7 +849,12 @@ export const permissionsCommand: SlashCommand = {
       }
       const raw = ctx.argsRaw.trim();
       if (raw === "") {
-        if (openPermissionsMenu(ctx, registry.current(), permissionsMenuController(registry, ctx))) {
+        if (
+          typeof ctx.appState?.setToolJSX === "function" &&
+          (await import("./permissions-menu.js")).openPermissionsMenu(
+            ctx, registry.current(), permissionsMenuController(registry, ctx),
+          )
+        ) {
           return { kind: "skip" };
         }
         return { kind: "text", text: formatRuleList(registry.current()) };
@@ -835,7 +865,12 @@ export const permissionsCommand: SlashCommand = {
 
       switch (sub) {
         case "list":
-          if (openPermissionsMenu(ctx, registry.current(), permissionsMenuController(registry, ctx))) {
+          if (
+            typeof ctx.appState?.setToolJSX === "function" &&
+            (await import("./permissions-menu.js")).openPermissionsMenu(
+              ctx, registry.current(), permissionsMenuController(registry, ctx),
+            )
+          ) {
             return { kind: "skip" };
           }
           return { kind: "text", text: formatRuleList(registry.current()) };

@@ -16,6 +16,12 @@ vi.mock("../../utils/effort.js", () => ({
   getDisplayedEffortLevelForContext: (_model: string, effortValue: string | undefined) =>
     effortValue ?? "medium",
   modelSupportsEffortForContext: (model: string) => model !== "basic-model",
+  getSessionEffortLabelForContext: (model: string, effortValue: string | undefined) =>
+    effortValue === "none" || (effortValue === undefined && model === "no-reasoning-default")
+      ? "effort off"
+      : effortValue === undefined && model === "unknown-default"
+        ? null
+        : `${effortValue ?? "medium"} effort`,
 }));
 
 describe("EffortIndicator", () => {
@@ -25,6 +31,18 @@ describe("EffortIndicator", () => {
     );
     expect(getEffortNotificationText(undefined, "reasoning-model", TEST_REMOTE_AUTH_SESSION_CONTEXT)).toBe(
       `${EFFORT_MEDIUM} medium · /effort`,
+    );
+ 
+    // A model whose native default is no reasoning reads "off", not a tier.
+    expect(getEffortNotificationText(undefined, "no-reasoning-default", TEST_REMOTE_AUTH_SESSION_CONTEXT)).toBe(
+      "effort off · /effort",
+    );
+    expect(getEffortNotificationText("high", "no-reasoning-default", TEST_REMOTE_AUTH_SESSION_CONTEXT)).toBe(
+      `${EFFORT_HIGH} high · /effort`,
+    );
+    // An unknown default is named, never shown as a guessed tier.
+    expect(getEffortNotificationText(undefined, "unknown-default", TEST_REMOTE_AUTH_SESSION_CONTEXT)).toBe(
+      "model default · /effort",
     );
   });
 

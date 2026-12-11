@@ -1,3 +1,7 @@
+import { SessionWriteBehindQueue, registerSessionWriteBehind, drainRolloutWriteBehind } from "./write-behind.js";
+import { isLegacyConfiguredCacheWithinCeiling, recoveryPendingLineCeiling } from "../state/session-configured-cache.js";
+import { assertOneShotRecoverable, beginOneShotWriter, consumeOneShotSeal, supportsRelaxedOneShot, withOneShotWriteScope, type OneShotWriterAuthority } from "../durability/one-shot-durability.js";
+import { DEFERRED_SYNC_INTERVAL_MS, openTurnDurabilityScope, type TurnDurabilityRelease } from "../durability/turn-durability.js";
 /**
  * Session on-disk store — owns the rollout JSONL file, its fsync
  * guarantees, flock acquisition, atomic write-then-rename, and the
@@ -20,8 +24,9 @@
  *        advisory lock on the rollout sidecar lockfile via an atomic
  *        link-based handoff (tmp create + `link(tmp, lock)` — atomic
  *        even over NFS) and stores `{pid, startNs}` so the holder's
- *        identity survives PID reuse. Live-PID reclaim is refused
- *        unconditionally; EWOULDBLOCK → SessionLockedError.
+ *        identity survives PID reuse. A same-PID lock is reclaimed only
+ *        with proof that it predates this process; otherwise a live
+ *        PID produces SessionLockedError.
  *   I-24 (atomic write-then-rename) — whole-file rewrites (session
  *        metadata re-append after compaction, schema migrations,
  *        checkpoint-style flushes) go through `rewriteAtomically()`:
@@ -53,6 +58,7 @@ import {
   existsSync,
   fstatSync,
   ftruncateSync,
+  fsync as fsyncInBackground,
   fsyncSync,
   linkSync,
   lstatSync,
@@ -84,6 +90,7 @@ import {
   MAX_RECOVERY_CANONICAL_LINE_BYTES,
   RECOVERY_SCAN_CHUNK_BYTES,
 } from "../state/recovery-contract.js";
+import { StrictCanonicalJournalValidator } from "../state/recovery-journal-contract.js";
 import { monotonicMs } from "./_deps/utils.js";
 import {
   ROLLOUT_SCHEMA_VERSION,
@@ -125,6 +132,63 @@ import {
 } from "./serialization-size.js";
 
 export const I4_FSYNC_RETRY_MS = 100;
+
+/** What a rollout mirror learns about one committed append. */
+export interface RolloutCommitNotice {
+  /**
+   * The append was written while a turn of this journal is open (turn-scoped
+   * durability). A mirror may then catch up later in the turn instead of at
+   * once; outside a turn every commit is mirrored when it happens.
+   */
+  readonly withinTurn: boolean;
+}
+
+/**
+ * Durable events that keep their fsync inside a turn (turn-scoped
+ * durability). A turn's end is the turn boundary. The others are records
+ * another store or session commits a reference to right after this append:
+ * effect intents, results and reviews and the run lifecycle events are
+ * projected into SQLite as "already fsync-committed", sub-agent receipts are
+ * read across sessions, and compaction, artifact, approval and protocol
+ * records order other files against the journal. Recovery relies on the
+ * journal never being behind those projections after an OS crash or power
+ * loss, so they stay write-ahead. Everything else a turn writes between its
+ * steps (admission and usage projections, whose SQLite source commits first,
+ * checkpoints, submissions, errors, plan markers, model items) commits with
+ * write().
+ */
+const SYNCED_IN_TURN_EVENT_TYPES: ReadonlySet<string> = new Set([
+  "turn_complete",
+  "turn_aborted",
+  "turn_failed",
+  "turn_resumed",
+  "effect_intent",
+  "effect_result",
+  "effect_unknown_outcome",
+  "effect_review_resolved",
+  "run_startup_activated",
+  "run_runtime_settings_changed",
+  "run_terminal",
+  "run_reopened",
+  "run_suspended",
+  "run_resumed",
+  "run_cancel_requested",
+  "subagent_task_admitted",
+  "subagent_turn_outcome",
+  "subagent_funds_notice",
+  "artifact_intent",
+  "artifact_committed",
+  "request_permissions",
+  "permission_decision",
+  "context_compacted",
+  "history_cleared",
+  "transcript_epoch",
+  "recovery_decision",
+  "protocol_claim",
+  "protocol_settle",
+  "protocol_slash",
+  "protocol_stake",
+]);
 const I83_SUSPEND_DETECTION_MS = 10_000;
 
 type RolloutPhysicalLineExclusion = {
@@ -139,6 +203,322 @@ type RolloutPhysicalLineExclusion = {
       readonly payloadKind: CompactionPayloadKind;
     }
 );
+
+function isCompactionPayloadKind(
+  value: string | undefined,
+): value is CompactionPayloadKind {
+  return (
+    value === "active_history_refs" ||
+    value === "source_history" ||
+    value === "final_summary" ||
+    value === "summary_dag" ||
+    value === "replacement_history"
+  );
+}
+
+type PhysicalRolloutRecord = {
+  readonly type: string;
+  readonly payload: Record<string, unknown> | undefined;
+};
+
+type LiveHistoryOrdinalSpan = {
+  readonly first_sequence: number;
+  readonly last_sequence: number;
+};
+
+function parsePhysicalRolloutRecord(decoded: string): PhysicalRolloutRecord | undefined {
+  let value: unknown;
+  try {
+    value = JSON.parse(decoded);
+  } catch {
+    return undefined;
+  }
+  if (typeof value !== "object" || value === null) return undefined;
+  const type = (value as { readonly type?: unknown }).type;
+  if (typeof type !== "string") return undefined;
+  const payload = (value as { readonly payload?: unknown }).payload;
+  if (typeof payload !== "object" || payload === null) return { type, payload: undefined };
+  return { type, payload: payload as Record<string, unknown> };
+}
+
+function physicalStringField(
+  payload: Record<string, unknown> | undefined,
+  key: string,
+): string | undefined {
+  if (payload === undefined) return undefined;
+  const value = payload[key];
+  return typeof value === "string" ? value : undefined;
+}
+
+function tryReadCompactionRecord(
+  type: "compaction_intent" | "compaction_failed" | "compaction_source_release",
+  payload: Record<string, unknown> | undefined,
+) {
+  if (payload === undefined) return undefined;
+  try {
+    return readCompactionRolloutPayload(type, payload);
+  } catch {
+    return undefined;
+  }
+}
+
+function intentSourceSpan(
+  payload: Record<string, unknown> | undefined,
+): LiveHistoryOrdinalSpan | undefined {
+  const intent = tryReadCompactionRecord("compaction_intent", payload);
+  if (intent === undefined || !("source" in intent)) return undefined;
+  return {
+    first_sequence: intent.source.first_sequence,
+    last_sequence: intent.source.last_sequence,
+  };
+}
+
+function assertPhysicalExclusionMatch(
+  exclusion: RolloutPhysicalLineExclusion,
+  physical: Buffer,
+  decoded: string,
+  digestDomain: string,
+): void {
+  const record = parsePhysicalRolloutRecord(decoded);
+  const digest = createHash("sha256")
+    .update(digestDomain, "utf8")
+    .update(physical)
+    .digest("hex");
+  const attemptId = physicalStringField(record?.payload, "attempt_id");
+  const payloadKind = physicalStringField(record?.payload, "payload_kind");
+  if (
+    physical.byteLength !== exclusion.encodedBytes ||
+    digest !== exclusion.sha256 ||
+    record?.type !== exclusion.itemType ||
+    (exclusion.itemType === "compaction_payload_chunk" &&
+      (attemptId !== exclusion.attemptId ||
+        payloadKind !== exclusion.payloadKind))
+  ) {
+    throw new Error(
+      "physical-row exclusion no longer matches canonical source",
+    );
+  }
+}
+
+type FailedPayloadChunkRef = {
+  readonly lineNumber: number;
+  readonly physical: Buffer;
+  readonly attemptId: string;
+  readonly payloadKind: CompactionPayloadKind;
+};
+
+type FailedPayloadScan = {
+  readonly validatedFailedAttemptIds: Set<string>;
+  readonly committedAttemptIds: Set<string>;
+  readonly rollbackAttemptIds: Set<string>;
+  readonly releasedAttemptIds: Set<string>;
+  readonly intentSpans: Map<string, LiveHistoryOrdinalSpan>;
+  readonly chunks: FailedPayloadChunkRef[];
+};
+
+function emptyFailedPayloadScan(): FailedPayloadScan {
+  return {
+    validatedFailedAttemptIds: new Set<string>(),
+    committedAttemptIds: new Set<string>(),
+    rollbackAttemptIds: new Set<string>(),
+    releasedAttemptIds: new Set<string>(),
+    intentSpans: new Map<string, LiveHistoryOrdinalSpan>(),
+    chunks: [],
+  };
+}
+
+function forEachPhysicalRolloutLine(
+  bytes: Buffer,
+  visit: (
+    lineNumber: number,
+    physical: Buffer,
+    record: PhysicalRolloutRecord,
+  ) => void,
+): void {
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  let lineNumber = 0;
+  let start = 0;
+  for (let offset = 0; offset < bytes.byteLength; offset += 1) {
+    if (bytes[offset] !== 0x0a) continue;
+    lineNumber += 1;
+    const physical = bytes.subarray(start, offset + 1);
+    start = offset + 1;
+    const record = parsePhysicalRolloutRecord(
+      decoder.decode(physical.subarray(0, physical.byteLength - 1)),
+    );
+    if (record === undefined) continue;
+    visit(lineNumber, physical, record);
+  }
+}
+
+function noteIntentSpan(
+  record: PhysicalRolloutRecord,
+  attemptId: string | undefined,
+  intentSpans: Map<string, LiveHistoryOrdinalSpan>,
+): void {
+  if (record.type !== "compaction_intent" || attemptId === undefined) return;
+  const span = intentSourceSpan(record.payload);
+  if (span === undefined) return;
+  intentSpans.set(attemptId, span);
+}
+
+function noteSchemaAttempt(
+  record: PhysicalRolloutRecord,
+  type: "compaction_failed" | "compaction_source_release",
+  attemptIds: Set<string>,
+): void {
+  if (record.type !== type) return;
+  const parsed = tryReadCompactionRecord(type, record.payload);
+  if (parsed === undefined) return;
+  attemptIds.add(parsed.attempt_id);
+}
+
+function noteTerminalAttempt(
+  record: PhysicalRolloutRecord,
+  attemptId: string | undefined,
+  committedAttemptIds: Set<string>,
+  rollbackAttemptIds: Set<string>,
+): void {
+  if (attemptId === undefined) return;
+  if (record.type === "compaction_committed") {
+    committedAttemptIds.add(attemptId);
+    return;
+  }
+  if (record.type === "compaction_rollback_committed") {
+    rollbackAttemptIds.add(attemptId);
+  }
+}
+
+function notePayloadChunk(
+  lineNumber: number,
+  physical: Buffer,
+  record: PhysicalRolloutRecord,
+  attemptId: string | undefined,
+  chunks: FailedPayloadChunkRef[],
+): void {
+  if (record.type !== "compaction_payload_chunk") return;
+  if (attemptId === undefined) return;
+  const payloadKind = physicalStringField(record.payload, "payload_kind");
+  if (!isCompactionPayloadKind(payloadKind)) return;
+  chunks.push({
+    lineNumber,
+    physical,
+    attemptId,
+    payloadKind,
+  });
+}
+
+function noteFailedPayloadLine(
+  lineNumber: number,
+  physical: Buffer,
+  record: PhysicalRolloutRecord,
+  scan: FailedPayloadScan,
+): void {
+  const attemptId = physicalStringField(record.payload, "attempt_id");
+  noteIntentSpan(record, attemptId, scan.intentSpans);
+  noteSchemaAttempt(
+    record,
+    "compaction_source_release",
+    scan.releasedAttemptIds,
+  );
+  noteSchemaAttempt(record, "compaction_failed", scan.validatedFailedAttemptIds);
+  noteTerminalAttempt(
+    record,
+    attemptId,
+    scan.committedAttemptIds,
+    scan.rollbackAttemptIds,
+  );
+  notePayloadChunk(lineNumber, physical, record, attemptId, scan.chunks);
+}
+
+function unreleasedIntentSpans(
+  intentSpans: ReadonlyMap<string, LiveHistoryOrdinalSpan>,
+  releasedAttemptIds: ReadonlySet<string>,
+): LiveHistoryOrdinalSpan[] {
+  const unreleasedIntentRefs: LiveHistoryOrdinalSpan[] = [];
+  for (const [attemptId, span] of intentSpans) {
+    if (releasedAttemptIds.has(attemptId)) continue;
+    unreleasedIntentRefs.push(span);
+  }
+  return unreleasedIntentRefs;
+}
+
+function exclusionsForFailedChunks(
+  chunks: readonly FailedPayloadChunkRef[],
+  scan: FailedPayloadScan,
+  digestDomain: string,
+): RolloutPhysicalLineExclusion[] {
+  const exclusions: RolloutPhysicalLineExclusion[] = [];
+  for (const chunk of chunks) {
+    // References are canonical recovery authority, including the automatic
+    // failure guard after SQLite loss. Keep them even for failed attempts.
+    if (chunk.payloadKind === "active_history_refs") continue;
+    if (!scan.validatedFailedAttemptIds.has(chunk.attemptId)) continue;
+    if (scan.committedAttemptIds.has(chunk.attemptId)) continue;
+    if (scan.rollbackAttemptIds.has(chunk.attemptId)) continue;
+    exclusions.push({
+      lineNumber: chunk.lineNumber,
+      encodedBytes: chunk.physical.byteLength,
+      sha256: createHash("sha256")
+        .update(digestDomain, "utf8")
+        .update(chunk.physical)
+        .digest("hex"),
+      itemType: "compaction_payload_chunk",
+      attemptId: chunk.attemptId,
+      payloadKind: chunk.payloadKind,
+    });
+  }
+  return exclusions;
+}
+
+function collectFailedPayloadRepair(
+  bytes: Buffer,
+  digestDomain: string,
+): {
+  readonly exclusions: RolloutPhysicalLineExclusion[];
+  readonly unreleasedIntentRefs: LiveHistoryOrdinalSpan[];
+} {
+  const scan = emptyFailedPayloadScan();
+  forEachPhysicalRolloutLine(bytes, (lineNumber, physical, record) => {
+    noteFailedPayloadLine(lineNumber, physical, record, scan);
+  });
+  return {
+    exclusions: exclusionsForFailedChunks(scan.chunks, scan, digestDomain),
+    unreleasedIntentRefs: unreleasedIntentSpans(
+      scan.intentSpans,
+      scan.releasedAttemptIds,
+    ),
+  };
+}
+
+function highestLastSequence(
+  refs: readonly LiveHistoryOrdinalSpan[],
+): number | undefined {
+  let highest: number | undefined;
+  for (const ref of refs) {
+    if (highest === undefined || ref.last_sequence > highest) {
+      highest = ref.last_sequence;
+    }
+  }
+  return highest;
+}
+
+/**
+ * Drop only failed-payload lines that sit strictly after every live pin ordinal.
+ * Earlier deletions shift physical source sequences and break retention pins.
+ */
+function exclusionsSafeForLiveOrdinals(
+  exclusions: readonly RolloutPhysicalLineExclusion[],
+  liveHistoryRefs: readonly LiveHistoryOrdinalSpan[],
+): readonly RolloutPhysicalLineExclusion[] {
+  const maxLiveOrdinal = highestLastSequence(liveHistoryRefs);
+  if (exclusions.length === 0 || maxLiveOrdinal === undefined) {
+    return exclusions;
+  }
+  return exclusions.filter(
+    (exclusion) => exclusion.lineNumber > maxLiveOrdinal,
+  );
+}
 
 // OOM: bound the per-session monotonic indices (`toolResultBytesByTurn`,
 // `tokenEstimateByTurn`, `toolCallTurnIds`, `offsetsBySeq`). These are advisory
@@ -385,7 +765,7 @@ export class SchemaMismatchError extends Error {
     public readonly runtimeVersion: number,
   ) {
     super(
-      `rollout schema v${rolloutVersion} is newer than runtime v${runtimeVersion} — ` +
+      `rollout schema v${rolloutVersion} is newer than runtime v${runtimeVersion}: ` +
         `please use /fork to migrate or upgrade @tetsuo-ai/runtime`,
     );
     this.name = "SchemaMismatchError";
@@ -479,9 +859,28 @@ function maxEventSeqInRollout(path: string): EventSeq {
   }
 }
 
-function maxEventSeqInRolloutFd(fd: number): EventSeq {
+function maxEventSeqInRolloutFd(fd: number, strict = false): EventSeq {
   let maxSeq: EventSeq = 0;
   const chunk = Buffer.allocUnsafe(64 * 1024);
+  if (strict) {
+    const validator = new StrictCanonicalJournalValidator({
+      retainRecords: false,
+      onRecord: record => {
+        if (record.item.type !== "event_msg") return;
+        const seq = validEventSeq(record.item.payload.seq);
+        if (seq !== undefined) maxSeq = Math.max(maxSeq, seq);
+      },
+    });
+    let offset = 0;
+    for (;;) {
+      const count = readSync(fd, chunk, 0, chunk.byteLength, offset);
+      if (count === 0) break;
+      validator.push(chunk.subarray(0, count));
+      offset += count;
+    }
+    validator.finish();
+    return maxSeq;
+  }
   let pending = Buffer.alloc(0);
   let position = 0;
   const inspect = (lineBytes: Buffer): void => {
@@ -502,14 +901,21 @@ function maxEventSeqInRolloutFd(fd: number): EventSeq {
     if (bytesRead === 0) break;
     position += bytesRead;
     pending = Buffer.concat([pending, chunk.subarray(0, bytesRead)]);
-    if (pending.byteLength > MAX_RECOVERY_CANONICAL_LINE_BYTES) {
-      throw new Error("canonical rollout row exceeds its recovery byte limit");
-    }
     for (;;) {
       const newline = pending.indexOf(0x0a);
       if (newline < 0) break;
+      if (newline > MAX_RECOVERY_CANONICAL_LINE_BYTES &&
+        !isLegacyConfiguredCacheWithinCeiling(pending.subarray(0, newline), MAX_RECOVERY_CANONICAL_LINE_BYTES)) {
+        throw new Error("canonical rollout row exceeds its recovery byte limit");
+      }
       inspect(pending.subarray(0, newline));
       pending = pending.subarray(newline + 1);
+    }
+    // The read chunk can contain the end of a valid near-limit row and the
+    // beginning of its successor. Apply the cap to individual rows, not to
+    // their combined read buffer. Unfinished rows remain equally bounded.
+    if (pending.byteLength > recoveryPendingLineCeiling(pending, MAX_RECOVERY_CANONICAL_LINE_BYTES)) {
+      throw new Error("canonical rollout row exceeds its recovery byte limit");
     }
   }
   if (pending.byteLength > 0) inspect(pending);
@@ -539,10 +945,9 @@ interface LockRecord {
    * wall-clock `Date.now()` stringified start so two AgenC processes
    * with the same PID (rare but possible after PID reuse, or in CI
    * fixtures that fork child Node processes) carry distinct start
-   * identifiers. The session-start identity is used ONLY for forensic
-   * logging — the actual "is this lock alive" check refuses to
-   * reclaim any lock whose PID is currently alive, regardless of
-   * startNs value.
+   * identifiers. On Linux the monotonic stamp, together with the wall
+   * timestamp, can prove a same-PID lock predates the current process.
+   * An unproved live holder is never reclaimed.
    */
   readonly startNs: string;
   readonly acquiredAtIso: string;
@@ -559,12 +964,10 @@ interface LockRecord {
  *     volume hardlinks; we fall back to `openSync(path, 'wx')` which
  *     is itself atomic on NTFS.
  *
- *   - Identity record: `{pid, startNs}`. The startNs field is a
- *     forensic aid; the liveness decision is PID-based and *refuses*
- *     to reclaim a lock whose PID is alive (`kill(pid, 0)` returns
- *     without ENOSRCH). This is strictly stronger than a pure PID
- *     sidecar: the caller cannot trick us into reclaiming a live
- *     lock by claiming to be the same process — we never check that.
+ *   - Identity record: `{pid, startNs, acquiredAtIso}`. Live PIDs are
+ *     protected unless both legacy acquisition clocks prove that a
+ *     same-PID record predates this process. This handles a daemon PID
+ *     reused after restart without admitting another store in the daemon.
  *
  *   - No `proper-lockfile` dep, no `fs-ext` native binding. Adding a
  *     dep for this was considered and rejected because (a) the
@@ -575,8 +978,8 @@ interface LockRecord {
  *
  *   1. The tmp+link dance is atomic on NFS where `open(O_EXCL)` is
  *      not reliable.
- *   2. Live-PID reclaim is never allowed; stale reclaim only proceeds
- *      when `kill(pid, 0)` reports ESRCH.
+ *   2. Stale reclaim requires a dead PID or proof that a same-PID
+ *      record belongs to an earlier process lifetime.
  *   3. The lock payload is structured so future diagnostic tools
  *      (agenc doctor) can show who is holding the rollout.
  */
@@ -603,10 +1006,13 @@ export class SessionLock {
       const existing = this.readLockRecord();
       if (existing !== null) {
         // Lock file exists. Decide if we can reclaim.
-        if (processIsAlive(existing.pid)) {
+        if (
+          processIsAlive(existing.pid) &&
+          !sessionLockPredatesCurrentProcess(existing)
+        ) {
           throw new SessionLockedError(existing.pid, this.lockPath);
         }
-        // Stale holder (PID dead). Remove and retry.
+        // Dead holder, or the current PID reused after the holder exited.
         try {
           unlinkSync(this.lockPath);
         } catch (err) {
@@ -813,10 +1219,58 @@ export class SessionLockedError extends Error {
     public readonly lockPath: string,
   ) {
     super(
-      `session locked by pid ${holderPid} (${lockPath}) — another AgenC process owns this session`,
+      `session locked by pid ${holderPid} (${lockPath}); another AgenC process owns this session`,
     );
     this.name = "SessionLockedError";
   }
+}
+
+// Sample clocks before uptime so scheduling delays only make these bounds
+// earlier. Keep a full second of slack for timer precision and startup skew.
+// Linux hrtime uses the system monotonic clock, shared across Node processes.
+const lockProcessMonotonicSample = process.hrtime.bigint();
+const lockProcessWallSample = Date.now();
+const lockProcessUptime = process.uptime();
+const lockProcessStartMonotonicLowerBound =
+  lockProcessMonotonicSample - BigInt(Math.ceil(lockProcessUptime * 1e9)) - 1_000_000_000n;
+const lockProcessStartWallLowerBound =
+  lockProcessWallSample - lockProcessUptime * 1_000 - 1_000;
+
+type SessionLockHolder = {
+  readonly pid?: unknown;
+  readonly startNs?: unknown;
+  readonly acquiredAtIso?: unknown;
+};
+
+/** PID equality alone cannot establish ownership after a cold daemon restart. */
+export function sessionLockIsLiveInCurrentProcess(record: SessionLockHolder): boolean {
+  return record.pid === process.pid && !sessionLockPredatesCurrentProcess(record);
+}
+
+function sessionLockPredatesCurrentProcess(record: SessionLockHolder): boolean {
+  // For other PIDs, platforms or legacy/unreadable stamps, retain the
+  // conservative PID liveness rule. Never infer staleness from wall time alone.
+  if (
+    process.platform !== "linux" ||
+    record.pid !== process.pid ||
+    typeof record.startNs !== "string" ||
+    typeof record.acquiredAtIso !== "string"
+  ) {
+    return false;
+  }
+  const stamp = /^(\d{1,16})-(\d{1,24})$/u.exec(record.startNs);
+  if (stamp === null) return false;
+  const createdAt = Number(stamp[1]);
+  const acquiredAt = Date.parse(record.acquiredAtIso);
+  const monotonicCreatedAt = BigInt(stamp[2]!);
+  return (
+    Number.isSafeInteger(createdAt) && createdAt > 0 &&
+    createdAt < lockProcessStartWallLowerBound &&
+    Number.isFinite(acquiredAt) && acquiredAt >= createdAt &&
+    acquiredAt < lockProcessStartWallLowerBound &&
+    monotonicCreatedAt > 0n &&
+    monotonicCreatedAt < lockProcessStartMonotonicLowerBound
+  );
 }
 
 function processIsAlive(pid: number): boolean {
@@ -974,6 +1428,11 @@ function hydrateManifestCompactionItems(
         : [],
     ),
   );
+  const failedAttemptIds = new Set(
+    items.flatMap((item) =>
+      item.type === "compaction_failed" ? [item.payload.attempt_id] : [],
+    ),
+  );
   const payloadChunks = (
     manifest: Parameters<typeof reconstructCompactionPayloadV1>[0],
   ): readonly CompactionPayloadChunkV1[] =>
@@ -1013,7 +1472,8 @@ function hydrateManifestCompactionItems(
       );
       if (
         sourceHistoryChunks.length > 0 ||
-        !releasedAttemptIds.has(persisted.attempt_id)
+        (!releasedAttemptIds.has(persisted.attempt_id) &&
+          !failedAttemptIds.has(persisted.attempt_id))
       ) {
         const sourceHistory = reconstruct(persisted.source_history_manifest);
         readCompactionRolloutPayload("compaction_rollback_committed", {
@@ -1204,6 +1664,8 @@ function truncateCorruptTailFd(
 // ─────────────────────────────────────────────────────────────────────
 
 export interface SessionStoreOpts {
+  readonly relaxedOneShot?: boolean;
+  readonly checkpointOneShot?: () => void;
   readonly cwd: string;
   readonly sessionId: string;
   readonly agencVersion: string;
@@ -1406,6 +1868,16 @@ export interface AppendOptions {
   readonly turnId?: string;
 }
 
+/**
+ * What became of an item offered with `SessionStore.offerRollout`. When the
+ * append failed, `taken` says whether the store still has the item: offering a
+ * taken item again would write it twice, and an item that was not taken is
+ * still the caller's to write.
+ */
+export type RolloutOffer =
+  | { readonly appended: true }
+  | { readonly appended: false; readonly taken: boolean; readonly error: unknown };
+
 export interface CompactionIndexSnapshot {
   readonly toolResultBytesByTurn: ReadonlyMap<string, number>;
   readonly tokenEstimateByTurn?: ReadonlyMap<string, number>;
@@ -1427,6 +1899,19 @@ export interface SessionStoreDiagnostic {
 }
 
 export class SessionStore {
+  private oneShotFastMode = false;
+  finishOneShotFastMode(): void {
+    this.oneShotFastMode = false;
+    this.writeBehind.oneShotBuffering = false;
+    if (!this.flushBatch(true)) throw new Error("cannot leave fast mode without flushing its transcript");
+  }
+  enableOneShotFastMode(): void {
+    if (!this.opened || this.closed) throw new Error("fast mode requires an open session store");
+    this.oneShotFastMode = true;
+    this.writeBehind.oneShotBuffering = true;
+  }
+  readonly writeBehind = new SessionWriteBehindQueue();
+  private unregisterWriteBehind: (() => void) | undefined;
   readonly cwd: string;
   readonly sessionId: string;
   readonly agencVersion: string;
@@ -1470,7 +1955,9 @@ export class SessionStore {
   private flushDepth = 0;
   private readonly deferredFlushDiagnostics: SessionStoreDiagnostic[] = [];
   /** Best-effort mirror notification after rollout bytes are appended. */
-  private onRolloutCommitted?: (rolloutPath: string) => void;
+  private onRolloutCommitted?: (rolloutPath: string, commit: RolloutCommitNotice) => void;
+  /** An in-turn commit was announced and no out-of-turn notice followed it yet. */
+  private inTurnCommitsUnannounced = false;
   /**
    * I-38 async fsync retries currently in flight. Tracked so `close()`
    * can wait for them to settle (or so tests can await completion).
@@ -1492,9 +1979,27 @@ export class SessionStore {
     length: number,
   ) => number = (fd, buffer, offset, length) =>
     writeSync(fd, buffer, offset, length);
+  /** Background half of {@link fsyncImpl}; a seam for the same reason. */
+  private fsyncInBackgroundImpl: (
+    fd: number,
+    callback: (error: NodeJS.ErrnoException | null) => void,
+  ) => void = fsyncInBackground;
+  /**
+   * Turn-scoped durability: open turn scopes (see `deferSyncsForTurn`), the
+   * number of durable flushes written without fsync, and how many of those
+   * the newest fsync of the file covers.
+   */
+  private turnSyncDeferrals = 0;
+  private deferredWrites = 0;
+  private syncedDeferredWrites = 0;
+  private deferredSyncTimer: ReturnType<typeof setTimeout> | undefined;
+  private backgroundSyncInFlight = false;
   /** Exact pre-append boundary whose rollback could not be durably proven. */
   private uncertainAppendStart: number | undefined;
   private readonly trajectoryExport: TrajectoryExportSink;
+  private readonly relaxedOneShotRequested: boolean;
+  private readonly checkpointOneShot: (() => void) | undefined;
+  private oneShotWriter: OneShotWriterAuthority | undefined;
   private readonly explicitResumeRolloutPath: boolean;
   private readonly resumeRolloutLease: ResumeRolloutDescriptorLease | undefined;
   private resumeSourceIdentity: ResumeSourceIdentity | undefined;
@@ -1504,6 +2009,8 @@ export class SessionStore {
   private resumeSourceFaulted = false;
   /** Exact source bytes most recently read through the lifetime fd. */
   private lastBoundReadProof: ResumeSourceReadProof | undefined;
+  /** Only terminal identities survive parsing, never the full hydrated history. */
+  private terminalRunCache: { readonly digest: string; readonly keys: ReadonlySet<string> } | undefined;
   private readonly beforeBoundResumeRewritePublishForTestingOnly?: () => void;
   private readonly boundResumeRewriteRename: (from: string, to: string) => void;
   private readonly afterBoundResumeRewriteStepForTestingOnly?: SessionStoreOpts["afterBoundResumeRewriteStepForTestingOnly"];
@@ -1530,6 +2037,11 @@ export class SessionStore {
       throw new Error(
         "resume rollout descriptor lease does not match its path",
       );
+    }
+    this.relaxedOneShotRequested = opts.relaxedOneShot === true && supportsRelaxedOneShot();
+    this.checkpointOneShot = opts.checkpointOneShot;
+    if (this.relaxedOneShotRequested && (opts.resume || opts.resumeRolloutPath !== undefined || this.checkpointOneShot === undefined)) {
+      throw new Error("relaxed one-shot requires a fresh run and a final SQLite checkpoint");
     }
     this.cwd = opts.cwd;
     this.sessionId = opts.sessionId;
@@ -1653,8 +2165,10 @@ export class SessionStore {
    */
   open(meta: Omit<SessionMetaLine, "rolloutSchemaVersion">): void {
     if (this.opened) return;
+    drainRolloutWriteBehind(this.rolloutPath);
     let resumeFdToClose: number | undefined;
     this.lock.acquire();
+    this.unregisterWriteBehind = registerSessionWriteBehind(this.rolloutPath, this.writeBehind);
     try {
       if (this.explicitResumeRolloutPath || existsSync(this.rolloutPath)) {
         // Keep the no-follow descriptor open across metadata validation, tail
@@ -1669,6 +2183,8 @@ export class SessionStore {
               )
           : undefined;
         resumeFdToClose = resumeHandle?.fd;
+        assertOneShotRecoverable(this.rolloutPath, resumeHandle?.fd);
+        if (this.relaxedOneShotRequested) throw new Error("relaxed one-shot cannot reuse an existing rollout");
         if (resumeHandle !== undefined) {
           this.resumeSourceIdentity = resumeHandle.identity;
         }
@@ -1685,6 +2201,7 @@ export class SessionStore {
             "resume rollout source does not match the requested session id and cwd",
           );
         }
+        consumeOneShotSeal(this.rolloutPath, resumeHandle?.fd);
         this.lastSessionMeta = existingMeta;
         const truncResult =
           resumeHandle === undefined
@@ -1763,7 +2280,12 @@ export class SessionStore {
         const rolloutSeq =
           resumeHandle === undefined
             ? maxEventSeqInRollout(this.rolloutPath)
-            : maxEventSeqInRolloutFd(resumeHandle.fd);
+            : maxEventSeqInRolloutFd(
+                resumeHandle.fd,
+                // Older schema headers still need the existing migration
+                // before they can pass the current canonical validator.
+                existingMeta.rolloutSchemaVersion === ROLLOUT_SCHEMA_VERSION,
+              );
         if (rolloutSeq > this.lastSeqWritten) {
           this.lastSeqWritten = rolloutSeq;
         }
@@ -1805,6 +2327,20 @@ export class SessionStore {
         this.trajectoryExport.writeItems([item]);
         this.lastSessionMeta = sessionMeta;
       }
+      if (this.relaxedOneShotRequested) {
+        if (this.degraded.isDegraded || this.pendingFsyncRetries.size > 0) throw new Error("one-shot metadata is not durably committed");
+        this.oneShotWriter = beginOneShotWriter({
+          rolloutPath: this.rolloutPath, runId: this.sessionId,
+          checkpoint: this.checkpointOneShot!,
+          flushAndSync: () => {
+            // Promotion is also a durability boundary: leave buffering before
+            // authenticating the prefix, and keep later appends synchronous.
+            if (this.oneShotFastMode) this.finishOneShotFastMode();
+            if (this.degraded.isDegraded || this.pendingFsyncRetries.size > 0) throw new Error("one-shot has unresolved persistence failures");
+            this.syncCanonicalTail();
+          },
+        });
+      }
       this.degraded.start();
       this.opened = true;
     } catch (err) {
@@ -1821,6 +2357,8 @@ export class SessionStore {
       } catch (cleanupError) {
         cleanupErrors.push(cleanupError);
       }
+      this.unregisterWriteBehind?.();
+      this.unregisterWriteBehind = undefined;
       if (cleanupErrors.length === 0) throw err;
       throw new AggregateError(
         [err, ...cleanupErrors],
@@ -1860,10 +2398,18 @@ export class SessionStore {
     this.onDiagnostic = listener;
     // Replay buffered diagnostics.
     const buffered = this.diagnosticsBuffer.splice(0);
-    for (const d of buffered) listener(d);
+    for (const d of buffered) this.deliverDiagnostic(d);
   }
 
   private deliverDiagnostic(d: SessionStoreDiagnostic): void {
+    if (this.writeBehind.hasFailed) {
+      // An async fsync retry can settle after the queue has failed, even
+      // after close. Retain its diagnostic without attempting another
+      // canonical append on the timer stack. The original failure remains
+      // sticky and every persistence/session barrier still reports it.
+      this.diagnosticsBuffer.push(d);
+      return;
+    }
     if (this.onDiagnostic) {
       this.onDiagnostic(d);
     } else {
@@ -1872,7 +2418,7 @@ export class SessionStore {
   }
 
   setOnRolloutCommitted(
-    listener: ((rolloutPath: string) => void) | undefined,
+    listener: ((rolloutPath: string, commit: RolloutCommitNotice) => void) | undefined,
   ): void {
     this.onRolloutCommitted = listener;
   }
@@ -1888,7 +2434,11 @@ export class SessionStore {
   private releaseDeferredFlushDiagnostics(): void {
     if (this.flushDepth !== 0) return;
     const deferred = this.deferredFlushDiagnostics.splice(0);
-    for (const d of deferred) this.deliverDiagnostic(d);
+    for (const d of deferred) {
+      if (this.writeBehind.draining) {
+        this.writeBehind.enqueue("persistence-diagnostic", () => this.deliverDiagnostic(d));
+      } else this.deliverDiagnostic(d);
+    }
   }
 
   /** Drain any buffered diagnostics. Used by tests. */
@@ -1906,6 +2456,16 @@ export class SessionStore {
    */
   setFsyncImplForTest(impl: (fd: number) => void): void {
     this.fsyncImpl = impl;
+  }
+
+  /** @internal Test seam for the background flush of turn-scoped durability. */
+  setBackgroundFsyncImplForTest(
+    impl: (
+      fd: number,
+      callback: (error: NodeJS.ErrnoException | null) => void,
+    ) => void,
+  ): void {
+    this.fsyncInBackgroundImpl = impl;
   }
 
   /** @internal Test seam for short-write recovery. */
@@ -1931,7 +2491,19 @@ export class SessionStore {
    * WITHOUT seq (sidecar synth or replay re-entry) remain deduped by `event.id`.
    */
   append(event: Event, opts: AppendOptions = {}): boolean {
+    if (this.oneShotFastMode) event = structuredClone(event);
+    this.writeBehind.assertHealthy();
     if (!this.opened || this.closed) return false;
+    if (this.writeBehind.deferring) {
+      const captured = structuredClone(event);
+      const options = { ...opts };
+      this.writeBehind.defer("canonical-event", () => {
+        const committed = withOneShotWriteScope(dirname(dirname(this.sessionDir)), this.sessionId,
+          () => this.append(captured, options));
+        if (!committed) throw new Error(`durable event ${captured.msg.type} was not fsync-committed`);
+      });
+      return true;
+    }
     this.lastBoundReadProof = undefined;
     // I-27: seq monotonicity check. Caller assigns via EventLog; we
     // just verify.
@@ -2012,6 +2584,46 @@ export class SessionStore {
    * batched and eventually flushed.
    */
   appendRollout(item: RolloutItem, opts: AppendOptions = {}): void {
+    this.appendRolloutItem(item, opts, undefined);
+  }
+
+  /**
+   * appendRollout for an item its caller keeps until this store has taken it,
+   * returning a failure instead of throwing it. The store has taken an item
+   * once it waits in a batch or in the write-behind queue, even when its write
+   * then fails: a durable write whose fsync fails has already appended its
+   * bytes, and one that meets a full disk waits in the degraded buffer. An item
+   * the store refused (a failed write-behind queue, a durable item for a closed
+   * store) or dropped unwritten with a write error that does not enter degraded
+   * mode was not taken.
+   */
+  offerRollout(item: RolloutItem, opts: AppendOptions = {}): RolloutOffer {
+    const custody = { taken: false };
+    try {
+      this.appendRolloutItem(item, opts, custody);
+      return { appended: true };
+    } catch (error) {
+      return { appended: false, taken: custody.taken, error };
+    }
+  }
+
+  private appendRolloutItem(
+    item: RolloutItem,
+    opts: AppendOptions,
+    custody: { taken: boolean } | undefined,
+  ): void {
+    if (this.oneShotFastMode) item = structuredClone(item);
+    this.writeBehind.assertHealthy();
+    if (this.writeBehind.deferring) {
+      const captured = structuredClone(item);
+      const options = { ...opts };
+      this.writeBehind.defer("canonical-rollout", () => {
+        withOneShotWriteScope(dirname(dirname(this.sessionDir)), this.sessionId,
+          () => this.appendRollout(captured, options));
+      });
+      if (custody !== undefined) custody.taken = true;
+      return;
+    }
     const durable =
       opts.durable === true ||
       (item.type === "event_msg" && isDurableEvent(item.payload));
@@ -2025,7 +2637,18 @@ export class SessionStore {
       this.batchOpenedAtMs = monotonicMs();
     }
     this.pending.push(item);
-    if (durable && !this.flushBatch(true)) {
+    if (custody !== undefined) custody.taken = true;
+    if (!durable) return;
+    let committed: boolean;
+    try {
+      committed = this.flushBatch(true);
+    } catch (error) {
+      // A write error that does not enter degraded mode drops the batch
+      // (flushBatchUntimed); an item still waiting in it stays taken.
+      if (custody !== undefined) custody.taken = this.pending.includes(item);
+      throw error;
+    }
+    if (!committed) {
       throw new Error("durable rollout item was not fsync-committed");
     }
   }
@@ -2036,6 +2659,9 @@ export class SessionStore {
    * for tests.
    */
   flushBatch(durable: boolean): boolean {
+    // Explicit one-shot crash contract: the complete run is buffered until close().
+    if (this.oneShotFastMode && !this.closed) return true;
+    this.writeBehind.barrier();
     // A slow flush (a large batch, or a durable fsync on a busy disk) stalls
     // the event loop that streams to every client, so it is worth reporting.
     // It must NOT go through this store's diagnostic channel:
@@ -2146,8 +2772,8 @@ export class SessionStore {
               level: "error",
               cause: "rollout_degraded",
               message: requeue
-                ? `${(err as { code?: string }).code ?? "unknown"} during append — ${toWrite.length} events queued in degraded ring buffer`
-                : `${(err as { code?: string }).code ?? "unknown"} during fsync — ${toWrite.length} events already on disk, entering degraded mode without re-queue`,
+                ? `${(err as { code?: string }).code ?? "unknown"} during append: ${toWrite.length} events queued in degraded ring buffer`
+                : `${(err as { code?: string }).code ?? "unknown"} during fsync: ${toWrite.length} events already on disk, entering degraded mode without re-queue`,
             });
           }
           return true;
@@ -2157,7 +2783,15 @@ export class SessionStore {
 
       let committed = true;
       try {
-        if (durable) {
+        if (durable && this.oneShotWriter?.relaxed === true) {
+          this.writeBytesAppendOnly(lines);
+        } else if (durable && this.defersTurnSync(toWrite)) {
+          // Inside a turn the write is the commit: once write() returns the
+          // bytes survive the process dying. The turn boundary or the
+          // background flush fsyncs them.
+          this.writeBytesAppendOnly(lines);
+          this.noteDeferredWrite();
+        } else if (durable) {
           // I-38: async retry on fsync failure routes to degraded via
           // the callback. The bytes were already writeSync'd by this
           // point, so we MUST NOT re-queue them (#11) — only enter
@@ -2171,7 +2805,10 @@ export class SessionStore {
         this.fileSize += Buffer.byteLength(lines, "utf8");
         this.trajectoryExport.writeItems(toWrite);
         try {
-          this.onRolloutCommitted?.(this.rolloutPath);
+          const commit: RolloutCommitNotice = { withinTurn: this.turnSyncDeferrals > 0 };
+          this.inTurnCommitsUnannounced = commit.withinTurn;
+          withOneShotWriteScope(dirname(dirname(this.sessionDir)), this.sessionId,
+            () => this.onRolloutCommitted?.(this.rolloutPath, commit));
         } catch {
           // The rollout is already appended. A mirror callback cannot make this
           // canonical flush fail or cause its items to be re-queued.
@@ -2197,6 +2834,7 @@ export class SessionStore {
    * ambiguous fsync failure.
    */
   syncCanonicalTail(): void {
+    this.writeBehind.barrier();
     if (!this.opened || this.closed) {
       throw new Error("cannot sync canonical tail on a closed store");
     }
@@ -2207,6 +2845,7 @@ export class SessionStore {
   }
 
   private syncCanonicalFile(): void {
+    const covered = this.deferredWrites;
     const flags = fsConstants.O_WRONLY | fsConstants.O_APPEND;
     const fd = this.openCanonicalFile(flags, 0o600);
     try {
@@ -2216,6 +2855,178 @@ export class SessionStore {
     } finally {
       this.closeCanonicalOperationFd(fd);
     }
+    this.markDeferredWritesSynced(covered);
+  }
+
+  /**
+   * Open a turn's durability scope on this journal (turn-scoped durability,
+   * see `durability/turn-durability.ts`). Until the returned release runs, a
+   * durable flush returns as soon as its write() completes, in order: the
+   * record already survives the process dying, and it is in the file before
+   * the next model request or tool. The fsync follows at the turn boundary or
+   * from the background flush, at most {@link DEFERRED_SYNC_INTERVAL_MS}
+   * later. A turn's end (complete, aborted, failed) and the records listed in
+   * {@link SYNCED_IN_TURN_EVENT_TYPES} are still written with fsync, which
+   * covers everything before them. Releasing the last scope with "sync"
+   * fsyncs what is still unsynced; "background" hands that to the background
+   * flush.
+   */
+  deferSyncsForTurn(): TurnDurabilityRelease {
+    this.turnSyncDeferrals += 1;
+    const releaseScope = openTurnDurabilityScope(this.sessionId);
+    let released = false;
+    return (mode = "sync") => {
+      if (released) return;
+      released = true;
+      this.turnSyncDeferrals -= 1;
+      if (this.turnSyncDeferrals === 0) {
+        if (mode === "sync") this.syncDeferredWrites();
+        else this.armDeferredSync();
+        this.announceTurnBoundary();
+      }
+      releaseScope();
+    };
+  }
+
+  /**
+   * The last turn scope closed: a mirror that batches in-turn commits
+   * catches up now, so it is current at every turn boundary, as when each
+   * commit was mirrored at once.
+   */
+  private announceTurnBoundary(): void {
+    if (!this.inTurnCommitsUnannounced || this.closed) return;
+    this.inTurnCommitsUnannounced = false;
+    try {
+      withOneShotWriteScope(dirname(dirname(this.sessionDir)), this.sessionId,
+        () => this.onRolloutCommitted?.(this.rolloutPath, { withinTurn: false }));
+    } catch {
+      // As for a commit's notice: the mirror cannot fail the journal.
+    }
+  }
+
+  /**
+   * Whether this durable batch may skip its fsync: inside a turn, and only
+   * events and model items between its steps. Session metadata, compaction
+   * records and {@link SYNCED_IN_TURN_EVENT_TYPES} keep theirs.
+   */
+  private defersTurnSync(items: readonly RolloutItem[]): boolean {
+    if (this.turnSyncDeferrals === 0 || this.closed) return false;
+    return items.every(
+      (item) =>
+        item.type === "response_item" ||
+        (item.type === "event_msg" &&
+          !SYNCED_IN_TURN_EVENT_TYPES.has(item.payload.msg.type)),
+    );
+  }
+
+  private noteDeferredWrite(): void {
+    this.deferredWrites += 1;
+    this.armDeferredSync();
+  }
+
+  private markDeferredWritesSynced(covered: number): void {
+    if (covered > this.syncedDeferredWrites) this.syncedDeferredWrites = covered;
+    if (
+      this.syncedDeferredWrites >= this.deferredWrites &&
+      this.deferredSyncTimer !== undefined
+    ) {
+      clearTimeout(this.deferredSyncTimer);
+      this.deferredSyncTimer = undefined;
+    }
+  }
+
+  private armDeferredSync(): void {
+    if (
+      this.deferredSyncTimer !== undefined ||
+      this.closed ||
+      this.syncedDeferredWrites >= this.deferredWrites
+    ) {
+      return;
+    }
+    this.deferredSyncTimer = setTimeout(() => {
+      this.deferredSyncTimer = undefined;
+      this.syncDeferredWritesInBackground();
+    }, DEFERRED_SYNC_INTERVAL_MS);
+    this.deferredSyncTimer.unref?.();
+  }
+
+  /**
+   * The turn-boundary flush: fsync what turn writes left unsynced. A failure
+   * takes the same path as a failed durable fsync (one retry, then degraded
+   * mode); the bytes themselves are already in the file.
+   */
+  private syncDeferredWrites(): void {
+    if (this.closed || this.syncedDeferredWrites >= this.deferredWrites) return;
+    try {
+      this.syncCanonicalFile();
+    } catch (error) {
+      this.scheduleFsyncRetry(error, (retryError) => {
+        if (!isDegradedErrno(retryError)) return;
+        const entered = !this.degraded.isDegraded;
+        this.degraded.enterDegraded(
+          `${(retryError as { code?: string }).code} during turn flush`,
+        );
+        if (entered) {
+          this.emitDiagnostic({
+            at: Date.now(),
+            level: "error",
+            cause: "rollout_degraded",
+            message: `${(retryError as { code?: string }).code ?? "unknown"} during turn flush; written events are already in the rollout, entering degraded mode`,
+          });
+        }
+      });
+    }
+  }
+
+  /**
+   * The background flush: fsync on the libuv pool, so the event loop never
+   * waits on it, through a descriptor of its own (never the pinned resume
+   * descriptor, which `close()` may release while the flush runs).
+   */
+  private syncDeferredWritesInBackground(): void {
+    if (
+      this.closed ||
+      this.backgroundSyncInFlight ||
+      this.syncedDeferredWrites >= this.deferredWrites
+    ) {
+      return;
+    }
+    const covered = this.deferredWrites;
+    let fd: number;
+    try {
+      fd = this.openForBackgroundSync();
+    } catch {
+      // The journal moved or became unreadable; the next turn boundary
+      // flushes it through the bound path, which reports a real failure.
+      return;
+    }
+    this.backgroundSyncInFlight = true;
+    this.fsyncInBackgroundImpl(fd, (error) => {
+      try {
+        closeSync(fd);
+      } catch {
+        // The descriptor is ours alone; a failed close leaves nothing to undo.
+      }
+      this.backgroundSyncInFlight = false;
+      if (error === null) this.markDeferredWritesSynced(covered);
+      this.armDeferredSync();
+    });
+  }
+
+  private openForBackgroundSync(): number {
+    const fd = openSync(
+      this.rolloutPath,
+      fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0),
+    );
+    const expected = this.resumeSourceIdentity;
+    if (expected !== undefined) {
+      const opened = fstatSync(fd, { bigint: true });
+      if (opened.dev !== expected.dev || opened.ino !== expected.ino) {
+        closeSync(fd);
+        throw new Error("canonical rollout was replaced");
+      }
+    }
+    return fd;
   }
 
   private writeBytesAppendOnly(content: string): void {
@@ -2337,6 +3148,8 @@ export class SessionStore {
       this.scheduleFsyncRetry(firstErr, onRetryFailure);
       return false;
     }
+    // The fsync covered the whole file, earlier deferred writes included.
+    this.markDeferredWritesSynced(this.deferredWrites);
     return true;
   }
 
@@ -2489,6 +3302,7 @@ export class SessionStore {
    * outside this module can route through the same durability dance.
    */
   rewriteRolloutAtomically(bytes: string | Buffer): void {
+    this.writeBehind.barrier();
     if (this.resumeSourceFaulted) {
       throw new Error(
         "resumed rollout writer authority was revoked after replacement failure",
@@ -2866,6 +3680,63 @@ export class SessionStore {
   }
 
   /**
+   * Drop disposable payload chunks of validated failed attempts, retaining
+   * active-history reference chunks needed for canonical intent recovery.
+   * Schema-invalid chunks still match by physical digest and type fields.
+   * Live retention pin ordinals are preserved: deletions at or before those
+   * sequences are rejected, matching physical source pruning.
+   */
+  rewriteFailedCompactionPayloadChunksAtomically(
+    digestDomain: string,
+    liveHistoryRefs: readonly LiveHistoryOrdinalSpan[] = [],
+  ): void {
+    const bytes = this.readCurrentRolloutBytes();
+    const repair = collectFailedPayloadRepair(bytes, digestDomain);
+    const protectedOrdinals: LiveHistoryOrdinalSpan[] = [
+      ...repair.unreleasedIntentRefs,
+    ];
+    for (const ref of liveHistoryRefs) protectedOrdinals.push(ref);
+    const exclusions = exclusionsSafeForLiveOrdinals(
+      repair.exclusions,
+      protectedOrdinals,
+    );
+    if (exclusions.length === 0) return;
+    // A schema-valid failure alone is not deletion authority: its intent,
+    // ordering and source binding must also validate. Check the entire proposed
+    // journal before publishing any deletion, including all unrelated rows.
+    const excludedLines = new Set(exclusions.map((entry) => entry.lineNumber));
+    const compactionItems: RolloutItem[] = [];
+    const validator = new StrictCanonicalJournalValidator({
+      expectedRunId: this.sessionId,
+      retainRecords: false,
+      onRecord: ({ item }) => {
+        if (item.type.startsWith("compaction_")) compactionItems.push(item);
+      },
+    });
+    let start = 0;
+    let lineNumber = 0;
+    for (let offset = 0; offset < bytes.byteLength; offset += 1) {
+      if (bytes[offset] !== 0x0a) continue;
+      lineNumber += 1;
+      if (!excludedLines.has(lineNumber)) {
+        validator.push(bytes.subarray(start, offset + 1));
+      }
+      start = offset + 1;
+    }
+    validator.push(bytes.subarray(start));
+    validator.finish();
+    // Lifecycle validation does not reconstruct a failed intent's mandatory
+    // reference manifest. Check its chain, digest and hydrated source authority
+    // here even when SQLite already projects the terminal and open skipped its
+    // preliminary readAll(). No deletion is published before hydration succeeds.
+    hydrateManifestCompactionItems(compactionItems);
+    this.rewriteRolloutExcludingPhysicalLinesAtomically(
+      exclusions,
+      digestDomain,
+    );
+  }
+
+  /**
    * Stream an exact physical-row deletion into a durable inode replacement.
    * This keeps compaction retention bounded by one canonical line instead of
    * loading the complete rollout into memory.
@@ -2885,7 +3756,7 @@ export class SessionStore {
     if (this.pending.length > 0) {
       throw new Error("cannot stream-rewrite rollout with pending appends");
     }
-    const byLine = new Map<number, (typeof exclusions)[number]>();
+    const byLine = new Map<number, RolloutPhysicalLineExclusion>();
     for (const exclusion of exclusions) {
       const existing = byLine.get(exclusion.lineNumber);
       if (
@@ -2967,33 +3838,22 @@ export class SessionStore {
     const writePhysical = (physical: Buffer): void => {
       lineNumber += 1;
       const exclusion = byLine.get(lineNumber);
-      const content = physical.subarray(0, physical.byteLength - 1);
-      const item = parseRolloutLine(
-        new TextDecoder("utf-8", { fatal: true }).decode(content),
+      const decoded = new TextDecoder("utf-8", { fatal: true }).decode(
+        physical.subarray(0, physical.byteLength - 1),
       );
-      if (item === null)
-        throw new Error("canonical rollout rewrite found a blank row");
       if (exclusion !== undefined) {
-        const digest = createHash("sha256")
-          .update(digestDomain, "utf8")
-          .update(physical)
-          .digest("hex");
-        if (
-          physical.byteLength !== exclusion.encodedBytes ||
-          digest !== exclusion.sha256 ||
-          item.type !== exclusion.itemType ||
-          (exclusion.itemType === "compaction_payload_chunk" &&
-            (item.type !== "compaction_payload_chunk" ||
-              item.payload.attempt_id !== exclusion.attemptId ||
-              item.payload.payload_kind !== exclusion.payloadKind))
-        ) {
-          throw new Error(
-            "physical-row exclusion no longer matches canonical source",
-          );
-        }
+        assertPhysicalExclusionMatch(
+          exclusion,
+          physical,
+          decoded,
+          digestDomain,
+        );
         matched.add(lineNumber);
         return;
       }
+      const item = parseRolloutLine(decoded);
+      if (item === null)
+        throw new Error("canonical rollout rewrite found a blank row");
       let written = 0;
       while (written < physical.byteLength) {
         const count = writeSync(
@@ -3055,7 +3915,7 @@ export class SessionStore {
           start = newline + 1;
         }
         pending = Buffer.from(available.subarray(start));
-        if (pending.byteLength > MAX_RECOVERY_CANONICAL_LINE_BYTES) {
+        if (pending.byteLength > recoveryPendingLineCeiling(pending, MAX_RECOVERY_CANONICAL_LINE_BYTES)) {
           throw new Error(
             "canonical row exceeds the streaming rewrite line limit",
           );
@@ -3310,26 +4170,32 @@ export class SessionStore {
 
   /** I-88: read the per-turn tool-result-bytes index. */
   getToolResultBytes(turnId: string): number {
+    this.writeBehind.barrier();
     return this.toolResultBytesByTurn.get(turnId) ?? 0;
   }
 
   getToolResultBytesIndexSnapshot(): ReadonlyMap<string, number> {
+    this.writeBehind.barrier();
     return new Map(this.toolResultBytesByTurn);
   }
 
   getTokenEstimate(turnId: string): number {
+    this.writeBehind.barrier();
     return this.tokenEstimateByTurn.get(turnId) ?? 0;
   }
 
   getTokenEstimateIndexSnapshot(): ReadonlyMap<string, number> {
+    this.writeBehind.barrier();
     return new Map(this.tokenEstimateByTurn);
   }
 
   getToolCallTurnIdSnapshot(): ReadonlyMap<string, string> {
+    this.writeBehind.barrier();
     return new Map(this.toolCallTurnIds);
   }
 
   getCompactionIndexSnapshot(): CompactionIndexSnapshot {
+    this.writeBehind.barrier();
     return {
       toolResultBytesByTurn: this.getToolResultBytesIndexSnapshot(),
       tokenEstimateByTurn: this.getTokenEstimateIndexSnapshot(),
@@ -3341,12 +4207,24 @@ export class SessionStore {
     return this.degraded.isDegraded;
   }
 
+  /**
+   * Whether rows handed to this store may still be missing from the file: a
+   * degraded ring buffer waiting for the disk, an fsync still being retried, or
+   * a one-shot run that writes only when it closes. A reader of the file does
+   * not see them yet, and they reach it later in their own order.
+   */
+  get hasUnsettledRows(): boolean {
+    return this.degraded.isDegraded || this.degraded.size > 0 ||
+      this.pendingFsyncRetries.size > 0 || (this.oneShotFastMode && !this.closed);
+  }
+
   /** Current canonical inode identity under the lifetime writer lease. */
   canonicalSourceIdentity(): {
     readonly rolloutPath: string;
     readonly dev: string;
     readonly ino: string;
   } {
+    this.writeBehind.barrier();
     if (this.resumeSourceFaulted) {
       throw new Error(
         "resumed rollout writer authority was revoked after replacement failure",
@@ -3383,19 +4261,90 @@ export class SessionStore {
     };
   }
 
+  /** Bounded synchronous read under this store's existing lifetime writer lease.
+   * Receipts are fsynced before publication; pending non-durable events need
+   * not be flushed to read that committed prefix. Never takes a second lease. */
+  scanCanonicalChunks(maxBytes: number, consume: (chunk: Uint8Array) => void): void {
+    this.writeBehind.barrier();
+    if (!this.opened || this.closed) throw new Error("cannot read a closed canonical store");
+    const identity = this.canonicalSourceIdentity();
+    const noFollow = "O_NOFOLLOW" in fsConstants ? fsConstants.O_NOFOLLOW : 0;
+    const fd = this.openCanonicalFile(fsConstants.O_RDONLY | noFollow, 0o600);
+    try {
+      const before = fstatSync(fd, { bigint: true });
+      if (before.dev.toString() !== identity.dev || before.ino.toString() !== identity.ino ||
+          before.size > BigInt(maxBytes)) throw new Error("Canonical result source changed or exceeds byte limit");
+      const chunk = Buffer.allocUnsafe(64 * 1_024);
+      const size = Number(before.size);
+      for (let offset = 0; offset < size;) {
+        const requested = Math.min(chunk.length, size - offset);
+        const read = readSync(fd, chunk, 0, requested, offset);
+        if (read !== requested) throw new Error("Canonical result source changed during read");
+        consume(chunk.subarray(0, read));
+        offset += read;
+      }
+      this.assertCanonicalFileStillBound(fd);
+      const after = fstatSync(fd, { bigint: true });
+      const current = this.canonicalSourceIdentity();
+      if (current.dev !== identity.dev || current.ino !== identity.ino ||
+          before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs) {
+        throw new Error("Canonical result source changed during read");
+      }
+    } finally {
+      this.closeCanonicalOperationFd(fd);
+    }
+  }
+
   /** Read the rollout file fully and return the parsed items. */
   readAll(): RolloutItem[] {
+    return this.parseRolloutBytes(this.readRolloutBytes());
+  }
+
+  /**
+   * Query terminal evidence without repeatedly hydrating an unchanged journal.
+   * Every query still reads the source through the normal descriptor/identity
+   * checks. Only an exact SHA-256 match reuses the bounded terminal index; a
+   * changed source is parsed and its compaction payloads verified as readAll
+   * would do. This cache never supplies history or canonical recovery proofs.
+   */
+  hasTerminalRun(runId: string, epoch: number): boolean {
+    const bytes = this.readRolloutBytes();
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    const key = JSON.stringify([runId, epoch]);
+    if (this.terminalRunCache?.digest === digest) {
+      return this.terminalRunCache.keys.has(key);
+    }
+    this.terminalRunCache = undefined;
+    const keys = new Set<string>();
+    let matched = false;
+    let overCapacity = false;
+    for (const item of this.parseRolloutBytes(bytes)) {
+      if (item.type !== "event_msg" || item.payload.msg.type !== "run_terminal") continue;
+      const terminal = item.payload.msg.payload;
+      const terminalKey = JSON.stringify([terminal.runId, terminal.epoch]);
+      if (terminalKey === key) matched = true;
+      // A large number of terminal identities must not create an unbounded
+      // process-lifetime index. Oversized journals simply use the cold path.
+      if (keys.size < 1_024) keys.add(terminalKey);
+      else if (!keys.has(terminalKey)) overCapacity = true;
+    }
+    if (!overCapacity) this.terminalRunCache = { digest, keys };
+    return matched;
+  }
+
+  private readRolloutBytes(): Buffer {
+    this.writeBehind.barrier();
+    if (this.oneShotFastMode) this.finishOneShotFastMode();
     if (this.resumeSourceFaulted) {
       throw new Error(
         "resumed rollout writer authority was revoked after replacement failure",
       );
     }
-    const content =
-      this.resumeSourceFd !== undefined
-        ? this.readBoundResumeSourceUtf8()
-        : existsSync(this.rolloutPath)
-          ? readFileSync(this.rolloutPath, "utf8")
-          : "";
+    return this.readCurrentRolloutBytes();
+  }
+
+  private parseRolloutBytes(bytes: Buffer): RolloutItem[] {
+    const content = bytes.toString("utf8");
     const items: RolloutItem[] = [];
     let malformed = 0;
     for (const line of content.split("\n")) {
@@ -3413,8 +4362,14 @@ export class SessionStore {
     return hydrateManifestCompactionItems(items);
   }
 
-  private readBoundResumeSourceUtf8(): string {
-    return this.readBoundResumeSourceBytes().toString("utf8");
+  private readCurrentRolloutBytes(): Buffer {
+    if (this.resumeSourceFd !== undefined) {
+      return this.readBoundResumeSourceBytes();
+    }
+    if (existsSync(this.rolloutPath)) {
+      return readFileSync(this.rolloutPath);
+    }
+    return Buffer.alloc(0);
   }
 
   private readBoundResumeSourceBytes(): Buffer {
@@ -3480,7 +4435,6 @@ export class SessionStore {
 
   close(): void {
     if (this.closed) return;
-    this.closed = true;
     const errors: unknown[] = [];
     const capture = (operation: () => void): void => {
       try {
@@ -3489,16 +4443,30 @@ export class SessionStore {
         errors.push(error);
       }
     };
+    capture(() => this.writeBehind.finish());
+    // Seal only the final redacted transcript, after deferred appends drain.
+    if (this.oneShotFastMode) capture(() => this.finishOneShotFastMode());
+    if (errors.length === 0) capture(() => this.oneShotWriter?.seal());
+    this.closed = true;
     capture(() => {
       if (this.pending.length > 0) this.flushBatch(true);
+    });
+    // Turn writes that are still unsynced (a turn that never reached its
+    // boundary) are flushed before the journal is let go.
+    if (this.deferredSyncTimer !== undefined) {
+      clearTimeout(this.deferredSyncTimer);
+      this.deferredSyncTimer = undefined;
+    }
+    capture(() => {
+      if (this.syncedDeferredWrites < this.deferredWrites) this.syncCanonicalFile();
     });
     // gaphunt3 #19: final best-effort drain of the degraded ring buffer
     // before stopping its retry timer. If the disk recovered after an
     // I-12/I-38 failure but the 30s retry tick has not yet fired, those
     // buffered durable events (turn_complete, error, context_compacted,
     // response_item) would otherwise be silently dropped on shutdown.
-    // Drain + one synchronous append; on persistent failure accept the
-    // loss (the disk is genuinely still unavailable).
+    // Drain + one synchronous append; persistent failure is reported after
+    // canonical resources are released, so shutdown cannot claim durability.
     capture(() => {
       if (this.degraded.isDegraded) {
         const remaining = this.degraded.drain();
@@ -3513,8 +4481,9 @@ export class SessionStore {
               at: Date.now(),
               level: "error",
               cause: "rollout_degraded",
-              message: `${(err as { code?: string }).code ?? "unknown"} during close drain — ${remaining.length} buffered events lost`,
+              message: `${(err as { code?: string }).code ?? "unknown"} during close drain: ${remaining.length} buffered events lost`,
             });
+            throw err;
           }
         }
       }
@@ -3533,7 +4502,10 @@ export class SessionStore {
       this.resumeSourceIdentity = undefined;
       closeSync(resumeFd);
     });
+    capture(() => this.oneShotWriter?.release());
     capture(() => this.lock.release());
+    this.unregisterWriteBehind?.();
+    this.unregisterWriteBehind = undefined;
     if (errors.length === 1) throw errors[0];
     if (errors.length > 1) {
       throw new AggregateError(
@@ -3578,6 +4550,9 @@ export class SessionStore {
    * or missing snapshot is recoverable.
    */
   private writeIndexSnapshot(): void {
+    // An archive moved the rollout away: a snapshot beside its old path would
+    // only recreate a stray session directory.
+    if (!existsSync(this.rolloutPath)) return;
     const snapshot: IndexSnapshot = {
       snapshotSequenceNumber: this.lastSeqWritten,
       fileSize: this.fileSize,
@@ -3606,6 +4581,7 @@ export class SessionStore {
 
   /** Accessor for the byte-offset index (T12 `/resume` fast-seek). */
   getByteOffsetForSeq(seq: EventSeq): number | undefined {
+    this.writeBehind.barrier();
     return this.offsetsBySeq.get(seq);
   }
 

@@ -1,3 +1,4 @@
+import { PermissionModeTransitionPrecommitError } from "../permissions/permission-mode.js";
 import { describe, expect, it, vi } from "vitest";
 
 import { AgenCDaemonClientMultiplexer } from "./client-multiplexer.js";
@@ -23,6 +24,35 @@ async function initialize(connection: {
     method: "initialize",
     params: { protocol: { version } },
   });
+}
+
+/**
+ * A dispatcher over one restored session whose tool-call review is a spy, and
+ * a connection attached to that session as `clientId`: only an attached
+ * client may review a session, and the reviewer is derived from it.
+ */
+async function attachedToolResolutionConnection(clientId: string, version?: string) {
+  const resolveSessionToolCall = vi.fn(async () => ({
+    sessionId: "session_1",
+    resolved: [],
+    remaining: 0,
+  }));
+  const sessions = new AgenCDaemonSessionManager();
+  await sessions.restoreSession({ sessionId: "session_1", agentId: "conv-1", cwd: process.cwd() });
+  const dispatcher = new AgenCDaemonJsonRpcDispatcher({
+    sessionManager: sessions,
+    clientMultiplexer: new AgenCDaemonClientMultiplexer({ sessionManager: sessions }),
+    agentManager: { resolveSessionToolCall } as never,
+  });
+  const connection = dispatcher.createConnection({ sendNotification: () => {} });
+  await initialize(connection, version);
+  await connection.dispatch({
+    jsonrpc: JSON_RPC_VERSION,
+    id: "attach",
+    method: "session.attach",
+    params: { sessionId: "session_1", clientId },
+  });
+  return { connection, resolveSessionToolCall };
 }
 
 describe("daemon session-control internal method dispatch", () => {
@@ -65,29 +95,65 @@ describe("daemon session-control internal method dispatch", () => {
     expect(forged).toMatchObject({ error: { code: -32602 } });
   });
 
-  it("routes the exact SDK 0.3.0 tool-resolution shape and rejects partial hybrids", async () => {
-    const resolveSessionToolCall = vi.fn(async () => ({
-      sessionId: "session_1",
-      resolved: [],
-      remaining: 0,
-    }));
-    const sessions = new AgenCDaemonSessionManager();
-    await sessions.restoreSession({ sessionId: "session_1", agentId: "conv-1", cwd: process.cwd() });
-    const dispatcher = new AgenCDaemonJsonRpcDispatcher({
-      sessionManager: sessions,
-      clientMultiplexer: new AgenCDaemonClientMultiplexer({ sessionManager: sessions }),
-      agentManager: { resolveSessionToolCall } as never,
-    });
-    const connection = dispatcher.createConnection({ sendNotification: () => {} });
+  it("forwards a skill's turn settings on message.stream and rejects malformed ones", async () => {
+    const streamAgentMessage = vi.fn(async () => ({ disposition: "started", acceptedAt: "2026-09-09T00:00:00Z" }));
+    const dispatcher = new AgenCDaemonJsonRpcDispatcher({ agentManager: { streamAgentMessage } as never });
+    const connection = dispatcher.createConnection();
     await initialize(connection);
-    // Only a client attached to the session may review it; the reviewer is
-    // derived from that attachment, whatever the request body says.
+    const skillInvocation = {
+      name: "deep-review",
+      model: "deepseek-v4-pro",
+      effort: "low",
+      allowedTools: ["Write", "exec_command(git status:*)"],
+    };
+    await expect(connection.dispatch({
+      jsonrpc: JSON_RPC_VERSION,
+      id: "skill",
+      method: "message.stream",
+      params: { sessionId: "s", content: "review", skillInvocation },
+    })).resolves.toMatchObject({ result: { acceptedAt: "2026-09-09T00:00:00Z" } });
+    expect(streamAgentMessage).toHaveBeenLastCalledWith(expect.objectContaining({ skillInvocation }));
     await connection.dispatch({
       jsonrpc: JSON_RPC_VERSION,
-      id: "attach",
-      method: "session.attach",
-      params: { sessionId: "session_1", clientId: "operator-client" },
+      id: "plain",
+      method: "message.stream",
+      params: { sessionId: "s", content: "next" },
     });
+    expect(streamAgentMessage).toHaveBeenLastCalledWith(expect.not.objectContaining({
+      skillInvocation: expect.anything(),
+    }));
+    for (const malformed of [
+      { ...skillInvocation, extra: true },
+      { ...skillInvocation, name: "" },
+      { ...skillInvocation, model: "" },
+      { ...skillInvocation, effort: "32000" },
+      { ...skillInvocation, allowedTools: "Write" },
+      { ...skillInvocation, allowedTools: [" "] },
+      { ...skillInvocation, allowedTools: Array.from({ length: 65 }, (_, index) => `Tool${index}`) },
+      { name: "deep-review" },
+      "deep-review",
+    ]) {
+      const result = await connection.dispatch({
+        jsonrpc: JSON_RPC_VERSION,
+        id: "malformed",
+        method: "message.stream",
+        params: { sessionId: "s", content: "review", skillInvocation: malformed },
+      });
+      expect(result).toMatchObject({ error: { code: -32602 } });
+    }
+    const send = await connection.dispatch({
+      jsonrpc: JSON_RPC_VERSION,
+      id: "send",
+      method: "message.send",
+      params: { sessionId: "s", content: "review", skillInvocation },
+    });
+    expect(send).toMatchObject({ error: { code: -32602 } });
+    expect(streamAgentMessage).toHaveBeenCalledTimes(2);
+  });
+
+  it("routes the exact SDK 0.3.0 tool-resolution shape and rejects partial hybrids", async () => {
+    // The reviewer is derived from the attachment, whatever the request body says.
+    const { connection, resolveSessionToolCall } = await attachedToolResolutionConnection("operator-client");
 
     await expect(
       connection.dispatch({
@@ -198,6 +264,84 @@ describe("daemon session-control internal method dispatch", () => {
       ).resolves.toMatchObject({ error: { code: -32602 } });
     }
     expect(resolveSessionToolCall).toHaveBeenCalledTimes(3);
+  });
+
+  it("routes the protocol 1.20 exact attempt and rejects malformed attempts before dispatch", async () => {
+    const { connection, resolveSessionToolCall } = await attachedToolResolutionConnection(
+      "desktop-client",
+      AGENC_DAEMON_PROTOCOL_VERSION,
+    );
+    const attempt = {
+      runId: "conv-1",
+      stepId: "tool:turn-2:call_retry",
+      unknownEventId: "event:41",
+      unknownSequence: 41,
+    };
+    const evidence = {
+      sessionId: "session_1",
+      toolCallId: "call_retry",
+      disposition: "confirmed_no_effect",
+      evidenceRef: "desktop-effect-review:sha256:" + "a".repeat(64),
+      evidenceSha256: "a".repeat(64),
+    };
+
+    await expect(
+      connection.dispatch({
+        jsonrpc: JSON_RPC_VERSION,
+        id: "exact",
+        method: "session.resolveToolCall",
+        params: { ...evidence, attempt },
+      }),
+    ).resolves.toMatchObject({ result: { sessionId: "session_1" } });
+    expect(resolveSessionToolCall).toHaveBeenLastCalledWith({
+      ...evidence,
+      attempt,
+      reviewer: "local-client:desktop-client",
+    });
+
+    await expect(
+      connection.dispatch({
+        jsonrpc: JSON_RPC_VERSION,
+        id: "exact-attestation",
+        method: "session.resolveToolCall",
+        params: {
+          sessionId: "session_1",
+          toolCallId: "call_retry",
+          disposition: "remains_unknown",
+          attestation: "operator",
+          attempt,
+        },
+      }),
+    ).resolves.toMatchObject({ result: { sessionId: "session_1" } });
+    expect(resolveSessionToolCall).toHaveBeenLastCalledWith({
+      sessionId: "session_1",
+      toolCallId: "call_retry",
+      disposition: "remains_unknown",
+      attestation: "operator",
+      attempt,
+      reviewer: "local-client:desktop-client",
+    });
+
+    for (const [id, params] of [
+      ["attempt-without-evidence", { sessionId: "session_1", toolCallId: "call_retry", attempt }],
+      ["attempt-not-object", { ...evidence, attempt: "event:41" }],
+      ["attempt-extra-field", { ...evidence, attempt: { ...attempt, callId: "call_retry" } }],
+      ["attempt-missing-step", { ...evidence, attempt: { runId: "conv-1", unknownEventId: "event:41", unknownSequence: 41 } }],
+      ["attempt-empty-event", { ...evidence, attempt: { ...attempt, unknownEventId: " " } }],
+      ["attempt-zero-sequence", { ...evidence, attempt: { ...attempt, unknownSequence: 0 } }],
+      ["attempt-fractional-sequence", { ...evidence, attempt: { ...attempt, unknownSequence: 41.5 } }],
+      ["attempt-string-sequence", { ...evidence, attempt: { ...attempt, unknownSequence: "41" } }],
+    ] as const) {
+      await expect(
+        connection.dispatch({
+          jsonrpc: JSON_RPC_VERSION,
+          id,
+          method: "session.resolveToolCall",
+          params,
+        }),
+      ).resolves.toMatchObject({ error: { code: -32602 } });
+    }
+    expect(resolveSessionToolCall).toHaveBeenCalledTimes(2);
   });
 
   it("routes both compaction operator methods", async () => {
@@ -456,6 +600,15 @@ describe("daemon session-control internal method dispatch", () => {
     });
   });
 
+  it("marks a pure mode rejection as precommit so the client may make another choice", async () => {
+    const setSessionPermissionMode = vi.fn(async () => { throw new PermissionModeTransitionPrecommitError("Auto mode is unavailable"); });
+    const dispatcher = new AgenCDaemonJsonRpcDispatcher({ agentManager: { setSessionPermissionMode } as never });
+    const connection = dispatcher.createConnection(); await initialize(connection);
+    await expect(connection.dispatch({ jsonrpc: JSON_RPC_VERSION, id: "auto", method: "session.setPermissionMode", params: { sessionId: "session_1", mode: "auto" } })).resolves.toMatchObject({ error: {
+      code: -32602, data: { authorityPhase: "precommit", code: "PERMISSION_MODE_TRANSITION_REJECTED" },
+    } });
+  });
+
   it("rejects session.setPermissionMode without a mode", async () => {
     const setSessionPermissionMode = vi.fn();
     const dispatcher = new AgenCDaemonJsonRpcDispatcher({
@@ -612,11 +765,69 @@ describe("daemon session-control internal method dispatch", () => {
     await expect(connection.dispatch({ jsonrpc: JSON_RPC_VERSION, id: "effort", method: "session.applyConfig", params: { sessionId: "session_1", reasoningEffort: "max" } }))
       .resolves.toMatchObject({ result: { applied: true } });
     expect(applyConfigToSession).toHaveBeenCalledWith({ sessionId: "session_1", reasoningEffort: "max" });
-    for (const extra of [{ reasoningEffort: "unknown" }, { reasoningEffort: "max", reload: true }, { reasoningEffort: "low", profile: "fast" }]) {
+    // Null clears the session's effort so it follows the model default.
+    await expect(connection.dispatch({ jsonrpc: JSON_RPC_VERSION, id: "clear-effort", method: "session.applyConfig", params: { sessionId: "session_1", reasoningEffort: null } }))
+      .resolves.toMatchObject({ result: { applied: true } });
+    expect(applyConfigToSession).toHaveBeenLastCalledWith({ sessionId: "session_1", reasoningEffort: null });
+    for (const extra of [
+      { reasoningEffort: "unknown" }, { reasoningEffort: 1 }, { reasoningEffort: "max", reload: true },
+      { reasoningEffort: "low", profile: "fast" }, { reasoningEffort: null, reload: true },
+    ]) {
       await expect(connection.dispatch({ jsonrpc: JSON_RPC_VERSION, id: "bad-effort", method: "session.applyConfig", params: { sessionId: "session_1", ...extra } }))
         .resolves.toMatchObject({ error: { code: -32602 } });
     }
-    expect(applyConfigToSession).toHaveBeenCalledTimes(1);
+    expect(applyConfigToSession).toHaveBeenCalledTimes(2);
+  });
+
+  it("validates and forwards response detail independently, including an atomic effort update", async () => {
+    const applyConfigToSession = vi.fn(async (params: SessionApplyConfigParams) => ({
+      sessionId: params.sessionId, applied: true, modelVerbosity: params.modelVerbosity,
+      runtimeSettingsEventId: "settings:2", summary: "updated",
+    }));
+    const dispatcher = new AgenCDaemonJsonRpcDispatcher({ agentManager: { applyConfigToSession } as never });
+    const connection = dispatcher.createConnection();
+    await initialize(connection);
+    for (const modelVerbosity of ["low", "medium", "high", null] as const) {
+      const params = { sessionId: "session_1", modelVerbosity };
+      await expect(connection.dispatch({ jsonrpc: JSON_RPC_VERSION, id: "detail", method: "session.applyConfig", params }))
+        .resolves.toMatchObject({ result: { modelVerbosity, runtimeSettingsEventId: "settings:2" } });
+      expect(applyConfigToSession).toHaveBeenLastCalledWith(params);
+    }
+    await expect(connection.dispatch({ jsonrpc: JSON_RPC_VERSION, id: "both", method: "session.applyConfig", params: { sessionId: "session_1", reasoningEffort: "high", modelVerbosity: "low" } }))
+      .resolves.toMatchObject({ result: { modelVerbosity: "low" } });
+    for (const extra of [
+      { modelVerbosity: "verbose" }, { modelVerbosity: 1 },
+      { modelVerbosity: "low", profile: "fast" }, { modelVerbosity: null, reload: true },
+    ]) {
+      await expect(connection.dispatch({ jsonrpc: JSON_RPC_VERSION, id: "invalid", method: "session.applyConfig", params: { sessionId: "session_1", ...extra } }))
+        .resolves.toMatchObject({ error: { code: -32602 } });
+    }
+    expect(applyConfigToSession).toHaveBeenCalledTimes(5);
+  });
+
+  it("advertises response detail and effort clearing to initialized clients", async () => {
+    const dispatcher = new AgenCDaemonJsonRpcDispatcher({ agentManager: { applyConfigToSession: vi.fn() } as never });
+    const connection = dispatcher.createConnection();
+    await expect(connection.dispatch({ jsonrpc: JSON_RPC_VERSION, id: "init-detail", method: "initialize", params: { protocol: { version: AGENC_DAEMON_PROTOCOL_VERSION } } }))
+      .resolves.toMatchObject({ result: { capabilities: {
+        "session.applyConfig.modelVerbosity": true,
+        "session.applyConfig.reasoningEffortClear": true,
+      } } });
+  });
+
+  it("accepts custom task token counts and rejects invalid or mixed budget mutations", async () => {
+    const applyConfigToSession = vi.fn(async (params: SessionApplyConfigParams) => ({ sessionId: params.sessionId, applied: true, taskTokenBudget: params.taskTokenBudget, summary: "budget applied" }));
+    const dispatcher = new AgenCDaemonJsonRpcDispatcher({ agentManager: { applyConfigToSession } as never });
+    const connection = dispatcher.createConnection(); await initialize(connection);
+    for (const tokens of [0, 3_000_000]) {
+      await expect(connection.dispatch({ jsonrpc: JSON_RPC_VERSION, id: "budget", method: "session.applyConfig", params: { sessionId: "session_1", taskTokenBudget: tokens } }))
+        .resolves.toMatchObject({ result: { taskTokenBudget: tokens } });
+    }
+    for (const invalid of [{ taskTokenBudget: -1 }, { taskTokenBudget: 1.5 }, { taskTokenBudget: "3m" }, { taskTokenBudget: Number.MAX_SAFE_INTEGER + 1 }, { taskTokenBudget: 10, taskBudgetLevel: "max" }, { taskTokenBudget: 10, reasoningEffort: "high" }, { taskTokenBudget: 10, profile: "fast" }, { taskTokenBudget: 10, modelVerbosity: "low" }]) {
+      await expect(connection.dispatch({ jsonrpc: JSON_RPC_VERSION, id: "invalid", method: "session.applyConfig", params: { sessionId: "session_1", ...invalid } }))
+        .resolves.toMatchObject({ error: { code: -32602 } });
+    }
+    expect(applyConfigToSession).toHaveBeenCalledTimes(2);
   });
 
   it("routes session.applyConfig with reload flag", async () => {

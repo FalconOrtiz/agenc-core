@@ -12,57 +12,44 @@
 import {
   createTokenAccountingRequest,
   estimateTokenAccountingRequest,
+  reportsCompletePromptTokens,
+  tokenAccountingService,
   type TokenAccountingResult,
 } from "../../../llm/token-accounting.js";
+import { boundContextImagesForProvider, contextImageShownBefore, resolveContextImageBudgetBytes } from "../../../session/query-image-budget.js";
+import { getSelectedProviderEnvironment } from "../../../utils/model/providers.js";
 import { readProviderFactoryOptions } from "../../../llm/provider.js";
 import { readGeminiRuntimeOptions } from "../../../llm/providers/gemini/runtime-options.js";
 import type { LLMMessage } from "../../../llm/types.js";
 import { fromRuntimeMessageContent } from "../../../llm/content-conversion.js";
-import {
-  OPENAI_COMPATIBLE_FALLBACK_CONTEXT_WINDOW,
-  getOpenAICompatibleContextWindow,
-} from "../../../llm/openai-compatible-token-limits.js";
+export { lookupContextWindowForModel, positiveInteger, positiveNumber, isTruthyEnv } from "./limits.js";
 import type { CompactContext, RuntimeMessage } from "../types.js";
-
-/**
- * Model-string → context-window lookup, used as a last-resort fallback
- * when neither the live `CompactContext.options.contextWindowTokens`
- * nor the `AGENC_AUTO_COMPACT_WINDOW` env override is available.
- *
- * Three layers:
- *   1. Family-literal shortcuts for haiku/sonnet/opus (→ 200k) — kept
- *      for backward compatibility with callers that pass a known
- *      family id directly.
- *   2. The shared {@link getOpenAICompatibleContextWindow} table —
- *      covers qwen, llama, gemma, mistral, deepseek, gpt-*, gemini,
- *      glm, kimi, etc. with explicit per-model windows.
- *   3. {@link OPENAI_COMPATIBLE_FALLBACK_CONTEXT_WINDOW} (128k) for
- *      truly unknown models. The previous fallback (32k) was a stale
- *      haiku-era default that quietly shrank the window of every
- *      provider whose model id didn't match haiku/sonnet/opus; 128k
- *      matches the openai-compat table's documented unknown-model
- *      assumption.
- */
-export function lookupContextWindowForModel(model: string | undefined): number {
-  if (model === undefined || model.trim().length === 0) {
-    return OPENAI_COMPATIBLE_FALLBACK_CONTEXT_WINDOW;
-  }
-  const normalized = model.toLowerCase();
-  if (normalized.includes("haiku")) return 200_000;
-  if (normalized.includes("sonnet")) return 200_000;
-  if (normalized.includes("opus")) return 200_000;
-  const tableHit = getOpenAICompatibleContextWindow(model);
-  if (tableHit !== undefined) return tableHit;
-  return OPENAI_COMPATIBLE_FALLBACK_CONTEXT_WINDOW;
-}
 
 export function estimateMessagesTokens(
   messages: readonly RuntimeMessage[],
   context?: CompactContext,
-  options: { readonly inputOnly?: boolean } = {},
+  options: {
+    readonly inputOnly?: boolean;
+    /**
+     * The conversation whose provider-usage calibration applies, as at dispatch. Without it the
+     * estimate is the uncalibrated conservative fallback.
+     */
+    readonly calibrationScope?: string;
+  } = {},
 ): number {
   const provider = context?.provider?.name ?? "unknown";
   const model = context?.options?.mainLoopModel ?? "unknown";
+  const calibrationScope = options.calibrationScope ??
+    (reportsCompletePromptTokens(provider, model) ? context?.admissionSession?.conversationId : undefined);
+  const accountingMessages = messages.map(toAccountingMessage);
+  // Durable screenshots can exceed the request byte cap even though the
+  // actual image projection fits. Count that projection before calibrating.
+  const projectedMessages = calibrationScope && reportsCompletePromptTokens(provider, model)
+    ? boundContextImagesForProvider(accountingMessages,
+        resolveContextImageBudgetBytes(
+          context?.admissionSession?.services?.userShell?.childEnvironment ?? getSelectedProviderEnvironment(), provider), provider,
+        context?.admissionSession ? contextImageShownBefore(context.admissionSession) : () => false).messages
+    : accountingMessages;
   const factoryOptions = context?.provider
     ? readProviderFactoryOptions(context.provider)
     : undefined;
@@ -82,7 +69,7 @@ export function estimateMessagesTokens(
   const request = createTokenAccountingRequest({
     provider,
     model,
-    messages: messages.map(toAccountingMessage),
+    messages: projectedMessages,
     options: {
       ...(systemPrompt !== undefined ? { systemPrompt } : {}),
       ...(context?.options?.tools !== undefined
@@ -103,10 +90,20 @@ export function estimateMessagesTokens(
     },
     contextWindowTokens: context?.options?.contextWindowTokens,
     reservedOutputTokens: context?.options?.maxOutputTokens,
+    ...(calibrationScope
+      ? {
+          calibrationScope,
+          ...(factoryOptions?.baseURL !== undefined
+            ? { endpointIdentity: factoryOptions.baseURL }
+            : {}),
+        }
+      : {}),
   });
   let result: TokenAccountingResult;
   try {
-    result = estimateTokenAccountingRequest(request);
+    result = calibrationScope
+      ? tokenAccountingService.estimate(request)
+      : estimateTokenAccountingRequest(request);
   } catch {
     return context?.options?.contextWindowTokens ?? Number.MAX_SAFE_INTEGER;
   }
@@ -138,22 +135,6 @@ export function stringifyContent(content: unknown): string {
       .join("\n");
   }
   return JSON.stringify(content ?? "");
-}
-
-export function positiveInteger(value: string | undefined): number | undefined {
-  const parsed = positiveNumber(value);
-  return parsed === undefined ? undefined : Math.floor(parsed);
-}
-
-export function positiveNumber(value: string | undefined): number | undefined {
-  if (value === undefined) return undefined;
-  const parsed = Number(value);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
-}
-
-export function isTruthyEnv(value: string | undefined): boolean {
-  if (value === undefined) return false;
-  return ["1", "true", "yes", "on"].includes(value.trim().toLowerCase());
 }
 
 function toAccountingMessage(message: RuntimeMessage): LLMMessage {
@@ -193,6 +174,7 @@ function toAccountingMessage(message: RuntimeMessage): LLMMessage {
     // survive this projection or the auto-compaction gate measures less than
     // admission will (#2520). `phase` is an open string here and a two-value
     // union on LLMMessage, so it is narrowed rather than cast.
+    ...(message.providerContextHistory !== undefined ? { providerContextHistory: structuredClone(message.providerContextHistory) } : {}),
     ...(message.providerReasoningContent !== undefined
       ? { providerReasoningContent: message.providerReasoningContent }
       : {}),

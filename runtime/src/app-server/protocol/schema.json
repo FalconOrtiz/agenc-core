@@ -3,23 +3,12 @@
   "$id": "urn:agenc:app-server:protocol",
   "title": "AgenC Daemon JSON-RPC Protocol",
   "description": "Initial AgenC daemon JSON-RPC method surface.",
-  "x-agenc-protocol-version": "1.18.0",
+  "x-agenc-protocol-version": "1.37.0",
   "x-agenc-package": {
     "name": "@tetsuo-ai/protocol",
     "export": "./daemon-json-rpc.schema.json"
   },
   "x-agenc-methods": [
-    "remote.capabilities",
-    "remote.status",
-    "remote.start",
-    "remote.stop",
-    "remote.pair.begin",
-    "remote.pair.refresh",
-    "remote.pair.cancel",
-    "remote.devices",
-    "remote.pending",
-    "remote.approve",
-    "remote.revoke",
     "telegram.capabilities",
     "telegram.status",
     "telegram.configure",
@@ -37,6 +26,10 @@
     "telegram.agents.pair.cancel",
     "initialize",
     "request.cancel",
+    "print.invoke",
+    "print.admit",
+    "print.ack",
+    "print.cancel",
     "agent.create",
     "agent.list",
     "agent.attach",
@@ -47,6 +40,8 @@
     "run.replay",
     "run.evidence",
     "run.cancel",
+    "run.pause",
+    "run.resume",
     "run.start",
     "routine.capabilities",
     "routine.list",
@@ -68,6 +63,9 @@
     "session.terminate",
     "session.clear",
     "session.snapshot",
+    "session.processes.list",
+    "session.processes.stop",
+    "session.goal",
     "session.transcript",
     "session.transcript.v2",
     "session.artifact.read",
@@ -89,6 +87,7 @@
     "tool.deny",
     "tool.cancel",
     "elicitation.respond",
+    "elicitation.pending",
     "permission.list",
     "project.trustStatus",
     "project.trust",
@@ -102,11 +101,11 @@
     "health.stats",
     "daemon.reload",
     "daemon.shutdown",
-    "auth.login",
-    "auth.whoami",
-    "auth.logout"
+    "daemon.shutdownIfIdle"
   ],
   "x-agenc-notifications": [
+    "print.admission",
+    "print.output",
     "routine.updated",
     "routine.session.prepare",
     "commandExec.outputDelta",
@@ -148,6 +147,396 @@
     }
   ],
   "definitions": {
+    "PrintInvokeParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "invocationId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+        },
+        "argv": {
+          "type": "array",
+          "maxItems": 4096,
+          "items": {
+            "type": "string"
+          }
+        },
+        "cwd": {
+          "type": "string"
+        },
+        "env": {
+          "type": "object",
+          "maxProperties": 4096,
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "caller": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "pid": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "stdinIsTTY": {
+              "type": "boolean"
+            },
+            "stdoutIsTTY": {
+              "type": "boolean"
+            },
+            "stderrIsTTY": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "pid",
+            "stdinIsTTY",
+            "stdoutIsTTY",
+            "stderrIsTTY"
+          ]
+        }
+      },
+      "required": [
+        "invocationId",
+        "argv",
+        "cwd",
+        "env",
+        "caller"
+      ]
+    },
+    "PrintAdmitParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "invocationId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+        },
+        "challenge": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "invocationId",
+        "challenge"
+      ]
+    },
+    "PrintAckParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "invocationId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+        },
+        "sequence": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "invocationId",
+        "sequence"
+      ]
+    },
+    "PrintCancelParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "invocationId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+        },
+        "reason": {
+          "enum": [
+            "signal",
+            "broken_pipe"
+          ]
+        },
+        "signal": {
+          "enum": [
+            "SIGINT",
+            "SIGTERM",
+            "SIGHUP"
+          ]
+        },
+        "stream": {
+          "enum": [
+            "stdout",
+            "stderr"
+          ]
+        }
+      },
+      "required": [
+        "invocationId",
+        "reason"
+      ]
+    },
+    "PrintOutputParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "invocationId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]{1,128}$"
+        },
+        "sequence": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "stream": {
+          "enum": [
+            "stdout",
+            "stderr"
+          ]
+        },
+        "data": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "invocationId",
+        "sequence",
+        "stream",
+        "data"
+      ]
+    },
+    "PrintInvokeRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "const": "print.invoke"
+        },
+        "params": {
+          "$ref": "#/definitions/PrintInvokeParams"
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "id",
+        "method",
+        "params"
+      ]
+    },
+    "PrintAdmitRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "const": "print.admit"
+        },
+        "params": {
+          "$ref": "#/definitions/PrintAdmitParams"
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "id",
+        "method",
+        "params"
+      ]
+    },
+    "PrintAckRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "const": "print.ack"
+        },
+        "params": {
+          "$ref": "#/definitions/PrintAckParams"
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "id",
+        "method",
+        "params"
+      ]
+    },
+    "PrintCancelRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "const": "print.cancel"
+        },
+        "params": {
+          "$ref": "#/definitions/PrintCancelParams"
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "id",
+        "method",
+        "params"
+      ]
+    },
+    "PrintAdmissionNotification": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "method": {
+          "const": "print.admission"
+        },
+        "params": {
+          "$ref": "#/definitions/PrintAdmitParams"
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "method",
+        "params"
+      ]
+    },
+    "PrintOutputNotification": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "method": {
+          "const": "print.output"
+        },
+        "params": {
+          "$ref": "#/definitions/PrintOutputParams"
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "method",
+        "params"
+      ]
+    },
+    "RunPauseParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "runId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:#-]*$"
+        },
+        "requestId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:#-]*$"
+        }
+      },
+      "required": [
+        "runId",
+        "requestId"
+      ]
+    },
+    "RunResumeParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "runId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:#-]*$"
+        },
+        "suspensionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:#-]*$"
+        },
+        "envOverrides": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "runId",
+        "suspensionId"
+      ]
+    },
+    "RunPauseRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "const": "run.pause"
+        },
+        "params": {
+          "$ref": "#/definitions/RunPauseParams"
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "id",
+        "method",
+        "params"
+      ]
+    },
+    "RunResumeRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "const": "run.resume"
+        },
+        "params": {
+          "$ref": "#/definitions/RunResumeParams"
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "id",
+        "method",
+        "params"
+      ]
+    },
     "WhisperModel": { "type": "string", "enum": ["base", "small"] },
     "WhisperLanguage": { "type": "string", "enum": ["auto", "en", "es", "fr", "de", "it", "pt", "nl", "pl", "ru", "uk", "zh", "ja", "ko", "ar", "hi", "tr"] },
     "WhisperStatusParams": { "type": "object", "additionalProperties": false },
@@ -216,127 +605,6 @@
     "WhisperInternalRequest": {
       "description": "Opt-in local authenticated client extension; not part of the public request union or remote browser grant surface.",
       "oneOf": [{ "$ref": "#/definitions/WhisperStatusRequest" }, { "$ref": "#/definitions/WhisperInstallRequest" }, { "$ref": "#/definitions/WhisperTranscribeRequest" }]
-    },
-    "RemoteCapabilitiesRequest": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "jsonrpc": { "const": "2.0" },
-        "id": { "$ref": "#/definitions/RequestId" },
-        "method": { "const": "remote.capabilities" },
-        "params": { "$ref": "#/definitions/JsonObject" }
-      },
-      "required": ["jsonrpc", "id", "method"]
-    },
-    "RemoteStatusRequest": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "jsonrpc": { "const": "2.0" },
-        "id": { "$ref": "#/definitions/RequestId" },
-        "method": { "const": "remote.status" },
-        "params": { "$ref": "#/definitions/JsonObject" }
-      },
-      "required": ["jsonrpc", "id", "method"]
-    },
-    "RemoteStartRequest": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "jsonrpc": { "const": "2.0" },
-        "id": { "$ref": "#/definitions/RequestId" },
-        "method": { "const": "remote.start" },
-        "params": { "$ref": "#/definitions/JsonObject" }
-      },
-      "required": ["jsonrpc", "id", "method"]
-    },
-    "RemoteStopRequest": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "jsonrpc": { "const": "2.0" },
-        "id": { "$ref": "#/definitions/RequestId" },
-        "method": { "const": "remote.stop" },
-        "params": { "$ref": "#/definitions/JsonObject" }
-      },
-      "required": ["jsonrpc", "id", "method"]
-    },
-    "RemotePairBeginRequest": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "jsonrpc": { "const": "2.0" },
-        "id": { "$ref": "#/definitions/RequestId" },
-        "method": { "const": "remote.pair.begin" },
-        "params": { "$ref": "#/definitions/JsonObject" }
-      },
-      "required": ["jsonrpc", "id", "method"]
-    },
-    "RemotePairRefreshRequest": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "jsonrpc": { "const": "2.0" },
-        "id": { "$ref": "#/definitions/RequestId" },
-        "method": { "const": "remote.pair.refresh" },
-        "params": { "$ref": "#/definitions/JsonObject" }
-      },
-      "required": ["jsonrpc", "id", "method"]
-    },
-    "RemotePairCancelRequest": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "jsonrpc": { "const": "2.0" },
-        "id": { "$ref": "#/definitions/RequestId" },
-        "method": { "const": "remote.pair.cancel" },
-        "params": { "$ref": "#/definitions/JsonObject" }
-      },
-      "required": ["jsonrpc", "id", "method"]
-    },
-    "RemoteDevicesRequest": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "jsonrpc": { "const": "2.0" },
-        "id": { "$ref": "#/definitions/RequestId" },
-        "method": { "const": "remote.devices" },
-        "params": { "$ref": "#/definitions/JsonObject" }
-      },
-      "required": ["jsonrpc", "id", "method"]
-    },
-    "RemotePendingRequest": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "jsonrpc": { "const": "2.0" },
-        "id": { "$ref": "#/definitions/RequestId" },
-        "method": { "const": "remote.pending" },
-        "params": { "$ref": "#/definitions/JsonObject" }
-      },
-      "required": ["jsonrpc", "id", "method"]
-    },
-    "RemoteApproveRequest": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "jsonrpc": { "const": "2.0" },
-        "id": { "$ref": "#/definitions/RequestId" },
-        "method": { "const": "remote.approve" },
-        "params": { "$ref": "#/definitions/JsonObject" }
-      },
-      "required": ["jsonrpc", "id", "method"]
-    },
-    "RemoteRevokeRequest": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "jsonrpc": { "const": "2.0" },
-        "id": { "$ref": "#/definitions/RequestId" },
-        "method": { "const": "remote.revoke" },
-        "params": { "$ref": "#/definitions/JsonObject" }
-      },
-      "required": ["jsonrpc", "id", "method"]
     },
     "TelegramCapabilitiesRequest": {
       "type": "object",
@@ -1767,6 +2035,113 @@
         "requestId"
       ]
     },
+    "AgentToolPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabledTools": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 256,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+          }
+        },
+        "frozenPermissionMode": {
+          "type": "boolean"
+        },
+        "deferMcpTools": {
+          "type": "boolean"
+        },
+        "noFsWriteTools": {
+          "type": "array",
+          "maxItems": 256,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "maxLength": 128,
+            "pattern": "^mcp\\.[A-Za-z0-9_:-]+\\.[A-Za-z0-9._:-]+$"
+          }
+        }
+      },
+      "required": [
+        "enabledTools"
+      ],
+      "allOf": [
+        {
+          "$comment": "MCP tools are deferred when deferMcpTools is true, or when it is omitted and enabledTools names an MCP tool. Deferred MCP tools are reached only through system.searchTools.",
+          "if": {
+            "anyOf": [
+              {
+                "required": [
+                  "deferMcpTools"
+                ],
+                "properties": {
+                  "deferMcpTools": {
+                    "const": true
+                  }
+                }
+              },
+              {
+                "not": {
+                  "required": [
+                    "deferMcpTools"
+                  ]
+                },
+                "properties": {
+                  "enabledTools": {
+                    "contains": {
+                      "pattern": "^mcp\\."
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "then": {
+            "properties": {
+              "enabledTools": {
+                "contains": {
+                  "const": "system.searchTools"
+                }
+              }
+            }
+          }
+        },
+        {
+          "$comment": "Skill:<name> enables one bundled skill and needs the Skill tool. The kit installer can never be enabled.",
+          "if": {
+            "properties": {
+              "enabledTools": {
+                "contains": {
+                  "pattern": "^Skill:"
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "enabledTools": {
+                "contains": {
+                  "const": "Skill"
+                },
+                "not": {
+                  "contains": {
+                    "enum": [
+                      "Skill:",
+                      "Skill:agenc-marketplace-kit-installer"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    },
     "AgentCreateParams": {
       "type": "object",
       "additionalProperties": false,
@@ -1810,6 +2185,9 @@
             "type": "string",
             "minLength": 1
           }
+        },
+        "toolPolicy": {
+          "$ref": "#/definitions/AgentToolPolicy"
         },
         "metadata": {
           "$ref": "#/definitions/JsonObject"
@@ -1988,7 +2366,21 @@
     "RunStartParams": {
       "type": "object",
       "additionalProperties": false,
+      "allOf": [{ "if": { "required": ["continuation"] }, "then": { "required": ["maxCostUsd", "deadlineAt"] } }],
       "properties": {
+        "continuation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["sourceRunId", "requestId"],
+          "properties": {
+            "sourceRunId": { "type": "string", "minLength": 1, "maxLength": 256 },
+            "requestId": { "type": "string", "pattern": "^[a-zA-Z0-9._:-]{1,128}$" }
+          }
+        },
+        "envOverrides": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
         "goal": {
           "type": "string",
           "minLength": 1
@@ -2295,6 +2687,137 @@
         "sessionId"
       ]
     },
+    "SessionProcessesListParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        }
+      },
+      "required": [
+        "sessionId"
+      ]
+    },
+    "SessionProcessesStopParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "taskId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
+          "maxLength": 128
+        }
+      },
+      "required": [
+        "sessionId",
+        "taskId"
+      ]
+    },
+    "SessionGoalSetRequest": {
+      "type": "object",
+      "properties": {
+        "objective": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S",
+          "maxLength": 4000
+        },
+        "verify": {
+          "type": "array",
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "properties": {
+              "label": {
+                "type": "string"
+              },
+              "script": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "\\S",
+                "maxLength": 2000
+              }
+            },
+            "required": [
+              "label",
+              "script"
+            ]
+          }
+        },
+        "noVerify": {
+          "type": "boolean"
+        },
+        "maxRounds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "maxCostUsd": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      },
+      "required": [
+        "objective",
+        "verify",
+        "noVerify"
+      ]
+    },
+    "SessionGoalParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "\\S"
+        },
+        "action": {
+          "enum": [
+            "get",
+            "set",
+            "clear",
+            "pause",
+            "resume"
+          ]
+        },
+        "request": {
+          "$ref": "#/definitions/SessionGoalSetRequest"
+        }
+      },
+      "required": [
+        "sessionId",
+        "action"
+      ],
+      "if": {
+        "properties": {
+          "action": {
+            "const": "set"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "request"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "request"
+          ]
+        }
+      }
+    },
     "SessionTranscriptParams": {
       "type": "object",
       "additionalProperties": false,
@@ -2356,6 +2879,10 @@
           "type": "string",
           "minLength": 1
         },
+        "effectSessionId": {
+          "type": "string",
+          "minLength": 1
+        },
         "toolCallId": {
           "type": "string",
           "minLength": 1
@@ -2374,6 +2901,10 @@
       "additionalProperties": false,
       "properties": {
         "sessionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "effectSessionId": {
           "type": "string",
           "minLength": 1
         },
@@ -2400,6 +2931,9 @@
         "reviewer": {
           "type": "string",
           "minLength": 1
+        },
+        "attempt": {
+          "$ref": "#/definitions/SessionResolveToolCallAttempt"
         }
       },
       "required": [
@@ -2415,6 +2949,10 @@
       "additionalProperties": false,
       "properties": {
         "sessionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "effectSessionId": {
           "type": "string",
           "minLength": 1
         },
@@ -2437,6 +2975,9 @@
         "reviewer": {
           "type": "string",
           "minLength": 1
+        },
+        "attempt": {
+          "$ref": "#/definitions/SessionResolveToolCallAttempt"
         }
       },
       "required": [
@@ -2444,6 +2985,34 @@
         "toolCallId",
         "disposition",
         "attestation"
+      ]
+    },
+    "SessionResolveToolCallAttempt": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "runId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "stepId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "unknownEventId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "unknownSequence": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "runId",
+        "stepId",
+        "unknownEventId",
+        "unknownSequence"
       ]
     },
     "SessionResolveToolCallParams": {
@@ -2729,11 +3298,68 @@
         "streamId": {
           "type": "string",
           "minLength": 1
+        },
+        "skillInvocation": {
+          "$ref": "#/definitions/MessageSkillInvocation"
         }
       },
       "required": [
         "sessionId",
         "content"
+      ]
+    },
+    "MessageSkillInvocation": {
+      "description": "Protocol 1.35: settings of a skill the user invoked by name, for that turn only. Sent only to a daemon advertising the message.stream.skillInvocation capability.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "source": {
+          "type": "string",
+          "enum": [
+            "userSettings",
+            "projectSettings",
+            "localSettings",
+            "policySettings",
+            "flagSettings",
+            "plugin",
+            "bundled",
+            "mcp"
+          ]
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "effort": {
+          "type": "string",
+          "enum": [
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "none"
+          ]
+        },
+        "allowedTools": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          }
+        }
+      },
+      "required": [
+        "name"
       ]
     },
     "ThreadRealtimeVersion": {
@@ -3217,6 +3843,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "requestEventId": { "type": "string", "minLength": 1 },
         "sessionId": {
           "type": "string",
           "minLength": 1
@@ -3244,6 +3871,81 @@
         "requestId",
         "kind",
         "response"
+      ]
+    },
+    "ElicitationPendingParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "sessionId"
+      ]
+    },
+    "ElicitationPendingEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "eventId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sequence": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "request_user_input",
+            "mcp"
+          ]
+        },
+        "requestId": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "serverName": {
+          "type": "string",
+          "minLength": 1
+        },
+        "turnId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "eventId",
+        "kind",
+        "requestId",
+        "turnId"
+      ]
+    },
+    "ElicitationPendingResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sessionId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "asOfSequence": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "pending": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ElicitationPendingEntry"
+          }
+        }
+      },
+      "required": [
+        "sessionId",
+        "asOfSequence",
+        "pending"
       ]
     },
     "PermissionListParams": {
@@ -4075,59 +4777,107 @@
         "instanceId"
       ]
     },
-    "AuthLoginParams": {
+    "DaemonShutdownIfIdleParams": {
       "type": "object",
       "additionalProperties": false,
-      "properties": {}
-    },
-    "AuthWhoamiParams": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {}
-    },
-    "AuthLogoutParams": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {}
+      "properties": {
+        "instanceId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "exemptAttachmentIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "requesterAgentId": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "instanceId"
+      ]
     },
     "AgenCDaemonRequest": {
       "oneOf": [
-        { "$ref": "#/definitions/RemoteCapabilitiesRequest" },
-        { "$ref": "#/definitions/RemoteStatusRequest" },
-        { "$ref": "#/definitions/RemoteStartRequest" },
-        { "$ref": "#/definitions/RemoteStopRequest" },
-        { "$ref": "#/definitions/RemotePairBeginRequest" },
-        { "$ref": "#/definitions/RemotePairRefreshRequest" },
-        { "$ref": "#/definitions/RemotePairCancelRequest" },
-        { "$ref": "#/definitions/RemoteDevicesRequest" },
-        { "$ref": "#/definitions/RemotePendingRequest" },
-        { "$ref": "#/definitions/RemoteApproveRequest" },
-        { "$ref": "#/definitions/RemoteRevokeRequest" },
-        { "$ref": "#/definitions/TelegramCapabilitiesRequest" },
-        { "$ref": "#/definitions/TelegramStatusRequest" },
-        { "$ref": "#/definitions/TelegramConfigureRequest" },
-        { "$ref": "#/definitions/TelegramStartRequest" },
-        { "$ref": "#/definitions/TelegramStopRequest" },
-        { "$ref": "#/definitions/TelegramRevokeRequest" },
-        { "$ref": "#/definitions/TelegramAgentsListRequest" },
-        { "$ref": "#/definitions/TelegramAgentsCreateRequest" },
-        { "$ref": "#/definitions/TelegramAgentsUpdateRequest" },
-        { "$ref": "#/definitions/TelegramAgentsStartRequest" },
-        { "$ref": "#/definitions/TelegramAgentsStopRequest" },
-        { "$ref": "#/definitions/TelegramAgentsRemoveRequest" },
-        { "$ref": "#/definitions/TelegramAgentsPairBeginRequest" },
-        { "$ref": "#/definitions/TelegramAgentsPairConfirmRequest" },
-        { "$ref": "#/definitions/TelegramAgentsPairCancelRequest" },
-        { "$ref": "#/definitions/RoutineCapabilitiesRequest" },
-        { "$ref": "#/definitions/RoutineListRequest" },
-        { "$ref": "#/definitions/RoutineGetRequest" },
-        { "$ref": "#/definitions/RoutineCreateRequest" },
-        { "$ref": "#/definitions/RoutineUpdateRequest" },
-        { "$ref": "#/definitions/RoutineDeleteRequest" },
-        { "$ref": "#/definitions/RoutineRunRequest" },
-        { "$ref": "#/definitions/RoutineRunsRequest" },
-        { "$ref": "#/definitions/RoutineCancelRequest" },
-        { "$ref": "#/definitions/RoutineSessionPrepareResponseRequest" },
+        {
+          "$ref": "#/definitions/TelegramCapabilitiesRequest"
+        },
+        {
+          "$ref": "#/definitions/TelegramStatusRequest"
+        },
+        {
+          "$ref": "#/definitions/TelegramConfigureRequest"
+        },
+        {
+          "$ref": "#/definitions/TelegramStartRequest"
+        },
+        {
+          "$ref": "#/definitions/TelegramStopRequest"
+        },
+        {
+          "$ref": "#/definitions/TelegramRevokeRequest"
+        },
+        {
+          "$ref": "#/definitions/TelegramAgentsListRequest"
+        },
+        {
+          "$ref": "#/definitions/TelegramAgentsCreateRequest"
+        },
+        {
+          "$ref": "#/definitions/TelegramAgentsUpdateRequest"
+        },
+        {
+          "$ref": "#/definitions/TelegramAgentsStartRequest"
+        },
+        {
+          "$ref": "#/definitions/TelegramAgentsStopRequest"
+        },
+        {
+          "$ref": "#/definitions/TelegramAgentsRemoveRequest"
+        },
+        {
+          "$ref": "#/definitions/TelegramAgentsPairBeginRequest"
+        },
+        {
+          "$ref": "#/definitions/TelegramAgentsPairConfirmRequest"
+        },
+        {
+          "$ref": "#/definitions/TelegramAgentsPairCancelRequest"
+        },
+        {
+          "$ref": "#/definitions/RoutineCapabilitiesRequest"
+        },
+        {
+          "$ref": "#/definitions/RoutineListRequest"
+        },
+        {
+          "$ref": "#/definitions/RoutineGetRequest"
+        },
+        {
+          "$ref": "#/definitions/RoutineCreateRequest"
+        },
+        {
+          "$ref": "#/definitions/RoutineUpdateRequest"
+        },
+        {
+          "$ref": "#/definitions/RoutineDeleteRequest"
+        },
+        {
+          "$ref": "#/definitions/RoutineRunRequest"
+        },
+        {
+          "$ref": "#/definitions/RoutineRunsRequest"
+        },
+        {
+          "$ref": "#/definitions/RoutineCancelRequest"
+        },
+        {
+          "$ref": "#/definitions/RoutineSessionPrepareResponseRequest"
+        },
         {
           "$ref": "#/definitions/InitializeRequest"
         },
@@ -4165,6 +4915,12 @@
           "$ref": "#/definitions/RunCancelRequest"
         },
         {
+          "$ref": "#/definitions/RunPauseRequest"
+        },
+        {
+          "$ref": "#/definitions/RunResumeRequest"
+        },
+        {
           "$ref": "#/definitions/RunStartRequest"
         },
         {
@@ -4198,6 +4954,15 @@
           "$ref": "#/definitions/SessionSnapshotRequest"
         },
         {
+          "$ref": "#/definitions/SessionProcessesListRequest"
+        },
+        {
+          "$ref": "#/definitions/SessionProcessesStopRequest"
+        },
+        {
+          "$ref": "#/definitions/SessionGoalRequest"
+        },
+        {
           "$ref": "#/definitions/SessionTranscriptRequest"
         },
         {
@@ -4218,9 +4983,15 @@
         {
           "$ref": "#/definitions/SessionMcpAddServerRequest"
         },
-        { "$ref": "#/definitions/PluginSettingsGetRequest" },
-        { "$ref": "#/definitions/PluginSettingsSetRequest" },
-        { "$ref": "#/definitions/PluginSettingsResetRequest" },
+        {
+          "$ref": "#/definitions/PluginSettingsGetRequest"
+        },
+        {
+          "$ref": "#/definitions/PluginSettingsSetRequest"
+        },
+        {
+          "$ref": "#/definitions/PluginSettingsResetRequest"
+        },
         {
           "$ref": "#/definitions/MessageSendRequest"
         },
@@ -4253,6 +5024,9 @@
         },
         {
           "$ref": "#/definitions/ElicitationRespondRequest"
+        },
+        {
+          "$ref": "#/definitions/ElicitationPendingRequest"
         },
         {
           "$ref": "#/definitions/PermissionListRequest"
@@ -4294,20 +5068,30 @@
           "$ref": "#/definitions/DaemonShutdownRequest"
         },
         {
-          "$ref": "#/definitions/AuthLoginRequest"
+          "$ref": "#/definitions/DaemonShutdownIfIdleRequest"
         },
         {
-          "$ref": "#/definitions/AuthWhoamiRequest"
+          "$ref": "#/definitions/PrintInvokeRequest"
         },
         {
-          "$ref": "#/definitions/AuthLogoutRequest"
+          "$ref": "#/definitions/PrintAdmitRequest"
+        },
+        {
+          "$ref": "#/definitions/PrintAckRequest"
+        },
+        {
+          "$ref": "#/definitions/PrintCancelRequest"
         }
       ]
     },
     "AgenCDaemonNotification": {
       "oneOf": [
-        { "$ref": "#/definitions/RoutineUpdatedNotification" },
-        { "$ref": "#/definitions/RoutineSessionPrepareNotification" },
+        {
+          "$ref": "#/definitions/RoutineUpdatedNotification"
+        },
+        {
+          "$ref": "#/definitions/RoutineSessionPrepareNotification"
+        },
         {
           "$ref": "#/definitions/CommandExecOutputDeltaNotification"
         },
@@ -4361,6 +5145,12 @@
         },
         {
           "$ref": "#/definitions/ThreadRealtimeClosedNotification"
+        },
+        {
+          "$ref": "#/definitions/PrintAdmissionNotification"
+        },
+        {
+          "$ref": "#/definitions/PrintOutputNotification"
         }
       ]
     },
@@ -5342,6 +6132,78 @@
         "params"
       ]
     },
+    "SessionProcessesListRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "const": "session.processes.list"
+        },
+        "params": {
+          "$ref": "#/definitions/SessionProcessesListParams"
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "id",
+        "method",
+        "params"
+      ]
+    },
+    "SessionProcessesStopRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "const": "session.processes.stop"
+        },
+        "params": {
+          "$ref": "#/definitions/SessionProcessesStopParams"
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "id",
+        "method",
+        "params"
+      ]
+    },
+    "SessionGoalRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "const": "session.goal"
+        },
+        "params": {
+          "$ref": "#/definitions/SessionGoalParams"
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "id",
+        "method",
+        "params"
+      ]
+    },
     "SessionTranscriptRequest": {
       "type": "object",
       "additionalProperties": false,
@@ -5763,6 +6625,30 @@
         "params"
       ]
     },
+    "ElicitationPendingRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "$ref": "#/definitions/RequestId"
+        },
+        "method": {
+          "const": "elicitation.pending"
+        },
+        "params": {
+          "$ref": "#/definitions/ElicitationPendingParams"
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "id",
+        "method",
+        "params"
+      ]
+    },
     "PermissionListRequest": {
       "type": "object",
       "additionalProperties": false,
@@ -6071,7 +6957,7 @@
         "params"
       ]
     },
-    "AuthLoginRequest": {
+    "DaemonShutdownIfIdleRequest": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -6082,62 +6968,17 @@
           "$ref": "#/definitions/RequestId"
         },
         "method": {
-          "const": "auth.login"
+          "const": "daemon.shutdownIfIdle"
         },
         "params": {
-          "$ref": "#/definitions/AuthLoginParams"
+          "$ref": "#/definitions/DaemonShutdownIfIdleParams"
         }
       },
       "required": [
         "jsonrpc",
         "id",
-        "method"
-      ]
-    },
-    "AuthWhoamiRequest": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "jsonrpc": {
-          "const": "2.0"
-        },
-        "id": {
-          "$ref": "#/definitions/RequestId"
-        },
-        "method": {
-          "const": "auth.whoami"
-        },
-        "params": {
-          "$ref": "#/definitions/AuthWhoamiParams"
-        }
-      },
-      "required": [
-        "jsonrpc",
-        "id",
-        "method"
-      ]
-    },
-    "AuthLogoutRequest": {
-      "type": "object",
-      "additionalProperties": false,
-      "properties": {
-        "jsonrpc": {
-          "const": "2.0"
-        },
-        "id": {
-          "$ref": "#/definitions/RequestId"
-        },
-        "method": {
-          "const": "auth.logout"
-        },
-        "params": {
-          "$ref": "#/definitions/AuthLogoutParams"
-        }
-      },
-      "required": [
-        "jsonrpc",
-        "id",
-        "method"
+        "method",
+        "params"
       ]
     },
     "AgenCDaemonSuccessResponse": {

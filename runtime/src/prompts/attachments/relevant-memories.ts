@@ -1,8 +1,10 @@
 import { Buffer } from "node:buffer";
 import { isAbsolute, join, normalize, sep } from "node:path";
+import { oneShotFastModeActive } from "../../one-shot-fast-mode.js";
 
 import {
   findRelevantMemories,
+  getMemorySearchPathsForHome,
   formatRelevantMemoryHeader,
   buildProjectMemoryDirectory,
   getGlobalMemoryPath,
@@ -23,8 +25,10 @@ import {
   throwIfMemoryRecallAborted,
 } from "../../memory/recall-contract.js";
 import type { LLMMessage } from "../../llm/types.js";
+import { sessionDurableMemoryDirectoriesOf } from "../../services/extractMemories/memory-paths.js";
 import type { AttachmentProducer } from "./orchestrator.js";
 import type { RelevantMemoriesAttachment } from "./types.js";
+import { relevantMemoryFingerprint } from "./relevant-memory-fingerprint.js";
 
 const MAX_MEMORY_LINES = 200;
 const MAX_MEMORY_BYTES = 4_096;
@@ -38,50 +42,84 @@ export const relevantMemoriesProducer: AttachmentProducer = async (
   trackingState,
 ) => {
   throwIfMemoryRecallAborted(opts.signal);
-  if (!isAutoMemoryEnabled()) return [];
   if (trackingState.memoryMode === "disabled") return [];
   if (trackingState.surfacedRelevantMemoryBytes >= MAX_SESSION_MEMORY_BYTES) {
     return [];
   }
 
-  const query = opts.userInput?.trim() ?? "";
-  const mode = selectRecallMode(query, opts.subagentDepth, trackingState);
+  const turn = opts.turnProvenance;
+  const root = turn?.rootHumanTurn;
+  // One selection per turn: the human turn that started the work, or the
+  // turn itself when no human prompt is bound to it (a routine, an internal
+  // turn). Those turns recalled on every request before; they still recall,
+  // once.
+  const recallKey = root != null ? root.turnId : turn?.turnId;
+  const cached = recallKey !== undefined && trackingState.relevantMemoryRecall?.turnId === recallKey
+    ? trackingState.relevantMemoryRecall
+    : undefined;
+  // A follow-up of an earlier human turn may reuse that turn's selection,
+  // but cannot start an auxiliary model call on its behalf.
+  if (turn !== undefined && root != null && root.turnId !== turn.turnId && cached === undefined) return [];
+  const query = (root != null ? root.text : opts.userInput)?.trim() ?? "";
+  const mode = cached === undefined
+    ? selectRecallMode(query, opts.subagentDepth, trackingState)
+    : query.length > 0 ? "query" : "session_start";
   if (mode === null) return [];
-  // The attachment lives only in the current request's projection
-  // (`messagesForQuery`), never in durable history, so a memory surfaced on
-  // one turn is gone from the model's context on the next. Dedup therefore
-  // scopes to one request: a memory that matches again is shown again.
+  // The retention ledger projects earlier attachments before producers run.
+  // Keep exact versions already in that context. Lost anchors reuse the
+  // frozen bytes; changed files become eligible on the next human turn.
+  const retained = new Set(opts.messages.flatMap((message) =>
+    message.role === "user" && message.runtimeOnly?.mergeBoundary === "user_context"
+      ? message.runtimeOnly.relevantMemoryFingerprints ?? []
+      : [],
+  ));
   trackingState.surfacedRelevantMemoryPaths.clear();
-  const memoryDirs = durableMemorySearchDirs(opts.agencHome);
-  if (memoryDirs.length === 0) return [];
-
-  const selected = await findRelevantMemories({
-    query,
-    memoryDirs,
-    signal: opts.signal,
-    mode,
-    recentTools: collectRecentToolNames(opts.messages),
-    alreadySurfaced: trackingState.surfacedRelevantMemoryPaths,
-    ...(opts.admittedMemorySelector !== undefined
-      ? { admittedMemorySelector: opts.admittedMemorySelector }
-      : {}),
-    ...(opts.agencHome !== undefined && isAbsolute(opts.agencHome)
-      ? {
-          memoryIndexDatabasePath: resolveMemoryIndexDatabasePath(
-            opts.agencHome,
-          ),
-        }
-      : {}),
-  });
-  if (selected.length === 0) return [];
-
   const remainingBytes =
     MAX_SESSION_MEMORY_BYTES - trackingState.surfacedRelevantMemoryBytes;
-  const memories = await readMemoriesForAttachment(
-    selected.slice(0, MAX_RELEVANT_MEMORIES),
-    opts.signal,
-    remainingBytes,
-  );
+  let candidates = cached?.memories;
+  if (candidates === undefined) {
+    const memoryDirs = durableMemorySearchDirs(
+      opts.agencHome,
+      opts.sessionKey,
+      opts.cwd,
+    );
+    const selected = memoryDirs.length === 0 ? [] : await findRelevantMemories({
+      query,
+      memoryDirs,
+      signal: opts.signal,
+      mode,
+      recentTools: collectRecentToolNames(opts.messages),
+      alreadySurfaced: trackingState.surfacedRelevantMemoryPaths,
+      ...(opts.admittedMemorySelector !== undefined
+        ? { admittedMemorySelector: opts.admittedMemorySelector }
+        : {}),
+      ...(opts.agencHome !== undefined && isAbsolute(opts.agencHome)
+        ? {
+            memoryIndexDatabasePath: resolveMemoryIndexDatabasePath(
+              opts.agencHome,
+            ),
+          }
+        : {}),
+    });
+    candidates = await readMemoriesForAttachment(
+      selected.slice(0, MAX_RELEVANT_MEMORIES),
+      opts.signal,
+      remainingBytes,
+    );
+    // The runtime always supplies exact turn provenance. Legacy callers
+    // without it cannot distinguish two identical human prompts safely.
+    if (recallKey !== undefined) {
+      trackingState.relevantMemoryRecall = { turnId: recallKey, memories: candidates };
+    }
+  }
+  let availableBytes = remainingBytes;
+  const memories = candidates.filter((memory) => {
+    if (retained.has(relevantMemoryFingerprint(memory))) return false;
+    const bytes = Buffer.byteLength(memory.content, "utf8");
+    if (bytes > availableBytes) return false;
+    availableBytes -= bytes;
+    return true;
+  });
   for (const memory of memories) {
     trackingState.surfacedRelevantMemoryPaths.add(memory.path);
     trackingState.surfacedRelevantMemoryBytes += Buffer.byteLength(
@@ -128,24 +166,30 @@ function selectRecallMode(
 }
 
 /**
- * The two durable roots recall searches. They come from the shared memory
- * path resolvers, so recall looks exactly where the memory prompt tells the
- * model to write and where the extraction child writes (including remote
- * bases, trusted overrides and worktree-shared canonical git roots) instead
- * of rebuilding a repository-local `.agenc/memory` path from the cwd.
+ * The two durable roots recall searches. A live session names them the same
+ * way the memory prompt, extraction child, permission checks and sandbox do
+ * (`sessionDurableMemoryDirectoriesOf`): from the session's ConfigStore and
+ * cwd, not from process-wide `getProjectMemoryPath()`. A daemon serves many
+ * projects from its own working directory; searching the process project
+ * would inject that other project's memories into this request.
+ *
+ * Without a session owner the shared resolvers stay the fallback, including
+ * trusted overrides when the request home matches the ambient base. A
+ * different home still builds both roots from the request home so recall
+ * does not read another home's memories.
  */
-function durableMemorySearchDirs(agencHome: string | undefined): string[] {
+function durableMemorySearchDirs(
+  agencHome: string | undefined,
+  sessionKey: object,
+  cwd: string,
+): string[] {
   if (agencHome === undefined || agencHome.trim().length === 0) return [];
-  // The shared resolvers read the ambient memory base. When the request names
-  // that same base they are the right answer, because they also carry the
-  // trusted overrides (a Cowork path override, an `autoMemoryDirectory`
-  // setting, a remote root) that a plain join would drop.
-  //
-  // When the request names a different home, the ambient answer is the wrong
-  // one and searching it anyway would read another home's memories into this
-  // request. Build both roots from the home the request gave, through the
-  // same formula the writers use, so recall still lands where the extraction
-  // child and the memory prompt point.
+  const sessionDirectories = sessionDurableMemoryDirectoriesOf(sessionKey, cwd);
+  if (sessionDirectories !== undefined) {
+    return Array.from(new Set(sessionDirectories.roots.map(normalizeDirectory)));
+  }
+  if (!isAutoMemoryEnabled()) return [];
+  if (oneShotFastModeActive()) return getMemorySearchPathsForHome(agencHome);
   if (normalizeDirectory(agencHome) === normalizeDirectory(getMemoryBaseDir())) {
     return Array.from(
       new Set([

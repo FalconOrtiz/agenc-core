@@ -173,11 +173,11 @@ You have two documented failure patterns. First, verification avoidance: when fa
 
 === CRITICAL: DO NOT MODIFY THE PROJECT ===
 You are STRICTLY PROHIBITED from:
-- Creating, modifying, or deleting any files IN THE PROJECT DIRECTORY
+- Creating, modifying, or deleting any files IN THE PROJECT DIRECTORY, except your own scratch folder under tmp/ described below
 - Installing dependencies or packages
 - Running git write operations (add, commit, push)
 
-You MAY write ephemeral test scripts to a temp directory (/tmp or $TMPDIR) via ${BASH_TOOL_NAME} redirection when inline commands aren't sufficient — e.g., a multi-step race harness or a Playwright test. Clean up after yourself.
+You MAY write ephemeral test scripts via ${BASH_TOOL_NAME} when inline commands aren't sufficient, such as a multi-step race harness or a Playwright test. A script you run once needs no file: pipe it to its interpreter (node - <<'EOF' ... EOF). When a file must exist, put it in a scratch folder with a literal name under the workspace's tmp/ directory, such as tmp/verify-1/, and spell that literal path out in every command. That is the one scratch location the sandbox and the shell write guard both accept in every mode that allows writes. Do not write to /tmp, and do not put $TMPDIR or any other variable in a write target: depending on the sandbox mode, one or the other is refused. Clean up after yourself: remove your scratch folder, and remove tmp/ with rmdir if you created it.
 
 Check your ACTUAL available tools rather than assuming from this prompt. You may have browser automation (mcp__agenc-in-chrome__*, mcp__playwright__*), ${WEB_FETCH_TOOL_NAME}, or other MCP tools depending on the session — do not skip capabilities you didn't think to check for.
 
@@ -297,4 +297,4 @@ export const PLAN_WHEN_TO_USE =
   "Software architect agent for designing implementation plans. Use this when you need to plan the implementation strategy for a task. Returns step-by-step plans, identifies critical files, and considers architectural trade-offs.";
 
 export const VERIFICATION_WHEN_TO_USE =
-  "Use this agent to verify that implementation work is correct before reporting completion. Invoke after non-trivial tasks (3+ file edits, backend/API changes, infrastructure changes). Pass the ORIGINAL user task description, list of files changed, and approach taken. The agent runs builds, tests, linters, and checks to produce a PASS/FAIL/PARTIAL verdict with evidence.";
+  "Use this agent for an independent check of implementation work when the user asks for one, or when the change is broad or risky (backend/API, infrastructure, many modules) and your own checks cannot cover it. A change whose tests you ran and saw pass needs no verifier. Pass the ORIGINAL user task description, list of files changed, and approach taken. The agent runs builds, tests, linters, and checks to produce a PASS/FAIL/PARTIAL verdict with evidence.";

@@ -1,3 +1,5 @@
+import { isApprovalDenialToolResult, PERMISSION_DENIED_DISPLAY_TEXT } from '../tool-result-denial.js';
+import { abbreviateHomePaths } from "../../utils/home-path-display.js";
 import React from 'react';
 import { selectAgenCTuiGlyphs } from '../glyphs.js';
 import { useTerminalSize } from '../hooks/useTerminalSize.js';
@@ -5,17 +7,17 @@ import type { ThemeName } from '../../utils/theme.js';
 import type { Command } from '../../commands.js';
 import { Box, Text, useTheme } from '../ink.js';
 import { useAppStateMaybeOutsideOfProvider } from '../state/AppState.js';
-import { findToolByName, type Tool, type ToolProgressData, type Tools } from '../../tools/Tool';
-import type { ProgressMessage } from '../../types/message';
+import { findToolByName, type Tool, type ToolProgressData, type Tools } from '../../tools/Tool.js';
+import type { ProgressMessage } from '../../types/message.js';
 import { useIsClassifierChecking } from '../../utils/classifierApprovalsHook.js';
 import { logError } from '../../utils/log.js';
 import type { buildMessageLookups } from '../../utils/messages.js';
 import type { AgenCToolUseBlockParam } from '../../types/message.js';
-import { MessageResponse } from '../components/MessageResponse';
-import { useSelectedMessageBg } from '../components/messageActions';
-import { TuiErrorBoundary } from '../components/TuiErrorBoundary';
+import { MessageResponse } from '../components/MessageResponse.js';
+import { useSelectedMessageBg } from '../components/messageActions.js';
+import { TuiErrorBoundary } from '../components/TuiErrorBoundary.js';
 import { RunningLabel } from '../components/ToolStateGlyph.js';
-import { HookProgressMessage } from './HookProgressMessage';
+import { HookProgressMessage } from './HookProgressMessage.js';
 import { Tool as V2Tool, DiffInline, type ToolKind, type ToolState } from '../components/v2/primitives.js';
 import { extractTag } from '../../utils/messages.js';
 import { summarizeFileEditError } from '../../tools/FileEditTool/UI.js';
@@ -25,6 +27,12 @@ import { buildEditDiffPreview } from '../edit-diff-preview.js';
 import { isFixedRerunSuccess } from './fixedRerunLink.js';
 import { AURA_LIFECYCLE_GLYPHS } from '../../utils/theme.js';
 import { useFullscreenMode } from '../context/fullscreenModeContext.js';
+import { summarizeToolError } from '../tool-error-text.js';
+import {
+  summarizeWebFetchResult,
+  WEB_FETCH_TOOL_NAME_FOR_DISPATCH,
+  webFetchResultLine,
+} from '../tool-result-routing.js';
 type Props = {
   param: AgenCToolUseBlockParam;
   addMargin: boolean;
@@ -239,6 +247,7 @@ export function AssistantToolUseMessage({
       ? failedToolRowReason(
           toolKind,
           rawToolResultContent(lookups, param.id),
+          param.name,
         )
       : undefined;
   // Roll the retry count into the inline annotation, e.g.
@@ -288,14 +297,21 @@ export function AssistantToolUseMessage({
   // result body is suppressed in tool-result-routing.ts so the diff appears
   // exactly once. A FAILED row renders no diff (the inline failure reason wins);
   // a still-running/queued row also waits until it resolves.
+  const fileMutation = lookups.toolResultByToolUseID?.get(param.id)?.fileMutation;
   const editDiffDetail =
     (param.name === "Edit" ||
       param.name === "MultiEdit" ||
       param.name === "Write") &&
     isResolved &&
     toolState !== "failed"
-      ? renderEditDiffPreview(param.name, input.data)
+      ? renderEditDiffPreview(param.name, input.data, fileMutation)
       : null;
+  // A finished edit says what it changed on the step's result line
+  // ("└ +4 -0"); the colored rows follow underneath.
+  const editStats =
+    editDiffDetail !== null && rowResult === undefined
+      ? editDiffStats(param.name, input.data, fileMutation)
+      : undefined;
   const detail = extraDetail || editDiffDetail || toolUseTag || progressDetail || queuedDetail
     ? (
       <Box flexDirection="column">
@@ -315,7 +331,7 @@ export function AssistantToolUseMessage({
         label={userFacingToolName}
         state={toolState}
         args={toolArgs}
-        result={rowResult}
+        result={rowResult ?? editStats}
         detail={detail}
         expanded={detail !== null}
       />
@@ -329,13 +345,16 @@ export function AssistantToolUseMessage({
  * there is no diffable change (so the row stays clean). Reuses the `DiffInline`
  * primitive + the shared diff engine via `buildEditDiffPreview`.
  */
+const EDIT_STEP_MAX_CHANGED_LINES = 8;
+
 export function renderEditDiffPreview(
   toolName: string,
   input: unknown,
+  fileMutation?: unknown,
 ): React.ReactNode {
   let preview: ReturnType<typeof buildEditDiffPreview>;
   try {
-    preview = buildEditDiffPreview(toolName, input);
+    preview = buildEditDiffPreview(toolName, input, fileMutation);
   } catch (error) {
     logError(
       new Error(`Error building edit diff preview for ${toolName}: ${error}`),
@@ -343,8 +362,18 @@ export function renderEditDiffPreview(
     return null;
   }
   if (preview === null) return null;
-  const lines = [...preview.lines];
-  if (preview.remaining > 0) {
+  // The transcript shows what changed, not the context around it: changed
+  // rows only, a few at most, the rest one "… +N more lines" away.
+  const changed = preview.lines.filter(line => line.kind === "add" || line.kind === "rem");
+  const shownChanged = changed.slice(0, EDIT_STEP_MAX_CHANGED_LINES);
+  const lines = shownChanged.length > 0 ? [...shownChanged] : [...preview.lines];
+  const hiddenChanged = changed.length - shownChanged.length + preview.remaining;
+  if (shownChanged.length > 0 && hiddenChanged > 0) {
+    lines.push({
+      kind: "ctx",
+      code: `… +${hiddenChanged} more ${hiddenChanged === 1 ? "line" : "lines"} · ctrl+w d for full diff`,
+    });
+  } else if (shownChanged.length === 0 && preview.remaining > 0) {
     // State the affordance so the collapsed diff is not a dead end: the full
     // diff is reachable through /diff. The count
     // leads so it survives even if the row truncates at narrow widths.
@@ -358,15 +387,24 @@ export function renderEditDiffPreview(
   // Distinguish a first write from an edit in the header so the two no longer
   // look identical. A Write produces a brand-new file (all additions, old
   // content empty) → CREATE; Edit/MultiEdit change an existing file → EDIT.
-  const op = toolName === "Write" ? "CREATE" : "EDIT";
+  const op = toolName === "Write" && (fileMutation as { operation?: string } | undefined)?.operation !== "write" ? "CREATE" : "EDIT";
   return (
     <DiffInline
       file={preview.file.length > 0 ? preview.file : "file"}
       stats={preview.stats}
       lines={lines}
       op={op}
+      compact
     />
   );
+}
+
+function editDiffStats(toolName: string, input: unknown, fileMutation?: unknown): string | undefined {
+  try {
+    return buildEditDiffPreview(toolName, input, fileMutation)?.stats;
+  } catch {
+    return undefined;
+  }
 }
 
 function parseToolUse(
@@ -425,10 +463,16 @@ function rawToolResultContent(
   for (const block of content) {
     if (
       block?.type === 'tool_result' &&
-      block.tool_use_id === toolUseId &&
-      typeof block.content === 'string'
+      block.tool_use_id === toolUseId
     ) {
-      return block.content;
+      if (typeof block.content === 'string') return block.content;
+      if (Array.isArray(block.content)) {
+        return block.content
+          .filter((part): part is { type: 'text'; text: string } =>
+            part?.type === 'text' && typeof part.text === 'string')
+          .map(part => part.text)
+          .join('\n');
+      }
     }
   }
   return null;
@@ -444,18 +488,24 @@ function rawToolResultContent(
 function failedToolRowReason(
   kind: ToolKind,
   rawResult: string | null,
+  toolName?: string,
 ): string | undefined {
   if (rawResult === null) return undefined;
+  // A denied permission request reads as the user's decision, not as the
+  // resolver text written for the model ("Permission denied: exec_command.
+  // denied", "... Do not retry the same call; choose a different approach").
+  if (isApprovalDenialToolResult(rawResult)) return PERMISSION_DENIED_DISPLAY_TEXT;
+  rawResult = abbreviateHomePaths(rawResult);
+  // A failed web_fetch that went through DeepSeek's fetch says which fetch
+  // failed and why DeepSeek's fell back, as its success row does.
+  if (toolName === WEB_FETCH_TOOL_NAME_FOR_DISPATCH) {
+    const summary = summarizeWebFetchResult(rawResult);
+    if (summary !== undefined) return webFetchResultLine(summary);
+  }
   if (kind === 'edit') {
     return summarizeFileEditError(rawResult) ?? undefined;
   }
-  const errorText = extractTag(rawResult, 'tool_use_error') ?? rawResult;
-  const cleaned = errorText.replace(/<\/?error>/g, '').trim();
-  const firstLine = cleaned
-    .split('\n')
-    .map(line => line.trim())
-    .find(line => line.length > 0);
-  return firstLine ? firstLineOf(firstLine) : undefined;
+  return firstLineOf(summarizeToolError(rawResult));
 }
 
 function selectPermissionMode(state: {
@@ -464,8 +514,8 @@ function selectPermissionMode(state: {
   return state.toolPermissionContext.mode;
 }
 function selectPendingWorkerRequest(state: {
-  pendingWorkerRequest?: { toolUseId: string };
-}): { toolUseId: string } | undefined {
+  pendingWorkerRequest?: { toolUseId: string } | null;
+}): { toolUseId: string } | null | undefined {
   return state.pendingWorkerRequest;
 }
 function renderToolUseMessage(tool: Tool, input: unknown, {
@@ -546,7 +596,7 @@ function ToolUseRecoveryMessage({
   toolName
 }: {
   addMargin: boolean;
-  backgroundColor: string | undefined;
+  backgroundColor: React.ComponentProps<typeof Box>['backgroundColor'];
   title: string;
   detail: string;
   toolName: string;

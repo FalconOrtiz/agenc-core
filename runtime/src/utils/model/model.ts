@@ -55,7 +55,7 @@ function getActiveProviderModel(): ModelName | undefined {
 export function getSmallFastModel(): ModelName {
   // For Gemini provider, use a fast model
   if (getAPIProvider() === 'gemini') {
-    return getActiveProviderModel() || 'gemini-2.0-flash-lite'
+    return getActiveProviderModel() || 'gemini-3.5-flash-lite'
   }
   if (getAPIProvider() === 'mistral') {
     return getActiveProviderModel() || 'ministral-3b-latest'
@@ -150,7 +150,7 @@ export function getBestModel(): ModelName {
 export function getDefaultOpusModel(): ModelName {
   // Gemini provider
   if (getAPIProvider() === 'gemini') {
-    return getActiveProviderModel() || 'gemini-2.5-pro'
+    return getActiveProviderModel() || 'gemini-3.1-pro-preview'
   }
   // Mistral provider
   if (getAPIProvider() === 'mistral') {
@@ -170,7 +170,7 @@ export function getDefaultOpusModel(): ModelName {
   }
   // NVIDIA NIM
   if (getAPIProvider() === 'nvidia-nim') {
-    return getActiveProviderModel() || 'nvidia/llama-3.1-nemotron-70b-instruct'
+    return getActiveProviderModel() || 'nvidia/nemotron-3-super-120b-a12b'
   }
   // MiniMax — flagship tier for "opus"-equivalent.
   if (getAPIProvider() === 'minimax') {
@@ -192,7 +192,7 @@ export function getDefaultOpusModel(): ModelName {
 export function getDefaultSonnetModel(): ModelName {
   // Gemini provider
   if (getAPIProvider() === 'gemini') {
-    return getActiveProviderModel() || 'gemini-2.0-flash'
+    return getActiveProviderModel() || 'gemini-3.8-flash'
   }
   // Mistral provider
   if (getAPIProvider() === 'mistral') {
@@ -212,7 +212,7 @@ export function getDefaultSonnetModel(): ModelName {
   }
   // NVIDIA NIM
   if (getAPIProvider() === 'nvidia-nim') {
-    return getActiveProviderModel() || 'nvidia/llama-3.1-nemotron-70b-instruct'
+    return getActiveProviderModel() || 'nvidia/nemotron-3-super-120b-a12b'
   }
   // MiniMax — mid tier for "sonnet"-equivalent.
   if (getAPIProvider() === 'minimax') {
@@ -249,7 +249,7 @@ export function getDefaultHaikuModel(): ModelName {
   }
   // Gemini provider
   if (getAPIProvider() === 'gemini') {
-    return getActiveProviderModel() || 'gemini-2.0-flash-lite'
+    return getActiveProviderModel() || 'gemini-3.5-flash-lite'
   }
   // NVIDIA NIM
   if (getAPIProvider() === 'nvidia-nim') {
@@ -290,7 +290,7 @@ export function getDefaultMainLoopModelSetting(): ModelName | ModelAlias {
   }
   // Gemini provider: always use the configured Gemini model
   if (getAPIProvider() === 'gemini') {
-    return getActiveProviderModel() || 'gemini-2.0-flash'
+    return getActiveProviderModel() || 'gemini-3.8-flash'
   }
   if (getAPIProvider() === 'mistral') {
     return getActiveProviderModel() || 'mistral-medium-latest'
@@ -308,7 +308,7 @@ export function getDefaultMainLoopModelSetting(): ModelName | ModelAlias {
     return getActiveProviderModel() || DEFAULT_XAI_MODEL
   }
   if (getAPIProvider() === 'nvidia-nim') {
-    return getActiveProviderModel() || 'nvidia/llama-3.1-nemotron-70b-instruct'
+    return getActiveProviderModel() || 'nvidia/nemotron-3-super-120b-a12b'
   }
   if (getAPIProvider() === 'minimax') {
     return getActiveProviderModel() || 'MiniMax-M2.5'
@@ -341,16 +341,16 @@ export function getDefaultMainLoopModel(): ModelName {
 /**
  * Pure string-match that strips date/provider suffixes from a first-party model
  * name. Input must already be a 1P-format ID (e.g. 'claude-3-7-sonnet-20250219',
- * 'us.anthropic.agenc-opus-4-6-v1:0'). Does not touch settings, so safe at
+ * 'us.anthropic.claude-opus-4-6-v1:0'). Does not touch settings, so safe at
  * module top-level (see MODEL_COSTS in modelCost.ts).
  */
 export function firstPartyNameToCanonical(name: ModelName): ModelShortName {
   name = name.toLowerCase()
-  // Bedrock inference-profile IDs brand the model segment as
-  // "anthropic.agenc-<model>" (e.g. "us.anthropic.agenc-opus-4-6-v1"). Normalize
-  // that segment back to the canonical "claude-<model>" spelling so the version
-  // branches below match instead of falling through to the generic regex (which
-  // would only capture "agenc-opus").
+  // Older AgenC builds wrote Bedrock ids as "anthropic.agenc-<model>" (a
+  // rebranding mistake; AWS spells the segment "anthropic.claude-<model>").
+  // Normalize that spelling so ids recorded by those builds still reach the
+  // version branches below instead of the generic regex (which would only
+  // capture "agenc-opus").
   name = name.replaceAll('anthropic.agenc-', 'anthropic.claude-')
   // The Claude 5 generation pairs models whose ids contain each other
   // (fable-5 / fable-5-1, opus-5 / opus-5-5), so it resolves only by exact
@@ -422,7 +422,7 @@ export function firstPartyNameToCanonical(name: ModelName): ModelShortName {
 
 /**
  * Maps a full model string to a shorter canonical version that's unified across 1P and 3P providers.
- * For example, 'claude-3-5-haiku-20241022' and 'us.anthropic.agenc-3-5-haiku-20241022-v1:0'
+ * For example, 'claude-3-5-haiku-20241022' and 'us.anthropic.claude-3-5-haiku-20241022-v1:0'
  * would both be mapped to 'claude-3-5-haiku'.
  * @param fullModelName The full model name (e.g., 'claude-3-5-haiku-20241022')
  * @returns The short name (e.g., 'claude-3-5-haiku') if found, or the original name if no mapping exists
@@ -780,6 +780,7 @@ export function getMarketingNameForModel(modelId: string): string | undefined {
   if (canonical.includes('claude-3-5-sonnet')) {
     return 'AgenC 3.5 Sonnet'
   }
+  if (canonical === 'claude-haiku-5-5') return 'Haiku 5.5'
   if (canonical.includes('claude-haiku-4-5')) {
     return 'Haiku 4.5'
   }

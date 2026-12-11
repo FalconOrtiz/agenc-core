@@ -8,8 +8,9 @@
  * never participate in provider selection here.
  */
 
-import { assertCanonicalEnvironmentIngress } from "../config/environment-ingress.js";
-import { canonicalSessionEnvironmentKeys } from "../session/environment.js";
+import { getWebSocketProxyUrl } from "../utils/proxy.js";
+import { snapshotProviderEnvironment, type ProviderEnvironment } from "./provider-environment.js";
+export { snapshotProviderEnvironment, type ProviderEnvironment } from "./provider-environment.js";
 import {
   getGeminiProjectIdHint,
   resolveGeminiCredentialPlan,
@@ -17,6 +18,7 @@ import {
 } from "../utils/geminiAuth.js";
 import {
   readOpenAiOauthCredentials,
+  readOpenAiOauthCredentialsAsync,
   refreshOpenAiSubscriptionIfNeeded,
 } from "../utils/openAiOauthCredentials.js";
 import {
@@ -52,13 +54,13 @@ import {
   assertXaiOauthBaseUrl,
   isTrustedXaiOauthInferenceBaseUrl,
 } from "../services/xai/oauth.js";
-import type { AuthBackend, AuthSubscriptionTier } from "../auth/backend.js";
-import { hasActivePilotModelAccess } from "../auth/pilot-access.js";
+
 import { LLMMissingCredentialsError } from "./errors.js";
 
-export type ProviderEnvironment = Readonly<Record<string, string | undefined>>;
-
 /** Lower-precedence credentials discovered at the canonical ingress. */
+
+const OPENAI_PLATFORM_BASE_URL = "https://api.openai.com/v1";
+
 export interface ProviderCredentialCandidates {
   readonly savedApiKey?: string;
 }
@@ -112,18 +114,12 @@ export type ReadSavedProviderApiKey = (
 
 export interface ProviderRuntimeCredentialOptions {
   readonly readSavedApiKey?: ReadSavedProviderApiKey;
-  readonly authBackend?: AuthBackend;
   readonly sessionId?: string;
-  readonly subscriptionTier?: AuthSubscriptionTier;
-  readonly managedKeysEnabled?: boolean;
-  readonly freeManagedCredential?: boolean;
 }
 
 export interface ResolvedProviderRuntimeAuthority extends ResolvedProviderCredentialAuthority {
   readonly managedCredential: boolean;
 }
-
-export const MANAGED_OPENROUTER_DEFAULT_MAX_OUTPUT_TOKENS = 2_048;
 
 function nonEmpty(value: string | undefined): string | undefined {
   const normalized = value?.trim();
@@ -159,20 +155,6 @@ function assertOpenAiOauthBaseUrl(baseURL: string | undefined): string {
     );
   }
   return canonical;
-}
-
-/** Copy an environment so later process-global mutation cannot affect a session. */
-export function snapshotProviderEnvironment(
-  env: ProviderEnvironment,
-): ProviderEnvironment {
-  assertCanonicalEnvironmentIngress(env);
-  return Object.freeze(
-    Object.fromEntries(
-      canonicalSessionEnvironmentKeys(env).flatMap((key) =>
-        env[key] === undefined ? [] : [[key, env[key]]],
-      ),
-    ),
-  );
 }
 
 function readyCredential(
@@ -608,9 +590,22 @@ function resolveProviderCredentialAuthorityCore(
           forcedExtra.authMode = "oauth";
           forcedExtra.oauth = {
             accessToken: initialAccessToken,
+            accountId: subscription.accountId,
             ...(stored?.refreshToken !== undefined
               ? { refreshToken: stored.refreshToken }
               : {}),
+            reloadCredentials: async () => {
+              const current = await readOpenAiOauthCredentialsAsync(home, true);
+              if (current?.apiKey !== undefined) return undefined;
+              const subscription = resolveStoredChatGptSubscriptionCredentials(current);
+              if (!subscription) return undefined;
+              activeAccessToken = subscription.bearerToken;
+              return {
+                accessToken: subscription.bearerToken,
+                refreshToken: current?.refreshToken,
+                accountId: subscription.accountId,
+              };
+            },
             refreshAccessToken: async () => {
               try {
                 const refreshed = await refreshOpenAiSubscriptionIfNeeded(
@@ -633,6 +628,7 @@ function resolveProviderCredentialAuthorityCore(
                 return {
                   kind: "refreshed" as const,
                   accessToken: credentials.accessToken,
+                  accountId: credentials.accountId,
                   ...(credentials.refreshToken !== undefined
                     ? { refreshToken: credentials.refreshToken }
                     : {}),
@@ -799,6 +795,16 @@ function resolveProviderCredentialAuthorityCore(
   }
 
   let extra = mergeExtra(requested.extra, resolvedExtra, forcedExtra);
+  // The Responses WebSocket does not use an HTTP proxy. The endpoint is final
+  // only here (a ChatGPT sign-in moves it to chatgpt.com), so this is where a
+  // session with no transport chosen is kept on HTTP when a proxy applies to
+  // the endpoint its requests go to.
+  if (
+    provider === "openai" && extra?.responsesTransport === undefined &&
+    getWebSocketProxyUrl(baseURL ?? OPENAI_PLATFORM_BASE_URL, env) !== undefined
+  ) {
+    extra = { ...(extra ?? {}), responsesTransport: "http" };
+  }
   if (provider === "openrouter" && resolvedExtra.defaultHeaders !== undefined) {
     extra = {
       ...(extra ?? {}),
@@ -865,82 +871,6 @@ export function resolveProviderCredentialAuthority(
   );
 }
 
-function isEntitledSubscription(
-  tier: AuthSubscriptionTier | undefined,
-): boolean {
-  return tier === "pro" || tier === "team" || tier === "enterprise";
-}
-
-export function assertHostedAgencSubscriptionAuthority(params: {
-  readonly provider: ProviderName;
-  readonly authBackend: AuthBackend | undefined;
-  readonly subscriptionTier: AuthSubscriptionTier | undefined;
-}): void {
-  if (
-    params.provider === "agenc" &&
-    params.authBackend?.kind === "remote" &&
-    !isEntitledSubscription(params.subscriptionTier)
-  ) {
-    throw new Error(
-      "Hosted AgenC model routing requires an active AgenC subscription",
-    );
-  }
-}
-
-/** A remote authority may grant one expiring pilot model without changing tier. */
-export async function assertHostedAgencModelAuthority(params: {
-  readonly provider: ProviderName;
-  readonly model?: string;
-  readonly sessionId?: string;
-  readonly authBackend: AuthBackend | undefined;
-  readonly subscriptionTier: AuthSubscriptionTier | undefined;
-}): Promise<void> {
-  if (params.provider === "agenc" && params.authBackend?.kind === "remote" &&
-      !isEntitledSubscription(params.subscriptionTier)) {
-    try {
-      const usage = await params.authBackend.getLlmUsage({ sessionId: params.sessionId });
-      if (hasActivePilotModelAccess(usage, params.model)) return;
-    } catch {
-      // An unavailable or malformed entitlement cannot grant hosted access.
-    }
-    if (params.model !== undefined && params.model !== "agenc") {
-      throw new Error(
-        "This AgenC model is unavailable. Check your model access and server readiness.",
-      );
-    }
-  }
-  assertHostedAgencSubscriptionAuthority(params);
-}
-
-function withRuntimeAuthExtra(
-  provider: ProviderName,
-  options: ProviderFactoryOptions,
-  runtime: ProviderRuntimeCredentialOptions,
-  managedCredential: boolean,
-): ProviderFactoryOptions {
-  const sessionId = nonEmpty(runtime.sessionId);
-  if (runtime.authBackend === undefined || sessionId === undefined) {
-    return options;
-  }
-  return {
-    ...options,
-    extra: {
-      ...(options.extra ?? {}),
-      authBackend: runtime.authBackend,
-      sessionId,
-      ...(runtime.subscriptionTier !== undefined
-        ? { subscriptionTier: runtime.subscriptionTier }
-        : {}),
-      ...(managedCredential ? { managedCredential: true } : {}),
-      ...(managedCredential &&
-      provider === "openrouter" &&
-      options.extra?.maxTokens === undefined
-        ? { maxTokens: MANAGED_OPENROUTER_DEFAULT_MAX_OUTPUT_TOKENS }
-        : {}),
-    },
-  };
-}
-
 /** Local credential choice shared by consent preview and live preparation. */
 export async function resolveProviderLocalCredentialAuthority(
   provider: ProviderName,
@@ -983,28 +913,9 @@ export async function resolveProviderLocalCredentialAuthority(
       });
     }
   }
-  const sessionId = nonEmpty(runtime.sessionId);
-  const managedCredential =
-    resolved.credential.status === "missing" &&
-    authPreference === "auto" &&
-    runtime.managedKeysEnabled === true &&
-    info?.onboarding.supportsManagedKeyAccess === true &&
-    runtime.authBackend !== undefined &&
-    sessionId !== undefined;
-
-  if (
-    managedCredential &&
-    runtime.authBackend?.kind === "remote" &&
-    !isEntitledSubscription(runtime.subscriptionTier) &&
-    runtime.freeManagedCredential !== true
-  ) {
-    throw new Error(
-      "Managed provider keys require an active AgenC subscription; configure BYOK provider credentials instead",
-    );
-  }
   return Object.freeze({
     ...resolved,
-    managedCredential,
+    managedCredential: false,
   });
 }
 
@@ -1017,28 +928,11 @@ export async function resolveProviderRuntimeAuthority(
   selectedAuthority?: ResolvedProviderRuntimeAuthority,
 ): Promise<ResolvedProviderRuntimeAuthority> {
   const selected = selectedAuthority ?? await resolveProviderLocalCredentialAuthority(provider, requested, env, runtime);
-  const sessionId = nonEmpty(runtime.sessionId);
-  await assertHostedAgencModelAuthority({
-    provider,
-    model: requested.model,
-    sessionId,
-    authBackend: runtime.authBackend,
-    subscriptionTier: runtime.subscriptionTier,
-  });
 
-  const needsAuthBackend = selected.managedCredential || provider === "agenc";
-  const factoryOptions = needsAuthBackend
-    ? withRuntimeAuthExtra(
-        provider,
-        selected.factoryOptions,
-        runtime,
-        selected.managedCredential,
-      )
-    : selected.factoryOptions;
   return Object.freeze({
-    factoryOptions,
+    factoryOptions: selected.factoryOptions,
     credential: selected.credential,
-    managedCredential: selected.managedCredential,
+    managedCredential: false,
   });
 }
 
@@ -1046,20 +940,9 @@ export function requireProviderRuntimeCredential(
   provider: ProviderName,
   authority: ResolvedProviderRuntimeAuthority,
 ): void {
-  if (
-    authority.credential.status !== "missing" ||
-    authority.managedCredential ||
-    provider === "agenc"
-  ) {
-    return;
-  }
-  const managedHint =
-    resolveBuiltInProviderInfo(provider)?.onboarding
-      .supportsManagedKeyAccess === true
-      ? " or sign in and enable auth.managedKeys.enabled"
-      : "";
+  if (authority.credential.status !== "missing") return;
   throw new LLMMissingCredentialsError(provider,
-    `${provider} provider requires credentials. Set ${authority.credential.missingLabel}${managedHint}.`,
+    `${provider} provider requires credentials. Set ${authority.credential.missingLabel}.`,
   );
 }
 

@@ -1,3 +1,4 @@
+import { finalizeCompactionTransaction } from "../../../src/services/compact/finalize-transaction.js";
 import { largeGrokReplay, unpaddedGrokReplays } from "../../helpers/grok-encrypted-replay.js";
 import { llmMessageToDurableResponseItem, responseItemToLlmMessage } from "../../../src/session/message-history-conversion.js";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
@@ -57,6 +58,7 @@ import { getCompactPrompt } from "../../../src/services/compact/prompt.js";
 import { RolloutStore } from "../../../src/session/rollout-store.js";
 import { reduceAll } from "../../../src/session/event-log-reducer.js";
 import { readCompactionRolloutPayload } from "../../../src/session/compaction-event-reader.js";
+import { createToolResultIntegrity } from "../../../src/session/tool-result-integrity.js";
 import type { RolloutItem } from "../../../src/session/rollout-item.js";
 import type { Session } from "../../../src/session/session.js";
 import type {
@@ -333,6 +335,31 @@ describe("transactional compaction strict contracts", () => {
       }]))).not.toBe(canonical);
     }
   });
+
+  it("distinguishes known-empty GLM reasoning from missing state in compaction digests", () => {
+    const runtime: RuntimeMessage = {
+      role: "assistant", content: "",
+      toolCalls: [{ id: "empty-glm", name: "FileRead", arguments: "{}" }],
+      providerReasoningContent: "",
+      providerReasoningProvenance: { provider: "ZAI-CODING-PLAN", model: "GLM-5.3-Flash" },
+    };
+    const persisted = llmMessageToDurableResponseItem(runtime as LLMMessage);
+    expect(persisted.providerReasoning).toEqual({
+      version: 2, content: "", provider: "zai-coding-plan", model: "glm-5.3-flash",
+    });
+    const canonical = canonicalizeJson(canonicalCompactionSourceMessages([runtime]));
+    expect(canonicalizeJson(canonicalCompactionProjectionMessages([persisted])))
+      .toBe(canonical);
+    for (const change of [
+      { providerReasoningContent: undefined },
+      { providerReasoningContent: "nonempty" },
+      { providerReasoningProvenance: { provider: "zai", model: "glm-5.3-flash" } },
+      { providerReasoningProvenance: { provider: "zai-coding-plan", model: "glm-5.3" } },
+    ]) {
+      expect(canonicalizeJson(canonicalCompactionSourceMessages([{ ...runtime, ...change }])))
+        .not.toBe(canonical);
+    }
+  });
 });
 
 describe("transactional compaction production path", () => {
@@ -403,6 +430,12 @@ describe("transactional compaction production path", () => {
             provider: "grok",
             context_window_tokens: 64_000,
             max_output_tokens: 512,
+            summary_reasoning_effort: automatic ? "low" : "medium",
+            summary_max_output_tokens: automatic ? 8_192 : 512,
+            ...(automatic ? {
+              automatic_retention_policy: "bounded_emergency_v2",
+              automatic_summary_policy: "pending_edit_source_recall_v2",
+            } : {}),
             direction: "from",
             requested_focus: mergedInstructions,
           }),
@@ -457,6 +490,10 @@ describe("transactional compaction production path", () => {
           provider: "grok",
           context_window_tokens: 64_000,
           max_output_tokens: 512,
+          summary_reasoning_effort: "low",
+          summary_max_output_tokens: 8_192,
+          automatic_retention_policy: "bounded_emergency_v2",
+          automatic_summary_policy: "pending_edit_source_recall_v2",
           direction: "from",
           requested_focus: mergedInstructions,
         }),
@@ -642,7 +679,7 @@ describe("transactional compaction production path", () => {
   });
 
   it.each(["PreCompact", "PostCompact"] as const)(
-    "releases the durable lease when an abort-ignoring %s hook is cancelled",
+    "releases the durable lease after cancelling an abort-ignoring %s hook and finalizing any commit",
     async (event) => {
       await withTransactionalStore(`transaction-${event}-abort-lease`, async (store) => {
         const source = appendSourceMessages(store, 8, 4_000);
@@ -678,6 +715,16 @@ describe("transactional compaction production path", () => {
           expect(result.transaction).toBeDefined();
           expect(store.readAll().filter(isCompactionLifecycleItem).map((item) => item.type))
             .toEqual(["compaction_intent", "compaction_committed"]);
+          // A committed transaction still owns the parent until its caller
+          // publishes replacement/checkpoint and finishes cleanup.
+          expect(() => store.acquireCompactionLease("before-projection"))
+            .toThrow(/compaction already in progress/);
+          const cleanup = vi.fn();
+          await finalizeCompactionTransaction({
+            store, attemptId: result.transaction!.attempt_id,
+            applyProjection: () => {}, cleanup,
+          });
+          expect(cleanup).toHaveBeenCalledOnce();
         }
 
         const probeLease = await store.acquireCompactionLease(`probe-${event}`);
@@ -764,6 +811,57 @@ describe("transactional compaction production path", () => {
         model: "qwen3.8-max",
       } as const;
       expectReplaySurvivedCompaction(store, result, expected);
+    });
+  });
+
+  it("preserves provider context through a real compaction commit and authenticates its projection", async () => {
+    await withTransactionalStore("transaction-provider-context", async store => {
+      const source = appendSourceMessages(store, 8, 4_000);
+      const providerContextHistory = { version: 1 as const, provider: "openai" as const,
+        model: "gpt-6.1-terra", initial: { tools: [], reasoningEffort: "low" as const } };
+      const kept: RuntimeMessage = { role: "assistant", content: "READY", providerContextHistory };
+      store.appendRollout({ type: "response_item", payload: { role: "assistant", content: "READY", providerContextHistory } }, { durable: true });
+      source.push(kept);
+      const result = await runRealTransaction(store, source, compactionProvider(), {
+        messagesToKeep: [kept], messagesToSummarize: source.slice(0, -1),
+      });
+      expect(result.transaction?.committed.replacement_history.at(-1)?.providerContextHistory).toEqual(providerContextHistory);
+      expect(reduceAll(store.readAll()).state.history.at(-1)?.providerContextHistory).toEqual(providerContextHistory);
+      const projection = { role: "assistant" as const, content: "READY", providerContextHistory };
+      const sourceDigest = canonicalizeJson(canonicalCompactionSourceMessages([kept]));
+      expect(canonicalizeJson(canonicalCompactionProjectionMessages([projection]))).toBe(sourceDigest);
+      expect(canonicalizeJson(canonicalCompactionProjectionMessages([{ ...projection, providerContextHistory: undefined }]))).not.toBe(sourceDigest);
+    });
+  });
+
+  it("preserves known-empty GLM reasoning through a real compaction commit and disk replay", async () => {
+    const sessionId = "transaction-empty-glm-replay";
+    await withTransactionalStore(sessionId, async (store) => {
+      const source = appendSourceMessages(store, 8, 4_000);
+      const origin = { provider: "zai-coding-plan", model: "glm-5.3-flash" };
+      const kept: LLMMessage[] = [
+        { role: "user", content: "Read the current file." },
+        { role: "assistant", content: "", providerReasoningContent: "",
+          providerReasoningProvenance: origin,
+          toolCalls: [{ id: "call-empty", name: "FileRead", arguments: "{}" }] },
+        { role: "tool", content: "file contents", toolCallId: "call-empty", toolName: "FileRead",
+          runtimeOnly: { toolResultIntegrity: createToolResultIntegrity({
+            runId: sessionId, toolCallId: "call-empty", content: "file contents",
+          }) } },
+      ];
+      for (const message of kept) {
+        store.appendRollout({ type: "response_item", payload: llmMessageToDurableResponseItem(message) },
+          { durable: true });
+      }
+      const complete = [...source, ...kept as RuntimeMessage[]];
+      const result = await runRealTransaction(store, complete, compactionProvider(), {
+        messagesToKeep: kept as RuntimeMessage[], messagesToSummarize: source,
+      });
+      expectReplaySurvivedCompaction(store, result, { version: 2, content: "", ...origin });
+      const restored = reduceAll(store.readAll()).state.history.map(responseItemToLlmMessage);
+      expect(restored.find(message => message.providerReasoningContent !== undefined))
+        .toMatchObject({ role: "assistant", providerReasoningContent: "", providerReasoningProvenance: origin,
+          toolCalls: kept[1]!.toolCalls });
     });
   });
 
@@ -864,9 +962,16 @@ describe("transactional compaction production path", () => {
     await withTransactionalStore("transaction-no-shrink", async (store) => {
       const source = appendSourceMessages(store, 2, 32);
       const provider = compactionProvider();
-      await expect(runRealTransaction(store, source, provider)).rejects.toThrow(
-        /required 1024/i,
-      );
+      const failure = await runRealTransaction(store, source, provider).catch(error => error as Error);
+      if (!(failure instanceof Error)) throw new Error("expected compaction rejection");
+      // Manual compaction scales its absolute floor for short histories;
+      // this admitted candidate still grows history and must fail exactly once.
+      expect(failure.message).toMatch(/saves -\d+ tokens.*required [1-9]\d* and 0\.2/i);
+      const recorded = store.readAll().find(item => item.type === "compaction_failed");
+      expect(recorded?.type).toBe("compaction_failed");
+      if (recorded?.type !== "compaction_failed") throw new Error("missing failure record");
+      expect(failure.message).toContain(`Compaction attempt ID: ${recorded.payload.attempt_id}`);
+      expect(failure.message).toContain("history was not changed");
       expect(provider.chat).toHaveBeenCalledOnce();
       expect(
         store.readAll().filter(isCompactionLifecycleItem),
@@ -1009,7 +1114,11 @@ describe("transactional compaction production path", () => {
         await gate;
         return await baseProvider.chat(messages);
       });
-      const provider = { ...baseProvider, chat, chatStream: chat };
+      const provider = { ...baseProvider, chat, chatStream: (async (messages, onChunk, options) => {
+      const response = await Reflect.apply(chat, undefined, [messages, options]) as LLMResponse;
+      onChunk({ content: response.content, done: true });
+      return response;
+    }) satisfies LLMProvider["chatStream"] };
       const controller = new AbortController();
       const attempt = runRealTransaction(store, source, provider, {
         abortController: controller,
@@ -1032,7 +1141,7 @@ describe("transactional compaction production path", () => {
           { type: "compaction_intent" },
           { type: "compaction_failed", payload: { reason: "aborted" } },
         ]);
-      const nextLease = store.acquireCompactionLease("after-quiescence");
+      const nextLease = await store.acquireCompactionLease("after-quiescence");
       await nextLease.release();
     });
   });
@@ -1364,7 +1473,11 @@ function compactionProvider(
       supportsMaxOutputTokens: true,
     }),
     chat,
-    chatStream: chat,
+    chatStream: (async (messages, onChunk, options) => {
+      const response = await Reflect.apply(chat, undefined, [messages, options]) as LLMResponse;
+      onChunk({ content: response.content, done: true });
+      return response;
+    }) satisfies LLMProvider["chatStream"],
     healthCheck: async () => true,
     tokenCountCapability: {
       capabilityVersion: "c2-contract-v1",

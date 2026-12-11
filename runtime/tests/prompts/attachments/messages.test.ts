@@ -233,6 +233,21 @@ describe("attachmentsToMessages", () => {
     expect(exit[0]?.content).toContain("clarifying questions");
   });
 
+  test("renders the Light auto_mode variant as one short paragraph with the same limits", () => {
+    const full = attachmentsToMessages([{ kind: "auto_mode", variant: "full" }]);
+    const light = attachmentsToMessages([{ kind: "auto_mode", variant: "light" }]);
+    const content = String(light[0]?.content);
+    // The marker keeps the producer's throttle and full/sparse cycle counting this reminder.
+    expect(content).toContain("Auto mode is active");
+    expect(content).toContain("<system-reminder>");
+    expect(content).toContain("explicit user confirmation");
+    expect(content).toContain("Never share secrets");
+    expect(content).not.toContain("Auto Mode Active");
+    // One short paragraph, well under the full variant.
+    expect(content.length).toBeLessThan(400);
+    expect(content.length).toBeLessThan(String(full[0]?.content).length * 0.6);
+  });
+
   test("renders date_change with the new date", () => {
     const out = attachmentsToMessages([
       { kind: "date_change", newDate: "2026-04-26" },
@@ -403,9 +418,12 @@ describe("attachmentsToMessages", () => {
     expect(content).toContain("wait for its schema before invoking it");
     expect(content).toContain("Never call a listed skill name as a tool");
     expect(content).not.toContain("invoke the Skill tool before responding");
-    expect(content).toContain("An @plugin-id mention selects that plugin");
-    expect(content).toContain("use its listed skill names, which may differ from the plugin name");
-    expect(content).toContain("an empty tool search does not mean its listed skills are unavailable");
+    // The plugin rules ride only with a listing that names plugin skills.
+    expect(content).not.toContain("An @plugin-id mention selects that plugin");
+    const plugin = attachmentsToMessages([{ kind, content: "- parser-tests: Write parser tests [plugin: acme]" }])[0]?.content;
+    expect(plugin).toContain("An @plugin-id mention selects that plugin");
+    expect(plugin).toContain("use its listed skill names, which may differ from the plugin name");
+    expect(plugin).toContain("an empty tool search does not mean its listed skills are unavailable");
   });
 
   test("renders agent_listing_delta in initial vs delta modes", () => {

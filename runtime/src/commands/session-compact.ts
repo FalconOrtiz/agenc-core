@@ -1,13 +1,13 @@
+export { compactCommand, contextCommand } from "./session-compact-commands.js";
 import {
   safeExecute,
-  type SlashCommand,
   type SlashCommandContext,
   type SlashCommandResult,
 } from "./types.js";
 import React from "react";
 import type { LLMMessage, LLMProvider, LLMTool } from "../llm/types.js";
 import { createChildAbortController } from "../utils/abortController.js";
-import { cloneLlmContent as cloneContent } from "../llm/content-conversion.js";
+import { cloneLlmContent as cloneContent, restoreOmittedBinaryCarriers } from "../llm/content-conversion.js";
 import type {
   CompactCleanupDeps,
   CompactionResult,
@@ -20,7 +20,7 @@ import {
   CompactionCleanupPendingError,
   finalizeCompactionTransaction,
 } from "../services/compact/finalize-transaction.js";
-import { formatCompactionOperatorDisplay } from "../services/compact/operator.js";
+import { formatCompactionOperatorDisplay, compactionCannotShrinkDisplay } from "../services/compact/operator.js";
 import type { CompactedItem } from "../session/rollout-item.js";
 import {
   extractMessageText,
@@ -50,10 +50,8 @@ import {
 } from "../permissions/types.js";
 import { asRecord } from "../utils/record.js";
 import {
-  getAutoCompactThresholdForEnvironment,
-  getEffectiveContextWindowSizeForEnvironment,
-  isAutoCompactEnabledForEnvironment,
-} from "../services/compact/autoCompact.js";
+  getAutoCompactPolicyForEnvironment,
+} from "../services/compact/thresholds.js";
 import type { ProviderEnvironment } from "../llm/provider-options.js";
 import { estimateMessagesTokens } from "../services/compact/_deps/runtime.js";
 import {
@@ -68,7 +66,6 @@ import {
   loadTieredInstructions,
 } from "../prompts/agenc-md.js";
 import { getOutputStyleConfig } from "../constants/outputStyles.js";
-import { openCompactStatusModal } from "./compact-menu.js";
 import { openAsyncLocalJsxCommand } from "./local-jsx-command.js";
 import { providerEnvironmentFromCommandContext } from "./config-context.js";
 
@@ -135,14 +132,10 @@ function daemonCompactFn(ctx: SlashCommandContext): DaemonCompactFn | null {
   return typeof fn === "function" ? fn.bind(ctx.session) : null;
 }
 
-export const compactCommand: SlashCommand = {
-  name: "compact",
-  description: "Compact the current conversation",
-  supportedSurfaces: ["runtime", "daemon-tui"],
-  immediate: true,
-  supportsNonInteractive: true,
-  execute: (ctx: SlashCommandContext): Promise<SlashCommandResult> =>
-    safeExecute(async () => {
+export function executeCompactCommand(
+  ctx: SlashCommandContext,
+): Promise<SlashCommandResult> {
+  return safeExecute(async () => {
       await ensureNoActiveTurn(ctx);
       const allocated = tryAllocateTurnContext(ctx);
       if (!allocated.ok) {
@@ -184,7 +177,8 @@ export const compactCommand: SlashCommand = {
           allocated.message,
         );
         if (
-          openCompactStatusModal(ctx, {
+          typeof ctx.appState?.setToolJSX === "function" &&
+          (await import("./compact-menu.js")).openCompactStatusModal(ctx, {
             message: allocated.message,
             contextText,
           })
@@ -197,23 +191,22 @@ export const compactCommand: SlashCommand = {
         session: ctx.session,
         ctx: allocated.turnContext,
         customInstructions: ctx.argsRaw,
+      }).catch((error: unknown) => {
+        const message = compactionCannotShrinkDisplay(error);
+        if (message !== undefined) throw new Error(message, { cause: error });
+        throw error;
       });
       return {
         kind: "compact",
         text: result.displayText,
       };
-    }),
-};
+    });
+}
 
-export const contextCommand: SlashCommand = {
-  name: "context",
-  aliases: ["ctx"],
-  description: "Show current context usage",
-  supportedSurfaces: ["runtime", "daemon-tui"],
-  immediate: true,
-  supportsNonInteractive: true,
-  execute: (ctx: SlashCommandContext): Promise<SlashCommandResult> =>
-    safeExecute(async () => {
+export function executeContextCommand(
+  ctx: SlashCommandContext,
+): Promise<SlashCommandResult> {
+  return safeExecute(async () => {
       const allocated = tryAllocateTurnContext(ctx);
       if (!allocated.ok) {
         const text = await buildFallbackContextUsageText(ctx, allocated.message);
@@ -235,8 +228,8 @@ export const contextCommand: SlashCommand = {
         kind: "text",
         text: result.text,
       };
-    }),
-};
+    });
+}
 
 async function openContextUsageModal(
   ctx: SlashCommandContext,
@@ -732,7 +725,9 @@ async function runManualCompact(params: {
       );
   const applyProjection = async (): Promise<void> => {
     await params.session.state.with((sessionState) => {
-      sessionState.history = compacted.map(cloneLLMMessage);
+      // The kept tail keeps its screenshots in memory where the durable
+      // replacement could only store an omission note.
+      sessionState.history = restoreOmittedBinaryCarriers(compacted, sessionState.history).map(cloneLLMMessage);
     });
   };
   const cleanup = async (): Promise<void> => {
@@ -810,12 +805,14 @@ async function runContextUsage(params: {
     params.ctx.cwd,
   );
   const mcpServers = await loadMcpServerInstructionsForContext(params.session);
+  const deferredToolNames = params.session.services.registry.getDeferredToolNames?.();
   const systemMessage = await buildSyntheticSystemMessage({
     session: params.session,
     ctx: params.ctx,
     projectInstructions,
     mcpServers,
     enabledToolNames,
+    ...(deferredToolNames !== undefined ? { deferredToolNames } : {}),
   });
   const sourceMessages = params.session.snapshotHistoryMessages();
   const conversationMessages = toAgenCRuntimeMessages(sourceMessages);
@@ -948,6 +945,7 @@ async function buildSyntheticSystemMessage(opts: {
   readonly projectInstructions: string;
   readonly mcpServers: readonly McpServerInstructionsInput[];
   readonly enabledToolNames: ReadonlySet<string>;
+  readonly deferredToolNames?: ReadonlySet<string>;
 }): Promise<RuntimeMessage | null> {
   try {
     let permissionContext: ToolPermissionContext | null = null;
@@ -965,7 +963,11 @@ async function buildSyntheticSystemMessage(opts: {
     const outputStyle = await getOutputStyleConfig();
     // Mirror `prepareTurnRuntimeInputs`: the memory instructions and the
     // directory block are part of every turn's prompt when auto memory is
-    // enabled, so /context must count them too.
+    // enabled, so /context must count them too. An interactive session whose
+    // memory was empty when its prompt was assembled carries them instead as
+    // a reminder from its first message about memory on
+    // (prompts/attachments/memory-on-request.ts); /context counts that block
+    // as well, so the memory a session can load never drops out of the count.
     const memory = await resolveMemoryPromptInputs(opts.session, opts.ctx.cwd);
     const assembled = await assembleSystemPrompt({
       ...buildAssembleSystemPromptOpts({
@@ -976,6 +978,9 @@ async function buildSyntheticSystemMessage(opts: {
         memoryPrompt: memory.memoryPrompt,
         mcpServers: opts.mcpServers,
         enabledToolNames: opts.enabledToolNames,
+        ...(opts.deferredToolNames !== undefined
+          ? { deferredToolNames: opts.deferredToolNames }
+          : {}),
         provider,
         permissionContext,
         autonomousMode,
@@ -988,6 +993,7 @@ async function buildSyntheticSystemMessage(opts: {
       ...(permissionContext === null ? [] : [
         getSessionPermissionInstructions(opts.session, opts.ctx, permissionContext),
       ]),
+      memory.memoryOnRequest ?? "",
     ].filter((section) => section.length > 0).join("\n\n");
     return {
       role: "system",
@@ -1144,19 +1150,13 @@ export function computeContextUsageBreakdown(
   const lookup = inputs.contextWindowTokens !== undefined && inputs.contextWindowTokens > 0
     ? { options: { contextWindowTokens: inputs.contextWindowTokens, mainLoopModel: inputs.model } }
     : (inputs.model ?? "");
-  const hardLimit = getEffectiveContextWindowSizeForEnvironment(
+  const policy = getAutoCompactPolicyForEnvironment(
     typeof lookup === "string" ? lookup : (lookup as never),
     inputs.providerEnvironment,
   );
-  const autoCompactEnabled = isAutoCompactEnabledForEnvironment(
-    inputs.providerEnvironment,
-  );
-  const compactionThreshold = autoCompactEnabled
-    ? getAutoCompactThresholdForEnvironment(
-      typeof lookup === "string" ? lookup : (lookup as never),
-      inputs.providerEnvironment,
-    )
-    : hardLimit;
+  const hardLimit = policy.effectiveWindowTokens;
+  const autoCompactEnabled = policy.autoCompactEnabled;
+  const compactionThreshold = policy.compactionThresholdTokens;
   const accountingContext = {
     provider: {
       name: inputs.providerHint?.provider ?? "unknown",

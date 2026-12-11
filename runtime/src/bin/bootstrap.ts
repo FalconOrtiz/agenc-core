@@ -1,3 +1,12 @@
+import { leanDefaultReasoningEffort } from "../session/light-request/effort.js";
+import { sessionDurableMemoryDirectories } from "../services/extractMemories/memory-paths.js";
+import { deferSidecar } from "../session/deferred-sidecar.js";
+import { oneShotFastModeSelected } from "../one-shot-fast-mode.js";
+import { createWarmSessionSetupCeiling } from "./warm-session-setup-ceiling.js";
+import { withConfiguredProviderAuth } from "../llm/provider-auth-selection.js";
+import { concurrentChatFetch } from "../llm/providers/concurrent-chat-fetch.js";
+import { relaxedOneShotTransaction } from "../durability/one-shot-durability.js";
+import { readStartupCronTasks } from "../utils/cron-startup.js";
 import { VERSION } from "../version.js";
 import { randomUUID } from "node:crypto";
 import { fstatSync, lstatSync, realpathSync } from "node:fs";
@@ -10,10 +19,13 @@ import {
   type ProviderName,
 } from "../llm/provider.js";
 import { withoutXaiSignInFastTier } from "../llm/providers/grok/priority-processing.js";
-import { isFreeSubscriptionManagedModel } from "../commands/subscription-managed-models.js";
+
 import type { LLMProvider } from "../llm/types.js";
+import { endpointMetadataForTransport } from "../llm/endpoint-metadata-cache.js";
+import { readLocalByokCredential } from "../auth/native-credentials.js";
 import { SHARED_PUBLIC_MODEL_CATALOGS } from "../llm/model-metadata.js";
 import { StaticModelsManager } from "../llm/models-manager.js";
+import { resolveModelCatalogMetadata } from "../llm/registry/model-catalog.js";
 import { createManagedFeatures } from "../llm/registry/features.js";
 import {
   markCapabilityDrift,
@@ -31,9 +43,12 @@ import { isAutoModeGateEnabled } from "../permissions/classifier.js";
 import { ApprovalStore as RuntimeApprovalStore } from "../permissions/approval-cache.js";
 import { NetworkApprovalService as RuntimeNetworkApprovalService } from "../permissions/network-approval.js";
 import { initializeToolPermissionContext } from "../permissions/settings.js";
+import { sessionToolPolicyNoFsWriteTools } from "../permissions/session-tool-policy.js";
 import type { ToolPermissionContext } from "../permissions/types.js";
 import { buildTurnContext, type TurnContext } from "../session/turn-context.js";
 import { Session, type SessionState } from "../session/session.js";
+import { withPrintProviderPreconnect } from "../session/print-provider-preconnect.js";
+import { preconnectProviderWhileSessionWaits } from "../session/startup-prewarm.js";
 import {
   createSessionMcpManager,
   createSessionMcpService,
@@ -78,14 +93,16 @@ import {
   SESSION_LIFECYCLE_SHUTDOWN_BUDGET_MS,
   shutdownSessionLifecycle,
 } from "../session/lifecycle.js";
-import type { EventMsg } from "../session/event-log.js";
 import type { RolloutItem } from "../session/rollout-item.js";
 import type { RunResumeReason } from "../contracts/run-contracts.js";
 import { AgentControl } from "../agents/control.js";
 import { AgentRoleCatalog } from "../agents/role-catalog.js";
 import { ThreadManager } from "../agents/thread-manager.js";
 import { ConversationThreadManager } from "../conversation/thread-manager.js";
-import type { DurableResumeAttempt } from "../conversation/thread-manager.js";
+import type {
+  DurableResumeAttempt,
+  DurableResumeTurnContext,
+} from "../conversation/thread-manager.js";
 import { AgentRegistry } from "../agents/registry.js";
 import { createAgentRoleWorkspace } from "../agents/role.js";
 import { loadFreshAgentDefinitions } from "../tools/AgentTool/loadAgentsDir.js";
@@ -129,8 +146,6 @@ import {
   type AgentRuntimeOptions,
 } from "../session/runtime-options.js";
 import {
-  assertHostedAgencModelAuthority,
-  MANAGED_OPENROUTER_DEFAULT_MAX_OUTPUT_TOKENS,
   requireProviderRuntimeCredential,
   resolveProviderRuntimeAuthority,
   snapshotProviderEnvironment,
@@ -140,13 +155,13 @@ import { resolveProviderRuntimeRequest } from "../llm/provider-request.js";
 import { isGrokComposerModel } from "../llm/providers/grok/acp-adapter.js";
 import { runWithStartupProviderSelection } from "../utils/model/providers.js";
 import type { AgenCConfig } from "../config/schema.js";
-import type { AuthBackend, AuthSubscriptionTier } from "../auth/backend.js";
-import { LocalAuthBackend } from "../auth/backends/local.js";
-import { resolveAuthManagedKeysEnabled } from "../auth/selection.js";
+import { readProviderKey } from "../auth/provider-keys.js";
+
 import { bindSessionAgentControl } from "./delegate-tool.js";
 import {
   readStartupCliFlags,
   resolveCanonicalStartupSelection,
+  resolveDiscoveredStartupDefault,
   resolvedStartupProfileName,
   startupConfigLayerOptions,
   type StartupCliFlags,
@@ -191,15 +206,11 @@ function buildCodeSessionBaseUrl(baseUrl: string, sessionId: string): string {
   return `${trimTrailingSlash(baseUrl)}/v1/code/sessions/${infraSessionId}`;
 }
 
-interface ResolvedAuthModelSelection {
+interface ResolvedModelSelection {
   readonly provider: ProviderName;
   readonly model: string;
   readonly profileProvider: ProviderName;
   readonly profileModel: string;
-}
-
-function isHostedAgencProvider(provider: string): boolean {
-  return provider.trim().toLowerCase() === "agenc";
 }
 
 function firstNonEmptyString(
@@ -213,58 +224,15 @@ function firstNonEmptyString(
   return undefined;
 }
 
-async function resolveAuthSubscriptionTier(
-  authBackend: AuthBackend | undefined,
-  sessionId: string,
-): Promise<AuthSubscriptionTier> {
-  if (authBackend === undefined) return "free";
-  return authBackend.getSubscriptionTier({ sessionId });
-}
-
-async function resolveAuthModelSelection(params: {
-  readonly authBackend: AuthBackend | undefined;
+function resolveModelSelection(params: {
   readonly provider: ProviderName;
   readonly model: string;
-  readonly sessionId: string;
-  readonly subscriptionTier: AuthSubscriptionTier;
-}): Promise<ResolvedAuthModelSelection> {
-  if (
-    params.authBackend === undefined ||
-    !isHostedAgencProvider(params.provider)
-  ) {
-    return {
-      provider: params.provider,
-      model: params.model,
-      profileProvider: params.provider,
-      profileModel: params.model,
-    };
-  }
-  await assertHostedAgencModelAuthority({
-    provider: params.provider,
-    model: params.model,
-    sessionId: params.sessionId,
-    authBackend: params.authBackend,
-    subscriptionTier: params.subscriptionTier,
-  });
-  const inferred = await params.authBackend.inferAgencModel({
-    provider: params.provider,
-    requestedModel: params.model,
-    sessionId: params.sessionId,
-    subscriptionTier: params.subscriptionTier,
-  });
-  const inferredProvider = resolveBuiltInProviderSlug(inferred.provider);
-  const inferredModel = firstNonEmptyString(inferred.model);
-  if (inferredModel === undefined) {
-    throw new Error("AuthBackend model inference returned an empty model");
-  }
+}): ResolvedModelSelection {
   return {
     provider: params.provider,
     model: params.model,
-    profileProvider:
-      inferredProvider !== undefined && inferredProvider !== "agenc"
-        ? inferredProvider
-        : params.provider,
-    profileModel: inferredModel,
+    profileProvider: params.provider,
+    profileModel: params.model,
   };
 }
 
@@ -459,18 +427,6 @@ function transcriptEventsFromRollout(
   return out;
 }
 
-function transcriptMessagesFrom(
-  events: ReadonlyArray<BootstrapTranscriptEvent>,
-): EventMsg[] {
-  return events.map(
-    (event) =>
-      ({
-        type: event.type,
-        payload: event.payload,
-      }) as EventMsg,
-  );
-}
-
 /**
  * Map operator `max_turns` (schema / TOML) onto turn-loop `maxTurns`.
  * Exported so tests can prove the mapping without booting a full session.
@@ -522,10 +478,12 @@ function buildDeferredConfig(
   return {
     model,
     ...(config.agents !== undefined ? { agents: config.agents } : {}),
+    ...(config.bypassFastMode !== undefined ? { bypassFastMode: config.bypassFastMode } : {}),
     ...(config.model_verbosity !== undefined
       ? { modelVerbosity: config.model_verbosity }
       : {}),
     ...(modelReasoningEffort !== undefined ? { modelReasoningEffort } : {}),
+    ...(config.reasoning_cap_policy !== undefined ? { reasoningCapPolicy: config.reasoning_cap_policy } : {}),
     ...(config.reasoning_summary !== undefined
       ? { modelReasoningSummary: config.reasoning_summary }
       : {}),
@@ -544,6 +502,9 @@ function buildDeferredConfig(
     // Snake config key → camel turn Config (todo-105). Unset = no iteration cap.
     ...(maxTurns !== undefined ? { maxTurns } : {}),
     ...(maxBudgetUsd !== undefined ? { maxBudgetUsd } : {}),
+    ...(config.task_token_budget !== undefined ? { taskTokenBudget: config.task_token_budget } : {}),
+    ...(config.task_max_calls !== undefined ? { taskMaxCalls: config.task_max_calls } : {}),
+    ...(config.experimental_task_budget_progress !== undefined ? { experimentalTaskBudgetProgress: config.experimental_task_budget_progress } : {}),
     ...(config.durableTurns !== undefined
       ? { durableTurns: config.durableTurns }
       : {}),
@@ -610,9 +571,10 @@ function createMemoryAutoSaveSidecar(): Sidecar {
 }
 
 export interface BootstrapLocalRuntimeSessionOptions {
+  /** Scratch warm-daemon ceiling; canonical rollout and admission stay eager. */
+  readonly deferAuxiliarySetupUntilRequest?: boolean;
   readonly signal?: AbortSignal;
   readonly apiKey?: string;
-  readonly authBackend?: AuthBackend;
   readonly fetchImpl?: typeof fetch;
   readonly env?: NodeJS.ProcessEnv;
   /** Immutable operator policy supplied by a daemon/client boundary. */
@@ -711,7 +673,6 @@ export interface LocalRuntimeBootstrap {
   readonly rolloutStore: RolloutStore;
   readonly sidecarManager: SidecarManager;
   readonly ctx: TurnContext;
-  readonly authSubscriptionTier: AuthSubscriptionTier;
   readonly memoryDir: string;
   readonly memoryMdPath: string;
   readonly shutdown: (reason?: "session_shutdown" | "daemon_shutdown") => Promise<void>;
@@ -728,14 +689,83 @@ export interface LocalRuntimeBootstrap {
    *
    * Optional so the many test doubles that stand in for a bootstrap keep
    * compiling; `bootstrapLocalRuntimeSession` always provides it.
+   *
+   * `beforeResume` commits caller-owned startup authority after eligibility
+   * checks and before the continuation's first durable write. A failure
+   * prevents the turn from starting. `resumeTurnContext` rebuilds the
+   * context of a turn the user started with a skill.
    */
-  readonly runDeferredDurableTurnResume?: () => Promise<DurableResumeAttempt>;
+  readonly runDeferredDurableTurnResume?: (
+    beforeResume?: () => void,
+    resumeTurnContext?: DurableResumeTurnContext,
+  ) => Promise<DurableResumeAttempt>;
 }
 
 export interface PreparedConfiguredExecutionAuthority {
   readonly authority: SessionExecutionAuthority;
   commit(): void;
   rollback(): void;
+}
+
+let ordinarySubmitModulesPreload: Promise<void> | undefined;
+
+/**
+ * A daemon session defers its startup side effects to its first ordinary
+ * submit (see `deferAgentStartupSideEffects`), and that submit then loads the
+ * code it runs: the turn kernel for the prompt check and the turn, the
+ * model-facing tools for interrupted-job recovery and the cron runner, and the
+ * cron store, and MCP startup builds and compiles its configuration schema on
+ * first use. That took about 13 ms of the time between the user's Enter and
+ * the first model request. Do it while the session waits for the user instead.
+ * Only modules are evaluated and a schema parses an empty configuration (no
+ * I/O); every startup side effect still runs at the submit, under its
+ * authority, in its order. Once per process; a module that fails to load fails
+ * again where the submit imports it.
+ */
+/** Paragraph, list, quote, table, heading and code: the rules a final answer exercises. */
+const MARKDOWN_LEXER_WARMUP_SAMPLE =
+  "Done.\n\n- item\n\n> note\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n# Title\n\n`code` and **bold**\n";
+
+export function preloadOrdinarySubmitModules(): Promise<void> {
+  return ordinarySubmitModulesPreload ??= new Promise<void>((resolve) => {
+    setImmediate(resolve);
+  }).then(async () => {
+    for (const load of [
+      () => import("../session/run-turn.js"),
+      () => import("./model-facing-tools.js"),
+      () => import("../utils/cronTasks.js"),
+      () => import("../services/mcp/types.js").then(({ McpJsonConfigSchema }) => {
+        McpJsonConfigSchema().safeParse({ mcpServers: {} });
+      }),
+      // V8 compiles a regular expression on its first two tests. The
+      // memory-request pattern is large (about 10 ms to compile); the
+      // product-help ones are small. Compile them here instead of in the first
+      // request's attachment pass. They are pure tests of an empty string.
+      () => import("../prompts/attachments/memory-on-request.js").then(({ asksAboutMemory }) => {
+        asksAboutMemory("");
+        asksAboutMemory("");
+      }),
+      () => import("../prompts/attachments/product-help.js").then(({ asksAboutUndo, asksAboutInstructionFiles }) => {
+        for (let pass = 0; pass < 2; pass += 1) {
+          asksAboutUndo("");
+          asksAboutInstructionFiles("");
+        }
+      }),
+      // The continuation and completion checks lex every final answer as
+      // Markdown, and the first lex compiles the lexer's rules (about 7 ms,
+      // on the path to the finished turn). Lex a small sample of the common
+      // block types twice here instead.
+      () => import("marked").then(({ Lexer }) => {
+        for (let pass = 0; pass < 2; pass += 1) Lexer.lex(MARKDOWN_LEXER_WARMUP_SAMPLE);
+      }),
+    ]) {
+      try {
+        await load();
+      } catch {
+        // Reported where the submit path imports the module.
+      }
+    }
+  });
 }
 
 function waitForPartialMcpDisposal(task: Promise<void>): Promise<void> {
@@ -828,6 +858,9 @@ export async function bootstrapLocalRuntimeSession(
     options.runtimeOptions ??
     resolveAgentRuntimeOptions(env, {
       simpleMode: cli.simpleMode === true,
+      // Explicit flags only. This fallback also rebuilds existing sessions,
+      // so it never applies the new-session default.
+      ...(cli.lightMode !== undefined ? { lightMode: cli.lightMode } : {}),
       dangerouslyBypassApprovalsAndSandbox: (() => {
         const sandboxBypass = resolveStartupSandboxBypass(cli, {
           cwd: process.cwd(),
@@ -874,7 +907,6 @@ async function bootstrapLocalRuntimeSessionScoped(
   },
 ): Promise<LocalRuntimeBootstrap> {
   const env = options.env ?? process.env;
-  const providerEnvironment = options.providerEnvironment;
   const mcpRequestEnvironment = options.mcpRequestEnvironment;
   const fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
   const agencHome = resolveAgencHomeFromEnv(env);
@@ -904,8 +936,19 @@ async function bootstrapLocalRuntimeSessionScoped(
     }),
   });
   await configStore.reload();
-  const startup = resolveCanonicalStartupSelection({
+  // `[providers.<openai|grok>] auth` fills OPENAI_AUTH_MODE / GROK_AUTH_MODE
+  // where the environment leaves them unset; an exported variable wins.
+  const providerEnvironment = withConfiguredProviderAuth(
+    options.providerEnvironment,
+    configStore.current(),
+  );
+  let startup = resolveCanonicalStartupSelection({
     config: configStore.current(),
+    env: providerEnvironment,
+    metadata: {
+      catalogHome: configStore.homeContext.path,
+      readSavedApiKey: provider => readLocalByokCredential(configStore.homeContext, provider)?.apiKey,
+    },
     ...(profileName !== undefined ? { profileName } : {}),
   });
   const cli = options.cli;
@@ -1175,6 +1218,7 @@ async function bootstrapLocalRuntimeSessionScoped(
     mode: initialSandboxExecutionAuthority.mode,
     cwd: workspaceRoot,
     env,
+    sessionMemoryRoots: cwd => sessionDurableMemoryDirectories({ configStore, providerEnvironment: env, runtimeOptions }, cwd)?.roots ?? [],
     sessionTempRoot,
     // A scheduled routine run: its commands write only in the workspace and
     // get a scratch folder there (or the workspace itself) as TMPDIR.
@@ -1190,8 +1234,15 @@ async function bootstrapLocalRuntimeSessionScoped(
     windowsSandboxLevel:
       initialSandboxExecutionAuthority.windowsSandboxLevel,
     allowGpu: initialSandboxExecutionAuthority.allowGpu,
+    allowLocalBinding: initialSandboxExecutionAuthority.allowLocalBinding,
+    persistentSession: initialSandboxExecutionAuthority.persistentSession,
   });
-  if (options.requireSandboxReadyAtStartup === true) {
+  const sandboxStartupStatus = sandboxExecutionBroker.status();
+  if (
+    options.requireSandboxReadyAtStartup === true &&
+    (runtimeOptions.nonInteractive === true ||
+      sandboxStartupStatus.landlockPolicyRefusal === undefined)
+  ) {
     sandboxExecutionBroker.assertReady("startup");
   }
   const permissionModeRegistry = new PermissionModeRegistry(
@@ -1199,19 +1250,27 @@ async function bootstrapLocalRuntimeSessionScoped(
   );
   const toolApprovals = new RuntimeApprovalStore<unknown>();
   const networkApproval = new RuntimeNetworkApprovalService();
-  const authSubscriptionTier = await resolveAuthSubscriptionTier(
-    options.authBackend,
-    conversationId,
-  );
-  const localByokAuthBackend = new LocalAuthBackend({ agencHome, env });
-  const modelSelection = await resolveAuthModelSelection({
-    authBackend: options.authBackend,
+  const readSavedApiKey = async (provider: ProviderName): Promise<string | undefined> =>
+    readProviderKey(configStore.homeContext, provider);
+  startup = await resolveDiscoveredStartupDefault(startup, configStore.modelSelectionSource(), {
+    catalogHome: configStore.homeContext.path,
+    // A default bound global fetch is not an injected test transport. Keep
+    // OpenRouter background discovery local unless a fixture opts into it.
+    fetchImpl: startup.provider === "openrouter" && process.env.NODE_ENV === "test"
+      ? options.fetchImpl : fetchImpl,
+    env: providerEnvironment,
+    readSavedApiKey: provider => readLocalByokCredential(configStore.homeContext, provider)?.apiKey,
+  });
+  const modelSelection = resolveModelSelection({
     provider: startup.provider,
     model: startup.model,
-    sessionId: conversationId,
-    subscriptionTier: authSubscriptionTier,
   });
   const resolvedProvider = modelSelection.provider;
+  const deferredSetup = options.deferAuxiliarySetupUntilRequest === true &&
+    runtimeOptions.lightMode === true && runtimeOptions.nonInteractive === true &&
+    !resumeConversation && options.resumeRolloutPath === undefined && resolvedProvider === "deepseek"
+    ? createWarmSessionSetupCeiling(agencHome, conversationId, oneShotFastModeSelected(runtimeOptions, startup.config)) : undefined;
+
   const providerModel = modelSelection.model;
   return runWithStartupProviderSelection({
     provider: resolvedProvider,
@@ -1249,6 +1308,7 @@ async function bootstrapLocalRuntimeSessionScoped(
     baseEnv: env,
     shellPath: commandExecutionAuthority.path,
     commandWrapperArgv: commandExecutionAuthority.commandWrapperArgv,
+    prepareContainedLaunches: true,
   });
   const unifiedExecLifecycleParticipantName = "unified-exec-manager";
   let unifiedExecQuiesceToken:
@@ -1329,6 +1389,17 @@ async function bootstrapLocalRuntimeSessionScoped(
     workspaceRoot,
     agencHome,
     environment: providerEnvironment,
+    ...(startup.config.web_search !== undefined
+      ? { configuredWebSearch: startup.config.web_search } : {}),
+    ...(startup.config.defer_rare_tools !== undefined
+      ? { configuredDeferRareTools: startup.config.defer_rare_tools }
+      : {}),
+    ...(startup.config.providers?.deepseek?.web_search !== undefined
+      ? { configuredDeepSeekWebSearch: startup.config.providers.deepseek.web_search }
+      : {}),
+    ...(startup.config.providers?.deepseek?.web_fetch !== undefined
+      ? { configuredDeepSeekWebFetch: startup.config.providers.deepseek.web_fetch }
+      : {}),
     mcpManager,
     getSession: () => sessionRef,
     roleCatalog,
@@ -1337,6 +1408,7 @@ async function bootstrapLocalRuntimeSessionScoped(
     toolRegistryOptions: {
       ...(options.toolRegistryOptions ?? {}),
       unifiedExecManager,
+      lightMode: runtimeOptions.lightMode === true,
       sandboxExecutionBroker,
       codeModeService,
       ...(startup.config.browser !== undefined
@@ -1417,7 +1489,9 @@ async function bootstrapLocalRuntimeSessionScoped(
         // global fetch here makes providers unable to distinguish the normal
         // runtime path from an authority-boundary/custom transport. Qwen uses
         // that distinction to install its official-host DNS recovery path.
-        ...(options.fetchImpl !== undefined ? { fetchImpl } : {}),
+        ...(deferredSetup !== undefined && provider === "deepseek"
+          ? { fetchImpl: deferredSetup.wrap(options.fetchImpl ?? concurrentChatFetch()) }
+          : options.fetchImpl !== undefined ? { fetchImpl } : {}),
         sandboxExecutionBroker,
       },
     });
@@ -1431,13 +1505,6 @@ async function bootstrapLocalRuntimeSessionScoped(
         ...(explicitApiKey !== undefined ? { apiKey: explicitApiKey } : {}),
       },
       runtime: {
-        managedKeysEnabled: resolveAuthManagedKeysEnabled(currentConfig),
-        freeManagedCredential:
-          authSubscriptionTier === "free" &&
-          isFreeSubscriptionManagedModel(provider, selection.model),
-        applyManagedDefaultOutputCap:
-          provider === "openrouter" &&
-          runtimeRequest.settings?.maxOutputTokens === undefined,
       },
     };
   };
@@ -1450,30 +1517,34 @@ async function bootstrapLocalRuntimeSessionScoped(
     initialPreparation.requested,
     providerEnvironment,
     {
-      readSavedApiKey: (provider) =>
-        localByokAuthBackend.readByokKey(provider),
-      ...(options.authBackend !== undefined
-        ? { authBackend: options.authBackend }
-        : {}),
+      readSavedApiKey,
       sessionId: conversationId,
-      subscriptionTier: authSubscriptionTier,
       ...initialPreparation.runtime,
     },
   );
   requireProviderRuntimeCredential(resolvedProvider, initialAuthority);
-  const hasManagedCredential = initialAuthority.managedCredential;
   const provider: LLMProvider = createProvider(
     resolvedProvider,
     initialAuthority.factoryOptions,
   );
+  return withPrintProviderPreconnect({
+    provider, conversationId, runtimeOptions, environment: env,
+    ...(options.signal !== undefined ? { signal: options.signal } : {}),
+  }, async () => {
   const capabilityEntry = resolveProviderCapabilityEntry({
     provider: profileProvider,
     model,
     overrides: providerSettings?.capabilityOverrides,
   });
   const providerHealthCheck = provider.healthCheck;
+  // GET /models tests reachability, not the registered model's capabilities.
+  // Catalogued DeepSeek models already refresh custom-endpoint metadata in the
+  // background; another health GET duplicates that work. Actual chat errors
+  // still report capability drift, and explicit health checks remain available.
+  const cataloguedDeepSeek = resolvedProvider === "deepseek" &&
+    resolveModelCatalogMetadata({ provider: resolvedProvider, model }) !== undefined;
   if (
-    !hasManagedCredential &&
+    !cataloguedDeepSeek &&
     shouldProbeCapabilityEntry(capabilityEntry) &&
     typeof providerHealthCheck === "function"
   ) {
@@ -1507,12 +1578,18 @@ async function bootstrapLocalRuntimeSessionScoped(
     config: startup.config,
     fallbackProvider: profileProvider,
     metadata: {
-      fetchImpl,
+      catalogHome: configStore.homeContext.path,
+      fetchImpl: profileProvider === "openrouter" && process.env.NODE_ENV === "test"
+        ? options.fetchImpl : fetchImpl,
       env,
+      readSavedApiKey: provider => readLocalByokCredential(configStore.homeContext, provider)?.apiKey,
       // Sessions on the real network share one download of each public model
       // catalog. An injected fetch keeps its own, so it sees only its data.
       ...(options.fetchImpl === undefined
-        ? { publicCatalogs: SHARED_PUBLIC_MODEL_CATALOGS }
+        ? {
+          publicCatalogs: SHARED_PUBLIC_MODEL_CATALOGS,
+          endpointCatalogs: endpointMetadataForTransport(globalThis.fetch),
+        }
         : {}),
       onWarn: (message) =>
         emitProviderWarning({
@@ -1523,29 +1600,15 @@ async function bootstrapLocalRuntimeSessionScoped(
   });
   // A Grok session on the xAI sign-in route never sends priority processing,
   // so its model info does not offer the Fast tier.
+  // The bound provider decides which model limits the session plans with.
   const rawModelInfo = withoutXaiSignInFastTier(
-    await modelsManager.getModelInfo(model),
+    await modelsManager.getModelInfoForProvider(resolvedProvider, model),
     {
       provider: resolvedProvider,
       factoryOptions: readProviderFactoryOptions(provider),
     },
   );
-  const modelInfo =
-    hasManagedCredential &&
-    initialPreparation.runtime.applyManagedDefaultOutputCap
-      ? {
-          ...rawModelInfo,
-          maxOutputTokens: MANAGED_OPENROUTER_DEFAULT_MAX_OUTPUT_TOKENS,
-          maxOutputTokensUpperLimit:
-            rawModelInfo.maxOutputTokensUpperLimit !== undefined
-              ? Math.min(
-                  rawModelInfo.maxOutputTokensUpperLimit,
-                  MANAGED_OPENROUTER_DEFAULT_MAX_OUTPUT_TOKENS,
-                )
-              : MANAGED_OPENROUTER_DEFAULT_MAX_OUTPUT_TOKENS,
-          maxOutputTokensCappedDefault: true,
-        }
-      : rawModelInfo;
+  const modelInfo = rawModelInfo;
   const configuredSessionConfiguration = {
     ...sessionConfigurationFromAgenCConfig({
       config: startup.config,
@@ -1553,6 +1616,7 @@ async function bootstrapLocalRuntimeSessionScoped(
       model,
       provider: resolvedProvider,
       projectTrust,
+      defaultReasoningEffort: leanDefaultReasoningEffort({ services: { runtimeOptions, configStore, providerEnvironment: env } }, resolvedProvider),
     }),
   } satisfies SessionConfiguration;
   const authorizedSessionConfiguration = applySessionExecutionAuthority(
@@ -1588,7 +1652,9 @@ async function bootstrapLocalRuntimeSessionScoped(
     permissionContext: toolPermissionContext,
     profile: coordinatorModeEnabled
       ? "coordinator"
-      : usesLocalToolProfile(resolvedProvider)
+      : runtimeOptions.lightMode === true
+        ? "light"
+        : usesLocalToolProfile(resolvedProvider)
         ? "compact"
         : "standard",
   });
@@ -1605,7 +1671,6 @@ async function bootstrapLocalRuntimeSessionScoped(
       : {}),
   };
   let initialTranscriptEvents: readonly BootstrapTranscriptEvent[] = [];
-  let initialMessages: ReadonlyArray<EventMsg> = [];
 
   const sessionProjectRootMarkers = startup.config.project_root_markers;
   const ownedExecutionAdmissionKernel =
@@ -1633,6 +1698,10 @@ async function bootstrapLocalRuntimeSessionScoped(
       runId: conversationId,
       sessionId: conversationId,
       autonomous: executionAdmissionAutonomous,
+      ...((startup.config.task_max_calls ?? 0) > 0
+        ? { maxModelCalls: startup.config.task_max_calls } : {}),
+      ...((startup.config.task_token_budget ?? 0) > 0
+        ? { maxTokens: startup.config.task_token_budget } : {}),
       ...(maxBudgetUsdFromAgenCConfig(startup.config) !== undefined
         ? { maxCostUsd: maxBudgetUsdFromAgenCConfig(startup.config) }
         : {}),
@@ -1646,6 +1715,8 @@ async function bootstrapLocalRuntimeSessionScoped(
   const memoryDir = join(agencHome, "memory");
   const memoryMdPath = join(memoryDir, "MEMORY.md");
   let sidecarManager: SidecarManager | null = null;
+  let errorLogSidecar: ErrorLogSidecar | undefined;
+  const flushStartupLogIndex = (): void => errorLogSidecar?.flushStartupIndex();
   let clearActiveCostSidecar: (() => void) | null = null;
   let shutdownTask: Promise<void> | null = null;
   let shutdownComplete = false;
@@ -1662,19 +1733,20 @@ async function bootstrapLocalRuntimeSessionScoped(
   let ctxForReturn: TurnContext | null = null;
   let conversationThreadManagerForReturn: ConversationThreadManager | null =
     null;
+  const sessionToolPolicy = options.toolRegistryOptions?.toolPolicy;
   const mcpService = createSessionMcpService(mcpManager, {
     authority: configStore,
     environment: sessionMcpRequestEnvironment,
     pluginStorageRoot: options.runtimeOptions.pluginStorageRoot,
+    ...(sessionToolPolicy?.noFsWriteTools !== undefined
+      ? { noFsWriteToolsFor: (serverName: string) => sessionToolPolicyNoFsWriteTools(sessionToolPolicy, serverName) }
+      : {}),
   });
   const bootstrapServices: BootstrapSessionServicesHandle =
     buildBootstrapSessionServices({
+      flushStartupLogIndex,
       provider,
       providerName: resolvedProvider,
-      ...(options.authBackend !== undefined
-        ? { authBackend: options.authBackend }
-        : {}),
-      authSubscriptionTier,
       registry,
       mcpManager: mcpService,
       unifiedExecManager,
@@ -1688,8 +1760,7 @@ async function bootstrapLocalRuntimeSessionScoped(
       env,
       conversationId,
       model,
-      readSavedApiKey: (provider) =>
-        localByokAuthBackend.readByokKey(provider),
+      readSavedApiKey,
       resolveProviderPreparationRequest,
       sessionConfiguration,
       runtimeOptions,
@@ -1698,6 +1769,7 @@ async function bootstrapLocalRuntimeSessionScoped(
       sandboxExecutionBroker,
       executionAdmission,
       admissionRequired: true,
+      ...(deferredSetup !== undefined ? { deferThreadProjection: deferredSetup.register } : {}),
     });
 
   const shutdown = (reason: "session_shutdown" | "daemon_shutdown" = "session_shutdown"): Promise<void> => {
@@ -1706,6 +1778,7 @@ async function bootstrapLocalRuntimeSessionScoped(
     // Close startup admission synchronously. The task body intentionally
     // begins on a microtask, and sidecar stop may await; neither may leave a
     // window where a late submit can activate MCP/cron/job startup.
+    const deferredSetupClosed = deferredSetup?.close();
     sessionForShutdown?.beginShutdown();
     let partialMcpDisposeTask: Promise<void> | undefined;
     if (sessionForShutdown === null) {
@@ -1721,6 +1794,9 @@ async function bootstrapLocalRuntimeSessionScoped(
     const task = Promise.resolve().then(async (): Promise<void> => {
       const errors: unknown[] = [];
       if (!shutdownPrepared) {
+        // A deferred callback can own allocated sidecars/watchers while it
+        // awaits I/O. Drain it before stopping them or closing their Session.
+        try { await deferredSetupClosed; } catch (error) { errors.push(error); }
         shutdownPrepared = true;
         if (sessionForShutdown !== null) {
           clearCurrentRuntimeSession(sessionForShutdown);
@@ -1849,13 +1925,15 @@ async function bootstrapLocalRuntimeSessionScoped(
       modelInfo,
       initialTranscriptEvents,
       enablePrewarm: false,
+      ...(deferredSetup !== undefined
+        ? { deferSkillsWatcherUntilRequest: deferredSetup.register } : {}),
       ...(options.deferSessionStartHooks === true
         ? { deferSessionStartHooks: true }
         : {}),
       ...(options.deferAgentStartupSideEffects === true
         ? { deferOrdinaryStartup: true }
         : {}),
-      // Lazy payload — `rolloutPath`, `initialMessages`, and
+      // Lazy payload — `rolloutPath` and
       // `historyEntryCount` are populated inside the before-hook when
       // the rollout store mounts and resume-history reconstruction
       // updates `initialState`.
@@ -1866,7 +1944,10 @@ async function bootstrapLocalRuntimeSessionScoped(
         cwd: workspaceRoot,
         historyLogId: 0,
         historyEntryCount: initialState.history.length,
-        initialMessages,
+        // The transcript is already canonical and supplied separately to the
+        // TUI. Copying it into every resume's metadata row creates unbounded
+        // duplicates and eventually exceeds the strict record ceiling.
+        initialMessages: [],
         ...(rolloutStoreForReturn !== null
           ? { rolloutPath: rolloutStoreForReturn.rolloutPath }
           : {}),
@@ -1934,12 +2015,16 @@ async function bootstrapLocalRuntimeSessionScoped(
         // canonical rollout descriptor is claimed and any resumed writer is
         // activated.
         assertPinnedResumeCwd(options, workspaceRoot);
+        const relaxedOneShot = runtimeOptions.relaxedOneShot === true && runtimeOptions.nonInteractive === true &&
+          runtimeOptions.routineRun !== true && !resumeConversation && options.resumeRolloutPath === undefined;
         const rolloutStore = new RolloutStore({
           cwd: workspaceRoot,
           sessionId: conversationId,
           agencVersion: VERSION,
           agencHome,
           sessionTempRoot,
+          relaxedOneShot,
+          beforeOneShotCheckpoint: flushStartupLogIndex,
           ...(resumeConversation ? { resume: true } : {}),
           ...(options.resumeRolloutPath !== undefined
             ? { resumeRolloutPath: options.resumeRolloutPath }
@@ -1967,6 +2052,7 @@ async function bootstrapLocalRuntimeSessionScoped(
           cwd: workspaceRoot,
           originator: "agenc-cli",
           source: "interactive-root",
+          lightMode: runtimeOptions.lightMode === true,
           agencVersion: VERSION,
           model,
           modelProvider: resolvedProvider,
@@ -2031,7 +2117,6 @@ async function bootstrapLocalRuntimeSessionScoped(
               ...existingItems,
               ...reconstruction.synthesizedEvents,
             ]);
-            initialMessages = transcriptMessagesFrom(initialTranscriptEvents);
             s.setInitialTranscriptEvents(initialTranscriptEvents);
             copyPlanForResume(
               { sessionId: conversationId, agencHome },
@@ -2072,6 +2157,14 @@ async function bootstrapLocalRuntimeSessionScoped(
           });
         }
 
+        const deferredCost = deferredSetup !== undefined && oneShotFastModeSelected(runtimeOptions, startup.config)
+          ? deferSidecar(s.eventLog) : undefined;
+        // The daemon can emit its first user prompt before the first request
+        // initializes sidecars. Retain that file-history barrier as well.
+        const deferredFileHistory = deferredSetup !== undefined
+          ? deferSidecar(s.eventLog) : undefined;
+        const initializeSidecars = async (): Promise<void> => {
+        s.abortController.signal.throwIfAborted();
         const projectDir = getProjectDir(
           workspaceRoot,
           sessionProjectRootMarkers,
@@ -2094,6 +2187,10 @@ async function bootstrapLocalRuntimeSessionScoped(
 
         const fileHistory = new FileHistory({
           projectDir,
+          sessionId: conversationId,
+          withCanonicalBackgroundWork: (work) => s.rolloutStore === null
+            ? Promise.resolve().then(work)
+            : s.rolloutStore.withCanonicalBackgroundWork(work),
           onDiagnostic: (diagnostic) =>
             sidecarManager?.recordDiagnostic({
               sidecar: "file-history",
@@ -2103,19 +2200,31 @@ async function bootstrapLocalRuntimeSessionScoped(
               at: Date.now(),
             }),
         });
-        sidecarManager.register(
-          new FileHistorySidecar({ fileHistory, workspaceRoot }),
-        );
-        s.attachFileHistory(fileHistory);
+        await fileHistory.loadFromDisk();
+        const fileHistorySidecar = new FileHistorySidecar({
+          fileHistory,
+          workspaceRoot,
+          // system.move and system.delete resolve a relative path against
+          // the session's working directory, which a worktree changes.
+          workingDirectory: () => s.sessionConfiguration.cwd,
+        });
+        sidecarManager.register(deferredFileHistory?.attach(fileHistorySidecar) ?? fileHistorySidecar);
+        // The sidecar itself, not the deferred wrapper: tool dispatch asks it
+        // to capture a file's state before the tool writes.
+        s.attachFileHistory(fileHistory, fileHistorySidecar);
 
-        sidecarManager.register(
-          new ErrorLogSidecar({
-            projectDir,
-            sessionId: conversationId,
-          }),
-        );
+        errorLogSidecar = new ErrorLogSidecar({
+          projectDir,
+          sessionId: conversationId,
+          // The store may have fallen back to FULL or been promoted since
+          // the request. Only its active run-bound authority allows buffering.
+          deferStartupIndex: relaxedOneShot &&
+            relaxedOneShotTransaction(projectDir, conversationId),
+        });
+        sidecarManager.register(errorLogSidecar);
 
         const costSidecar = new CostSidecar({
+          ...(profileProvider === "venice" ? { registry: modelsManager.modelCostRegistry() } : {}),
           defaultModel: model,
           defaultProvider: resolvedProvider,
           exitSummary:
@@ -2137,12 +2246,21 @@ async function bootstrapLocalRuntimeSessionScoped(
               at: Date.now(),
             }),
         });
+        // Register before the await so partial initialization is always owned
+        // by the ordinary shutdown cleanup, even if loading fails or closes.
+        sidecarManager.register(deferredCost?.attach(costSidecar) ?? costSidecar);
         await costSidecar.loadFromDisk();
+        costSidecar.restoreSessionCostsForSession(conversationId);
+        deferredSetup?.assertOpen();
+        s.abortController.signal.throwIfAborted();
         (s.services as { costSidecar?: CostSidecar }).costSidecar = costSidecar;
         clearActiveCostSidecar?.();
         clearActiveCostSidecar = bindActiveCostSidecar(costSidecar);
-        sidecarManager.register(costSidecar);
         sidecarManager.register(createMemoryAutoSaveSidecar());
+        if (deferredSetup !== undefined) await sidecarManager.start(s.eventLog);
+        };
+        if (deferredSetup !== undefined) deferredSetup.register(initializeSidecars);
+        else await initializeSidecars();
 
         ctxForReturn = buildTurnContext({
           conversationId,
@@ -2170,11 +2288,31 @@ async function bootstrapLocalRuntimeSessionScoped(
               cwd: workspaceRoot,
               historyLogId: 0,
               historyEntryCount: initialState.history.length,
-              initialMessages,
+              initialMessages: [],
               ...(rolloutPath !== undefined ? { rolloutPath } : {}),
             },
           },
         ]);
+
+        if (
+          runtimeOptions.nonInteractive !== true &&
+          sandboxStartupStatus.landlockPolicyRefusal !== undefined
+        ) {
+          const { buildLandlockFallbackWarning } = await import("../utils/doctorDiagnostic.js");
+          const warning = buildLandlockFallbackWarning(sandboxStartupStatus);
+          if (warning !== null) {
+            s.emit({
+              id: s.nextInternalSubId(),
+              msg: {
+                type: "warning",
+                payload: {
+                  cause: "sandbox_policy_unexpressible",
+                  message: `${warning.issue}. ${warning.fix}`,
+                },
+              },
+            });
+          }
+        }
 
         // Start sidecars AFTER session_configured so they cannot emit
         // earlier events.
@@ -2216,9 +2354,7 @@ async function bootstrapLocalRuntimeSessionScoped(
           const rearmPersistedCron = async (): Promise<void> => {
             assertStartupActive();
             try {
-              const { readCronTasks } = await import("../utils/cronTasks.js");
-              assertStartupActive();
-              const persisted = await readCronTasks(workspaceRoot);
+              const persisted = await readStartupCronTasks(workspaceRoot, assertStartupActive);
               assertStartupActive();
               if (persisted.length > 0) {
                 const { startCronSchedulerRunner } =
@@ -2311,6 +2447,8 @@ async function bootstrapLocalRuntimeSessionScoped(
 
         if (options.deferAgentStartupSideEffects === true) {
           s.appendDeferredOrdinarySubmitHook(activateAgentStartupSideEffects);
+          void preloadOrdinarySubmitModules();
+          preconnectProviderWhileSessionWaits(s);
         } else {
           await activateAgentStartupSideEffects();
         }
@@ -2351,17 +2489,23 @@ async function bootstrapLocalRuntimeSessionScoped(
       mcpManager,
       session,
       rolloutStore: rolloutStoreForReturn,
-      sidecarManager: sidecarManager!,
+      get sidecarManager() { return sidecarManager!; },
       ctx: ctxForReturn,
-      authSubscriptionTier,
       memoryDir,
       memoryMdPath,
       shutdown,
       autonomousModeEnabled,
-      runDeferredDurableTurnResume: async (): Promise<DurableResumeAttempt> => {
+      runDeferredDurableTurnResume: async (
+        beforeResume,
+        resumeTurnContext,
+      ): Promise<DurableResumeAttempt> => {
         const manager = conversationThreadManagerForReturn;
         if (manager === null) return { resumed: false };
-        return manager.runDeferredDurableTurnResume(session);
+        return manager.runDeferredDurableTurnResume(
+          session,
+          beforeResume,
+          resumeTurnContext,
+        );
       },
     };
   } catch (err) {
@@ -2385,5 +2529,6 @@ async function bootstrapLocalRuntimeSessionScoped(
   } finally {
     options.signal?.removeEventListener("abort", abortStartup);
   }
+  });
   });
 }

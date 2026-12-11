@@ -3,8 +3,10 @@ import type {
   LLMMessage,
   ProviderReasoningReplay,
 } from "../llm/types.js";
+import { isKnownEmptyProviderReasoning } from "../llm/types.js";
 import { assertAgentInvocationChannelMessage } from "../contracts/agent-invocation-envelope.js";
 import { redactSecretsInValue } from "../secrets/index.js";
+import { createMemoizedSecretRedactor } from "../secrets/sanitizer.js";
 import {
   OMITTED_BINARY_CARRIER_TEXT,
   omitAlteredBinaryCarriers,
@@ -20,7 +22,12 @@ import {
   type ToolResultRepresentation,
 } from "./tool-result-integrity.js";
 
-import { isGrokEncryptedReplay, redactDurableSecrets } from "./provider-replay-redaction.js";
+import {
+  geminiSignatureOnlyReplayContent,
+  isGrokEncryptedReplay,
+  redactDurableSecrets,
+} from "./provider-replay-redaction.js";
+import { withCheckpointProjectionCache } from "./checkpoint-projection-cache.js";
 
 type RolloutContentPart = Extract<
   ResponseItem["content"],
@@ -92,6 +99,7 @@ export function llmMessageToResponseItem(message: LLMMessage): ResponseItem {
   assertLlmAgentInvocationMessage(message);
   return {
     role: message.role,
+    ...(message.providerContextHistory !== undefined ? { providerContextHistory: structuredClone(message.providerContextHistory) } : {}),
     content: cloneContent(message.content),
     ...(message.runtimeOnly?.responseItemId !== undefined
       ? { id: message.runtimeOnly.responseItemId }
@@ -110,7 +118,11 @@ export function llmMessageToResponseItem(message: LLMMessage): ResponseItem {
       : {}),
     ...(message.toolName !== undefined ? { toolName: message.toolName } : {}),
     ...(message.providerReasoningContent !== undefined &&
-    message.providerReasoningContent.length > 0
+    (message.providerReasoningContent.length > 0 ||
+      (message.role === "assistant" && (message.toolCalls?.length ?? 0) > 0 &&
+        isKnownEmptyProviderReasoning(
+          message.providerReasoningContent, message.providerReasoningProvenance,
+        )))
       ? {
           providerReasoning: {
             ...(message.providerReasoningProvenance !== undefined &&
@@ -133,6 +145,9 @@ export function llmMessageToResponseItem(message: LLMMessage): ResponseItem {
         }
       : {}),
     ...(message.phase !== undefined ? { phase: message.phase } : {}),
+    ...(message.runtimeOnly?.toolResultIsError === true
+      ? { toolResultIsError: true as const }
+      : {}),
     ...(message.runtimeOnly?.toolResultIntegrity !== undefined
       ? { toolResultIntegrity: message.runtimeOnly.toolResultIntegrity }
       : {}),
@@ -159,6 +174,28 @@ export function llmMessageToDurableResponseItem(
 }
 
 /**
+ * Capture a new message before its caller can mutate or bound it. Validation
+ * of the model-facing tool result stays eager; only its durable redaction and
+ * persisted-body seal are computed by the returned function.
+ */
+export function captureDurableResponseItem(message: LLMMessage): () => ResponseItem {
+  const item = structuredClone(llmMessageToResponseItem(message));
+  const integrity = currentIntegrity(message, false);
+  const capturedIntegrity = integrity === undefined ? undefined : structuredClone(integrity);
+  let durable: ResponseItem | undefined;
+  return () => durable ??= redactResponseItemForPersistence(item, capturedIntegrity, "authenticate");
+}
+
+/** Capture checkpoint inputs; only the preceding writer's private seal may settle later. */
+export function captureCheckpointMessage(message: LLMMessage, pendingIntegrity?: ToolResultIntegrity): LLMMessage {
+  const captured = structuredClone(message);
+  if (pendingIntegrity !== undefined) {
+    captured.runtimeOnly = { ...captured.runtimeOnly, toolResultIntegrity: pendingIntegrity };
+  }
+  return captured;
+}
+
+/**
  * Recreate the already-persisted projection used by checkpoint hashing.
  * Tool-result bodies may have since been bounded in memory, so their sealed
  * persisted identity is retained while all other fields are redacted exactly
@@ -167,9 +204,32 @@ export function llmMessageToDurableResponseItem(
 export function llmMessageToCheckpointResponseItem(
   message: LLMMessage,
 ): ResponseItem {
+  return projectCheckpointMessage(message, redactSecretsInValue);
+}
+
+/** Bounded turn-owned caches; every projection hit compares current input values. */
+export function createCheckpointResponseItemProjector(): typeof llmMessageToCheckpointResponseItem {
+  const redact = createMemoizedSecretRedactor();
+  return withCheckpointProjectionCache((message) => projectCheckpointMessage(message, redact));
+}
+
+/**
+ * The full checkpoint projection with a bounded exact-string redaction memo
+ * and no projection reuse, for a caller that projects each message once.
+ */
+export function createCheckpointMessageProjector(): typeof llmMessageToCheckpointResponseItem {
+  const redact = createMemoizedSecretRedactor();
+  return (message) => projectCheckpointMessage(message, redact);
+}
+
+function projectCheckpointMessage(
+  message: LLMMessage,
+  redact: typeof redactSecretsInValue,
+): ResponseItem {
   const item = llmMessageToResponseItem(message);
+  // Full validation on every miss, including any changed or ineligible input.
   const integrity = currentIntegrity(message, true);
-  return redactResponseItemForPersistence(item, integrity, "preserve");
+  return redactResponseItemForPersistence(item, integrity, "preserve", redact);
 }
 
 /**
@@ -189,6 +249,7 @@ export function llmMessageToReplacementResponseItem(
 export function responseItemToLlmMessage(item: ResponseItem): LLMMessage {
   const message: LLMMessage = {
     role: item.role,
+    ...(item.providerContextHistory !== undefined ? { providerContextHistory: structuredClone(item.providerContextHistory) } : {}),
     // A rollout written before binary carriers were protected can hold an
     // already-damaged payload. Replaying it fails the next provider call, so a
     // carrier that is no longer canonical is omitted on the way out. The
@@ -219,7 +280,11 @@ export function responseItemToLlmMessage(item: ResponseItem): LLMMessage {
     ...(item.toolCallId !== undefined ? { toolCallId: item.toolCallId } : {}),
     ...(item.toolName !== undefined ? { toolName: item.toolName } : {}),
     ...(item.providerReasoning !== undefined &&
-    item.providerReasoning.content.length > 0
+    (item.providerReasoning.content.length > 0 ||
+      (item.role === "assistant" && (item.toolCalls?.length ?? 0) > 0 &&
+        item.providerReasoning.version === 2 && isKnownEmptyProviderReasoning(
+          item.providerReasoning.content, item.providerReasoning,
+        )))
       ? {
           providerReasoningContent: item.providerReasoning.content,
           ...(item.providerReasoning.version === 2 &&
@@ -240,12 +305,17 @@ export function responseItemToLlmMessage(item: ResponseItem): LLMMessage {
     // committed compaction boundary and summary messages.
     ...(item.id !== undefined ||
     item.toolResultIntegrity !== undefined ||
+    item.toolResultIsError === true ||
     item.agentInvocation !== undefined ||
     item.compactionHistory !== undefined
       ? {
           runtimeOnly: {
+            ...(item.toolResultIsError === true
+              ? { toolResultIsError: true as const }
+              : {}),
             ...(item.id !== undefined
-              ? { responseItemId: item.id }
+              ? { responseItemId: item.id,
+                  ...(item.role === "user" ? { userMessageId: item.id } : {}) }
               : {}),
             ...(item.toolResultIntegrity !== undefined
               ? { toolResultIntegrity: item.toolResultIntegrity }
@@ -270,6 +340,7 @@ export function responseItemToLlmMessage(item: ResponseItem): LLMMessage {
 export function cloneLlmMessage(message: LLMMessage): LLMMessage {
   return {
     ...message,
+    ...(message.providerContextHistory !== undefined ? { providerContextHistory: structuredClone(message.providerContextHistory) } : {}),
     content: cloneContent(message.content),
     ...(message.toolCalls !== undefined
       ? { toolCalls: message.toolCalls.map((call) => ({ ...call })) }
@@ -354,7 +425,7 @@ function currentIntegrity(
 }
 
 /**
- * Only canonical Grok ciphertext is exempt from text redaction.
+ * Only canonical provider ciphertext is exempt from text redaction.
  * True when durable persistence drops invalid Grok replay or other replay because secret
  * redaction would alter it.
  *
@@ -373,14 +444,18 @@ function currentIntegrity(
  */
 export function durableRedactionDropsProviderReplay(
   providerReasoning: ProviderReasoningReplay | undefined,
+  redact: typeof redactSecretsInValue = redactSecretsInValue,
 ): boolean {
   if (providerReasoning === undefined) return false;
   if (providerReasoning.version === 2 && providerReasoning.provider === "grok") {
     if (!isGrokEncryptedReplay(providerReasoning)) return true;
-    const metadata = redactSecretsInValue({ provider: providerReasoning.provider, model: providerReasoning.model });
+    const metadata = redact({ provider: providerReasoning.provider, model: providerReasoning.model });
     return metadata.provider !== providerReasoning.provider || metadata.model !== providerReasoning.model;
   }
-  const redacted = redactSecretsInValue(providerReasoning);
+  const redacted = redactDurableSecrets({
+    role: "assistant",
+    providerReasoning,
+  }, "response", redact).providerReasoning;
   return (
     redacted?.content !== providerReasoning.content ||
     redacted.version !== providerReasoning.version ||
@@ -391,15 +466,45 @@ export function durableRedactionDropsProviderReplay(
   );
 }
 
+/**
+ * The provider replay a durable record keeps. Persistence and compaction
+ * projection both use this, for the reason given on
+ * {@link durableRedactionDropsProviderReplay}.
+ *
+ * - A replay that secret redaction leaves unchanged is kept as it is.
+ * - A signed Gemini replay that redaction would alter keeps its signatures
+ *   without text and arguments ({@link geminiSignatureOnlyReplayContent}).
+ *   Gemini 3 and newer refuse a turn whose function calls lost their
+ *   signatures, and Google validates the signature of a call, not its
+ *   arguments, so the resumed turn keeps working with the real signatures.
+ * - Any other replay that redaction would alter is dropped.
+ */
+export function durableProviderReplay(
+  providerReasoning: ProviderReasoningReplay | undefined,
+  redact: typeof redactSecretsInValue = redactSecretsInValue,
+): ProviderReasoningReplay | undefined {
+  if (providerReasoning === undefined) return undefined;
+  if (!durableRedactionDropsProviderReplay(providerReasoning, redact)) return providerReasoning;
+  if (providerReasoning.version === 2 && providerReasoning.provider === "gemini") {
+    const content = geminiSignatureOnlyReplayContent(providerReasoning.content);
+    if (content !== undefined) {
+      const signatures: ProviderReasoningReplay = { ...providerReasoning, content };
+      if (!durableRedactionDropsProviderReplay(signatures, redact)) return signatures;
+    }
+  }
+  return undefined;
+}
+
 function redactResponseItemForPersistence(
   item: ResponseItem,
   integrity: ToolResultIntegrity | undefined,
   bodyMode: "authenticate" | "preserve",
+  redact: typeof redactSecretsInValue = redactSecretsInValue,
 ): ResponseItem {
   const { toolResultIntegrity: _omittedIntegrity, ...unsealedItem } = item;
   let redacted =
     unsealedItem.agentInvocation === undefined
-      ? (redactDurableSecrets(unsealedItem, "response") as ResponseItem)
+      ? (redactDurableSecrets(unsealedItem, "response", redact) as ResponseItem)
       : (() => {
           const {
             content,
@@ -407,7 +512,7 @@ function redactResponseItemForPersistence(
             ...untrustedUnauthenticatedFields
           } = unsealedItem;
           return {
-            ...(redactDurableSecrets(untrustedUnauthenticatedFields, "response") as Omit<
+            ...(redactDurableSecrets(untrustedUnauthenticatedFields, "response", redact) as Omit<
               ResponseItem,
               "content" | "agentInvocation"
             >),
@@ -415,7 +520,8 @@ function redactResponseItemForPersistence(
             agentInvocation,
           } as ResponseItem;
         })();
-  if (durableRedactionDropsProviderReplay(item.providerReasoning)) {
+  const durableReplay = durableProviderReplay(item.providerReasoning, redact);
+  if (durableReplay !== item.providerReasoning) {
     // The replay is opaque provider state: redacting it would corrupt what
     // the provider gets back, and persisting it unredacted would write the
     // matched secret into the rollout. Neither is acceptable, so the replay
@@ -423,11 +529,14 @@ function redactResponseItemForPersistence(
     // The cost is one lost replay on resume. Failing the turn here cost the
     // whole task: DeepSeek V4 Pro reasoning that quoted a generated password
     // or a long token-shaped string ended every such run with
-    // turn_execution_failed.
+    // turn_execution_failed. A signed Gemini replay keeps its signatures
+    // without the text and arguments (see durableProviderReplay).
     const { providerReasoning: _droppedReplay, ...withoutReplay } = redacted;
-    redacted = withoutReplay as ResponseItem;
+    redacted = (durableReplay === undefined
+      ? withoutReplay
+      : { ...withoutReplay, providerReasoning: durableReplay }) as ResponseItem;
   }
-  redacted = withoutAlteredBinaryCarriers(item, redacted);
+  redacted = withoutAlteredBinaryCarriers(item, redacted, redact);
   assertResponseAgentInvocationItem(redacted);
   return boundDurableToolRecord(redacted, (body) => {
     if (integrity === undefined) return body;
@@ -435,7 +544,7 @@ function redactResponseItemForPersistence(
       throw new Error("redaction removed a durable tool-result identity");
     }
 
-    let durableIntegrity = rebindRedactedIdentity(integrity, body.toolCallId);
+    let durableIntegrity = rebindRedactedIdentity(integrity, body.toolCallId, redact);
     if (bodyMode === "authenticate") {
       const redactedBody = verifyToolResultIntegrity({
         integrity: durableIntegrity,
@@ -511,11 +620,12 @@ function withoutBrokenBinaryCarriers(
 function withoutAlteredBinaryCarriers(
   original: ResponseItem,
   redacted: ResponseItem,
+  redact: typeof redactSecretsInValue,
 ): ResponseItem {
   const { content, omitted } = omitAlteredBinaryCarriers(
     original.content,
     redacted.content,
-    (body) => redactSecretsInValue(body) !== body,
+    (body, part) => validatedBinaryCarrierBody(redact(part)) !== body,
   );
   return omitted ? ({ ...redacted, content } as ResponseItem) : redacted;
 }
@@ -532,8 +642,9 @@ function assertResponseAgentInvocationItem(item: ResponseItem): void {
 function rebindRedactedIdentity(
   integrity: ToolResultIntegrity,
   toolCallId: string,
+  redact: typeof redactSecretsInValue,
 ): ToolResultIntegrity {
-  const runId = redactSecretsInValue(integrity.runId);
+  const runId = redact(integrity.runId);
   return {
     ...integrity,
     runId,

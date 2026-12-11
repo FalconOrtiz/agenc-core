@@ -1,6 +1,6 @@
 {
   "name": "@tetsuo-ai/runtime",
-  "version": "0.18.0",
+  "version": "0.19.38",
   "private": true,
   "description": "AgenC lean coding CLI",
   "type": "module",
@@ -23,20 +23,27 @@
     "README.md",
     "plugins"
   ],
+  "agencNamespaceInitEntry": "dist/agenc-namespace-init-entry",
   "agencExecutableFiles": [
     "dist/agenc-process-broker",
+    "dist/agenc-session-sandbox",
     "dist/agenc-process-job-broker.exe",
     "dist/agenc-landlock-run",
     "dist/agenc-secret-service-helper",
-    "dist/agenc-keychain-helper"
+    "dist/agenc-keychain-helper",
+    "dist/agenc-runtime-inventory"
   ],
   "scripts": {
+    "postinstall": "node bin/prepare-peer-credentials.mjs",
+    "build:linux-broker:portable": "node scripts/build-portable-linux-broker.mjs",
     "build": "node scripts/check-launcher-preflight.mjs --check && node scripts/sync-shipped-plugins.mjs && node scripts/build-runtime.mjs && node scripts/write-build-version.mjs && npm run check:package-entrypoints && npm run check:sdk-generated-types && node ../scripts/canonicalize-package-modes.mjs .",
+    "generate:fresh-state-schema": "node --import tsx scripts/generate-fresh-state-schema.ts",
     "daemon": "node bin/agenc daemon start --foreground",
     "daemon:status": "node bin/agenc daemon status",
     "start": "node bin/agenc",
-    "typecheck": "tsc --noEmit && npm run typecheck:test-support",
+    "typecheck": "tsc --noEmit && npm run typecheck:test-support && npm run typecheck:tui",
     "typecheck:test-support": "tsc --noEmit --project tsconfig.test-support.json",
+    "typecheck:tui": "tsc --noEmit --project tsconfig.tui.json",
     "check:package-entrypoints": "node scripts/check-package-entrypoints.mjs",
     "check:sdk-generated-types": "node scripts/check-sdk-generated-types.mjs",
     "check:desktop-mcp-delivery": "node scripts/check-desktop-mcp-delivery.mjs",
@@ -51,9 +58,10 @@
     "check:tui-command-visual-smoke": "node scripts/check-tui-command-visual-smoke.mjs",
     "check:tui-v2-design-audit": "npm run build && node scripts/run-hermetic-vitest.mjs --design run --config vitest.design.config.ts && node scripts/check-tui-command-visual-smoke.mjs",
     "check:llm-pipeline": "node scripts/check-llm-pipeline/runner.mjs",
+    "check:startup-modules": "node scripts/check-startup-modules/runner.mjs",
     "check:local-vllm": "node scripts/check-local-vllm-smoke.mjs",
     "check:daemon-errors": "node scripts/check-daemon-errors/runner.mjs",
-    "check:e2e-all": "npm run check:daemon-errors && npm run check:llm-pipeline && npm run check:tui-e2e",
+    "check:e2e-all": "npm run check:daemon-errors && npm run check:llm-pipeline && npm run check:startup-modules && npm run check:tui-e2e",
     "check:unused": "knip --config knip.config.mjs --production --no-progress",
     "check:unused:all": "knip --config knip.config.mjs --no-progress",
     "check:unused:production": "knip --config knip.config.mjs --production --no-progress",
@@ -117,7 +125,7 @@
   },
   "overrides": {
     "rollup": "^4.59.0",
-    "undici": "^8.5.0"
+    "undici": "8.12.3"
   },
   "dependencies": {
     "@alcalzone/ansi-tokenize": "0.3.0",
@@ -165,12 +173,12 @@
     "react": "^19.0.0",
     "react-compiler-runtime": "^1.0.0",
     "react-reconciler": "^0.33.0",
-    "shell-quote": "1.10.0",
+    "shell-quote": "1.11.0",
     "signal-exit": "^4.1.0",
     "strip-ansi": "^7.2.0",
-    "tar": "7.5.19",
+    "tar": "7.5.23",
     "turndown": "^7.2.4",
-    "undici": "^8.5.0",
+    "undici": "8.12.3",
     "usehooks-ts": "^3.1.1",
     "vscode-jsonrpc": "9.0.0",
     "wrap-ansi": "^10.0.0",

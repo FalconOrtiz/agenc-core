@@ -1,4 +1,3 @@
-import { execa } from 'execa'
 import memoize from 'lodash-es/memoize.js'
 import { getSessionId } from '../bootstrap/state.js'
 import {
@@ -78,7 +77,11 @@ export function resetUserCache(): void {
 export const getCoreUserData = memoize(
   (includeAccountMetadata?: boolean): CoreUserData => {
     const deviceId = getOrCreateUserID()
-    const config = getRuntimeState()
+    // Legacy helper has no production callers. Keep its read shape local;
+    // this retired field is not part of persisted GlobalRuntimeState.
+    const config: ReturnType<typeof getRuntimeState> & {
+      readonly agencCodeFirstTokenDate?: string
+    } = getRuntimeState()
 
     let subscriptionType: string | undefined
     let rateLimitTier: string | undefined
@@ -158,6 +161,7 @@ async function getEmailAsync(): Promise<string | undefined> {
  * Memoized so the subprocess only spawns once per process.
  */
 export const getGitEmail = memoize(async (): Promise<string | undefined> => {
+  const { execa } = await import('execa')
   const result = await execa('git config --get user.email', {
     shell: true,
     reject: false,

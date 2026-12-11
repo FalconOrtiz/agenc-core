@@ -19,10 +19,8 @@ import {
   type SlashCommandContext,
   type SlashCommandResult,
 } from "./types.js";
-import { HooksRuntimeUnavailableModal, openHooksMenu } from "./hooks-menu.js";
-import { openLocalJsxCommand } from "./local-jsx-command.js";
+import { openAsyncLocalJsxCommand } from "./local-jsx-command.js";
 import { isHookExecutionSuppressed } from "../hooks/runtime-policy.js";
-import React from "react";
 
 function findHooksRuntime(ctx: SlashCommandContext): ConfiguredHooksRuntime | null {
   return ctx.session.services?.hooksRuntime ?? null;
@@ -34,7 +32,7 @@ function findHooksRuntime(ctx: SlashCommandContext): ConfiguredHooksRuntime | nu
  * daemon path (built from the `session.hooks.status` RPC snapshot), so the
  * rendering helpers stay path-agnostic.
  */
-interface HooksSnapshot {
+export interface HooksSnapshot {
   readonly sourcePath: string;
   readonly disabled: boolean;
   readonly hardSuppressed: boolean;
@@ -106,10 +104,12 @@ function daemonHooksFns(ctx: SlashCommandContext): DaemonHooksFns | null {
   };
 }
 
-function openHooksUnavailableMenu(ctx: SlashCommandContext): boolean {
-  return openLocalJsxCommand(ctx, close =>
-    React.createElement(HooksRuntimeUnavailableModal, { onDone: close }),
-  );
+function openHooksUnavailableMenu(ctx: SlashCommandContext): Promise<boolean> {
+  return openAsyncLocalJsxCommand(ctx, async (close) => {
+    const { HooksRuntimeUnavailableModal } = await import("./hooks-menu.js");
+    const { createElement } = await import("react");
+    return createElement(HooksRuntimeUnavailableModal, { onDone: close });
+  });
 }
 
 function metadataFor(event: HookEventName): {
@@ -123,7 +123,7 @@ function metadataFor(event: HookEventName): {
         summary: "Before tool execution",
         matcher: "tool_name",
         description:
-          "Input is JSON of tool call arguments. Exit code 0 continues. Exit code 2 shows stderr to the model and blocks the tool call. Other exit codes show stderr to the user only and continue.",
+          "Input is JSON of tool call arguments. Explicit JSON deny decisions block even if other output fields are invalid. Otherwise exit code 0 continues, exit code 2 with a reason on stderr blocks, and other exit codes are diagnostic only.",
       };
     case "PostToolUse":
       return {
@@ -210,7 +210,7 @@ function metadataFor(event: HookEventName): {
   }
 }
 
-function formatOverview(snapshot: HooksSnapshot): string {
+function formatOverview(snapshot: HooksSnapshot, canTest = true): string {
   const hooks = snapshot.hooks;
   const grouped = groupHooksByEvent(hooks);
   const issues = snapshot.issues;
@@ -244,7 +244,7 @@ function formatOverview(snapshot: HooksSnapshot): string {
     }
   }
   lines.push("");
-  lines.push("Commands: /hooks show <event> [index], /hooks test <event> [index], /hooks diagnostics, /hooks enable, /hooks disable");
+  lines.push(`Commands: /hooks show <event> [index], ${canTest ? "/hooks test <event> [index], " : ""}/hooks diagnostics, /hooks enable, /hooks disable`);
   return lines.join("\n");
 }
 
@@ -339,6 +339,7 @@ async function handleDaemonHooksCommand(
   daemon: DaemonHooksFns,
   args: readonly string[],
   hardSuppressed: boolean,
+  ctx: SlashCommandContext,
 ): Promise<SlashCommandResult> {
   const subcommand = (args[0] ?? "list").toLowerCase();
   if (subcommand === "test" || subcommand === "run") {
@@ -389,9 +390,11 @@ async function handleDaemonHooksCommand(
     case "list":
     case "show-all":
     case "overview":
-      // The interactive hooks menu requires a live ConfiguredHooksRuntime;
-      // on the daemon path render the text overview instead (menu deferred).
-      return { kind: "text", text: formatOverview(snapshot) };
+      if (ctx.argsRaw.trim().length === 0 &&
+          (await import("./hooks-menu.js")).openDaemonHooksMenu(ctx, snapshot)) {
+        return { kind: "skip" };
+      }
+      return { kind: "text", text: formatOverview(snapshot, false) };
     case "validate":
       return { kind: "text", text: renderValidate(snapshot) };
     case "diagnostics":
@@ -406,7 +409,7 @@ async function handleDaemonHooksCommand(
       return {
         kind: "error",
         message:
-          "Usage: /hooks [list|show|validate|enable|disable|test|diagnostics|clear-diagnostics]",
+          "Usage: /hooks [list|show|validate|enable|disable|diagnostics]",
       };
   }
 }
@@ -423,11 +426,12 @@ async function handleHooksCommand(
       daemon,
       args,
       ownerHooksHardSuppressed(ctx),
+      ctx,
     );
   }
   const runtime = findHooksRuntime(ctx);
   if (!runtime) {
-    if (ctx.argsRaw.trim().length === 0 && openHooksUnavailableMenu(ctx)) {
+    if (ctx.argsRaw.trim().length === 0 && await openHooksUnavailableMenu(ctx)) {
       return { kind: "skip" };
     }
     return {
@@ -441,7 +445,9 @@ async function handleHooksCommand(
     case "list":
     case "show-all":
     case "overview":
-      if (args.length === 0 && openHooksMenu(ctx, runtime)) {
+      if (args.length === 0 &&
+        typeof ctx.appState?.setToolJSX === "function" &&
+        (await import("./hooks-menu.js")).openHooksMenu(ctx, runtime)) {
         return { kind: "skip" };
       }
       return { kind: "text", text: formatOverview(snapshot) };
@@ -498,7 +504,7 @@ async function handleHooksCommand(
 
 const hooksCommand: SlashCommand = {
   name: "hooks",
-  description: "Inspect and test AgenC hook configuration",
+  description: "Inspect AgenC hook configuration and diagnostics",
   supportedSurfaces: ["runtime", "daemon-tui"],
   immediate: true,
   execute: (ctx) => safeExecute(() => handleHooksCommand(ctx)),

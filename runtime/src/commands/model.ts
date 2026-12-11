@@ -1,3 +1,5 @@
+import { openRouterSelectionNotice } from "../llm/model-catalog-selection.js";
+import { openRouterMenuCatalog } from "./openrouter-menu-models.js";
 /**
  * `/model <model-name>` — switch the model for subsequent turns.
  *
@@ -26,6 +28,11 @@
 import type { Session } from "../session/session.js";
 import { readProviderConfig } from "../config/resolve-provider.js";
 import type { ProviderSlug } from "../config/provider-model-authority.js";
+import { listRegisteredModelCatalogEntries } from "../llm/registry/model-catalog.js";
+import {
+  BUILT_IN_PROVIDER_MODEL_CATALOG,
+  providerLocalModelIdFromCatalog,
+} from "../llm/registry/provider-info.js";
 import { resolveProviderCapabilityEntry } from "../llm/capabilities.js";
 import { resolveBedrockModelIdentity } from "../utils/model/claudeModelId.js";
 import {
@@ -33,17 +40,19 @@ import {
   validateHistoryCompatibility,
 } from "../llm/shape-request.js";
 import { readCommandConfig } from "./config-context.js";
+import { openRouterModelHasZdrEndpoint } from "../llm/registry/openrouter-zdr-endpoints.js";
+import {
+  OPENROUTER_ZDR_OFF_HINT,
+  openRouterZeroDataRetentionEnabled,
+} from "../llm/zero-data-retention.js";
+import { modelMenuFallback, readModelMenuSnapshot } from "./model-menu-snapshot.js";
+import { asRecord } from "../utils/record.js";
 import {
   safeExecute,
   type SlashCommand,
   type SlashCommandContext,
   type SlashCommandResult,
 } from "./types.js";
-import {
-  modelMenuFallback,
-  openModelMenu,
-  readModelMenuSnapshot,
-} from "./model-menu.js";
 import {
   formatSessionSelectionError,
   readSessionSelection,
@@ -80,9 +89,6 @@ export function checkModelHistoryCompat(
     typeof peekState === "function"
       ? (peekState.call((session as unknown as { state?: unknown }).state) as {
           history?: unknown[];
-          sessionConfiguration?: {
-            collaborationMode?: { reasoningEffort?: string };
-          };
         })
       : null;
   if (snapshot === null) {
@@ -129,7 +135,9 @@ export async function applyModelSwitch(
     }) => Promise<void> | void;
   } = {},
 ): Promise<ProviderModelSelectionOutcome> {
-  const current = readSessionSelection(session);
+  // A previous accepted switch may still be waiting for the next turn.
+  // Compare against that selection so a switch back replaces it.
+  const current = readSessionSelection(session, { includePending: true });
   let selection;
   try {
     selection = resolveSessionProviderModelSelection(
@@ -304,6 +312,23 @@ function resolveCommandSelection(
   }
 }
 
+/**
+ * App state after a model switch. The daemon drops a level the new model
+ * does not accept, and the session's live settings then carry none, so the
+ * status line stops showing that level. A level the model accepts stays.
+ */
+export function effortStateAfterModelSwitch(
+  session: unknown,
+): { readonly effortValue?: undefined } {
+  const collaborationMode = asRecord(
+    asRecord(asRecord(session)?.sessionConfiguration)?.collaborationMode,
+  );
+  return collaborationMode !== null &&
+    collaborationMode.reasoningEffort === undefined
+    ? { effortValue: undefined }
+    : {};
+}
+
 function updateModelChrome(ctx: SlashCommandContext, model: string): void {
   if (typeof ctx.appState?.setAppState === "function") {
     ctx.appState.setAppState((prev: unknown): unknown => {
@@ -312,6 +337,7 @@ function updateModelChrome(ctx: SlashCommandContext, model: string): void {
         ...prev,
         mainLoopModel: model,
         mainLoopModelForSession: model,
+        ...effortStateAfterModelSwitch(ctx.session),
       };
     });
     return;
@@ -319,62 +345,58 @@ function updateModelChrome(ctx: SlashCommandContext, model: string): void {
   ctx.appState?.setModel?.(model);
 }
 
+// Custom endpoints intentionally accept private model IDs. Keep that support,
+// but distinguish an unlisted spelling from a verified catalog selection.
+function unverifiedModelNotice(provider: ProviderSlug, model: string): string {
+  if (provider === "openrouter") {
+    const note = openRouterSelectionNotice(model);
+    return note === undefined ? "" : `${note}\n`;
+  }
+  const known = BUILT_IN_PROVIDER_MODEL_CATALOG[provider].some(
+    entry => providerLocalModelIdFromCatalog(provider, entry) === model,
+  ) || listRegisteredModelCatalogEntries(provider).some(entry => entry.model === model);
+  return known ? "" :
+    `Unverified custom model "${model}": absent from AgenC's bundled catalog. Check the spelling with /model.\n`;
+}
+
+/**
+ * While OpenRouter requests ask for zero data retention, a model OpenRouter
+ * lists no zero-retention endpoint for would be refused on every request. Say
+ * so now. Unchecked until the TUI has read OpenRouter's list.
+ */
+function openRouterZdrRefusal(
+  ctx: SlashCommandContext,
+  provider: ProviderSlug,
+  model: string,
+): string | undefined {
+  if (provider !== "openrouter" || !openRouterZeroDataRetentionEnabled(readCommandConfig(ctx))) {
+    return undefined;
+  }
+  return openRouterModelHasZdrEndpoint(model) === false
+    ? `No zero-retention endpoint serves openrouter/${model}, so OpenRouter would refuse it. ${OPENROUTER_ZDR_OFF_HINT}`
+    : undefined;
+}
+
 export const modelCommand: SlashCommand = {
   name: "model",
-  description: "Switch the model — opens a picker (or pass a model name)",
+  description: "Choose a model (or pass a model name)",
   supportedSurfaces: ["runtime", "daemon-tui"],
   userInvocable: true,
   immediate: true,
   execute: (ctx: SlashCommandContext): Promise<SlashCommandResult> =>
     safeExecute(async () => {
+      const catalog = openRouterMenuCatalog(ctx);
+      catalog.read();
       const target = ctx.argsRaw.trim();
       if (target.length === 0) {
-        const snapshot = readModelMenuSnapshot(ctx);
         if (
-          openModelMenu(ctx, snapshot, async (provider, model) => {
-            const selection = resolveCommandSelection(ctx, {
-              model_provider: provider,
-              model,
-            });
-            if (!selection.ok) {
-              return {
-                message: selection.error,
-                shouldClose: false,
-              };
-            }
-            const access = createProviderCommandAccessOverlay(ctx).inspect({
-              provider: selection.provider,
-              model: selection.model,
-            });
-            const rejection = formatProviderCommandRejection(access, "model");
-            if (rejection !== undefined) {
-              return {
-                message: rejection,
-                shouldClose: false,
-              };
-            }
-            if (access.effect === "unchanged") {
-              return {
-                message: `Model unchanged: ${selection.provider}/${selection.model}.`,
-                shouldClose: true,
-              };
-            }
-            const outcome = await applyModelSwitch(
-              ctx.session,
-              selection.model,
-              selection.provider,
-            );
-            if (outcome.applied) {
-              updateModelChrome(ctx, outcome.model);
-            }
-            return {
-              message: outcome.summary,
-              shouldClose: outcome.applied,
-            };
-          })
+          typeof ctx.appState?.setToolJSX === "function" &&
+          (await import("./providers-hub.js")).openProvidersHub(ctx, { currentModels: true })
         ) {
           return { kind: "skip" };
         }
+        const snapshot = readModelMenuSnapshot(ctx);
+        if (snapshot.provider === "openrouter") void catalog.refresh();
         return { kind: "text", text: modelMenuFallback(snapshot) };
       }
       const selection = resolveCommandSelection(ctx, { model: target });
@@ -392,8 +414,13 @@ export const modelCommand: SlashCommand = {
       if (access.effect === "unchanged") {
         return {
           kind: "text",
-          text: `Model unchanged: ${selection.provider}/${selection.model}.`,
+          text: unverifiedModelNotice(selection.provider, selection.model) +
+            `Model unchanged: ${selection.provider}/${selection.model}.`,
         };
+      }
+      const zdrRefusal = openRouterZdrRefusal(ctx, selection.provider, selection.model);
+      if (zdrRefusal !== undefined) {
+        return { kind: "text", text: zdrRefusal };
       }
       const outcome = await applyModelSwitch(
         ctx.session,
@@ -408,6 +435,9 @@ export const modelCommand: SlashCommand = {
       if (outcome.applied) {
         updateModelChrome(ctx, outcome.model);
       }
-      return { kind: "text", text: outcome.summary };
+      return {
+        kind: "text",
+        text: (outcome.applied ? unverifiedModelNotice(selection.provider, outcome.model) : "") + outcome.summary,
+      };
     }),
 };

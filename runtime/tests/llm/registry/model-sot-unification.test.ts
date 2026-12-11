@@ -154,7 +154,10 @@ describe("retired models remain historical metadata, not live choices", () => {
       "mixtral-8x7b-32768",
     );
     expect(BUILT_IN_PROVIDER_MODEL_CATALOG.mistral).toEqual([
-      "mistral-medium-latest",
+      "mistral-medium-latest", "mistral-small-latest", "codestral-latest",
+      "ministral-14b-latest", "ministral-8b-latest", "ministral-3b-latest",
+      "voxtral-small-latest", "labs-leanstral-1-5",
+      "mistral-large-latest", "zai-glm-5-3", "zai-glm-5-2",
     ]);
     expect(BUILT_IN_PROVIDER_MODEL_CATALOG.minimax).toContain("MiniMax-M3");
   });
@@ -169,6 +172,12 @@ describe("retired models remain historical metadata, not live choices", () => {
 });
 
 describe("canonical provider catalogs preserve supported selection rows", () => {
+  it("keeps Copilot Claude identifiers out of the native Anthropic catalog", () => {
+    expect(BUILT_IN_PROVIDER_MODEL_CATALOG.anthropic).toContain("claude-opus-5-5");
+    expect(BUILT_IN_PROVIDER_MODEL_CATALOG.anthropic).not.toContain("claude-opus-5.5");
+    expect(BUILT_IN_PROVIDER_MODEL_CATALOG.github).toContain("github:copilot:claude-opus-5.5");
+  });
+
   it("contains no duplicate raw or provider-local rows", () => {
     for (const [provider, models] of Object.entries(
       BUILT_IN_PROVIDER_MODEL_CATALOG,
@@ -190,32 +199,29 @@ describe("canonical provider catalogs preserve supported selection rows", () => 
 
   it("keeps the complete unique NVIDIA NIM selection surface", () => {
     const models = BUILT_IN_PROVIDER_MODEL_CATALOG["nvidia-nim"];
-    expect(models).toHaveLength(111);
-    expect(new Set(models)).toHaveLength(111);
+    // 115 ids until 2026-10-17, when GET /v1/models stopped listing 80 of them (end of life, HTTP
+    // 410, or gone, HTTP 404). The 35 NVIDIA still lists are the complete surface; the retired
+    // ids are pinned in nvidia-nim-catalog.test.ts.
+    expect(models).toHaveLength(35);
+    expect(new Set(models)).toHaveLength(35);
     expect(models).toEqual(
       expect.arrayContaining([
-        "openai/gpt-oss-120b",
         "nvidia/cosmos-reason2-8b",
         "meta/codellama-70b",
-        "nvidia/llama-3.3-nemotron-super-49b-v1.5",
+        "nvidia/nemotron-3-super-120b-a12b",
         "nvidia/llama3-chatqa-1.5-70b",
-        "meta/llama-4-maverick-17b-128e-instruct",
+        "meta/llama-3.2-90b-vision-instruct",
         "google/gemma-4-31b-it",
-        "mistralai/mistral-large-3-675b-instruct-2512",
-        "mistralai/devstral-2-123b-instruct-2512",
-        "mistralai/magistral-small-2506",
-        "mistralai/mathstral-7b-v0.1",
-        "microsoft/phi-4-multimodal-instruct",
-        "microsoft/phi-3-mini-4k-instruct",
-        "qwen/qwen3.5-397b-a17b",
-        "deepseek-ai/deepseek-v3.2",
-        "ibm/granite-3.3-8b-instruct",
+        "mistralai/mistral-large",
+        "ibm/granite-3.0-8b-instruct",
         "databricks/dbrx-instruct",
-        "z-ai/glm5",
-        "minimaxai/minimax-m2.5",
-        "moonshotai/kimi-k2-instruct-0905",
+        "writer/palmyra-med-70b-32k",
+        "moonshotai/kimi-k2.6",
+        "meta/muse-glimmer-30b",
+        "openai/gpt-oss-20b",
       ]),
     );
+    expect(models).not.toContain("openai/gpt-oss-120b");
     expect(buildProviderModelCatalog(defaultConfig())["nvidia-nim"]).toEqual(
       models,
     );

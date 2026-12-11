@@ -37,6 +37,7 @@ import {
   rewriteProxyEnvValue,
 } from "./proxy-routing.js";
 import {
+  isNativeElfExecutable,
   isProcMountFailure,
   runCommandWithSupervision,
   runLinuxSandboxMain,
@@ -49,7 +50,65 @@ import {
 
 const TEST_SESSION_TEMP_ROOT = "/tmp/agenc-test-session-root";
 
+// Records its argv and whether the seccomp FD arrived, then runs the command
+// after `--` the way bubblewrap would.
+const FAKE_BWRAP_SOURCE = [
+  "#!/usr/bin/env node",
+  "const cp = require('node:child_process');",
+  "const fs = require('node:fs');",
+  "const argv = process.argv.slice(2);",
+  "let fd3Open = false;",
+  "try { fs.fstatSync(3); fd3Open = true; } catch {}",
+  "fs.writeFileSync(process.env.AGENC_FAKE_BWRAP_CAPTURE, JSON.stringify({ argv, fd3Open }, null, 2));",
+  "const separator = argv.indexOf('--');",
+  "const command = separator === -1 ? [] : argv.slice(separator + 1);",
+  "if (command.length === 0) process.exit(97);",
+  "const child = cp.spawnSync(command[0], command.slice(1), { stdio: 'inherit', env: process.env, cwd: process.cwd() });",
+  "process.exit(child.status ?? 1);",
+].join("\n") + "\n";
+
 describe("Linux sandbox launcher", () => {
+  it("preserves the local binding opt-in without enabling general networking", () => {
+    const args = ["--allow-local-binding", "--sandbox-policy-cwd", "/workspace",
+      "--command-cwd", "/workspace", "--permission-profile",
+      JSON.stringify(workspaceWriteProfile("/workspace", "disabled")),
+      "--session-temp-root", os.tmpdir(), "--", "/bin/true"];
+    expect(parseLinuxSandboxLauncherArgs(args).allowLocalBinding).toBe(true);
+    expect(parseLinuxSandboxLauncherArgs(args.slice(1)).allowLocalBinding).toBe(false);
+    expect(networkSeccompMode("disabled", false, false, true)).toBe("local-only");
+    expect(networkSeccompMode("enabled", false, false, true)).toBeNull();
+    expect(networkSeccompMode("restricted", true, true, true)).toBe("proxy-routed");
+  });
+
+  it.each(["x64", "arm64"] as const)("allows isolated IP and stream stdio pairs without opening Unix services on %s", (arch) => {
+    const program = createNetworkSeccompProgram("local-only", arch);
+    const socket = arch === "x64" ? 41 : 198;
+    const pair = arch === "x64" ? 53 : 199;
+    const syscallResult = (nr: number, arg0 = 0, arg1 = 0): number => {
+      let accumulator = 0;
+      const data = new Map([[0, nr], [4, arch === "x64" ? 0xc000003e : 0xc00000b7], [16, arg0], [24, arg1]]);
+      for (let pc = 0; pc * 8 < program.length; pc++) {
+        const at = pc * 8, code = program.readUInt16LE(at), k = program.readUInt32LE(at + 4);
+        if (code === 0x20) accumulator = data.get(k) ?? 0;
+        else if (code === 0x54) accumulator &= k;
+        else if (code === 0x15) pc += program.readUInt8(at + (accumulator === k ? 2 : 3));
+        else if (code === 0x06) return k;
+        else throw new Error(`unsupported BPF opcode ${code}`);
+      }
+      throw new Error("unterminated BPF");
+    };
+    const allow = 0x7fff0000, deny = 0x00050001;
+    for (const family of [2, 10]) expect(syscallResult(socket, family)).toBe(allow);
+    for (const family of [1, 16, 17]) expect(syscallResult(socket, family)).toBe(deny);
+    // Datagram socketpairs can reconnect to a pathname Unix service. Only
+    // connected stream pairs used for child stdio are safe in this mode.
+    for (const flags of [0, 0x80000, 0x800, 0x80800]) expect(syscallResult(pair, 1, 1 | flags)).toBe(allow);
+    for (const type of [2, 5]) expect(syscallResult(pair, 1, type)).toBe(deny);
+    for (const nr of arch === "x64" ? [42, 49, 50, 43, 288] : [203, 200, 201, 202, 242]) {
+      expect(syscallResult(nr)).toBe(allow);
+    }
+    for (const nr of [425, 426, 427, arch === "x64" ? 101 : 117]) expect(syscallResult(nr)).toBe(deny);
+  });
   it("parses browser CDP stdio transport before the command separator", () => {
     const parsed = parseLinuxSandboxLauncherArgs([
       "--browser-cdp-over-stdio",
@@ -396,6 +455,86 @@ describe("Linux sandbox launcher", () => {
     ]);
   });
 
+  it("passes --chdir to the physical command cwd when bubblewrap execs the command itself", () => {
+    const root = fs.realpathSync(withTempDir("agenc-linux-launcher-chdir-"));
+    const workspace = path.join(root, "workspace");
+    const alias = path.join(root, "alias");
+    fs.mkdirSync(workspace);
+    fs.symlinkSync(workspace, alias);
+    const options = {
+      mountProc: true,
+      networkMode: "isolated" as const,
+      sessionTempRoot: TEST_SESSION_TEMP_ROOT,
+      seccompFd: SECCOMP_STDIN_FD,
+    };
+    for (const policy of [
+      unrestrictedFileSystemPolicy(),
+      restrictedFileSystemPolicy([{ path: { kind: "path", path: workspace }, access: "write" }]),
+    ]) {
+      const inner = createBwrapCommandArgs(["/bin/true"], policy, workspace, workspace, options).args;
+      const direct = createBwrapCommandArgs(
+        ["/bin/true"],
+        policy,
+        workspace,
+        workspace,
+        { ...options, chdirToCommandCwd: true },
+      ).args;
+      expect(inner).not.toContain("--chdir");
+      expect(sliceAfter(direct, "--chdir")[0]).toBe(workspace);
+      expect(direct.indexOf("--chdir")).toBeLessThan(direct.indexOf("--"));
+      expect(direct.filter((arg) => arg !== "--chdir" && arg !== workspace)).toEqual(
+        inner.filter((arg) => arg !== workspace),
+      );
+    }
+    // A symlinked cwd: bubblewrap starts in getcwd(), the physical path.
+    const viaAlias = createBwrapCommandArgs(
+      ["/bin/true"],
+      unrestrictedFileSystemPolicy(),
+      alias,
+      alias,
+      { ...options, chdirToCommandCwd: true },
+    ).args;
+    expect(sliceAfter(viaAlias, "--chdir")[0]).toBe(workspace);
+  });
+
+  it("recognizes only native ELF programs as directly executable", () => {
+    const dir = withTempDir("agenc-linux-launcher-elf-");
+    const header = (wordSize: number, encoding: number, machine: number): Buffer => {
+      const bytes = Buffer.alloc(64);
+      bytes.writeUInt32BE(0x7f454c46, 0);
+      bytes[4] = wordSize;
+      bytes[5] = encoding;
+      if (encoding === 1) bytes.writeUInt16LE(machine, 18);
+      else bytes.writeUInt16BE(machine, 18);
+      return bytes;
+    };
+    const write = (name: string, content: Buffer | string): string => {
+      const file = path.join(dir, name);
+      fs.writeFileSync(file, content);
+      return file;
+    };
+    expect(isNativeElfExecutable(write("x64", header(2, 1, 62)), "x64")).toBe(true);
+    expect(isNativeElfExecutable(write("arm64", header(2, 1, 183)), "arm64")).toBe(true);
+    expect(isNativeElfExecutable(write("s390x", header(2, 2, 22)), "s390x")).toBe(true);
+    expect(isNativeElfExecutable(write("other-machine", header(2, 1, 183)), "x64")).toBe(false);
+    expect(isNativeElfExecutable(write("x32", header(1, 1, 62)), "x64")).toBe(false);
+    expect(isNativeElfExecutable(write("bad-encoding", header(2, 3, 62)), "x64")).toBe(false);
+    expect(isNativeElfExecutable(write("script", "#!/bin/sh\necho hi\n"), "x64")).toBe(false);
+    expect(isNativeElfExecutable(write("no-shebang", "echo hi\n"), "x64")).toBe(false);
+    expect(isNativeElfExecutable(write("short", Buffer.from([0x7f, 0x45, 0x4c, 0x46])), "x64")).toBe(false);
+    expect(isNativeElfExecutable(path.join(dir, "missing"), "x64")).toBe(false);
+    expect(isNativeElfExecutable(dir, "x64")).toBe(false);
+    expect(isNativeElfExecutable(write("unknown-arch", header(2, 1, 62)), "mips")).toBe(false);
+    // Never blocks or reads a FIFO or a device, also through a symlink.
+    const fifo = path.join(dir, "fifo");
+    expect(spawnSync("mkfifo", [fifo]).status).toBe(0);
+    fs.chmodSync(fifo, 0o755);
+    fs.symlinkSync(fifo, path.join(dir, "fifo-link"));
+    expect(isNativeElfExecutable(fifo, "x64")).toBe(false);
+    expect(isNativeElfExecutable(path.join(dir, "fifo-link"), "x64")).toBe(false);
+    expect(isNativeElfExecutable("/dev/null", "x64")).toBe(false);
+  });
+
   it("skips bubblewrap only for full disk write with full network", () => {
     const args = createBwrapCommandArgs(
       ["/bin/true"],
@@ -416,8 +555,14 @@ describe("Linux sandbox launcher", () => {
   it("maps restricted filesystem policy to writable, readonly, and masked bwrap mounts", () => {
     const root = withTempDir("agenc-linux-launcher-fs-");
     // Own the repository metadata fixture; an ambient ancestor repository
-    // must not decide whether this root has a protected .git path.
-    fs.mkdirSync(path.join(root, ".git"));
+    // must not decide whether this root has a protected .git path. A real
+    // `.git` directory is narrowed: its inert data (refs, objects, ...) is
+    // writable while hooks/config/info/objects-info stay read-only.
+    fs.mkdirSync(path.join(root, ".git", "hooks"), { recursive: true });
+    fs.mkdirSync(path.join(root, ".git", "refs", "heads"), { recursive: true });
+    fs.mkdirSync(path.join(root, ".git", "objects", "info"), { recursive: true });
+    fs.writeFileSync(path.join(root, ".git", "config"), "[core]\n");
+    fs.writeFileSync(path.join(root, ".git", "HEAD"), "ref: refs/heads/main\n");
     const secret = path.join(root, "token.secret");
     const otherSecret = path.join(root, "other.token");
     fs.writeFileSync(secret, "sensitive");
@@ -448,8 +593,75 @@ describe("Linux sandbox launcher", () => {
     expect(args).toContain("--ro-bind");
     expect(args).toContain(secret);
     expect(args).toContain(otherSecret);
-    expect(args).toContain(path.join(root, ".git"));
+    // The whole workspace (including .git) is writable-bound (sliceAfter above
+    // shows the effective `--bind root root`); only the git
+    // execution/redirection surface is read-only, not all of .git.
+    expect(bindModeForDestination(args, path.join(root, ".git", "hooks"))).toBe("--ro-bind");
+    expect(bindModeForDestination(args, path.join(root, ".git", "config"))).toBe("--ro-bind");
+    expect(bindModeForDestination(args, path.join(root, ".git", "objects", "info"))).toBe("--ro-bind");
+    // .git itself and its inert data areas are not read-only mounts; .git is
+    // a writable self-bind anchor so it cannot be renamed and replaced.
+    expect(bindModeForDestination(args, path.join(root, ".git"))).toBe("--bind");
+    expect(bindModeForDestination(args, path.join(root, ".git", "refs"))).toBeUndefined();
     expect(args).toContain("--unshare-net");
+  });
+
+  it("narrows a real .git to a writable repository whose code/pointer surface stays read-only", () => {
+    const root = withTempDir("agenc-linux-git-narrow-");
+    // Populated like a freshly committed repository.
+    fs.mkdirSync(path.join(root, ".git", "hooks"), { recursive: true });
+    fs.mkdirSync(path.join(root, ".git", "refs", "heads"), { recursive: true });
+    fs.mkdirSync(path.join(root, ".git", "logs"), { recursive: true });
+    fs.mkdirSync(path.join(root, ".git", "objects", "info"), { recursive: true });
+    fs.mkdirSync(path.join(root, ".git", "info"), { recursive: true });
+    fs.mkdirSync(path.join(root, ".git", "branches"), { recursive: true });
+    fs.writeFileSync(path.join(root, ".git", "config"), "[core]\n");
+    fs.writeFileSync(path.join(root, ".git", "HEAD"), "ref: refs/heads/main\n");
+    const policy = restrictedFileSystemPolicy([
+      { path: { kind: "path", path: root }, access: "write" },
+    ]);
+    const plan = createBwrapCommandArgs(["/bin/true"], policy, root, root, {
+      mountProc: false,
+      networkMode: "isolated",
+      sessionTempRoot: TEST_SESSION_TEMP_ROOT,
+    });
+    const args = plan.args;
+
+    // Existing execution/redirection paths are read-only bound.
+    for (const name of ["hooks", "config", "info", "branches"]) {
+      expect(bindModeForDestination(args, path.join(root, ".git", name))).toBe("--ro-bind");
+    }
+    expect(bindModeForDestination(args, path.join(root, ".git", "objects", "info"))).toBe("--ro-bind");
+    // Missing execution/redirection paths inside the narrowed .git are watched
+    // by the created-path monitor (detect, remove, fail), never placeholdered -
+    // a mount point at a missing path inside the host-bind-mounted .git would
+    // make bubblewrap create that entry on the real host .git. So nothing is
+    // bound or mounted at them, and the repository is left untouched.
+    for (const name of ["config.worktree", "modules", "worktrees", "remotes", "commondir"]) {
+      const target = path.join(root, ".git", name);
+      expect(plan.protectedCreateTargets).toContain(target);
+      expect(bindModeForDestination(args, target)).toBeUndefined();
+      expect(args.some((v, idx) => v === "--tmpfs" && args[idx + 1] === target)).toBe(false);
+      expect(args.some((v, idx) => v === "--ro-bind" && args[idx + 2] === target)).toBe(false);
+    }
+    // .git and its inert data areas are not read-only.
+    for (const name of ["refs", "logs", "HEAD"]) {
+      expect(bindModeForDestination(args, path.join(root, ".git", name))).toBeUndefined();
+    }
+    // The writable parents of read-only carve-outs (.git, .git/objects) are
+    // self-bound before those carve-outs: a mountpoint cannot be renamed, so a
+    // command cannot move .git (or objects) aside and recreate it with its own
+    // config, hooks or alternates outside the read-only mounts.
+    const mountIndex = (mode: string, destination: string) =>
+      args.findIndex((value, idx) => value === mode && args[idx + 1] === destination && args[idx + 2] === destination);
+    const gitAnchor = mountIndex("--bind", path.join(root, ".git"));
+    const objectsAnchor = mountIndex("--bind", path.join(root, ".git", "objects"));
+    expect(gitAnchor).toBeGreaterThan(mountIndex("--bind", root));
+    expect(objectsAnchor).toBeGreaterThan(gitAnchor);
+    for (const name of ["hooks", "config", "info", "branches"]) {
+      expect(mountIndex("--ro-bind", path.join(root, ".git", name))).toBeGreaterThan(gitAnchor);
+    }
+    expect(mountIndex("--ro-bind", path.join(root, ".git", "objects", "info"))).toBeGreaterThan(objectsAnchor);
   });
 
   it("scaffolds narrow aliases before host mounts without binding their parents", () => {
@@ -848,6 +1060,50 @@ describe("Linux sandbox launcher", () => {
     expect(fs.existsSync(protectedTarget)).toBe(false);
   });
 
+  it.each([
+    { rel: ".git/commondir", removed: ".git/commondir" },
+    { rel: ".git/hooks/pre-commit", removed: ".git/hooks" },
+  ])("removes and fails a launch that creates a missing narrowed .git carve-out: $rel", async ({ rel, removed }) => {
+    // A narrowed .git (real directory) whose execution/redirection surface is
+    // kept read-only. For a carve-out that does not exist yet (here the repo
+    // has no hooks/ or commondir), a command the write-policy classifier cannot
+    // parse (a compiled helper, python) could try to create it; the
+    // created-path monitor must remove it and fail the launch, never leaving it
+    // on the host for a later git to follow. Existing carve-outs are instead
+    // read-only bound by the real sandbox (covered elsewhere).
+    const workspace = withTempDir("agenc-linux-launcher-narrow-create-");
+    fs.mkdirSync(path.join(workspace, ".git"), { recursive: true });
+    fs.writeFileSync(path.join(workspace, ".git", "config"), "[core]\n");
+    fs.writeFileSync(path.join(workspace, ".git", "HEAD"), "ref: refs/heads/main\n");
+    fs.mkdirSync(path.join(workspace, ".git", "objects"), { recursive: true });
+    const bin = path.join(workspace, "bin"); fs.mkdirSync(bin);
+    const fakeBwrap = path.join(bin, "bwrap");
+    const createTarget = path.join(workspace, rel);
+    writeExecutable(
+      fakeBwrap,
+      [
+        "#!/usr/bin/env node",
+        "const fs = require('node:fs');",
+        "const path = require('node:path');",
+        "const t = process.env.AGENC_PROTECTED_TARGET;",
+        "fs.mkdirSync(path.dirname(t), { recursive: true });",
+        "fs.writeFileSync(t, 'x');",
+        "process.exit(0);",
+      ].join("\n") + "\n",
+    );
+    const exitCode = await runLinuxSandboxMain([
+      "--sandbox-policy-cwd", workspace, "--command-cwd", workspace,
+      "--permission-profile", JSON.stringify(workspaceWriteProfile(workspace, "disabled")),
+      "--session-temp-root", bin, "--", "/bin/true",
+    ], {
+      env: { ...process.env, AGENC_PROTECTED_TARGET: createTarget },
+      selfCommand: [process.execPath, path.join(workspace, "inner.js")],
+      preferredLauncher: () => ({ program: fakeBwrap, supportsArgv0: false }),
+    });
+    expect(exitCode).toBe(1);
+    expect(fs.existsSync(path.join(workspace, removed))).toBe(false);
+  });
+
   it("expands unreadable absolute globs from their static root", () => {
     const workspace = withTempDir("agenc-linux-launcher-glob-work-");
     const external = withTempDir("agenc-linux-launcher-glob-external-");
@@ -1032,6 +1288,25 @@ describe("Linux sandbox launcher", () => {
       supportsArgv0: true,
       supportsBindFd: false,
     });
+  });
+
+  it("reads both bubblewrap help capabilities in one process with the session environment", () => {
+    const root = withTempDir("agenc-linux-launcher-help-once-");
+    const cwd = path.join(root, "workspace");
+    fs.mkdirSync(cwd);
+    const trusted = path.join(root, "bin");
+    fs.mkdirSync(trusted);
+    const calls = path.join(root, "calls");
+    writeExecutable(path.join(trusted, "bwrap"), [
+      "#!/bin/sh",
+      'printf "help\\n" >> "$AGENC_HELP_CALLS"',
+      'printf "%s" "--argv0 --ro-bind-fd"',
+    ].join("\n") + "\n");
+    expect(preferredBubblewrapLauncher({
+      searchPath: trusted, cwd, trustedDirectories: [trusted],
+      env: { ...process.env, AGENC_HELP_CALLS: calls },
+    })).toMatchObject({ supportsArgv0: true, supportsBindFd: true });
+    expect(fs.readFileSync(calls, "utf8")).toBe("help\n");
   });
 
   it("does not recover a missing session PATH from the launcher process", () => {
@@ -1287,46 +1562,33 @@ describe("Linux sandbox launcher", () => {
     },
   );
 
-  it("runs bubblewrap through a real subprocess and passes the seccomp FD", async () => {
+  it("lets bubblewrap exec an absolute command directly, with the seccomp FD", async () => {
     const root = withTempDir("agenc-linux-launcher-run-");
     const bin = path.join(root, "bin");
     const workspace = path.join(root, "workspace");
     fs.mkdirSync(bin);
     fs.mkdirSync(workspace);
     const capture = path.join(root, "capture.json");
-    const innerCapture = path.join(root, "inner-capture.json");
+    const commandCapture = path.join(root, "command-capture.json");
     const fakeBwrap = path.join(bin, "bwrap");
-    writeExecutable(
-      fakeBwrap,
-      [
-        "#!/usr/bin/env node",
-        "const cp = require('node:child_process');",
-        "const fs = require('node:fs');",
-        "const argv = process.argv.slice(2);",
-        "let fd3Open = false;",
-        "try { fs.fstatSync(3); fd3Open = true; } catch {}",
-        "fs.writeFileSync(process.env.AGENC_FAKE_BWRAP_CAPTURE, JSON.stringify({ argv, fd3Open }, null, 2));",
-        "const separator = argv.indexOf('--');",
-        "const command = separator === -1 ? [] : argv.slice(separator + 1);",
-        "if (command.length === 0) process.exit(97);",
-        "const child = cp.spawnSync(command[0], command.slice(1), { stdio: 'inherit', env: process.env, cwd: process.cwd() });",
-        "process.exit(child.status ?? 1);",
-      ].join("\n") + "\n",
-    );
-    const inner = path.join(workspace, "inner.js");
+    writeExecutable(fakeBwrap, FAKE_BWRAP_SOURCE);
+    const command = path.join(workspace, "command.js");
     fs.writeFileSync(
-      inner,
+      command,
       [
         "const fs = require('node:fs');",
-        "fs.writeFileSync(process.env.AGENC_INNER_CAPTURE, JSON.stringify({",
+        "fs.writeFileSync(process.env.AGENC_COMMAND_CAPTURE, JSON.stringify({",
         "  argv: process.argv.slice(2),",
         "  active: process.env.AGENC_LINUX_SANDBOX_ACTIVE,",
         "}, null, 2));",
         "process.exit(0);",
       ].join("\n") + "\n",
     );
+    const launcherStage = path.join(root, "launcher-stage.js");
+    fs.writeFileSync(launcherStage, "process.exit(91);\n");
     const profile = workspaceWriteProfile(workspace, "disabled");
 
+    const checked: string[] = [];
     const exitCode = await runLinuxSandboxMain([
       "--sandbox-policy-cwd",
       workspace,
@@ -1337,16 +1599,23 @@ describe("Linux sandbox launcher", () => {
       "--session-temp-root",
       root,
       "--",
-      "/bin/true",
+      process.execPath,
+      command,
+      "arg",
     ], {
       env: {
         ...process.env,
+        PWD: root,
         PATH: [bin, process.env.PATH ?? ""].join(path.delimiter),
         AGENC_FAKE_BWRAP_CAPTURE: capture,
-        AGENC_INNER_CAPTURE: innerCapture,
+        AGENC_COMMAND_CAPTURE: commandCapture,
       },
-      selfCommand: [process.execPath, inner],
+      selfCommand: [process.execPath, launcherStage],
       preferredLauncher: () => ({ program: fakeBwrap, supportsArgv0: true }),
+      isNativeExecutable: (file) => {
+        checked.push(file);
+        return true;
+      },
     });
 
     expect(exitCode).toBe(0);
@@ -1360,19 +1629,96 @@ describe("Linux sandbox launcher", () => {
     expect(recorded.argv).toContain("--unshare-net");
     expect(recorded.argv).toContain("--seccomp");
     expect(recorded.argv).toContain(String(SECCOMP_STDIN_FD));
-    expect(recorded.argv).toContain("--argv0");
-    expect(recorded.argv).toContain("agenc-linux-sandbox");
-    expect(recorded.argv).toContain("--apply-seccomp-then-exec");
-    expect(recorded.argv).toContain("/bin/true");
+    expect(recorded.argv).not.toContain("--argv0");
+    expect(recorded.argv).not.toContain("--apply-seccomp-then-exec");
+    expect(checked).toEqual([process.execPath]);
+    expect(recorded.argv[recorded.argv.indexOf("--chdir") + 1]).toBe(
+      fs.realpathSync.native(workspace),
+    );
+    expect(recorded.argv.slice(recorded.argv.indexOf("--") + 1)).toEqual([
+      process.execPath,
+      command,
+      "arg",
+    ]);
+    const ran = JSON.parse(fs.readFileSync(commandCapture, "utf8")) as {
+      argv: string[];
+      active: string | undefined;
+    };
+    expect(ran.active).toBe("1");
+    expect(ran.argv).toEqual(["arg"]);
+  });
+
+  it.each([
+    { label: "a bare program name", flags: [], network: "disabled", command: "true", proxy: false, native: true },
+    { label: "a program that is not a native ELF", flags: [], network: "disabled", command: "/bin/true", proxy: false, native: false },
+    { label: "browser CDP pipes", flags: ["--browser-cdp-over-stdio"], network: "enabled", command: "/bin/true", proxy: false, native: true },
+    { label: "a managed proxy", flags: ["--allow-network-for-proxy"], network: "enabled", command: "/bin/true", proxy: true, native: true },
+  ] as const)("keeps the inner launcher stage for $label", async ({ flags, network, command, proxy, native }) => {
+    const root = withTempDir("agenc-linux-launcher-inner-");
+    const bin = path.join(root, "bin");
+    const workspace = path.join(root, "workspace");
+    fs.mkdirSync(bin);
+    fs.mkdirSync(workspace);
+    const capture = path.join(root, "capture.json");
+    const innerCapture = path.join(root, "inner-capture.json");
+    const fakeBwrap = path.join(bin, "bwrap");
+    writeExecutable(fakeBwrap, FAKE_BWRAP_SOURCE);
+    const inner = path.join(root, "inner.js");
+    fs.writeFileSync(
+      inner,
+      [
+        "const fs = require('node:fs');",
+        "fs.writeFileSync(process.env.AGENC_INNER_CAPTURE, JSON.stringify({",
+        "  argv: process.argv.slice(2),",
+        "  active: process.env.AGENC_LINUX_SANDBOX_ACTIVE,",
+        "}, null, 2));",
+        "process.exit(0);",
+      ].join("\n") + "\n",
+    );
+
+    const exitCode = await runLinuxSandboxMain([
+      ...flags,
+      "--sandbox-policy-cwd",
+      workspace,
+      "--command-cwd",
+      workspace,
+      "--permission-profile",
+      JSON.stringify(workspaceWriteProfile(workspace, network)),
+      "--session-temp-root",
+      os.tmpdir(),
+      "--",
+      command,
+    ], {
+      env: {
+        ...process.env,
+        PATH: [bin, process.env.PATH ?? ""].join(path.delimiter),
+        AGENC_FAKE_BWRAP_CAPTURE: capture,
+        AGENC_INNER_CAPTURE: innerCapture,
+        ...(proxy ? { HTTP_PROXY: "http://127.0.0.1:3128" } : {}),
+      },
+      selfCommand: [process.execPath, inner],
+      preferredLauncher: () => ({ program: fakeBwrap, supportsArgv0: true }),
+      isNativeExecutable: () => native,
+    });
+
+    expect(exitCode).toBe(0);
+    const recorded = JSON.parse(fs.readFileSync(capture, "utf8")) as {
+      argv: string[];
+    };
+    expect(recorded.argv[recorded.argv.indexOf("--argv0") + 1]).toBe("agenc-linux-sandbox");
+    expect(recorded.argv.slice(recorded.argv.indexOf("--") + 1).slice(0, 3)).toEqual([
+      process.execPath,
+      inner,
+      "--apply-seccomp-then-exec",
+    ]);
     const innerRecorded = JSON.parse(fs.readFileSync(innerCapture, "utf8")) as {
       argv: string[];
       active: string | undefined;
     };
     expect(innerRecorded.active).toBe("1");
     expect(innerRecorded.argv).toContain("--apply-seccomp-then-exec");
-    expect(innerRecorded.argv.slice(innerRecorded.argv.indexOf("--") + 1)).toEqual([
-      "/bin/true",
-    ]);
+    for (const flag of flags) expect(innerRecorded.argv).toContain(flag);
+    expect(innerRecorded.argv.slice(innerRecorded.argv.indexOf("--") + 1)).toEqual([command]);
   });
 
   it("ships the launcher as an executable package binary", () => {
@@ -1404,6 +1750,104 @@ describe("Linux sandbox launcher", () => {
 
     expect(code).not.toBe(0);
     expect(errors.join("\n")).toContain("enabled-network profile");
+  });
+
+  it.each([
+    { label: "PWD unset", pwd: undefined },
+    { label: "PWD naming the alias", pwd: "alias" },
+  ] as const)("starts a directly executed command in the physical cwd, as bubblewrap would ($label)", async ({ pwd }) => {
+    const root = fs.realpathSync(withTempDir("agenc-linux-launcher-alias-"));
+    const bin = path.join(root, "bin");
+    const workspace = path.join(root, "workspace");
+    const alias = path.join(root, "alias");
+    fs.mkdirSync(bin);
+    fs.mkdirSync(workspace);
+    fs.symlinkSync(workspace, alias);
+    const capture = path.join(root, "capture.json");
+    writeExecutable(path.join(bin, "bwrap"), FAKE_BWRAP_SOURCE);
+    const { PWD: _pwd, ...baseEnv } = process.env;
+    const exitCode = await runLinuxSandboxMain([
+      "--sandbox-policy-cwd", alias,
+      "--command-cwd", alias,
+      "--permission-profile", JSON.stringify({ fileSystem: unrestrictedFileSystemPolicy(), network: "disabled" }),
+      "--session-temp-root", root,
+      "--", process.execPath, "-e", "process.exit(0)",
+    ], {
+      env: {
+        ...baseEnv,
+        ...(pwd === undefined ? {} : { PWD: alias }),
+        AGENC_FAKE_BWRAP_CAPTURE: capture,
+      },
+      selfCommand: [process.execPath, path.join(root, "launcher-stage.js")],
+      preferredLauncher: () => ({ program: path.join(bin, "bwrap"), supportsArgv0: true }),
+      isNativeExecutable: () => true,
+    });
+
+    expect(exitCode).toBe(0);
+    const recorded = JSON.parse(fs.readFileSync(capture, "utf8")) as { argv: string[] };
+    expect(recorded.argv).not.toContain("--apply-seccomp-then-exec");
+    expect(recorded.argv[recorded.argv.indexOf("--chdir") + 1]).toBe(workspace);
+  });
+
+  it("resets SIGPIPE and SIGXFSZ to their defaults at the inner stage's exec", async () => {
+    const signals = ["SIGPIPE", "SIGXFSZ"] as const;
+    const before = new Map(signals.map((signal) => [signal, process.listeners(signal)]));
+    const previousCwd = process.cwd();
+    let atExec: number[] | undefined;
+    const execve = vi.spyOn(process, "execve").mockImplementation(((): never => {
+      atExec = signals.map((signal) => process.listenerCount(signal) - before.get(signal)!.length);
+      throw new Error("captured exec");
+    }) as typeof process.execve);
+    try {
+      await runLinuxSandboxMain([
+        "--sandbox-policy-cwd", previousCwd,
+        "--command-cwd", previousCwd,
+        "--session-temp-root", os.tmpdir(),
+        "--permission-profile", JSON.stringify({ fileSystem: unrestrictedFileSystemPolicy(), network: "enabled" }),
+        "--apply-seccomp-then-exec",
+        "--", process.execPath, "--version",
+      ], { env: { AGENC_LINUX_SANDBOX_ACTIVE: "1" } });
+      // A caught signal resets to SIG_DFL across execve; an ignored one (Node's
+      // default for both) would stay ignored in the command.
+      expect(atExec).toEqual([1, 1]);
+    } finally {
+      execve.mockRestore();
+      process.chdir(previousCwd);
+      for (const signal of signals) {
+        for (const listener of process.listeners(signal)) {
+          if (!before.get(signal)!.includes(listener)) process.removeListener(signal, listener);
+        }
+      }
+    }
+  });
+
+  it.each([false, true])("restores user NODE_ENV at the launcher exec boundary (inner=%s)", async inner => {
+    const key = Symbol.for("agenc.originalRuntimeEnvironment");
+    const saved = Object.getOwnPropertyDescriptor(globalThis, key);
+    const previousCwd = process.cwd();
+    let environment: Readonly<Record<string, string>> | undefined;
+    Object.defineProperty(globalThis, key, { value: { NODE_ENV: undefined }, configurable: true });
+    const execve = vi.spyOn(process, "execve").mockImplementation(((_file, _args, env): never => {
+      environment = env;
+      throw new Error("captured exec");
+    }) as typeof process.execve);
+    try {
+      await runLinuxSandboxMain([
+        "--sandbox-policy-cwd", previousCwd,
+        "--command-cwd", previousCwd,
+        "--session-temp-root", os.tmpdir(),
+        "--permission-profile", JSON.stringify({ fileSystem: unrestrictedFileSystemPolicy(), network: "enabled" }),
+        ...(inner ? ["--apply-seccomp-then-exec"] : []),
+        "--", process.execPath, "--version",
+      ], { env: { NODE_ENV: "production", AGENC_LINUX_SANDBOX_ACTIVE: "1" } });
+      expect(execve).toHaveBeenCalledOnce();
+      expect(environment).not.toHaveProperty("NODE_ENV");
+    } finally {
+      execve.mockRestore();
+      process.chdir(previousCwd);
+      Reflect.deleteProperty(globalThis, key);
+      if (saved) Object.defineProperty(globalThis, key, saved);
+    }
   });
 
   it("supervises a direct child process exit", async () => {

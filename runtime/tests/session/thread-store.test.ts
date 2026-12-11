@@ -1,3 +1,5 @@
+// Reload shared directory-sync helpers before installing filesystem race injection.
+vi.hoisted(() => vi.resetModules());
 const artifactCleanupFailure = vi.hoisted(() => ({ path: "", failOnce: false, beforeRemove: undefined as undefined | (() => void), afterRemove: undefined as undefined | (() => void) }));
 const publicationMove = vi.hoisted(() => ({ afterArtifactFsync: undefined as undefined | (() => void), linked: false }));
 const registryReclaimRace = vi.hoisted(() => ({ path: "", beforeRemove: undefined as undefined | (() => void) }));
@@ -172,6 +174,45 @@ afterEach(() => {
   if (originalAgencHome) process.env.AGENC_HOME = originalAgencHome;
   else delete process.env.AGENC_HOME;
   if (agencHome) rmSync(agencHome, { recursive: true, force: true });
+});
+
+describe("bounded thread registry updates", () => {
+  it("registers and patches one thread without enumerating or rewriting unrelated history", () => {
+    const cwd = mkdtempSync(join(tmpdir(), "agenc-ts-cwd-"));
+    const driver = openStateDatabases({ cwd, agencHome });
+    const threads = new StateThreadRepository(driver);
+    for (let i = 0; i < 100; i += 1) {
+      threads.upsertThread({ threadId: `history_${i}`, name: `History ${i}`,
+        createdAt: "2026-10-01T00:00:00Z", updatedAt: "2026-10-01T00:00:00Z" });
+    }
+    const before = threads.listThreads();
+    const enumerate = vi.spyOn(StateThreadRepository.prototype, "listThreads");
+    const write = vi.spyOn(StateThreadRepository.prototype, "upsertThread");
+    const rollout = openStore({ cwd, sessionId: "bounded" });
+    const store = new FileThreadStore({ agencHome, cwd });
+    try {
+      store.createThread({ threadId: "bounded", rolloutStore: rollout });
+      store.updateThreadMetadata({ threadId: "bounded", patch: { name: "Changed" }, includeArchived: false });
+      expect(enumerate).not.toHaveBeenCalled();
+      expect(write.mock.calls.every(([entry]) => entry.threadId === "bounded")).toBe(true);
+      expect(threads.getThread("bounded")?.name).toBe("Changed");
+      for (const entry of before) expect(threads.getThread(entry.threadId)).toEqual(entry);
+      // A second connection's metadata and archive state must be read afresh,
+      // even after this store has completed its once-only legacy import.
+      const current = threads.getThread("bounded")!;
+      threads.upsertThread({ ...current, model: "external-model" });
+      store.updateThreadMetadata({ threadId: "bounded", patch: { name: "Again" }, includeArchived: false });
+      expect(threads.getThread("bounded")?.model).toBe("external-model");
+      threads.upsertThread({ ...threads.getThread("bounded")!, archivedAt: "2026-10-02T00:00:00Z" });
+      expect(() => store.updateThreadMetadata({ threadId: "bounded", patch: { name: "Forbidden" }, includeArchived: false }))
+        .toThrow();
+      expect(threads.getThread("bounded")?.name).toBe("Again");
+    } finally {
+      enumerate.mockRestore(); write.mockRestore();
+      store.close(); rollout.close(); driver.close();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("FileThreadStore.createThread", () => {
@@ -558,6 +599,31 @@ describe("FileThreadStore.archiveThread / listThreads", () => {
     } finally {
       active.close();
       archived.close();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("leaves no session directory behind once the rollout moved, and unarchive restores it", () => {
+    const cwd = mkdtempSync(join(tmpdir(), "agenc-ts-archive-dir-"));
+    const rollout = openStore({ cwd, sessionId: "archive-dir" });
+    const sessionDir = rollout.store.sessionDir;
+    try {
+      const store = new FileThreadStore({ agencHome, cwd });
+      store.createThread({ threadId: "archive-dir", rolloutStore: rollout });
+      store.appendItems({ threadId: "archive-dir", items: [responseItem("a", "alpha")] });
+      store.shutdownThread("archive-dir");
+      rollout.close();
+      expect(existsSync(join(sessionDir, "index.json"))).toBe(true);
+
+      store.archiveThread({ threadId: "archive-dir" });
+      expect(existsSync(sessionDir)).toBe(false);
+
+      const restored = store.unarchiveThread({ threadId: "archive-dir" });
+      expect(dirname(restored.rolloutPath!)).toBe(sessionDir);
+      expect(rolloutLineCount(restored.rolloutPath!)).toBeGreaterThan(1);
+      store.close();
+    } finally {
+      rollout.close();
       rmSync(cwd, { recursive: true, force: true });
     }
   });

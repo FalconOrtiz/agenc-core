@@ -11,6 +11,7 @@ import {
   DENIED,
 } from "../permissions/review-decision.js";
 import type { ApprovalCtx } from "../tools/orchestrator.js";
+import { buildDaemonApprovalCtx } from "./daemon-approval-context.js";
 import { createRoot } from "./ink.js";
 import type { PendingRequest } from "./permission-requests.js";
 import { AgenCPermissionOverlay } from "./permission-requests.js";
@@ -109,6 +110,103 @@ function createPendingRequest(
 }
 
 describe("permission request overlay coverage", () => {
+  test.each([
+    ["an MCP tool approved without filesystem-write targets", ["tool.use", "mcp_no_fs_writes"],
+      "2approveforsessionanyarguments,everyGetstockininventorycall"],
+    ["a tool whose session grant keys on its arguments", ["tool.use"],
+      "2approveforsessionthisexactactiononly"],
+  ])("labels the session choice for %s by what the grant covers", async (_label, permissions, row) => {
+    const resolved: ReviewDecision[] = [];
+    const toolName = "mcp.inventory.get_stock";
+    const input = { sku: "a-1" };
+    const request: PendingRequest = {
+      id: "request-mcp",
+      ctx: buildDaemonApprovalCtx({ id: "session" }, {
+        callId: "request-mcp", turnId: "turn-1", permissions: [...permissions], input,
+      }, toolName, new AbortController().signal),
+      input,
+      description: "Look up stock",
+      resolve: decision => resolved.push(decision),
+    };
+    const { stdin, stdout, output } = createStreams();
+    const root = await createRoot({ patchConsole: false,
+      stdin: stdin as unknown as NodeJS.ReadStream,
+      stdout: stdout as unknown as NodeJS.WriteStream });
+    try {
+      root.render(<AgenCPermissionOverlay request={request} tools={[{ name: toolName }]} />);
+      await sleep();
+      const frame = stripAnsi(extractLastFrame(output())).replace(/[\s│]+/gu, "");
+      expect(frame).toContain(row);
+      if (permissions.length > 1) expect(frame).not.toContain("thisexactactiononly");
+      stdin.write("2");
+      await sleep();
+      expect(resolved).toEqual([APPROVED_FOR_SESSION]);
+    } finally {
+      root.unmount(); stdin.end(); stdout.end(); await sleep();
+    }
+  });
+
+  test("requires a deliberate choice after typing, even when Enter follows a pause", async () => {
+    const resolved: ReviewDecision[] = [];
+    const request = createPendingRequest(decision => resolved.push(decision), {
+      input: { command: "printf safe_fixture" }, description: "Print a fixture",
+    });
+    const { stdin, stdout, output } = createStreams();
+    const root = await createRoot({ patchConsole: false,
+      stdin: stdin as unknown as NodeJS.ReadStream,
+      stdout: stdout as unknown as NodeJS.WriteStream });
+    try {
+      root.render(<AgenCPermissionOverlay request={request} tools={[{ name: "Bash" }]} />);
+      await sleep();
+      stdin.write("I have 2 questions and 3 notes");
+      await sleep(1500);
+      stdin.write("\r");
+      await sleep();
+      expect(resolved).toEqual([]);
+      expect(stripAnsi(output())).toContain("waiting");
+      // The ignored Enter must not start another quiet window or hide the hint.
+      stdin.write("1");
+      await sleep();
+      expect(resolved).toEqual([APPROVED]);
+    } finally {
+      root.unmount(); stdin.end(); stdout.end(); await sleep();
+    }
+  });
+  test.each([
+    "I have 2 questions and 3 notes\r",
+    "1 pasted sentence\r",
+    "\x1b[200~1\x1b[201~\r",
+  ])("keeps typing and paste %j out of approval shortcuts", async (input) => {
+    const resolved: ReviewDecision[] = [];
+    const request = createPendingRequest(decision => resolved.push(decision), {
+      input: { command: "printf safe_fixture" }, description: "Print a fixture",
+    });
+    const { stdin, stdout, output } = createStreams();
+    const root = await createRoot({ patchConsole: false,
+      stdin: stdin as unknown as NodeJS.ReadStream,
+      stdout: stdout as unknown as NodeJS.WriteStream });
+    try {
+      root.render(<AgenCPermissionOverlay request={request} tools={[{ name: "Bash" }]} />);
+      await sleep();
+      stdin.write(input);
+      await sleep();
+      expect(resolved).toEqual([]);
+      // Raw output uses incremental cursor updates; the real TUI proof checks
+      // the complete hint in the rendered screen rather than concatenated ANSI.
+      expect(stripAnsi(output())).toContain("waiting");
+      stdin.write("2"); // Still in the same typing burst.
+      await sleep();
+      expect(resolved).toEqual([]);
+      await sleep(550);
+      stdin.write("1");
+      await sleep();
+      stdin.write("1");
+      await sleep();
+      expect(resolved).toEqual([APPROVED]);
+    } finally {
+      root.unmount(); stdin.end(); stdout.end(); await sleep();
+    }
+  });
   test.each(["delete", "del", "delete extra"])("handles a confirmation input chunk %s without premature approval", async (chunk) => {
     const resolved: ReviewDecision[] = [];
     const request = createPendingRequest(decision => resolved.push(decision), {
@@ -128,6 +226,7 @@ describe("permission request overlay coverage", () => {
       await sleep();
       expect(stripAnsi(output())).toContain(chunk === "del" ? "del" : "delete");
       expect(resolved).toEqual([]);
+      await sleep(550);
       stdin.write("\r");
       await sleep();
       expect(resolved).toEqual(chunk === "delete" ? [APPROVED] : []);
@@ -183,6 +282,7 @@ describe("permission request overlay coverage", () => {
       expect(typedFrame).toContain("stake");
       expect(resolved).toEqual([]);
 
+      await sleep(550);
       stdin.write("\r");
       await sleep();
 
@@ -235,6 +335,7 @@ describe("permission request overlay coverage", () => {
         stdin.write(character);
         await sleep();
       }
+      await sleep(550);
       stdin.write("\r");
       await sleep();
 

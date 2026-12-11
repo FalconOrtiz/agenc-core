@@ -1,17 +1,18 @@
 import type { ReactNode } from 'react'
 import React from 'react'
 import type { PermissionMode } from '../../../permissions/types.js'
-import { AURA_PLAN_GLYPHS, type Theme } from '../../../utils/theme.js'
+import { permissionModePlainDescription, permissionModePlainLabel } from '../../../permissions/mode-display.js'
+import { AURA_PLAN_GLYPHS, supportsRowTints, type Theme } from '../../../utils/theme.js'
 import { useModalOrTerminalSize } from '../../context/modalContext.js'
 import { useQueuedMessage } from '../../context/QueuedMessageContext.js'
 import { ContentWidthProvider, insetContentWidth, useContentWidth } from '../../context/contentWidthContext.js'
 import { useTerminalSize } from '../../hooks/useTerminalSize.js'
 import Box from '../../ink/components/Box.js'
+import Link from '../../ink/components/Link.js'
 import wrapText from '../../ink/wrap-text.js'
 import { TerminalWriteContext } from '../../ink/useTerminalNotification.js'
 import ThemedBox from '../design-system/ThemedBox.js'
 import ThemedText from '../design-system/ThemedText.js'
-import { ToolStateGlyph } from '../ToolStateGlyph.js'
 import { stringWidth } from '../../ink/stringWidth.js'
 import {
   AGENC_LOGO_BRAILLE_COMPACT_LINES,
@@ -142,18 +143,6 @@ const variantWash: Partial<Record<BadgeVariant, ThemeColor>> = {
   plan: 'planModeWash',
 }
 
-const toolColor: Record<ToolKind, ThemeColor> = {
-  read: 'text2',
-  grep: 'text2',
-  edit: 'agenc',
-  bash: 'worker',
-  delegate: 'worker',
-  proof: 'agenc',
-  claim: 'worker',
-  settle: 'success',
-  stake: 'worker',
-}
-
 function capitalize(value: string): string {
   return value.length > 0 ? value.slice(0, 1).toUpperCase() + value.slice(1) : value
 }
@@ -263,11 +252,7 @@ const userFacingModeOrder: readonly PermissionMode[] = [
   'bypassPermissions',
 ]
 
-/**
- * The modes the switcher displays, in display order. The digit-pick handler
- * in PromptInput indexes into this same list, so display and picking can
- * never drift apart.
- */
+/** The modes the switcher displays, in display order. */
 export function visibleUserFacingModes(
   bypassAvailable: boolean,
   autoAvailable: boolean,
@@ -279,26 +264,6 @@ export function visibleUserFacingModes(
   )
 }
 
-function modeDescription(mode: PermissionMode): string {
-  switch (mode) {
-    case 'default':
-      return 'standard · ask for ambiguous tools'
-    case 'acceptEdits':
-      return 'auto-accept file edits in this session'
-    case 'plan':
-      return 'read-only · propose plans, never execute'
-    case 'auto':
-      return 'auto-approve everything allowlisted'
-    case 'bypassPermissions':
-      return 'DANGER · all approvals bypassed'
-    case 'dontAsk':
-      return 'internal prompt suppression mode'
-    case 'unattended':
-      return 'background-agent unattended mode'
-    case 'bubble':
-      return 'nested-agent permission bubbling'
-  }
-}
 
 export function ModeSwitcher({
   currentMode,
@@ -324,16 +289,16 @@ export function ModeSwitcher({
       >
       <ThemedBox flexDirection="row" borderBottom borderBottomColor="agenc" paddingX={1} gap={2}>
         <Box width={16} flexShrink={0}>
-          <ThemedText color="agenc" wrap="truncate-end">permission mode</ThemedText>
+          <ThemedText color="agenc" wrap="truncate-end">permissions</ThemedText>
         </Box>
         <Box width={22} flexShrink={0}>
-          <ThemedText color="inactive" wrap="truncate-end">{`current · ${currentMode}`}</ThemedText>
+          <ThemedText color="inactive" wrap="truncate-end">{`now · ${permissionModePlainLabel(currentMode)}`}</ThemedText>
         </Box>
         <Box flexGrow={1} />
-        <ThemedText color="inactive" wrap="truncate-end">{`1–${modes.length} pick · ⇧⇥ cycle · esc`}</ThemedText>
+        <ThemedText color="inactive" wrap="truncate-end">esc close</ThemedText>
       </ThemedBox>
       <Box flexDirection="column">
-        {modes.map((mode, index) => {
+        {modes.map(mode => {
           const chrome = modeChrome[mode]
           const active = mode === currentMode
           const spacerAfter = spacious ? (active ? 2 : mode === 'plan' ? 1 : 0) : 0
@@ -347,16 +312,13 @@ export function ModeSwitcher({
               paddingX={1}
               gap={1}
             >
-              <Box width={4} flexShrink={0}>
-                <ThemedText color="muted3">{`[${index + 1}]`}</ThemedText>
-              </Box>
               <Box width={24} flexShrink={0}>
                 <ThemedText color={chrome.fg} bold={active} wrap="truncate-end">
-                  {`${mode}${active ? ' · current' : ''}`}
+                  {permissionModePlainLabel(mode)}
                 </ThemedText>
               </Box>
               <ThemedText color={active ? 'text2' : 'subtle'} wrap="truncate-end">
-                {modeDescription(mode)}
+                {permissionModePlainDescription(mode)}
               </ThemedText>
             </ThemedBox>
             {spacerAfter > 0 ? <Box minHeight={spacerAfter} /> : null}
@@ -365,7 +327,7 @@ export function ModeSwitcher({
         })}
       </Box>
       <ThemedBox flexDirection="row" borderTop borderTopColor="lineSoft" paddingX={1}>
-        <ThemedText color="inactive">shift+tab cycles forward · /permissions for full rule table</ThemedText>
+        <ThemedText color="inactive">shift+tab or option+m: next mode · /permissions: all settings</ThemedText>
       </ThemedBox>
       </ThemedBox>
     </Box>
@@ -423,7 +385,7 @@ export function TuiHeader({
             <ThemedText color="lineSoft">│</ThemedText>
             <ThemedText color="inactive">task </ThemedText>
             <ThemedText color="subtle" wrap="truncate-middle">
-              {taskPda ?? '—'}
+              {taskPda ?? 'n/a'}
             </ThemedText>
           </>
         ) : null}
@@ -747,27 +709,10 @@ export function ChatBody({
   )
 }
 
-type WelcomeRecentSession = {
-  readonly keyName: string
-  readonly title: string
-  readonly detail: string
-}
-
-function defaultWorkspaceLabel(): string {
-  const cwd = process.cwd()
-  const home = process.env.HOME
-  return home && cwd.startsWith(home) ? `~${cwd.slice(home.length)}` : cwd
-}
-
-// The centered welcome hero and its optional recent-session card share one
-// responsive measure. MIN keeps the action grid useful; MAX stops the quiet
-// metadata/tips block from stretching across a 200-column transcript.
-const WELCOME_HERO_MIN_WIDTH = 46
-const WELCOME_HERO_MAX_WIDTH = 64
-// The transcript surface (ActiveWorkSurface) adds paddingX={1} around the
-// welcome panel, so reserve 2 columns from the reported content width to avoid
-// overflowing the pane.
-const WELCOME_HERO_INSET = 2
+// Isolated welcome panels reserve a column on either side. In the app,
+// ContentWidthProvider already accounts for the transcript padding; do not
+// subtract a second inset from that width.
+const WELCOME_INSET = 2
 
 function useWelcomeAvailableWidth(): number {
   const contentWidth = useContentWidth()
@@ -775,21 +720,8 @@ function useWelcomeAvailableWidth(): number {
   const { columns: terminalColumns } = useTerminalSize()
   // `TerminalFrameColumnsContext` intentionally defaults to 120 for isolated
   // primitives, but a real 44/80-col Ink viewport can be narrower than that.
-  // Clamp the fallback to the physical terminal so the brand row switches to
-  // its stacked compact form before Yoga starts wrapping the logo itself.
-  const available = contentWidth ?? Math.min(frameColumns, terminalColumns)
-  return Math.max(1, available - WELCOME_HERO_INSET)
-}
-
-function useWelcomeHeroWidth(): number {
-  const usable = useWelcomeAvailableWidth()
-  const capped = Math.min(
-    WELCOME_HERO_MAX_WIDTH,
-    Math.max(WELCOME_HERO_MIN_WIDTH, usable),
-  )
-  // Never exceed the usable width — on a very narrow pane the cap floor would
-  // otherwise overflow.
-  return Math.min(capped, usable)
+  // Clamp the fallback to the physical terminal before fitting the mark.
+  return Math.max(1, contentWidth ?? (Math.min(frameColumns, terminalColumns) - WELCOME_INSET))
 }
 
 // Portable fallback for terminals without a graphics protocol. These Braille
@@ -824,6 +756,10 @@ const KITTY_PLACEHOLDER_DIACRITICS = [
   '\u0351',
   '\u0352',
   '\u0357',
+  '\u035b',
+  '\u0363',
+  '\u0364',
+  '\u0365',
 ] as const
 
 export function supportsKittyGraphics(
@@ -854,7 +790,7 @@ export function kittyLogoPlaceholderRows(
     columns > KITTY_PLACEHOLDER_DIACRITICS.length ||
     rows > KITTY_PLACEHOLDER_DIACRITICS.length
   ) {
-    throw new RangeError('Kitty logo grid must be between 1 and 16 cells')
+    throw new RangeError(`Kitty logo grid must be between 1 and ${KITTY_PLACEHOLDER_DIACRITICS.length} cells`)
   }
 
   return Array.from({ length: rows }, (_, row) =>
@@ -938,7 +874,9 @@ function AgencLogoMark({ compact = false }: { readonly compact?: boolean }): Rea
   return (
     <Box flexDirection="column">
       {lines.map((line, index) => (
-        <ThemedText key={index} color="text">
+        // Brand purple (the accent token, like the prompt glyph) in bold: braille
+        // dots are thin in most terminal fonts, so color keeps the mark readable.
+        <ThemedText key={index} color="accent" bold>
           {line}
         </ThemedText>
       ))}
@@ -946,223 +884,115 @@ function AgencLogoMark({ compact = false }: { readonly compact?: boolean }): Rea
   )
 }
 
-const WELCOME_TIPS = [
-  { keyName: '/', action: 'COMMANDS', detail: 'browse every action' },
-  { keyName: '@', action: 'ATTACH', detail: 'add files to context' },
-  {
-    keyName: 'SHIFT+TAB',
-    action: 'PERMISSIONS',
-    detail: 'choose how AgenC can act',
-  },
-  { keyName: 'CTRL+O', action: 'TRANSCRIPT', detail: 'inspect the full run' },
+// One line of keys for the cold start. Each fact appears once on the screen:
+// the folder, model and mode live in the status line under the prompt, so the
+// welcome carries only the name, the version, these keys and the repository
+// address. Segments are ordered by teaching value and whole segments drop on
+// narrow panes instead of ellipsizing mid-word.
+const WELCOME_HINT_SEGMENTS = [
+  { keyName: '/', label: 'commands' },
+  { keyName: '@', label: 'attach files' },
+  { keyName: 'shift+tab', label: 'change mode' },
+  { keyName: '?', label: 'shortcuts' },
 ] as const
+type WelcomeHintSegment = (typeof WELCOME_HINT_SEGMENTS)[number]
+const WELCOME_HINT_GAP = '   '
 
-const WELCOME_TIP_KEY_CONTENT_WIDTH = 10
-const WELCOME_TIP_KEY_WIDTH = WELCOME_TIP_KEY_CONTENT_WIDTH + 2
-
-function WelcomeTips(): React.ReactNode {
-  return (
-    <Box flexDirection="column">
-      <ThemedText color="text" bold>
-        START HERE
-      </ThemedText>
-      {WELCOME_TIPS.map(tip => (
-        <Box key={tip.keyName} flexDirection="row">
-          <Box width={WELCOME_TIP_KEY_WIDTH} flexShrink={0} marginRight={2}>
-            <ThemedText color="text" inverse bold>
-              {` ${tip.keyName.padEnd(WELCOME_TIP_KEY_CONTENT_WIDTH)} `}
-            </ThemedText>
-          </Box>
-          <Box width={13} flexShrink={0} marginRight={2}>
-            <ThemedText color="text" bold>
-              {tip.action}
-            </ThemedText>
-          </Box>
-          <Box minWidth={0} flexShrink={1}>
-            <ThemedText color="inactive" wrap="truncate-end">
-              {tip.detail}
-            </ThemedText>
-          </Box>
-        </Box>
-      ))}
-    </Box>
-  )
+function welcomeHintWidth(segment: WelcomeHintSegment): number {
+  return stringWidth(`${segment.keyName} ${segment.label}`)
 }
 
-// The welcome hint line drops WHOLE segments when the pane is narrow instead
-// of ellipsizing mid-word ("@ to atta…" taught nothing). Segments are ordered
-// by teaching value; the first ones survive narrow panes. "? for shortcuts" is
-// deliberately absent — the composer footer already shows it, and the welcome
-// screen was saying it twice.
-const WELCOME_HINT_SEGMENTS = [
-  'type a task and press ↵',
-  '/ for commands',
-  '@ to attach',
-] as const
-const WELCOME_HINT_SEPARATOR = '  ·  '
-
-export function fitHintSegments(
-  segments: readonly string[],
+function fitHintSegments(
+  segments: readonly WelcomeHintSegment[],
   available: number,
-  separator: string = WELCOME_HINT_SEPARATOR,
-): string {
-  let line = ''
+): readonly WelcomeHintSegment[] {
+  const fitted: WelcomeHintSegment[] = []
+  let width = 0
   for (const segment of segments) {
-    const candidate = line === '' ? segment : `${line}${separator}${segment}`
-    if (stringWidth(candidate) > available) break
-    line = candidate
+    const next =
+      width + (fitted.length > 0 ? WELCOME_HINT_GAP.length : 0) + welcomeHintWidth(segment)
+    if (next > available) break
+    fitted.push(segment)
+    width = next
   }
-  // Never render an empty row: fall back to the single most valuable segment
-  // and let the Text truncate it (only reachable on absurdly narrow panes).
-  return line === '' ? (segments[0] ?? '') : line
+  // Never render an empty row: keep the most valuable segment and let the
+  // Text truncate it (only reachable on absurdly narrow panes).
+  return fitted.length > 0 ? fitted : segments.slice(0, 1)
 }
 
 function WelcomeHintLine(): React.ReactNode {
   const available = useWelcomeAvailableWidth()
   return (
-    <ThemedText color="inactive" wrap="truncate-end">
-      {fitHintSegments(WELCOME_HINT_SEGMENTS, available)}
-    </ThemedText>
-  )
-}
-
-function WelcomeMetaLine({
-  workspace,
-  model,
-  lastSession,
-}: {
-  readonly workspace: string
-  readonly model: string
-  readonly lastSession?: string
-}): React.ReactNode {
-  return (
-    <Box flexDirection="column" alignItems="center">
-      <Box flexDirection="row" justifyContent="center" width="100%">
-        <Box flexShrink={0}>
-          <ThemedText color="inactive">workspace </ThemedText>
-        </Box>
-        <Box flexShrink={1} minWidth={0}>
-          <ThemedText color="text" wrap="truncate-middle">
-            {workspace}
-          </ThemedText>
-        </Box>
-        <Box flexShrink={0}>
-          <ThemedText color="inactive">  ·  model </ThemedText>
-        </Box>
-        <Box flexShrink={0}>
-          <ThemedText color="text" wrap="truncate-end">
-            {model}
-          </ThemedText>
-        </Box>
-      </Box>
-      <Box flexDirection="row" justifyContent="center" width="100%">
-        <ThemedText color="inactive">agenc core </ThemedText>
-        <ThemedText color="text" bold>
-          {VERSION}
+    <Box flexDirection="row">
+      {fitHintSegments(WELCOME_HINT_SEGMENTS, available).map((segment, index) => (
+        <ThemedText key={segment.keyName} wrap="truncate-end">
+          {index > 0 ? WELCOME_HINT_GAP : ''}
+          <ThemedText color="inactive">{segment.keyName}</ThemedText>
+          <ThemedText color="text2">{` ${segment.label}`}</ThemedText>
         </ThemedText>
-      </Box>
-      {lastSession !== undefined ? (
-        <Box flexDirection="row" justifyContent="center" width="100%">
-          <ThemedText color="inactive">last session </ThemedText>
-          <ThemedText color="text2" wrap="truncate-end">
-            {lastSession}
-          </ThemedText>
-        </Box>
-      ) : null}
+      ))}
     </Box>
   )
 }
 
-export function WelcomeColdPanel({
-  workspace = defaultWorkspaceLabel(),
-  model = 'default model',
-  lastSession,
-  recentSessions = [],
-}: {
-  readonly workspace?: string
-  readonly model?: string
-  readonly lastSession?: string
-  readonly recentSessions?: readonly WelcomeRecentSession[]
-}): React.ReactNode {
-  const visibleSessions = recentSessions.slice(0, 3)
-  const heroWidth = useWelcomeHeroWidth()
+// The address under the keys. The label drops the scheme so it reads as an
+// address; the OSC 8 target carries the full URL.
+const AGENC_REPO_URL = 'https://github.com/tetsuo-ai/agenc-core'
+const AGENC_REPO_LABEL = 'github.com/tetsuo-ai/agenc-core'
+
+// Link emits OSC 8 when the terminal supports hyperlinks and prints the same
+// label plainly otherwise, which most terminals still detect as a link.
+function WelcomeRepoLink(): React.ReactNode {
+  return (
+    <Link url={AGENC_REPO_URL}>
+      <ThemedText color="inactive">{AGENC_REPO_LABEL}</ThemedText>
+    </Link>
+  )
+}
+
+// Reserve ten rows outside the mark: name + gap (2), transcript top
+// padding (1), and prompt/footer chrome including a wrapped placeholder (7).
+// Hints cost another gap and row; drop them before shrinking the brand mark.
+// The repository address costs one more gap and row and drops before the
+// hints. It only shows at its full width: a wrapped or cut address is worse
+// than none.
+export function welcomeColdPanelLayout(availableWidth: number, terminalRows: number): {
+  readonly compactLogo: boolean
+  readonly showHint: boolean
+  readonly showRepoLink: boolean
+} {
+  const fullWidth = Math.max(...AGENC_LOGO_MARK_LINES.map(line => stringWidth(line)))
+  const compactLogo = availableWidth < fullWidth || terminalRows < AGENC_LOGO_MARK_LINES.length + 10
+  const logoRows = compactLogo ? AGENC_LOGO_MARK_COMPACT_LINES.length : AGENC_LOGO_MARK_LINES.length
+  return {
+    compactLogo,
+    showHint: terminalRows >= logoRows + 12,
+    showRepoLink:
+      terminalRows >= logoRows + 14 && availableWidth >= stringWidth(AGENC_REPO_LABEL),
+  }
+}
+
+export function WelcomeColdPanel(): React.ReactNode {
   const availableWidth = useWelcomeAvailableWidth()
   const { rows: terminalRows } = useTerminalSize()
-  const compactLogo = availableWidth < 96 || terminalRows < 20
-  const showHint = terminalRows >= 16
+  const { compactLogo, showHint, showRepoLink } = welcomeColdPanelLayout(availableWidth, terminalRows)
 
   return (
     <Box
       flexDirection="column"
       width={availableWidth}
       alignItems="center"
+      gap={1}
     >
-      <Box flexDirection="column" gap={1} width={heroWidth}>
-        <Box flexDirection="row" justifyContent="center" width={heroWidth}>
-          <AgencLogoMark compact={compactLogo} />
-        </Box>
-
-        <WelcomeMetaLine
-          workspace={workspace}
-          model={model}
-          lastSession={lastSession}
-        />
-
-        <WelcomeTips />
-
-        {/* The recent card renders only with real session data — a fabricated
-            resume list (or a "press 1-3" affordance over fake sessions) is
-            worse than no card at all. */}
-        {visibleSessions.length > 0 ? (
-          <Box flexDirection="column">
-            <Box flexDirection="row" flexWrap="wrap">
-              <ThemedText color="muted3">recent</ThemedText>
-              <ThemedText color="inactive">
-                {`  ·  press ${
-                  visibleSessions.length > 1
-                    ? `1-${visibleSessions.length}`
-                    : '1'
-                } to resume`}
-              </ThemedText>
-            </Box>
-            <ThemedBox
-              flexDirection="column"
-              width={heroWidth}
-              borderStyle="single"
-              // The resume list is the most likely next action on a cold start,
-              // so it carries the one accent border on this screen.
-              borderColor="agenc"
-              paddingX={1}
-              paddingY={1}
-            >
-              {visibleSessions.map(session => (
-                // No `flexWrap="wrap"`: a long title/detail must truncate in
-                // place rather than wrap the detail onto its own flex line.
-                <Box key={session.keyName} flexDirection="row">
-                  {/* The `[n] ` key prefix is fixed and must not be squeezed
-                      when the flexing title/detail cell shrinks. */}
-                  <Box flexShrink={0} flexDirection="row">
-                    <ThemedText color="muted3">[</ThemedText>
-                    <ThemedText color="agenc">{session.keyName}</ThemedText>
-                    <ThemedText color="muted3">] </ThemedText>
-                  </Box>
-                  <Box flexShrink={1} minWidth={0} flexDirection="row">
-                    <ThemedText color="text" wrap="truncate-end">
-                      {session.title}
-                    </ThemedText>
-                    <ThemedText color="muted3" wrap="truncate-end">
-                      {' · '}
-                      {session.detail}
-                    </ThemedText>
-                  </Box>
-                </Box>
-              ))}
-            </ThemedBox>
-          </Box>
-        ) : null}
-
-        {showHint ? <WelcomeHintLine /> : null}
+      <AgencLogoMark compact={compactLogo} />
+      <Box flexDirection="row">
+        <ThemedText color="text" bold>
+          agenc
+        </ThemedText>
+        <ThemedText color="inactive">{` ${VERSION}`}</ThemedText>
       </Box>
+      {showHint ? <WelcomeHintLine /> : null}
+      {showRepoLink ? <WelcomeRepoLink /> : null}
     </Box>
   )
 }
@@ -1255,41 +1085,86 @@ export function Msg({
   // for the content column; keep the inset in sync with the gap so wrapped body
   // text measures against the right width.
   const contentWidth = insetContentWidth(inheritedWidth, 2 + queuedPaddingWidth)
+  // One glyph marks who speaks: the user's ❯ and AgenC's ● in the brand
+  // purple, a worker's ● in its own color. The glyph (1 cell) + gap (1 cell)
+  // keeps the same 2-cell content inset the old border used, so wrapped body
+  // widths are unchanged. AgenC's own name is not repeated on every reply.
+  const glyph = role === 'user' ? '❯' : '●'
+  const glyphColor: ThemeColor =
+    role === 'user' || role === 'agenc' ? 'accent' : colors[role]
+  const showLabel = label !== undefined && role !== 'agenc'
+  // A sent prompt sits on the same band as the input box it came from, so it
+  // shows only its text: no ❯, and the empty glyph slot keeps the text in the
+  // input's column. A queued preview and a labeled user item (command, skill,
+  // image) keep the ❯.
+  const showGlyph = !(role === 'user' && label === undefined && !isQueued)
   return (
-    // Gutter identity: a role-colored left border runs the FULL height of the
-    // message (header + body), replacing the old single-row ▮ marker — the
-    // colored line now spans the complete message, blockquote-style. The
-    // border (1 cell) + paddingLeft (1 cell) preserves the same 2-cell
-    // content inset the marker + gap used, so body widths are unchanged.
-    <ThemedBox
-      borderStyle="single"
-      borderTop={false}
-      borderRight={false}
-      borderBottom={false}
-      borderLeft
-      borderLeftColor={colors[role]}
-      paddingLeft={1}
-      flexDirection="column"
-      flexGrow={1}
-    >
-      {label !== undefined || time !== undefined || isQueued ? (
-        <Box flexDirection="row" gap={1}>
-          {label !== undefined ? (
-          <ThemedText color={colors[role]} bold>
-            {label.toUpperCase()}
+    <Box flexDirection="row" flexGrow={1}>
+      <Box width={2} flexShrink={0}>
+        {showGlyph ? (
+          <ThemedText color={glyphColor} bold={role === 'user'}>
+            {glyph}
           </ThemedText>
-          ) : null}
-          {time ? (
-            <ThemedText color="inactive">{time}</ThemedText>
-          ) : isQueued ? (
-            <ThemedText color="inactive">queued</ThemedText>
-          ) : null}
-        </Box>
-      ) : null}
-      <ContentWidthProvider width={contentWidth}>
-        <Content color="text2">{children}</Content>
-      </ContentWidthProvider>
-    </ThemedBox>
+        ) : null}
+      </Box>
+      <Box flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0}>
+        {showLabel || time !== undefined || isQueued ? (
+          <Box flexDirection="row" gap={1}>
+            {showLabel ? (
+              <ThemedText color={colors[role]} bold>
+                {label}
+              </ThemedText>
+            ) : null}
+            {time ? (
+              <ThemedText color="inactive">{time}</ThemedText>
+            ) : isQueued ? (
+              <ThemedText color="inactive">queued</ThemedText>
+            ) : null}
+          </Box>
+        ) : null}
+        <ContentWidthProvider width={contentWidth}>
+          <Content color={role === 'user' || role === 'agenc' ? 'text' : 'text2'}>{children}</Content>
+        </ContentWidthProvider>
+      </Box>
+    </Box>
+  )
+}
+
+/** Past tense for a finished step: "Ran ls", "Edited stats.py". */
+const PAST_TENSE: Readonly<Record<string, string>> = {
+  Run: 'Ran',
+  Edit: 'Edited',
+  MultiEdit: 'Edited',
+  Write: 'Wrote',
+  Search: 'Searched',
+  Grep: 'Searched',
+  Glob: 'Listed',
+  Fetch: 'Fetched',
+  Plan: 'Planned',
+}
+
+/**
+ * The quiet line under a tool step: "└ 9 lines", "└ +4 lines",
+ * "└ exit 5, no tests collected". Indented one level under the step.
+ */
+export function ResultLine({
+  failed = false,
+  children,
+}: {
+  readonly failed?: boolean
+  readonly children: ReactNode
+}): React.ReactNode {
+  return (
+    <Box flexDirection="row" paddingLeft={2}>
+      <Box flexShrink={0}>
+        <ThemedText color="text3">{'└ '}</ThemedText>
+      </Box>
+      <Box flexShrink={1} minWidth={0}>
+        <ThemedText color={failed ? 'stepFail' : 'text3'} wrap="truncate-end">
+          {children}
+        </ThemedText>
+      </Box>
+    </Box>
   )
 }
 
@@ -1319,7 +1194,11 @@ export function Tool({
   readonly expanded?: boolean
   readonly time?: string
 }): React.ReactNode {
-  const color = state === 'failed' ? 'error' : state === 'queued' ? 'inactive' : toolColor[kind]
+  // One static dot says how the step ended: green done, red failed, gray
+  // while queued or running. Nothing animates on finished rows.
+  const dotColor: ThemeColor =
+    state === 'failed' ? 'stepFail' : state === 'done' ? 'stepOk' : 'inactive'
+  const verb = label ?? capitalize(kind)
   // The detail box below indents its content by `marginLeft={2}` + the
   // `borderLeft` rule (1) + `paddingLeft={1}` = 4 columns. An embedded
   // `DiffInline` therefore has exactly `inheritedContentWidth − 4` columns to
@@ -1339,38 +1218,23 @@ export function Tool({
           `● Run` intact and forces all shrinkage onto the args text below.
         */}
         <Box flexShrink={0}>
-          <ToolStateGlyph state={state} color={color} />
+          <ThemedText color={dotColor}>●</ThemedText>
         </Box>
         <Box flexShrink={0}>
-          <ThemedText color={toolColor[kind]} bold>
-            {label ?? capitalize(kind)}
+          <ThemedText color="text" bold>
+            {state === 'done' ? (PAST_TENSE[verb] ?? verb) : verb}
           </ThemedText>
         </Box>
         {/*
-          The parenthesized args render as a single gap={0} unit so the parens
-          hug the argument (`Write (index.html)`) instead of the outer gap={1}
-          inserting a stray space on the inside of each paren (`Write ( index.html )`).
-          The single space between the bold tool label and the opening paren is
-          still supplied by the parent row's gap={1}.
-
-          The whole group shrinks (flexShrink={1} minWidth={0}), but only the
-          inner args text gives way: both parens are pinned flexShrink={0} so
-          the opening `(` is never dropped and the closing `)` always survives,
-          while the args text truncates in the middle. Without this, Yoga shrank
-          the parens too and dropped the opening `(` while keeping the close `)`.
+          The args follow the verb after one space (the row's gap={1}), with no
+          parentheses. Only the args give way under overflow (flexShrink={1}
+          minWidth={0}) and they truncate in the middle, so the start and the
+          end of a long command both stay readable.
         */}
-        <Box flexDirection="row" gap={0} flexShrink={1} minWidth={0}>
-          <Box flexShrink={0}>
-            <ThemedText color="inactive">(</ThemedText>
-          </Box>
-          <Box flexShrink={1} minWidth={0}>
-            <ThemedText color="text2" wrap="truncate-middle">
-              {args}
-            </ThemedText>
-          </Box>
-          <Box flexShrink={0}>
-            <ThemedText color="inactive">)</ThemedText>
-          </Box>
+        <Box flexShrink={1} minWidth={0}>
+          <ThemedText color="text2" wrap="truncate-middle">
+            {args}
+          </ThemedText>
         </Box>
         {time ? <ThemedText color="inactive">{time}</ThemedText> : null}
       </Box>
@@ -1378,13 +1242,9 @@ export function Tool({
         <ToolResultLines state={state}>{result}</ToolResultLines>
       ) : null}
       {expanded && detail ? (
-        <ThemedBox
-          flexDirection="column"
-          marginLeft={2}
-          paddingLeft={1}
-          borderLeft
-          borderLeftColor="lineSoft"
-        >
+        // Detail sits one level under the step, like the └ result line,
+        // without a rule of its own (same 4-column inset as before).
+        <ThemedBox flexDirection="column" marginLeft={2} paddingLeft={2}>
           <DiffInlineWidthContext.Provider value={detailContentWidth}>
             {detail}
           </DiffInlineWidthContext.Provider>
@@ -1407,11 +1267,11 @@ function ToolResultLines({
   readonly state: ToolState
   readonly children: string | ReactNode
 }): React.ReactNode {
-  const color: ThemeColor = state === 'failed' ? 'error' : 'subtle'
+  const color: ThemeColor = state === 'failed' ? 'stepFail' : 'text3'
   if (typeof children !== 'string') {
     return (
-      <Box flexDirection="row" paddingLeft={1} gap={1}>
-        <ThemedText color="muted3">⎿</ThemedText>
+      <Box flexDirection="row" paddingLeft={2} gap={1}>
+        <ThemedText color="text3">└</ThemedText>
         <Box flexDirection="column" flexGrow={1}>
           {children}
         </Box>
@@ -1420,8 +1280,8 @@ function ToolResultLines({
   }
   const lines = children.split('\n')
   return (
-    <Box flexDirection="row" paddingLeft={1} gap={1}>
-      <ThemedText color="muted3">⎿</ThemedText>
+    <Box flexDirection="row" paddingLeft={2} gap={1}>
+      <ThemedText color="text3">└</ThemedText>
       <Box flexDirection="column" flexGrow={1}>
         {lines.map((line, index) => (
           <ThemedText key={index} color={color} wrap="wrap">
@@ -1501,6 +1361,7 @@ export function DiffInline({
   stats,
   lines,
   op = 'DIFF',
+  compact = false,
 }: {
   readonly file: string
   readonly stats?: string
@@ -1517,6 +1378,11 @@ export function DiffInline({
    * and any caller that doesn't know the operation.
    */
   readonly op?: string
+  /**
+   * Transcript form: no frame and no header, because the step row above
+   * already names the file. Only the colored rows remain.
+   */
+  readonly compact?: boolean
 }): React.ReactNode {
   // When a render context supplies the box's exact outer width (the transcript
   // DIFF card), size the code cell deterministically instead of leaving it to
@@ -1528,45 +1394,46 @@ export function DiffInline({
   const explicitBoxWidth = React.useContext(DiffInlineWidthContext)
   const codeCellWidth =
     explicitBoxWidth !== null ? diffInlineCodeCellWidth(explicitBoxWidth) : null
+  const rowTints = supportsRowTints()
   return (
     <ThemedBox
       flexDirection="column"
-      borderStyle="single"
-      borderColor="lineSoft"
+      {...(compact ? {} : { borderStyle: 'single' as const, borderColor: 'lineSoft' as const })}
       {...(explicitBoxWidth !== null ? { width: explicitBoxWidth } : {})}
     >
-      <ThemedBox flexDirection="row" paddingX={1} borderBottom borderBottomColor="lineSoft" gap={1}>
-        <ThemedText color="subtle">{op}</ThemedText>
-        <ThemedText color="text2" wrap="truncate-middle">{file}</ThemedText>
-        <Box flexGrow={1} />
-        {stats ? <ThemedText color="subtle">{stats}</ThemedText> : null}
-      </ThemedBox>
+      {compact ? null : (
+        <ThemedBox flexDirection="row" paddingX={1} borderBottom borderBottomColor="lineSoft" gap={1}>
+          <ThemedText color="subtle">{op}</ThemedText>
+          <ThemedText color="text2" wrap="truncate-middle">{file}</ThemedText>
+          <Box flexGrow={1} />
+          {stats ? <ThemedText color="subtle">{stats}</ThemedText> : null}
+        </ThemedBox>
+      )}
       <Box flexDirection="column">
         {lines.map((line, index) => {
-          const bg =
-            line.kind === 'add'
-              ? 'successWash'
+          const bg = !rowTints
+            ? undefined
+            : line.kind === 'add'
+              ? 'diffAdded'
               : line.kind === 'rem'
-                ? 'errorWash'
-                : line.kind === 'hunk'
-                  ? 'agencWash'
-                  : undefined
+                ? 'diffRemoved'
+                : undefined
           const sigil = { add: '+', rem: '-', ctx: ' ', hunk: '@' }[line.kind]
           const sigilColor: ThemeColor =
             line.kind === 'add'
-              ? 'success'
+              ? 'stepOk'
               : line.kind === 'rem'
-                ? 'error'
+                ? 'stepFail'
                 : line.kind === 'hunk'
-                  ? 'agenc'
+                  ? 'accentSoft'
                   : 'muted3'
           const codeColor: ThemeColor =
             line.kind === 'add'
-              ? 'success'
+              ? 'stepOk'
               : line.kind === 'rem'
-                ? 'error'
+                ? 'stepFail'
                 : line.kind === 'hunk'
-                  ? 'agenc'
+                  ? 'accentSoft'
                   : 'text2'
           return (
             // The gutter cells (old/new line nums + sigil) are fixed-width and
@@ -1575,12 +1442,23 @@ export function DiffInline({
             // wide code line lets Yoga squeeze the gutter (eating a pad space)
             // and wrap the row, which silently drops the truncation marker.
             <ThemedBox key={index} flexDirection="row" backgroundColor={bg} paddingX={1}>
-              <Box flexShrink={0}>
-                <ThemedText color="muted3">{(line.oldLine ?? '').padStart(4, ' ')}</ThemedText>
-              </Box>
-              <Box flexShrink={0}>
-                <ThemedText color="muted3">{(line.newLine ?? '').padStart(4, ' ')}</ThemedText>
-              </Box>
+              {compact ? (
+                // One number per row: where the line was, or where it is now.
+                <Box flexShrink={0}>
+                  <ThemedText color="muted3">
+                    {((line.kind === 'rem' ? line.oldLine : line.newLine) ?? '').padStart(4, ' ')}
+                  </ThemedText>
+                </Box>
+              ) : (
+                <>
+                  <Box flexShrink={0}>
+                    <ThemedText color="muted3">{(line.oldLine ?? '').padStart(4, ' ')}</ThemedText>
+                  </Box>
+                  <Box flexShrink={0}>
+                    <ThemedText color="muted3">{(line.newLine ?? '').padStart(4, ' ')}</ThemedText>
+                  </Box>
+                </>
+              )}
               <Box flexShrink={0}>
                 <ThemedText color={sigilColor}> {sigil} </ThemedText>
               </Box>
@@ -1663,6 +1541,84 @@ const APPROVAL_PREVIEW_LINE_CAP = 7
  * only `CONFIRMATION enter` in the facts row and no way to answer).
  */
 const APPROVAL_ESSENTIAL_BODY_ROWS = 6
+/**
+ * Columns an approval card's body loses to its chrome: the popup's border
+ * (2), the popup body's padding (4) and the card's own padding (2).
+ */
+const APPROVAL_CARD_CHROME_COLS = 8
+/** Columns an action row loses to the picker's left border and padding. */
+const APPROVAL_PICKER_CHROME_COLS = 2
+/** Width of `❯ 2  approve for session` and the two spaces before its scope. */
+const APPROVAL_SESSION_LABEL_COLS = 26
+/** Columns the session scope's full words need on the row, or it shows its short words. */
+const APPROVAL_SESSION_SCOPE_MIN_COLS = 22
+/** Most rows a shell command takes on the card; a longer one ends in a row naming the full view. */
+const APPROVAL_COMMAND_LINE_CAP = 8
+/**
+ * Columns left unused at the end of each command row, so a card drawn a
+ * little narrower than the terminal still shows every character of a row.
+ */
+export const APPROVAL_COMMAND_SPARE_COLS = 2
+
+/** `<U+XXXX>` for a code point, four hex digits or more, upper case. */
+function visibleCodepoint(cp: number): string {
+  return `<U+${cp.toString(16).toUpperCase().padStart(4, '0')}>`
+}
+
+/** Bidi overrides and other invisible format characters a card must not hide. */
+function isInvisibleFormatChar(cp: number): boolean {
+  return (
+    (cp >= 0x200b && cp <= 0x200f) || // zero-width space/joiners, LRM/RLM
+    (cp >= 0x202a && cp <= 0x202e) || // bidi embeddings and overrides
+    (cp >= 0x2066 && cp <= 0x2069) // bidi isolates
+  )
+}
+
+/**
+ * Every character of `text` in a visible form: a C0 control other than a
+ * line feed, or DEL, becomes caret notation (`^M` for a carriage return,
+ * `^[` for escape, `^?` for DEL), so an escape sequence is shown and never
+ * reaches the terminal to hide the text around it or conceal it; a C1
+ * control and an invisible bidi/format character become `<U+XXXX>`. A tab
+ * stays a tab (it is measured, not hidden) and a line feed is left for the
+ * row split. The card and its full view both pass their rows through this,
+ * so neither shows a shell input as something other than what will run.
+ */
+export function visibleControlChars(text: string): string {
+  let out = ''
+  for (const ch of text) {
+    const cp = ch.codePointAt(0)!
+    if (cp === 0x0a || cp === 0x09) {
+      out += ch
+    } else if (cp < 0x20 || cp === 0x7f) {
+      out += `^${String.fromCharCode(cp ^ 0x40)}`
+    } else if ((cp >= 0x80 && cp <= 0x9f) || isInvisibleFormatChar(cp)) {
+      out += visibleCodepoint(cp)
+    } else {
+      out += ch
+    }
+  }
+  return out
+}
+
+/**
+ * The rows a shell command takes `width` columns wide: each of its lines,
+ * wrapped, the first behind the `$ ` prompt glyph and the rest indented
+ * under it. Each line is made visible first ({@link visibleControlChars}),
+ * so a control character or escape sequence never drops or hides what
+ * follows it. The Enter that ends typed input adds no row. The card and its
+ * full command view both show these rows, so neither drops a character.
+ */
+export function approvalCommandRows(command: string, width: number): string[] {
+  const textWidth = Number.isFinite(width) ? Math.max(1, Math.trunc(width) - 2) : 78
+  const rows: string[] = []
+  for (const line of command.replace(/\r?\n$/u, '').split(/\r?\n/u)) {
+    for (const part of wrapText(visibleControlChars(line), textWidth, 'wrap').split('\n')) {
+      rows.push(`${rows.length === 0 ? '$' : ' '} ${part}`)
+    }
+  }
+  return rows
+}
 
 /**
  * Decide whether the approval popup can show its embedded `DiffInline` preview
@@ -1703,8 +1659,10 @@ export function approvalDiffPreviewBudget(
 export function ApprovalCard({
   risk,
   title,
+  summary,
   command,
   commandIsShell = true,
+  commandFullView = false,
   facts,
   note,
   diffPreview,
@@ -1713,9 +1671,17 @@ export function ApprovalCard({
   typedConfirmationValue = '',
   typedConfirmationTarget = 'yes',
   selectedIndex,
+  typingWaiting = false,
+  draftText,
+  draftFocused = false,
+  sessionScope = 'allow in this session',
+  sessionScopeShort,
+  cancelLabel = 'cancel',
 }: {
   readonly risk: 'low' | 'high'
   readonly title: string
+  /** Replaces the risk summary row, for a card whose question the risk tier does not say. */
+  readonly summary?: string
   readonly command: string
   /**
    * Whether `command` is an actual SHELL command (Run/Bash) that should carry
@@ -1727,6 +1693,11 @@ export function ApprovalCard({
    * command-card callers are unchanged.
    */
   readonly commandIsShell?: boolean
+  /**
+   * The caller shows the whole shell command on `ctrl+w d`. A command too
+   * long for the card then ends in a row that names that key.
+   */
+  readonly commandFullView?: boolean
   readonly facts: readonly { readonly label: string; readonly value: string; readonly color?: ThemeColor }[]
   readonly note?: string
   readonly confirmLabel: string
@@ -1739,12 +1710,23 @@ export function ApprovalCard({
   readonly typedConfirmationTarget?: string
   /** Selected row of the action picker (0 approve-once, 1 session, 2 deny). */
   readonly selectedIndex?: number
+  readonly typingWaiting?: boolean
+  readonly draftText?: string
+  readonly draftFocused?: boolean
+  /** What the session choice covers, shown after its label where the row has room. */
+  readonly sessionScope?: string
+  /**
+   * The few words of `sessionScope` a short or narrow card keeps on the
+   * session row (such as "all calls"). They never give way to the label.
+   */
+  readonly sessionScopeShort?: string
+  readonly cancelLabel?: string
 }): React.ReactNode {
   const variant: BadgeVariant = risk === 'high' ? 'error' : 'accent'
   const primaryFact = facts[0]?.value ?? title
   // The action picker below owns the "1/2/3 + confirm" affordance — keep the
   // summary line to identity only (no repeated confirm text, no `{}` inputs).
-  const approvalSummary = `${risk === 'high' ? 'high-risk approval' : 'needs approval'} · ${primaryFact}`
+  const approvalSummary = summary ?? `${risk === 'high' ? 'high-risk approval' : 'needs approval'} · ${primaryFact}`
   // The approval popup is rendered into a fixed-height slot (the layout
   // overlay row, or the modal context). Without a height cap the body grows
   // past the popup's own bottom border and bleeds onto the footer below it.
@@ -1764,6 +1746,18 @@ export function ApprovalCard({
   // are summary, command, facts, the action legend and the confirm row (5). The
   // note is the one optional row — drop it before it can push the action out.
   const popupBodyRows = popupMaxHeight - 6
+  // Three short rows keep every decision visible when the terminal leaves
+  // too little room for the summary, descriptions and keyboard legend.
+  const compactActions = !requireTypedConfirmation && popupBodyRows < 6
+  const viewportColumns = Number.isFinite(viewport.columns)
+    ? Math.max(1, Math.trunc(viewport.columns))
+    : 80
+  // A short card drops the session choice's full words, and on a narrow one
+  // its label leaves too few columns for them: such a row shows the short
+  // words instead, after a label that gives way to them.
+  const pickerRowColumns = viewportColumns - APPROVAL_CARD_CHROME_COLS - APPROVAL_PICKER_CHROME_COLS
+  const sessionScopeIsShort = sessionScopeShort !== undefined &&
+    (compactActions || pickerRowColumns - APPROVAL_SESSION_LABEL_COLS < APPROVAL_SESSION_SCOPE_MIN_COLS)
   const showNote = note !== undefined && note.length > 0 && popupBodyRows >= 6
   // When the slot is extremely tight, drop the secondary facts grid so the
   // primary action legend + confirm row are never the ones clipped away.
@@ -1773,7 +1767,7 @@ export function ApprovalCard({
   // lines it may show) so the same decision is unit-testable without the
   // renderer; see `approvalDiffPreviewBudget`.
   const budget = approvalDiffPreviewBudget(
-    popupBodyRows,
+    popupBodyRows - (draftText !== undefined && (draftText.length > 0 || draftFocused) ? 2 : 0),
     diffPreview?.lines.length ?? 0,
   )
   const showPreview = diffPreview !== undefined && budget.showPreview
@@ -1796,13 +1790,38 @@ export function ApprovalCard({
           ]
         : shown
   }
+  // A shell command shows in full where the card has room: each of its
+  // lines, wrapped. One that does not fit ends in a row saying how much is
+  // hidden and how to see all of it. The rows sit below the picker and stay
+  // within the rows the card has left, so the answer rows never leave it.
+  const commandRows = commandIsShell
+    ? approvalCommandRows(command, viewportColumns - APPROVAL_CARD_CHROME_COLS - APPROVAL_COMMAND_SPARE_COLS)
+    : []
+  const rowsAboveCommand =
+    (draftText !== undefined && (draftText.length > 0 || draftFocused) ? 2 : 0) +
+    (typingWaiting && !draftFocused && !compactActions ? 1 : 0) +
+    (compactActions ? 0 : 1) +
+    (requireTypedConfirmation ? 2 : 3) +
+    (!requireTypedConfirmation && !compactActions ? 3 : 0)
+  const commandRowBudget = Math.max(1, Math.min(APPROVAL_COMMAND_LINE_CAP, popupBodyRows - rowsAboveCommand))
+  const shownCommandRows = commandRows.length > commandRowBudget
+    ? commandRows.slice(0, commandRowBudget - 1)
+    : commandRows
+  const hiddenCommandRows = commandRows.length - shownCommandRows.length
+  const commandMarker = hiddenCommandRows === 0
+    ? undefined
+    : `${shownCommandRows.length === 0
+        ? `$ … ${hiddenCommandRows} lines`
+        : `… +${hiddenCommandRows} more lines`}${commandFullView ? ' · ctrl+w d full command' : ''}`
   return (
     <Popup
       title={title}
       headerRight={
-        requireTypedConfirmation
-          ? `${typedConfirmationValue.length > 0 ? typedConfirmationValue : ' '} / ${typedConfirmationTarget}`
-          : 'esc to close'
+        draftFocused
+          ? 'tab review approval'
+          : requireTypedConfirmation
+            ? `${typedConfirmationValue.length > 0 ? typedConfirmationValue : ' '} / ${typedConfirmationTarget}`
+            : `esc ${cancelLabel}`
       }
       status={requestId === undefined ? undefined : `req ${requestId}`}
       accentColor={variantColor[variant]}
@@ -1813,19 +1832,40 @@ export function ApprovalCard({
       footer={
         // Only real affordances go here — there is no `e` handler, so the old
         // `e edit command` hint sent users to a dead key.
-        requireTypedConfirmation
-          ? [{ keyName: 'type', label: 'confirmation required' }]
-          : []
+        draftFocused
+          ? [{ keyName: 'tab', label: 'review approval' }]
+          : requireTypedConfirmation
+            ? [{ keyName: 'type', label: 'confirmation required' }]
+            : []
       }
     >
       <Box flexDirection="column" paddingX={1} flexShrink={0}>
-        <ThemedText color="text2" wrap="truncate-end">
-          {approvalSummary}
-        </ThemedText>
+        {draftText !== undefined && (draftText.length > 0 || draftFocused) ? (
+          <>
+            <ThemedText color="text2" wrap="truncate-end">{`Draft saved: ${draftText || '(empty)'}`}</ThemedText>
+            <ThemedText color="inactive" wrap="truncate-end">
+              {draftFocused ? 'Typing stays in your draft. Enter keeps it. Tab reviews approval. Esc stops the turn.' : 'Your draft will return to the input after approval.'}
+            </ThemedText>
+          </>
+        ) : null}
+        {typingWaiting && !draftFocused && !compactActions ? (
+          <ThemedText color="text2" wrap="truncate-end">
+            {requireTypedConfirmation
+              ? `Card is waiting. Type ${typedConfirmationTarget}, then press Enter after a pause.`
+              : 'Card is waiting. Press 1, 2 or 3.'}
+          </ThemedText>
+        ) : null}
+        {!compactActions ? (
+          <ThemedText color="text2" wrap="truncate-end">
+            {approvalSummary}
+          </ThemedText>
+        ) : null}
         {requireTypedConfirmation ? (
           <Box flexDirection="column" flexShrink={0}>
             <ThemedText color="inactive" wrap="truncate-end">
-              type '{typedConfirmationTarget}' to approve · esc cancel
+              {draftFocused
+                ? `Press Tab to review this approval · esc ${cancelLabel}`
+                : `type '${typedConfirmationTarget}' to approve · pause, then Enter · esc ${cancelLabel}`}
             </ThemedText>
             <Box flexDirection="row" gap={1}>
               <ThemedText color={typedConfirmationValue === typedConfirmationTarget ? 'agenc' : 'text2'}>
@@ -1855,15 +1895,35 @@ export function ApprovalCard({
               const selected = index === (selectedIndex ?? 0)
               const marker = selected ? '❯ ' : '  '
               const rowText = `${marker}${index + 1}  ${action.label}`
-              const detailText = `  ${action.suffix}`
+              if (index === 1 && sessionScopeIsShort) {
+                // What the grant covers stays on the row: the label is cut
+                // first when the row is too narrow for both.
+                return (
+                  <Box key={action.label} flexDirection="row">
+                    <Box flexShrink={1} minWidth={0}>
+                      <ThemedText color={selected ? 'agenc' : 'text2'} bold={selected} wrap="truncate-end">
+                        {rowText}
+                      </ThemedText>
+                    </Box>
+                    <Box flexShrink={0}>
+                      <ThemedText color={selected ? 'agenc' : 'inactive'} bold={selected}>
+                        {` · ${sessionScopeShort}`}
+                      </ThemedText>
+                    </Box>
+                  </Box>
+                )
+              }
+              const detailText = compactActions
+                ? (index === 2 ? ` · esc ${cancelLabel}` : '')
+                : `  ${index === 1 ? sessionScope : action.suffix}`
               return (
                 <Box key={action.label}>
                   {selected ? (
-                    <ThemedText color="agenc" bold={true}>
+                    <ThemedText color="agenc" bold={true} wrap="truncate-end">
                       {`${rowText}${detailText}`}
                     </ThemedText>
                   ) : (
-                    <ThemedText color="text2">
+                    <ThemedText color="text2" wrap="truncate-end">
                       {rowText}
                       <ThemedText color="inactive">{detailText}</ThemedText>
                     </ThemedText>
@@ -1873,18 +1933,28 @@ export function ApprovalCard({
             })}
           </ThemedBox>
         )}
-        {!requireTypedConfirmation ? (
+        {!requireTypedConfirmation && !compactActions ? (
           <Box marginTop={1} marginBottom={1} flexShrink={0}>
             <ThemedText color="inactive" wrap="truncate-end">
-              1·2·3 choose   ↑↓ move   ⏎ confirm   esc cancel{diffPreview !== undefined ? '   ctrl+w d full diff' : ''}
+              1·2·3 choose   ↑↓ move   ⏎ confirm   esc {cancelLabel}{diffPreview !== undefined ? '   ctrl+w d full diff' : ''}
+              {commandMarker !== undefined && commandFullView ? '   ctrl+w d full command' : ''}
             </ThemedText>
           </Box>
         ) : null}
         {commandIsShell ? (
           // A real shell command (Run/Bash): show it behind the `$ ` prompt glyph.
-          <ThemedText color="text2" wrap="truncate-end">
-            $ {command}
-          </ThemedText>
+          <Box flexDirection="column" flexShrink={0}>
+            {shownCommandRows.map((row, index) => (
+              <ThemedText key={index} color="text2" wrap="truncate-end">
+                {row}
+              </ThemedText>
+            ))}
+            {commandMarker !== undefined ? (
+              <ThemedText color="inactive" wrap="truncate-end">
+                {commandMarker}
+              </ThemedText>
+            ) : null}
+          </Box>
         ) : showPreview || command.trim().length === 0 || command.trim() === '{}' ? null : (
           // A non-shell input (a Write/Edit file_path). Never prefix it with the
           // `$ ` shell-prompt marker — it would misread as a runnable command.
@@ -1892,8 +1962,9 @@ export function ApprovalCard({
           // the file, so this line is redundant and omitted (the `showPreview`
           // branch above); only surface the bare path when no diff is rendered.
           // Empty/`{}` inputs (EnterPlanMode and friends) render no line at all.
-          <ThemedText color="text2" wrap="truncate-end">
-            {command}
+          // A long path loses its middle, never its file name.
+          <ThemedText color="text2" wrap="truncate-middle">
+            {visibleControlChars(command)}
           </ThemedText>
         )}
         {showPreview && diffPreview !== undefined ? (
@@ -1935,7 +2006,7 @@ export function ApprovalCard({
           </Box>
         ) : null}
         {showNote ? (
-          <ThemedText color="inactive" wrap="truncate-end">
+          <ThemedText color="inactive" wrap="wrap">
             note · {note}
           </ThemedText>
         ) : null}
@@ -2036,6 +2107,7 @@ export function MenuModal<T>({
   activeIndex = 0,
   renderRow,
   preview,
+  detail,
   previewWidth,
   footer,
   hint,
@@ -2044,6 +2116,10 @@ export function MenuModal<T>({
   columnGap = 1,
   modalMinHeight,
   rowMinHeight = 1,
+  closeHint,
+  lead,
+  pinnedCount = 0,
+  activeRowColor = 'agencWash',
 }: {
   readonly title: string
   readonly count?: string
@@ -2055,6 +2131,8 @@ export function MenuModal<T>({
   readonly activeIndex?: number
   readonly renderRow: (item: T, index: number, active: boolean) => readonly ReactNode[]
   readonly preview?: ReactNode
+  /** Plain description of the highlighted item, shown under the list. */
+  readonly detail?: ReactNode
   readonly previewWidth?: `${number}%`
   readonly footer: readonly { readonly keyName: string; readonly label: string }[]
   readonly hint?: string
@@ -2063,6 +2141,18 @@ export function MenuModal<T>({
   readonly columnGap?: number
   readonly modalMinHeight?: number
   readonly rowMinHeight?: number
+  /** What Esc does, top right. Defaults to the popup's "esc to close". */
+  readonly closeHint?: string
+  /** One line above the column headers, lined up with the first column, such as a search field. */
+  readonly lead?: ReactNode
+  /**
+   * How many items at the end of the list stay on screen under the rows that
+   * scroll, such as actions after a long list. A terminal too short to show
+   * them and one scrolling row scrolls every item instead.
+   */
+  readonly pinnedCount?: number
+  /** Background of the highlighted row. */
+  readonly activeRowColor?: ThemeColor
 }): React.ReactNode {
   const resolvedPreviewWidth = previewWidth ?? '40%'
   const resolvedListWidth = preview
@@ -2073,22 +2163,35 @@ export function MenuModal<T>({
     ? Math.max(1, Math.trunc(viewport.rows))
     : 24
   const rowHeight = Math.max(1, rowMinHeight)
-  const chromeRows = (omitTopBorder ? 1 : 2) + 3
+  // Rows the list cannot use: the popup's top and bottom border, its title and
+  // the rule under it, the column headers, and the footer with the rule above
+  // it. Leave room for the description below the list on short terminals.
+  const chromeRows = (omitTopBorder ? 6 : 7) + (detail ? 4 : 0) + (lead ? 1 : 0)
   const maxVisibleItems = Math.max(
     1,
     Math.floor(Math.max(1, viewportRows - chromeRows) / rowHeight),
   )
-  const visibleCount = Math.min(items.length, maxVisibleItems)
+  const pinned =
+    pinnedCount > 0 && pinnedCount < items.length && pinnedCount < maxVisibleItems
+      ? pinnedCount
+      : 0
+  const scrolling = items.length - pinned
+  const visibleCount = Math.min(scrolling, maxVisibleItems - pinned)
   const clampedActiveIndex = Math.max(0, Math.min(activeIndex, Math.max(0, items.length - 1)))
+  // On a pinned item the scrolling rows show their end, next to it.
+  const anchorIndex = Math.min(clampedActiveIndex, scrolling - 1)
   const windowStart = Math.min(
-    Math.max(0, clampedActiveIndex - Math.floor(visibleCount / 2)),
-    Math.max(0, items.length - visibleCount),
+    Math.max(0, anchorIndex - Math.floor(visibleCount / 2)),
+    Math.max(0, scrolling - visibleCount),
   )
-  const visibleItems = items.slice(windowStart, windowStart + visibleCount)
-  const windowEnd = windowStart + visibleItems.length
+  const windowEnd = windowStart + visibleCount
+  const visibleIndexes = [
+    ...Array.from({ length: visibleCount }, (_, offset) => windowStart + offset),
+    ...Array.from({ length: pinned }, (_, offset) => scrolling + offset),
+  ]
   const scrollStatus =
-    items.length > visibleItems.length
-      ? `scroll ${windowStart + 1}-${windowEnd}/${items.length}`
+    scrolling > visibleCount
+      ? `scroll ${windowStart + 1}-${windowEnd}/${scrolling}`
       : undefined
   const constrainedMinHeight =
     modalMinHeight === undefined ? undefined : Math.min(modalMinHeight, viewportRows)
@@ -2098,6 +2201,7 @@ export function MenuModal<T>({
   return (
     <Popup
       title={popupTitle}
+      {...(closeHint === undefined ? {} : { headerRight: closeHint })}
       status={popupStatus || undefined}
       footer={footer}
       bodyPaddingX={paddingX}
@@ -2112,23 +2216,33 @@ export function MenuModal<T>({
           width={resolvedListWidth}
           overflow="hidden"
         >
-          <Box flexDirection="row" paddingX={paddingX} gap={columnGap}>
+          {lead ? (
+            <Box flexDirection="row" paddingX={paddingX} gap={columnGap} flexShrink={0}>
+              <Box width={2} flexShrink={0} />
+              {lead}
+            </Box>
+          ) : null}
+          {/* The column headers stay put while a long list scrolls. */}
+          <Box flexDirection="row" paddingX={paddingX} gap={columnGap} flexShrink={0}>
             <Box width={2} flexShrink={0} />
             {headers.map((header, index) => (
-              <ThemedText key={`${index}-${header}`} color="inactive" wrap="truncate-end">
-                {header.padEnd(columns[index] ?? header.length, ' ')}
-              </ThemedText>
+              // Same fixed cell as the rows below, so headers line up with their
+              // column and never shrink into a stray ellipsis.
+              <Box key={`${index}-${header}`} width={columns[index]} flexShrink={0} overflow="hidden">
+                <ThemedText color="inactive" wrap="truncate-end">
+                  {header}
+                </ThemedText>
+              </Box>
             ))}
           </Box>
-          {visibleItems.map((item, visibleIndex) => {
-            const index = windowStart + visibleIndex
+          {visibleIndexes.map(index => {
             const active = index === clampedActiveIndex
-            const cells = renderRow(item, index, active)
+            const cells = renderRow(items[index] as T, index, active)
             return (
               <ThemedBox
                 key={index}
                 flexDirection="row"
-                backgroundColor={active ? 'agencWash' : undefined}
+                backgroundColor={active ? activeRowColor : undefined}
                 paddingX={paddingX}
                 gap={columnGap}
                 minHeight={rowMinHeight}
@@ -2144,6 +2258,13 @@ export function MenuModal<T>({
               </ThemedBox>
             )
           })}
+          {detail ? (
+            <Box flexDirection="column" paddingX={paddingX} marginTop={1} flexShrink={0}>
+              <Box paddingLeft={2 + columnGap} flexDirection="column">
+                {detail}
+              </Box>
+            </Box>
+          ) : null}
         </Box>
         {preview ? (
           <ThemedBox

@@ -1,3 +1,19 @@
+import { leanEditMode, resolveLightRequest } from "./light-request/settings.js";
+import { announceLightRequest } from "./light-request/notice.js";
+import { editThenRunCommand, editThenRunEnabled } from "../tools/edit-then-run.js";
+import { applyWebSearchInstruction, resolveWebSearchMode } from "../tools/web-search-mode.js";
+import { validateAgentInvocationMessageSequence } from "../contracts/agent-invocation-envelope.js";
+import { assistantMessageFromResponse, parseToolUseBlocks, admittedModelStepId } from "../phases/stream-model.js";
+import { cumulativeUsage } from "./cumulative-usage.js";
+import { backgroundSessionEndReminder } from "./background-session-reminder.js";
+import { runMinimalTurn } from "./minimal-turn.js";
+import { oneShotFastModeActive, bypassFastModeEnabled, withOneShotFastMode } from "../one-shot-fast-mode.js";
+import { CompactionTransactionError, CompactionReconstructionRequiredError } from "../services/compact/transaction-types.js";
+import { recordPreparedContextPressure } from "./prepared-context-pressure.js";
+import { getAutoCompactPolicyForEnvironment } from "../services/compact/thresholds.js";
+import { getSelectedProviderEnvironment } from "../utils/model/providers.js";
+import { resolveMainLoopReasoningEffort } from "./session-reasoning-effort.js";
+import { admitReasoningCapSample, clearReasoningCapPolicyForTransition } from "./reasoning-cap-policy.js";
 /**
  * run-turn — orchestration for one user turn.
  *
@@ -41,12 +57,16 @@
  */
 
 import { isWorkflowApprovalSession, workflowApprovalFailureFromMetadata } from "../permissions/approval-failure.js";
+import { isLightPrintRun } from "../prompts/light-print.js";
+import { lightUsesDeepSeekWorkRules } from "../tools/light-profile.js";
 import type {
   LLMContentPart,
   LLMMessage,
   LLMToolCall,
   LLMUsage,
+  LLMResponse,
 } from "../llm/types.js";
+import { transportFailureOf } from "../llm/transport-failure.js";
 import {
   classifyUntrustedToolResult,
   frameUntrustedToolResultContent,
@@ -61,18 +81,28 @@ import {
 } from "../elicitation/ledger-wallet-cli.js";
 import { startCodeModeTurnWorker } from "../tools/code-mode/turn-host.js";
 import {
+  hasCodeModeNestedStop,
+  takeCodeModeNestedStop,
+} from "../tools/code-mode/nested-stop.js";
+import {
   APPROVAL_DENIED_ABORT_REASON,
   createTurnFailedEvent,
 } from "../contracts/turn-terminal.js";
 import {
+  assertTokenAccountingRequestWithinByteLimit,
   createTokenAccountingConfigurationRevision,
   createTokenAccountingRequest,
   tokenAccountingService,
+  TokenAccountingError,
+  MAX_TOKEN_ACCOUNTING_REQUEST_BYTES,
 } from "../llm/token-accounting.js";
 import { readProviderFactoryOptions } from "../llm/provider.js";
+import { promptInputTokenByteBound } from "./prompt-input-byte-bound.js";
 import {
+  runAdmittedModelCall,
   accountingOptionsForProvider,
   fitOutputReservationToContext,
+  MIN_ADMISSIBLE_OUTPUT_TOKENS,
   projectProviderAccountingRequest,
   providerLocalModelSlug,
   providerNativeToolsForAccounting,
@@ -87,9 +117,13 @@ import {
 } from "../phases/continuation-nudge.js";
 import {
   CONTEXT_IMAGE_BUDGET_ENV,
-  boundContextImageBytes,
+  boundContextImagesForProvider,
+  contextImageShownBefore,
+  rememberPreparedContextImages,
+  rememberSentContextImages,
   resolveContextImageBudgetBytes,
 } from "./query-image-budget.js";
+import { preservesQueryPrefix } from "./query-prefix-providers.js";
 import {
   imageRoute,
   pruneRejectedImages,
@@ -104,13 +138,14 @@ import { readProviderConfig } from "../config/resolve-provider.js";
 import type { AgenCConfig } from "../config/schema.js";
 import {
   completionGate,
+  COMPLETION_GATE_MAX_SAMPLES,
   planCompletionGateForTurn,
 } from "../phases/completion-gate.js";
 import { goalGate, goalGateApplies } from "../phases/goal-gate.js";
 import { buildGoalKickoffMessage } from "../goal/goal.js";
 import { getSessionGoal } from "../goal/session-goal.js";
 import type { PhaseEvent } from "../phases/events.js";
-import { executeTools } from "../phases/execute-tools.js";
+import { executeTools, hasConfiguredToolHooks } from "../phases/execute-tools.js";
 import { runMagicDocsPostSamplingHook } from "../services/MagicDocs/magicDocs.js";
 import { runSessionMemoryPostSamplingHook } from "../memory/session/sessionMemory.js";
 import { createAdmittedMemorySelector } from "../memory/admitted-selector.js";
@@ -120,13 +155,17 @@ import {
 } from "../phases/post-sample-recovery.js";
 import { getAttachments } from "../prompts/attachments/orchestrator.js";
 import { getAttachmentTrackingState } from "./attachment-state.js";
-import { claimRequiredSwarmToolChoice } from "../prompts/attachments/swarm-mode.js";
 import {
   frameWorkspaceAgentRoleGuidance,
+  LIGHT_LOADED_INSTRUCTIONS_NOTE,
   resolveLiveInstructionEnvelope,
   type LiveInstructionPolicy,
 } from "../prompts/live-instructions.js";
 import { attachmentsToMessages } from "../prompts/attachments/messages.js";
+import {
+  appendVolatileInstructions,
+  sessionTailCacheEnabled,
+} from "./session-tail-cache.js";
 import { projectRetainedAttachments } from "./attachment-retention.js";
 import { extractMentionAllowedRoots } from "../prompts/file-mentions.js";
 import { seedFileMentionAttachmentSessionReads } from "./file-mention-session-reads.js";
@@ -140,7 +179,13 @@ import {
   isTransientProviderError,
   isWithheldMaxOutputTokens,
 } from "../recovery/api-errors.js";
-import { abortableSleep, reconnectWithBackoff } from "../recovery/reconnection.js";
+import { waitForProviderRetry } from "../recovery/provider-wait.js";
+import { abortableSleep, rateLimitRetryNotice, reconnectWithBackoff } from "../recovery/reconnection.js";
+import {
+  STREAM_RETRY_WINDOW_MS,
+  STREAM_STALL_RETRY_BUDGET_MS,
+  StreamProgressError,
+} from "../llm/stream-progress.js";
 import {
   DEFAULT_PROVIDER_OUTAGE_RETRY_MS,
   DEFAULT_PROVIDER_OUTAGE_WAIT_MS,
@@ -151,14 +196,15 @@ import {
   resetRecoveryReentriesAfterProgress,
 } from "../recovery/fallback-ladder.js";
 import * as planModeHelpers from "./plan-mode.js";
-import type { ResponseItem } from "./rollout-item.js";
 import type { Session } from "./session.js";
 import {
-  llmMessageToCheckpointResponseItem,
+  captureDurableResponseItem,
   llmMessageToDurableResponseItem,
 } from "./message-history-conversion.js";
+import { checkpointPrefixTrackerFor } from "./checkpoint-prefix-tracker.js";
 import {
   toTurnContextItem,
+  modelContextWindow,
   type TurnContext,
   type TurnContextItem,
 } from "./turn-context.js";
@@ -169,10 +215,11 @@ import type {
   RunningTask,
   TurnAbortReason,
 } from "./tasks.js";
-import { emitError, emitWarning } from "./event-log.js";
+import { emitError, emitWarning, type EventMsg } from "./event-log.js";
 import {
   DEADLINE_REACHED_CAUSE,
   DEADLINE_REACHED_MESSAGE,
+  RunDeadlineReachedError,
   armRunDeadline,
   claimDeadlineReserveAnnouncement,
   deadlineRemainingMs,
@@ -199,10 +246,8 @@ import {
   resolveDurableTurnsConfig,
   sideEffectHaltMessage,
 } from "./durable-turns.js";
-import {
-  DURABLE_CHECKPOINT_WRITE_VERSION,
-  computeCheckpointPrefixHashV3,
-} from "./durable-checkpoint-reader.js";
+import { resumedToolCallResultContent } from "./recovery-tool-result.js";
+import { DURABLE_CHECKPOINT_WRITE_VERSION } from "./durable-checkpoint-reader.js";
 import {
   createToolResultIntegrity,
   verifyToolResultIntegrity,
@@ -241,6 +286,7 @@ import {
   isRetryableStreamError,
   streamRetryErrorStatus,
   streamRetryNoticeMessage,
+  isStreamProgressStop,
   suppressInterruptedStreamToolHistory,
   type InterruptedStreamHistoryState,
 } from "./run-turn-stream-retry.js";
@@ -250,6 +296,7 @@ import {
   prepareAgenCTurnContext,
 } from "./run-turn-query-messages.js";
 import {
+  catalogIncludesTool,
   extractLastUserText,
   placeRetainedAttachments,
 } from "./run-turn-attachments.js";
@@ -257,17 +304,23 @@ import {
   buildSamplingRequestContract,
   builtTools,
   discoverDirectMcpToolMentions,
-  enforcePlanModeToolBoundary,
   snapshotSamplingRequestContract,
 } from "./run-turn-sampling-request.js";
 import {
-  getActiveContextTokenUsage,
+  emitStructuralCompactionDecline,
   getAutoCompactTokenLimit,
   getPreSamplingAutoCompactTokenLimit,
   runAutoCompact,
   runPreSamplingCompact,
+  type StructuralCompactionDecline,
 } from "./run-turn-compaction.js";
-import { compactionExhaustedReasonText } from "../services/compact/ladder.js";
+import { fitToolResultsToBudget, type ContextFitResult } from "./request-context-fit.js";
+import { skillInvocationRequestModel } from "./skill-invocation.js";
+import { permissionInstructionsStateAutonomy } from "./permission-instructions.js";
+import { LIGHT_MEMORY_RULES_MARKER, MEMORY_RULES_MARKER } from "../memory/memdir.js";
+import { resolveMemoryOnRequest } from "../prompts/system-prompt.js";
+import { usesLocalToolProfile } from "../llm/wire/capability-gating.js";
+import { logForDebugging } from "../utils/debug.js";
 
 // Declarations that moved to the run-turn-* sibling modules. Re-exported so
 // every importer of run-turn.js keeps its surface.
@@ -294,7 +347,21 @@ export type {
   AutoCompactImpl,
 } from "./run-turn-compaction.js";
 
+import { taskBudgetOf, continueInteractiveTaskBudget, interactiveTaskBudget } from "./task-budget.js";
+import { StepLimitTrail, stepLimitReminder, stepLimitWrapup, STEP_LIMIT_WRAPUP_INSTRUCTION } from "./step-limit-wrapup.js";
+
 export interface RunTurnOptions {
+  /**
+   * Read at each provider failure, with that failure. True while a live child
+   * routing supervisor could still restart this task on another provider for
+   * it: the failure then ends the turn without the retry ladder, stall retry
+   * or outage wait. Otherwise the ordinary retries apply.
+   */
+  readonly childRoutingOwnsRetries?: (error: unknown) => boolean;
+  /** Explicit output contract; never inferred from user prose. */
+  readonly exactOutput?: boolean;
+  /** Only unattended child tasks opt in; interactive turns retain their lifecycle. */
+  readonly stepLimitWrapup?: { readonly maxModelCalls?: number };
   readonly systemPrompt?: string;
   /** Classifies a supplemental prompt without allowing it to replace core instructions. */
   readonly systemPromptTrust?: "trusted_internal" | "workspace_role";
@@ -398,18 +465,24 @@ class RegularTurnTask implements SessionTask {
 
 /**
  * The transcript text for a turn the user ended by denying approval. It
- * says what was denied and, for a denied unsandboxed retry, that the call
- * had already run once inside the sandbox.
+ * says what was denied and, for a denied run without the sandbox, what the
+ * sandbox did first: refused the call before it ran (the runtime gate), or
+ * blocked it after it had started inside the sandbox.
  */
 function approvalDeniedExplanation(
   denied: readonly { readonly toolName: string; readonly metadata?: Record<string, unknown> }[],
 ): string {
-  const names = (stage: "before_execution" | "sandbox_escalation") => [
+  type Outcome = "before_execution" | "refused_before_running" | "blocked_while_running";
+  const outcome = (metadata: Record<string, unknown> | undefined): Outcome =>
+    metadata?.approvalDeniedStage !== "sandbox_escalation"
+      ? "before_execution"
+      : metadata.approvalDeniedSandboxRefusal === "before_running"
+        ? "refused_before_running"
+        : "blocked_while_running";
+  const names = (wanted: Outcome) => [
     ...new Set(
       denied
-        .filter((result) =>
-          (result.metadata?.approvalDeniedStage === "sandbox_escalation") ===
-          (stage === "sandbox_escalation"))
+        .filter((result) => outcome(result.metadata) === wanted)
         .map((result) => result.toolName),
     ),
   ];
@@ -420,11 +493,20 @@ function approvalDeniedExplanation(
       `Approval was denied for ${beforeExecution.join(", ")}. The turn stopped without running the denied action.`,
     );
   }
-  const retried = names("sandbox_escalation");
-  if (retried.length > 0) {
+  const refused = names("refused_before_running");
+  if (refused.length > 0) {
+    const [subject, object] = refused.length === 1 ? ["it", "it"] : ["they", "them"];
     sentences.push(
-      `Approval was denied to run ${retried.join(", ")} again without the sandbox. ` +
-        `${retried.join(", ")} already ran once inside the sandbox, which blocked it; ` +
+      `Approval was denied to run ${refused.join(", ")} without the sandbox. ` +
+        `The sandbox refused ${refused.join(", ")} before ${subject} ran, so ${subject} changed nothing, ` +
+        `and the turn stopped without running ${object} outside the sandbox.`,
+    );
+  }
+  const blocked = names("blocked_while_running");
+  if (blocked.length > 0) {
+    sentences.push(
+      `Approval was denied to run ${blocked.join(", ")} again without the sandbox. ` +
+        `${blocked.join(", ")} already ran once inside the sandbox, which blocked it; ` +
         "anything that attempt changed before the block remains, and the turn stopped without the unsandboxed retry.",
     );
   }
@@ -463,23 +545,6 @@ function mergeSignals(
   return { signal: merged.signal, dispose };
 }
 
-function cumulativeUsage(acc: LLMUsage, next: LLMUsage | undefined): LLMUsage {
-  if (!next) return acc;
-  return {
-    promptTokens: acc.promptTokens + (next.promptTokens ?? 0),
-    completionTokens: acc.completionTokens + (next.completionTokens ?? 0),
-    totalTokens: acc.totalTokens + (next.totalTokens ?? 0),
-    cachedInputTokens:
-      (acc.cachedInputTokens ?? 0) + (next.cachedInputTokens ?? 0),
-    cacheCreationInputTokens:
-      (acc.cacheCreationInputTokens ?? 0) +
-      (next.cacheCreationInputTokens ?? 0),
-    reasoningOutputTokens:
-      (acc.reasoningOutputTokens ?? 0) + (next.reasoningOutputTokens ?? 0),
-    webSearchRequests:
-      (acc.webSearchRequests ?? 0) + (next.webSearchRequests ?? 0),
-  };
-}
 
 function sealToolResultMessage(message: LLMMessage, runId: string): LLMMessage {
   if (message.role !== "tool") {
@@ -522,10 +587,18 @@ function sealToolResultMessage(message: LLMMessage, runId: string): LLMMessage {
   };
 }
 
-function requireSealedToolResult(message: ResponseItem): void {
-  if (message.role === "tool" && message.toolResultIntegrity === undefined) {
-    throw new Error("checkpoint v2 requires every tool result to be sealed");
-  }
+/** A bounded stop's explanation becomes the turn's last words and a warning. */
+function recordBoundedStopExplanation(
+  state: TurnState,
+  session: Session,
+  cause: string,
+  explanation: string,
+): void {
+  state.messages.push({ role: "assistant", content: explanation });
+  session.emit({
+    id: session.nextInternalSubId(),
+    msg: { type: "warning", payload: { cause, message: explanation } },
+  });
 }
 
 function terminalToStopReason(
@@ -534,10 +607,12 @@ function terminalToStopReason(
   switch (reason) {
     case "completed":
     case "max_turns":
+    case "task_budget":
     case "max_budget_usd":
     case "cancelled":
     case "no_progress": // honest mapping, NOT default→"error" (would mask it as a crash)
     case "effect_review_required":
+    case "exec_unavailable":
     case "deadline_reached":
       return reason;
     default:
@@ -700,6 +775,7 @@ function modelImagePolicy(
   const provider = session.services.provider.name;
   const requested =
     state.pendingAdmissionFallback?.toModel ??
+    skillInvocationRequestModel(session, ctx) ??
     session.config?.model ??
     ctx.config.model ??
     ctx.modelInfo.slug;
@@ -758,6 +834,88 @@ function reportWithheldImages(
           reasons.join(", "),
       },
     },
+  });
+}
+
+function projectSamplingImages(
+  state: TurnState,
+  ctx: TurnContext,
+  session: Session,
+  currentConfig: AgenCConfig,
+): void {
+  // Leave out every image the selected model must not receive: all of them
+  // when the registry knows the model is text-only, and any image this
+  // provider and model refused earlier in this session. Before the byte
+  // budget, so the budget counts only images that are sent.
+  const imagePolicy = modelImagePolicy(
+    session,
+    ctx,
+    state,
+    currentConfig,
+  );
+  rememberRequestImageRoute(state, imagePolicy.route);
+  // A refusal matters only while its image can be sent again.
+  pruneRejectedImages(session, [state.messages, state.messagesForQuery]);
+  const withheldForModel = withholdImagesForModel(
+    state.messagesForQuery,
+    imagePolicy,
+    rejectedImagesFor(session, imagePolicy.route),
+  );
+  state.messagesForQuery = withheldForModel.messages;
+
+  // Bound the fully assembled query, including fresh image mentions from
+  // attachment producers. Durable history and retained attachments keep
+  // every image; only this request projection changes.
+  const imageProvider = ctx.modelProviderId ?? session.services.provider.name;
+  const imageBudgetBytes = resolveContextImageBudgetBytes(
+    session.services.userShell?.childEnvironment ?? process.env,
+    imageProvider,
+  );
+  const offeredImages = state.messagesForQuery;
+  const boundedImages = boundContextImagesForProvider(
+    offeredImages,
+    imageBudgetBytes,
+    imageProvider,
+    contextImageShownBefore(session),
+  );
+  if (boundedImages.omitted > 0) {
+    state.messagesForQuery = boundedImages.messages;
+    const tracked = state as TurnState & { contextImagesOmitted?: number };
+    if (tracked.contextImagesOmitted !== boundedImages.omitted) {
+      tracked.contextImagesOmitted = boundedImages.omitted;
+      session.emit({
+        id: session.nextInternalSubId(),
+        msg: {
+          type: "warning",
+          payload: {
+            cause: "context_images_omitted",
+            message:
+              `${boundedImages.omitted} inline image(s) left out of the request: ` +
+              `${Math.round(boundedImages.totalBytes / 1024)} KB of images exceeded the ` +
+              `${Math.round(imageBudgetBytes / 1024)} KB budget (${CONTEXT_IMAGE_BUDGET_ENV}); ` +
+              `${Math.round(boundedImages.retainedBytes / 1024)} KB ` +
+              (preservesQueryPrefix(imageProvider) ? "kept, the current turn's images first" : "of the newest kept"),
+          },
+        },
+      });
+    }
+  }
+
+  // A tool-result image whose bytes are not a complete image is refused by
+  // every provider, and because tool results are replayed, by every request
+  // after it. After the budget, so only images still on the wire are decoded.
+  const boundedForQuery = state.messagesForQuery;
+  const withheldUndecodable = withholdUndecodableToolImages(
+    state.messagesForQuery,
+  );
+  state.messagesForQuery = withheldUndecodable.messages;
+  // Evidence for a later compaction notice: which images this request would
+  // show the model or name in a budget notice.
+  rememberPreparedContextImages(session, offeredImages, boundedForQuery, state.messagesForQuery);
+  reportWithheldImages(session, state, {
+    unsupported: withheldForModel.unsupported,
+    rejected: withheldForModel.rejected,
+    undecodable: withheldUndecodable.undecodable,
   });
 }
 
@@ -835,6 +993,26 @@ async function prepareSamplingRequestBoundary(
   discoverDirectMcpToolMentions(session, userInput);
   const attachments = await getAttachments({
     sessionKey: session,
+    lightMode: session.services.runtimeOptions?.lightMode === true,
+    lightPrint: isLightPrintRun(session.services.runtimeOptions, session.services.providerEnvironment),
+    autonomyStatedInPermissions: permissionInstructionsStateAutonomy(
+      session,
+      samplingContext,
+      permissionContext,
+      state.modelInstructions,
+    ),
+    // An interactive Light or standard session whose prompt was assembled with
+    // empty memory has no memory rules in its fixed prefix (memory/memdir.ts).
+    // The compact and coordinator heads carry no memory rules at all.
+    ...(session.services.runtimeOptions?.nonInteractive !== true &&
+      (session.services.runtimeOptions?.lightMode === true ||
+        (ctx.config.coordinatorMode !== true && !usesLocalToolProfile(ctx.modelProviderId))) &&
+      !state.modelInstructions.includes(LIGHT_MEMORY_RULES_MARKER) &&
+      !state.modelInstructions.includes(MEMORY_RULES_MARKER)
+      ? { memoryOnRequest: () => resolveMemoryOnRequest(session, ctx.cwd) }
+      : {}),
+    lightInstructionFilesLoaded: state.modelInstructions.includes(LIGHT_LOADED_INSTRUCTIONS_NOTE),
+    ...(lightWorkspaceFilesFor(session, ctx) ? { lightWorkspaceFiles: true } : {}),
     admittedMemorySelector: createAdmittedMemorySelector(session),
     // Producers hold only an opaque session key, so what they decide is
     // invisible to an operator unless they can report it. Routed to the
@@ -852,7 +1030,9 @@ async function prepareSamplingRequestBoundary(
     },
     userInput,
     loadedTools: builtTools(session, ctx),
+    catalogIncludes: (toolName) => catalogIncludesTool(session.services.registry, toolName),
     discoveredToolNames:
+      session.services.registry.getLoadedDeferredToolNames?.() ??
       session.services.registry.getDiscoveredToolNames?.() ?? new Set(),
     messages: state.messagesForQuery,
     permissionContext,
@@ -869,6 +1049,13 @@ async function prepareSamplingRequestBoundary(
       ? { fileMentionAllowedRoots }
       : {}),
     skillsManager: session.services.skillsManager,
+    ensureSkillTool: () => {
+      session.services.registry.discoverToolNames?.(["Skill"]);
+      return builtTools(session, ctx).some(tool => tool.function.name === "Skill");
+    },
+    ...(session.services.registry.toolPolicy !== undefined
+      ? { toolPolicy: session.services.registry.toolPolicy }
+      : {}),
     config: currentConfig,
     contextWindowTokens: ctx.modelInfo.contextWindow,
   });
@@ -877,7 +1064,8 @@ async function prepareSamplingRequestBoundary(
       session.conversationId,
       attachments,
     );
-    const attachmentMessages = attachmentsToMessages(attachments);
+    const attachmentMessages = attachmentsToMessages(attachments,
+      resolveLightRequest(session, session.services.provider.name) !== undefined);
     if (attachmentMessages.length > 0) {
       state.messagesForQuery = placeRetainedAttachments(
         state,
@@ -888,70 +1076,7 @@ async function prepareSamplingRequestBoundary(
   }
   state.attachmentsAnchoredForTurn = true;
 
-  // Leave out every image the selected model must not receive: all of them
-  // when the registry knows the model is text-only, and any image this
-  // provider and model refused earlier in this session. Before the byte
-  // budget, so the budget counts only images that are sent.
-  const imagePolicy = modelImagePolicy(
-    session,
-    samplingContext,
-    state,
-    currentConfig,
-  );
-  rememberRequestImageRoute(state, imagePolicy.route);
-  // A refusal matters only while its image can be sent again.
-  pruneRejectedImages(session, [state.messages, state.messagesForQuery]);
-  const withheldForModel = withholdImagesForModel(
-    state.messagesForQuery,
-    imagePolicy,
-    rejectedImagesFor(session, imagePolicy.route),
-  );
-  state.messagesForQuery = withheldForModel.messages;
-
-  // Bound the fully assembled query, including fresh image mentions from
-  // attachment producers. Durable history and retained attachments keep
-  // every image; only this request projection changes.
-  const imageBudgetBytes = resolveContextImageBudgetBytes(
-    session.services.userShell?.childEnvironment ?? process.env,
-  );
-  const boundedImages = boundContextImageBytes(
-    state.messagesForQuery,
-    imageBudgetBytes,
-  );
-  if (boundedImages.omitted > 0) {
-    state.messagesForQuery = boundedImages.messages;
-    const tracked = state as TurnState & { contextImagesOmitted?: number };
-    if (tracked.contextImagesOmitted !== boundedImages.omitted) {
-      tracked.contextImagesOmitted = boundedImages.omitted;
-      session.emit({
-        id: session.nextInternalSubId(),
-        msg: {
-          type: "warning",
-          payload: {
-            cause: "context_images_omitted",
-            message:
-              `${boundedImages.omitted} inline image(s) left out of the request: ` +
-              `${Math.round(boundedImages.totalBytes / 1024)} KB of images exceeded the ` +
-              `${Math.round(imageBudgetBytes / 1024)} KB budget (${CONTEXT_IMAGE_BUDGET_ENV}); ` +
-              `${Math.round(boundedImages.retainedBytes / 1024)} KB of the newest kept`,
-          },
-        },
-      });
-    }
-  }
-
-  // A tool-result image whose bytes are not a complete image is refused by
-  // every provider, and because tool results are replayed, by every request
-  // after it. After the budget, so only images still on the wire are decoded.
-  const withheldUndecodable = withholdUndecodableToolImages(
-    state.messagesForQuery,
-  );
-  state.messagesForQuery = withheldUndecodable.messages;
-  reportWithheldImages(session, state, {
-    unsupported: withheldForModel.unsupported,
-    rejected: withheldForModel.rejected,
-    undecodable: withheldUndecodable.undecodable,
-  });
+  projectSamplingImages(state, samplingContext, session, currentConfig);
 
   // Remaining run budget on each tool result (#2503), fixed when the result
   // completed so its bytes never change between requests. Projection only.
@@ -962,22 +1087,13 @@ async function prepareSamplingRequestBoundary(
     );
   }
 
-  const request = buildSamplingRequestContract(state, session, samplingContext, permissionContext);
-  const swarmToolChoice = claimRequiredSwarmToolChoice({
-    trackingState: getAttachmentTrackingState(session),
-    turnId: ctx.subId,
-    subagentDepth: ctx.depth,
-    planMode: planModeHelpers.isPlanMode(samplingContext),
-    toolNames: request.tools.map((tool) => tool.function.name),
-  });
+  const request = buildSamplingRequestContract(state, session, samplingContext, permissionContext, true);
+  state.samplingRequestMaxOutputTokens = request.maxOutputTokens;
 
   return {
     kind: "request",
     samplingContext,
-    request: snapshotSamplingRequestContract({
-      ...request,
-      ...(swarmToolChoice !== undefined ? { toolChoice: swarmToolChoice } : {}),
-    }),
+    request: snapshotSamplingRequestContract(request),
   };
 }
 
@@ -1004,6 +1120,7 @@ async function tryRunSamplingRequest(
   signal: AbortSignal,
   events: PhaseEvent[],
   assistantOutputSink?: AssistantOutputStreamSink,
+  stallRetryStarted = false,
 ): Promise<SamplingRequestResult> {
   // Plan-mode stream state (T11). When the turn's collaboration mode is
   // `plan`, stash per-turn plan-mode bookkeeping on turn-state so the
@@ -1031,7 +1148,6 @@ async function tryRunSamplingRequest(
       signal,
       assistantOutputSink,
     );
-    enforcePlanModeToolBoundary(state, ctx, request, session.permissionModeRegistry.current().mode);
   } catch (error) {
     if (error instanceof StreamModelError) {
       streamModelError = error;
@@ -1068,6 +1184,18 @@ async function tryRunSamplingRequest(
     }
   }
 
+  return finishSamplingRequest(state, ctx, session, signal, events, streamModelError, stallRetryStarted);
+}
+
+async function finishSamplingRequest(
+  state: TurnState,
+  ctx: TurnContext,
+  session: Session,
+  signal: AbortSignal,
+  events: PhaseEvent[],
+  streamModelError: StreamModelError | null = null,
+  stallRetryStarted = false,
+): Promise<SamplingRequestResult> {
   // T8: stash any wire-layer error on state for the recovery ladder
   // to consume. FallbackTriggeredError + stream_idle + provider 5xx
   // all become stream errors here; the ladder classifies them via
@@ -1089,6 +1217,12 @@ async function tryRunSamplingRequest(
 
   // Phase 3: post-sample recovery. Always runs — even on stream
   // error — so the ladder can decide between recovery vs terminal.
+  // Progress stops have their own one-retry bound. No fallback trigger may
+  // swallow them or errors from their retry and restart the recovery ladder.
+  if (streamModelError && (stallRetryStarted || isStreamProgressStop(streamModelError))) {
+    throw streamModelError;
+  }
+  if (streamModelError && taskBudgetOf(session)?.reached) throw streamModelError;
   await postSampleRecovery(state, ctx, session, signal);
 
   // If recovery applied a transition (any of I-10's triggers fired),
@@ -1189,11 +1323,12 @@ async function runSamplingRequest(
   events: PhaseEvent[],
   querySource: string,
   assistantOutputSink?: AssistantOutputStreamSink,
-  beforeDispatch?: (request: StreamModelRequestContract) => Promise<boolean>,
+  beforeDispatch?: (request: StreamModelRequestContract) => Promise<boolean | StreamModelRequestContract>,
   beforeOutageRetry?: () => void,
+  childRoutingOwnsRetries?: (error: unknown) => boolean,
+  checkpointPolicyIntent?: () => void,
+  recordTransportFailure?: (failure: ReturnType<typeof transportFailureOf>) => void,
 ): Promise<SamplingRequestResult> {
-  const trackingState = getAttachmentTrackingState(session);
-  const previousSwarmChoiceTurnId = trackingState.lastSwarmSpawnToolChoiceTurnId;
   let prepared = await prepareSamplingRequestBoundary(
     state,
     ctx,
@@ -1203,141 +1338,400 @@ async function runSamplingRequest(
     querySource,
   );
   if (prepared.kind === "terminal") return prepared.result;
-  if (beforeDispatch !== undefined && !(await beforeDispatch(prepared.request))) {
-    if (trackingState.lastSwarmSpawnToolChoiceTurnId === ctx.subId) {
-      trackingState.lastSwarmSpawnToolChoiceTurnId = previousSwarmChoiceTurnId;
+  if (beforeDispatch !== undefined) {
+    // `false`: history changed, prepare again. A request object: dispatch
+    // this fitted projection (tool results shortened) instead.
+    let admitted = await beforeDispatch(prepared.request);
+    if (admitted === false) {
+      prepared = await prepareSamplingRequestBoundary(
+        state, ctx, session, signal, events, querySource,
+      );
+      if (prepared.kind === "terminal") return prepared.result;
+      admitted = await beforeDispatch(prepared.request);
+      if (admitted === false) {
+        throw new DeferredCompactionError("Compaction could not produce an admissible request.");
+      }
     }
-    prepared = await prepareSamplingRequestBoundary(
-      state, ctx, session, signal, events, querySource,
-    );
-    if (prepared.kind === "terminal") return prepared.result;
-    if (!(await beforeDispatch(prepared.request))) {
-      throw new DeferredCompactionError("Compaction could not produce an admissible request.");
+    if (admitted !== true) prepared = { ...prepared, request: admitted };
+  }
+  state.samplingRequestMaxOutputTokens = prepared.request.maxOutputTokens;
+  rememberSentContextImages(session, prepared.request.input, state.messages);
+  const samplingContext = prepared.samplingContext;
+  const previousSample = state.reasoningCapPolicy?.sample;
+  const samplingModel = skillInvocationRequestModel(session, samplingContext) ??
+    session.config?.model ?? samplingContext.modelInfo.slug;
+  const reasoningCapSample = admitReasoningCapSample(state, {
+    policy: session.config?.reasoningCapPolicy,
+    provider: session.services.provider.name,
+    model: samplingModel,
+  });
+  const request = reasoningCapSample
+    ? { ...prepared.request, reasoningCapSample, reasoningCapTarget: {
+        provider: session.services.provider.name, model: samplingModel,
+      } }
+    : prepared.request;
+  if (reasoningCapSample) {
+    // Commit the independent logical identity and consumed intent before any I/O.
+    // Rollout-less/ephemeral sessions retain in-memory retry stability only.
+    checkpointPolicyIntent?.();
+    if (reasoningCapSample.kind === "extra" && previousSample?.id !== reasoningCapSample.id) {
+      session.emit({ id: session.nextInternalSubId(), msg: { type: "warning", payload: {
+        cause: "reasoning_cap_policy",
+        message: "Reasoning hit the limit twice. Continuing for one step without extended thinking.",
+        details: { policy: "streak2", provider: session.services.provider.name,
+          model: samplingModel,
+          sampleId: reasoningCapSample.id, remainingExtension: 1,
+          configuredEffort: resolveMainLoopReasoningEffort(session, samplingContext) ?? "default" },
+      } } });
     }
   }
-  const request = prepared.request;
-  const samplingContext = prepared.samplingContext;
 
   const outage = providerOutagePolicy(session);
+  const supervisorOwnsRetry = (error: unknown): boolean => {
+    try { return childRoutingOwnsRetries?.(error) === true; } catch { return false; }
+  };
   let waitedMs = 0;
   let outageRetries = 0;
-  for (;;) {
-    let retryBlocked = false;
-    const outcome = await reconnectWithBackoff<SamplingRequestResult>({
-      session,
-      signal,
-      // One initial provider call plus the five recovery-ladder reservations.
-      // The reservation hook remains authoritative when another recovery path
-      // has already consumed part of the shared A1 ladder.
-      maxAttempts: MAX_RECOVERY_REENTRIES + 1,
-      attempt: () =>
-        tryRunSamplingRequest(
-          state,
-          samplingContext,
-          session,
-          request,
-          signal,
-          events,
-          assistantOutputSink,
-        ),
-      isTransient: isTransientSamplingError,
-      onTransientRetry: async (attempt, err) => {
-        const blockedReason = interruptedStreamRetryBlockReason(state, session);
-        if (blockedReason !== null) {
-          retryBlocked = true;
-          suppressInterruptedStreamToolHistory(state);
-          cancelQueuedInterruptedTools(state);
+  let transportAttempts = 0;
+  let lastTransportFailure: ReturnType<typeof transportFailureOf>;
+  const recoveryStartedAt = Date.now();
+  const recoveryReceipt = (outcome: string, error?: unknown): void => {
+    const failure = transportFailureOf(error) ?? lastTransportFailure;
+    if (failure === undefined) return;
+    lastTransportFailure = failure;
+    recordTransportFailure?.(failure);
+    const deadline = runDeadlineOf(session);
+    session.emit({ id: session.nextInternalSubId(), msg: { type: "warning", payload: {
+      cause: "transport_recovery", turnId: ctx.subId,
+      message: `Model transport recovery: ${outcome}.`,
+      details: { outcome, category: failure.category, status: failure.status ?? null,
+        attempts: transportAttempts, elapsedMs: Math.max(0, Date.now() - recoveryStartedAt),
+        remainingDeadlineMs: deadline ? Math.max(0, deadlineRemainingMs(deadline)) : null,
+        completedToolCallIds: state.completedToolResults.map(result => result.callId).join(","),
+        toolReplay: false },
+    } } }, { durable: true });
+  };
+  let stallRetryStarted = false;
+  const stallRetryController = new AbortController();
+  signal = AbortSignal.any([signal, stallRetryController.signal]);
+  let stallRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    for (;;) {
+      const retryDeadline = runDeadlineOf(session);
+      let retryBlocked = false;
+      let retryBlockMessage: string | undefined;
+      const blockInterruptedRetry = (error: unknown): boolean => {
+        if (retryBlocked) return true;
+        // Freeze undispatched work before the safety snapshot and any await.
+        cancelQueuedInterruptedTools(state);
+        const blockedReason = interruptedStreamRetryBlockReason(state, error);
+        if (blockedReason === null) return false;
+        retryBlocked = true;
+        recoveryReceipt("blocked_by_dispatched_tool", error);
+        retryBlockMessage = `The model stream disconnected; automatic retry stopped because ${blockedReason}. Type continue and press Enter to resume from the recorded tool results.`;
+        suppressInterruptedStreamToolHistory(state);
+        emitError(session, session.nextInternalSubId(), {
+          cause: "stream_disconnected",
+          message: retryBlockMessage,
+          provider: session.services.provider.name,
+          status: streamRetryErrorStatus(error),
+          streamError: true,
+        });
+        return true;
+      };
+      const outcome = await reconnectWithBackoff<SamplingRequestResult>({
+        session,
+        signal,
+        // One initial provider call plus the five recovery-ladder reservations.
+        // The reservation hook remains authoritative when another recovery path
+        // has already consumed part of the shared A1 ladder.
+        maxAttempts: MAX_RECOVERY_REENTRIES + 1,
+        giveUpMs: Math.max(1, Math.min(STREAM_RETRY_WINDOW_MS,
+          retryDeadline ? deadlineRemainingMs(retryDeadline) : STREAM_RETRY_WINDOW_MS)),
+        attempt: () => {
+          if (retryDeadline && deadlineRemainingMs(retryDeadline) <= 0) {
+            throw new StreamModelError(new RunDeadlineReachedError(retryDeadline.at));
+          }
+          transportAttempts += 1;
+          return tryRunSamplingRequest(
+            state,
+            samplingContext,
+            session,
+            request,
+            signal,
+            events,
+            assistantOutputSink,
+            stallRetryStarted,
+          );
+        },
+        isTransient: isTransientSamplingError,
+        onTransientRetry: async (attempt, err) => {
+          recoveryReceipt("interrupted", err);
+          // The routing supervisor retries this task on another provider.
+          if (supervisorOwnsRetry(err)) return false;
+          // A stopped stream gets at most one new physical request, including
+          // when that retry fails for a different transient reason.
+          if (stallRetryStarted) return false;
+          const progressStop = isStreamProgressStop(err);
+          if (blockInterruptedRetry(err)) return false;
+          const reservation = await reserveRecoveryReentry(session, state, {
+            triggerName: "reconnect",
+          });
+          if (reservation.kind !== "reserved") {
+            // The fast ladder is spent. Whether the turn now waits for the
+            // provider or ends is decided below, once the outcome is known.
+            return false;
+          }
+          cleanupInterruptedStreamAttempt(state, session, err);
+          if (progressStop) {
+            stallRetryStarted = true;
+            session.resetProviderIncrementalState();
+            stallRetryTimer = setTimeout(() => {
+              stallRetryController.abort(new StreamProgressError(
+                session.services.provider.name, "stream_retry_budget",
+              ));
+            }, STREAM_STALL_RETRY_BUDGET_MS);
+            stallRetryTimer.unref?.();
+          }
           emitError(session, session.nextInternalSubId(), {
             cause: "stream_disconnected",
-            message: `Stream interrupted after streamed tool work; ${blockedReason}.`,
+            message: streamRetryNoticeMessage(
+              err,
+              progressStop ? 1 : attempt,
+              progressStop ? 2 : MAX_RECOVERY_REENTRIES + 1,
+            ),
             provider: session.services.provider.name,
             status: streamRetryErrorStatus(err),
             streamError: true,
           });
-          return false;
-        }
-        const reservation = await reserveRecoveryReentry(session, state, {
-          triggerName: "reconnect",
-        });
-        if (reservation.kind !== "reserved") {
-          // The fast ladder is spent. Whether the turn now waits for the
-          // provider or ends is decided below, once the outcome is known.
-          return false;
-        }
-        cleanupInterruptedStreamAttempt(state, session, err);
-        emitError(session, session.nextInternalSubId(), {
-          cause: "stream_disconnected",
-          message: streamRetryNoticeMessage(
-            err,
-            attempt,
-            MAX_RECOVERY_REENTRIES + 1,
-          ),
-          provider: session.services.provider.name,
-          status: streamRetryErrorStatus(err),
-          streamError: true,
-        });
-        return true;
-      },
-    });
+          return true;
+        },
+      });
 
-    if (outcome.kind === "ok") return outcome.value;
-    if (outcome.kind === "aborted") {
-      throw samplingAbortError(signal, outcome.reason);
-    }
-    // The fast ladder is exhausted. A provider that is down for minutes is
-    // not the turn's fault (#2212): wait with a slow backoff and try again,
-    // within the operator's patience, unless retrying is unsafe.
-    const lastError = outcome.lastError;
-    const delayMs = providerOutageDelayMs(outage.retryMs, outageRetries);
-    const canWait =
-      !retryBlocked &&
-      outage.waitMs > 0 &&
-      waitedMs + delayMs <= outage.waitMs &&
-      isTransientSamplingError(lastError);
-    if (!canWait) {
-      if (!retryBlocked) {
-        suppressInterruptedStreamToolHistory(state);
-        cancelQueuedInterruptedTools(state);
+      if (outcome.kind === "ok") {
+        recoveryReceipt("recovered");
+        recordTransportFailure?.(undefined);
+        return outcome.value;
       }
-      if (lastError instanceof Error) throw lastError;
-      throw new Error(`stream_retries_exhausted: ${String(lastError)}`);
+      if (outcome.kind === "aborted") {
+        recoveryReceipt("aborted");
+        throw samplingAbortError(signal, outcome.reason);
+      }
+      // The fast ladder is exhausted. A provider that is down for minutes is
+      // not the turn's fault (#2212): wait with a slow backoff and try again,
+      // within the operator's patience, unless retrying is unsafe.
+      const lastError = outcome.lastError;
+      // A bounded progress retry or routing supervisor may skip the retry
+      // hook. Apply the dispatch guard before a possible slow outage retry.
+      if (isTransientSamplingError(lastError)) blockInterruptedRetry(lastError);
+      const delayMs = providerOutageDelayMs(outage.retryMs, outageRetries);
+      const canWait =
+        !supervisorOwnsRetry(lastError) &&
+        !retryBlocked &&
+        !stallRetryStarted &&
+        !isStreamProgressStop(lastError) &&
+        outage.waitMs > 0 &&
+        outageRetries < MAX_RECOVERY_REENTRIES &&
+        waitedMs + delayMs <= outage.waitMs &&
+        (retryDeadline === undefined || delayMs < deadlineRemainingMs(retryDeadline)) &&
+        isTransientSamplingError(lastError);
+      if (!canWait) {
+        recoveryReceipt("exhausted", lastError);
+        if (!retryBlocked) {
+          suppressInterruptedStreamToolHistory(state);
+          cancelQueuedInterruptedTools(state);
+          if (!supervisorOwnsRetry(lastError) && isRetryableStreamError(lastError)) {
+            emitError(session, session.nextInternalSubId(), {
+              cause: "stream_disconnected",
+              message: "The model stream was interrupted and automatic retries stopped. Type continue and press Enter to resume.",
+              provider: session.services.provider.name,
+              streamError: true,
+            });
+          }
+        }
+        if (retryBlockMessage !== undefined) {
+          throw new Error(retryBlockMessage, { cause: lastError });
+        }
+        if (lastError instanceof Error) throw lastError;
+        throw new Error(`stream_retries_exhausted: ${String(lastError)}`);
+      }
+      outageRetries += 1;
+      waitedMs += delayMs;
+      cleanupInterruptedStreamAttempt(state, session, lastError);
+      const rateLimitNotice = rateLimitRetryNotice(lastError, delayMs);
+      await waitForProviderRetry({
+        session,
+        cause: rateLimitNotice !== undefined ? "provider_rate_limited" : "provider_outage_wait",
+        message: rateLimitNotice ??
+          (`${session.services.provider.name} is unavailable. ` +
+            `Retrying in ${Math.max(1, Math.ceil(delayMs / 1000))} s; ` +
+            `${Math.max(0, Math.round((outage.waitMs - waitedMs) / 60_000))} min of waiting left.`),
+        delayMs,
+        wait: () => abortableSleep(delayMs, signal),
+      });
+      if (signal.aborted) throw samplingAbortError(signal, "aborted");
+      // The fast recovery counter remains spent. This is a new physical sample,
+      // so persist a distinct identity without reusing its unknown reservation.
+      beforeOutageRetry?.();
     }
-    outageRetries += 1;
-    waitedMs += delayMs;
-    cleanupInterruptedStreamAttempt(state, session, lastError);
-    emitWarning(
-      session.eventLog,
-      session.nextInternalSubId(),
-      "provider_outage_wait",
-      `${session.services.provider.name} unavailable after ${outcome.attempts} attempt(s) ` +
-        `(${errorSummary(lastError)}); retry ${outageRetries} in ${Math.round(delayMs / 1000)} s, ` +
-        `${Math.max(0, Math.round((outage.waitMs - waitedMs) / 60_000))} min of waiting left`,
-    );
-    await abortableSleep(delayMs, signal);
-    if (signal.aborted) throw samplingAbortError(signal, "aborted");
-    // The fast recovery counter remains spent. This is a new physical sample,
-    // so persist a distinct identity without reusing its unknown reservation.
-    beforeOutageRetry?.();
+  } finally {
+    clearTimeout(stallRetryTimer);
   }
 }
 
 class DeferredCompactionError extends Error {}
 
-async function preparedRequestFitsContext(
+class PreparedCompactionFailure extends DeferredCompactionError {
+  constructor(readonly original: Error) {
+    super(original.message, { cause: original });
+  }
+}
+
+interface PreparedRequestContextPressure {
+  readonly fits: boolean;
+  readonly inputTokens: number;
+  readonly inputTokenLimit: number;
+  /** Input that still leaves the reply its working reserve (request fit target). */
+  readonly fitInputTokenLimit: number;
+  readonly windowTokens: number;
+}
+
+/** Bounded re-measurements while shortening one prepared request. */
+const CONTEXT_FIT_MAX_ATTEMPTS = 4;
+
+type PreparedRequestFit =
+  | {
+      readonly kind: "fitted";
+      readonly request: StreamModelRequestContract;
+      readonly pressure: PreparedRequestContextPressure;
+      readonly fit: ContextFitResult;
+    }
+  | { readonly kind: "too_small"; readonly pressure: PreparedRequestContextPressure };
+
+/**
+ * The last reduction before a prepared request is refused for its size (see
+ * request-context-fit.ts): shorten tool-result bodies of this outgoing
+ * request only, earlier results first, then the newest ones, until it fits
+ * with the reply's working reserve. When even the shortest form cannot keep
+ * that reserve, the minimum admissible reply room is accepted; below that the
+ * window is too small for the next reply. Durable history is never changed.
+ */
+async function fitPreparedRequestToContext(params: {
+  readonly request: StreamModelRequestContract;
+  readonly pressure: PreparedRequestContextPressure;
+  readonly session: Session;
+  readonly ctx: TurnContext;
+  readonly signal: AbortSignal;
+  readonly requestedModel: string;
+}): Promise<PreparedRequestFit> {
+  const original = params.pressure;
+  if (!Number.isFinite(original.inputTokens) || original.windowTokens <= 0 || original.inputTokens <= 0) {
+    return { kind: "too_small", pressure: original };
+  }
+  const historyPath = params.session.rolloutStore?.rolloutPath;
+  // Tokens to bytes at this request's own measured ratio, so the cut follows
+  // whichever counter (native or conservative fallback) admission uses.
+  const requestBytes = Buffer.byteLength(JSON.stringify(params.request.input), "utf8") +
+    Buffer.byteLength(params.request.baseInstructions, "utf8") +
+    Buffer.byteLength(JSON.stringify(params.request.tools), "utf8");
+  const bytesPerToken = Math.max(1, requestBytes / original.inputTokens);
+  const options = historyPath !== undefined ? { historyPath } : {};
+  const measure = async (bytes: number): Promise<Extract<PreparedRequestFit, { kind: "fitted" }> | undefined> => {
+    const fit = fitToolResultsToBudget(params.request.input, bytes, options);
+    if (fit.shortenedEarlier + fit.shortenedUnresolved === 0) return undefined;
+    const request: StreamModelRequestContract = { ...params.request, input: fit.messages };
+    const pressure = await preparedRequestContextPressure(
+      request, params.session, params.ctx, params.signal, params.requestedModel,
+    );
+    return { kind: "fitted", request, pressure, fit };
+  };
+  let pressure = original;
+  let bytesToFree = 0;
+  let last: Extract<PreparedRequestFit, { kind: "fitted" }> | undefined;
+  for (let attempt = 1; attempt <= CONTEXT_FIT_MAX_ATTEMPTS; attempt += 1) {
+    // Cut what the measured overflow needs, at most a few re-measurements.
+    // A request the counter cannot admit at all goes straight to the
+    // shortest form below.
+    if (!Number.isFinite(pressure.inputTokens)) break;
+    const overflowTokens = Math.max(1, pressure.inputTokens - pressure.fitInputTokenLimit);
+    bytesToFree = Math.min(Number.MAX_SAFE_INTEGER,
+      bytesToFree + Math.ceil(overflowTokens * bytesPerToken * 1.05) + 256);
+    const measured = await measure(bytesToFree);
+    if (measured === undefined) break;
+    last = measured;
+    pressure = measured.pressure;
+    if (pressure.inputTokens <= pressure.fitInputTokenLimit) return last;
+    if (measured.fit.exhausted) break;
+  }
+  // The reply's working reserve could not be kept: accept the minimum reply
+  // room before cutting more, then measure the shortest form, so the turn
+  // only fails when even that cannot fit.
+  if (last?.pressure.fits === true) return last;
+  if (last?.fit.exhausted !== true) {
+    const shortest = await measure(Number.MAX_SAFE_INTEGER);
+    if (shortest !== undefined) {
+      last = shortest;
+      if (shortest.pressure.fits) return shortest;
+    }
+  }
+  return { kind: "too_small", pressure: last?.pressure ?? original };
+}
+
+/** Tell the user, once per shortened dispatch, why tool output was cut. */
+function emitContextFitNotice(
+  session: Session,
+  fitted: Extract<PreparedRequestFit, { kind: "fitted" }>,
+  before: PreparedRequestContextPressure,
+): void {
+  const shortened = fitted.fit.shortenedEarlier + fitted.fit.shortenedUnresolved;
+  logForDebugging(
+    `context_fit_shortened results=${shortened} earlier=${fitted.fit.shortenedEarlier} ` +
+      `newest=${fitted.fit.shortenedUnresolved} freedBytes=${fitted.fit.freedBytes} ` +
+      `inputTokens=${before.inputTokens}->${fitted.pressure.inputTokens} window=${fitted.pressure.windowTokens}`,
+  );
+  session.emit({
+    id: session.nextInternalSubId(),
+    msg: {
+      type: "warning",
+      payload: {
+        cause: "context_fit_shortened",
+        message: `Shortened ${shortened} tool ${shortened === 1 ? "result" : "results"} to fit the context window. ` +
+          "The exact output is kept in the session history.",
+      },
+    },
+  });
+}
+
+function contextTooSmallMessage(pressure: PreparedRequestContextPressure, nonInteractive: boolean): string {
+  const needed = Number.isFinite(pressure.inputTokens)
+    ? `about ${Math.round(pressure.inputTokens).toLocaleString("en-US")} tokens`
+    : "more tokens than can be counted";
+  const window = pressure.windowTokens > 0
+    ? `the ${pressure.windowTokens.toLocaleString("en-US")}-token context window`
+    : "the context window";
+  return `The conversation is too large for the next reply: it needs ${needed}, more than ${window} ` +
+    "allows with room for a reply, even with every tool result shortened." +
+    (nonInteractive ? "" : " Run /compact to retry, start a new conversation with /clear, or use a model with a larger context window.");
+}
+
+async function preparedRequestContextPressure(
   request: StreamModelRequestContract,
   session: Session,
   ctx: TurnContext,
   signal: AbortSignal,
   requestedModel: string,
-): Promise<boolean> {
+  purpose: "dispatch" | "prompt_preflight" | "prompt_baseline" = "dispatch",
+): Promise<PreparedRequestContextPressure> {
+  signal.throwIfAborted();
   const configuredWindow = request.contextWindowTokens;
   if (configuredWindow === undefined || !Number.isFinite(configuredWindow) || configuredWindow <= 0) {
-    return false;
+    return { fits: false, inputTokens: Number.POSITIVE_INFINITY, inputTokenLimit: 0, fitInputTokenLimit: 0, windowTokens: 0 };
   }
   const window = Math.floor(configuredWindow);
   const provider = session.services.provider;
   const options = buildProviderOptions(request, ctx, signal, session);
   const profile = await provider.getExecutionProfile?.(options);
+  signal.throwIfAborted();
   const providerName = profile?.provider?.trim() || provider.name;
   const model = providerName !== provider.name
     ? providerLocalModelSlug(profile?.model?.trim() || requestedModel, providerName)
@@ -1356,11 +1750,34 @@ async function preparedRequestFitsContext(
       ? { providerExecutionHandle: profile.providerExecutionHandle }
       : {}),
   }, window);
-  const providerNativeTools = providerNativeToolsForAccounting(
-    provider, providerName, model, factoryOptions.extra ?? {}, accountingOptions,
-  );
   const accountingProjection = projectProviderAccountingRequest(provider, request.input, accountingOptions);
-  const accounting = await tokenAccountingService.count(createTokenAccountingRequest({
+  const providerNativeTools = accountingProjection.providerNativeTools ?? providerNativeToolsForAccounting(
+    provider, providerName, model, factoryOptions.extra ?? {}, accountingProjection.options,
+  );
+  const safetyBufferTokens = Math.max(0, Math.floor(profile?.contextSafetyBufferTokens ?? 0));
+  const inputTokenLimit = Math.max(0, window - Math.min(maxOutputTokens, MIN_ADMISSIBLE_OUTPUT_TOKENS) -
+    safetyBufferTokens);
+  // A shortened request keeps an eighth of the window (at least the minimum,
+  // at most the configured ceiling) for the reply, reasoning included.
+  const replyReserveTokens = Math.min(
+    maxOutputTokens > 0 ? maxOutputTokens : Number.POSITIVE_INFINITY,
+    Math.max(MIN_ADMISSIBLE_OUTPUT_TOKENS, Math.floor(window / 8)),
+  );
+  const fitInputTokenLimit = Math.max(0, window - replyReserveTokens - safetyBufferTokens);
+  if (purpose === "prompt_preflight") {
+    const bound = promptInputTokenByteBound(createTokenAccountingRequest({
+      provider: providerName, model,
+      messages: accountingProjection.messages,
+      options: accountingProjection.options,
+      providerNativeTools,
+      contextWindowTokens: window,
+      reservedOutputTokens: maxOutputTokens,
+    }));
+    if (bound !== undefined && bound <= inputTokenLimit) {
+      return { fits: true, inputTokens: bound, inputTokenLimit, fitInputTokenLimit, windowTokens: window };
+    }
+  }
+  const accountingRequest = createTokenAccountingRequest({
     provider: providerName,
     model,
     // Same scope as admission, so the compaction preflight and the admitted request see one calibrated estimate.
@@ -1379,19 +1796,47 @@ async function preparedRequestFitsContext(
     }),
     contextWindowTokens: window,
     reservedOutputTokens: maxOutputTokens,
-  }), {
-    ...(provider.tokenCountCapability !== undefined
+  });
+  // Deferring a remote counter must retain the locally provable byte cap.
+  // Both the input and empty-input baseline use the same canonical envelope,
+  // so an oversized fixed envelope is still left to final admission.
+  if (purpose !== "dispatch" && provider.tokenCountCapability !== undefined &&
+    provider.tokenCountCapability.runsLocally !== true) {
+    assertTokenAccountingRequestWithinByteLimit(accountingRequest, provider.tokenCountCapability);
+    return { fits: false, inputTokens: Number.POSITIVE_INFINITY, inputTokenLimit, fitInputTokenLimit, windowTokens: window };
+  }
+  const accounting = await tokenAccountingService.count(accountingRequest, {
+    ...(provider.tokenCountCapability !== undefined &&
+      (purpose === "dispatch" || provider.tokenCountCapability.runsLocally === true)
       ? { capability: provider.tokenCountCapability }
       : {}),
     signal,
   });
+  const compactionPolicy = getAutoCompactPolicyForEnvironment({ options: {
+    mainLoopModel: ctx.modelInfo.slug, contextWindowTokens: window,
+  } }, getSelectedProviderEnvironment());
+  if (purpose === "dispatch") recordPreparedContextPressure(session, {
+    provider: providerName, model,
+    inputTokens: accounting.inputTokens,
+    effectiveWindowTokens: compactionPolicy.effectiveWindowTokens,
+    autoCompactThresholdTokens: getPreSamplingAutoCompactTokenLimit(ctx) ?? compactionPolicy.compactionThresholdTokens,
+    reservedOutputTokens: accounting.reservedOutputTokens,
+    source: accounting.source,
+    measuredAtMs: Date.now(),
+  });
   // Admission may lower the output ceiling while retaining every input token.
   // Checking the nominal ceiling here would force compaction on requests the
   // actual provider boundary can safely admit, notably small Ollama windows.
-  return fitOutputReservationToContext(
-    accounting, window, maxOutputTokens,
-    profile?.contextSafetyBufferTokens ?? 0,
-  ) !== undefined;
+  return {
+    fits: fitOutputReservationToContext(
+      accounting, window, maxOutputTokens,
+      profile?.contextSafetyBufferTokens ?? 0,
+    ) !== undefined,
+    inputTokens: accounting.admissible ? accounting.inputTokens : Number.POSITIVE_INFINITY,
+    inputTokenLimit,
+    fitInputTokenLimit,
+    windowTokens: window,
+  };
 }
 
 function isTransientSamplingError(err: unknown): boolean {
@@ -1424,11 +1869,6 @@ function turnSignalAbortReason(reason: unknown): TurnAbortReason {
     default:
       return "interrupted";
   }
-}
-
-function errorSummary(err: unknown): string {
-  const text = err instanceof Error ? err.message : String(err);
-  return text.length > 160 ? `${text.slice(0, 157)}...` : text;
 }
 
 /**
@@ -1574,6 +2014,7 @@ export async function drainInFlight(
           toolName,
           result.content,
           classifyUntrustedToolResult(toolName, registryTool),
+          session.services.runtimeOptions?.lightMode === true,
         );
         // Emit the tool_call_completed event so rollouts + observers
         // close the turn boundary with the synthetic result (I-8).
@@ -1633,6 +2074,9 @@ export async function drainInFlight(
             toolCallId: callId,
             toolName,
             content: modelFacingContent,
+            ...(result.isError === true
+              ? { runtimeOnly: { toolResultIsError: true as const } }
+              : {}),
           });
         }
       }
@@ -1660,7 +2104,9 @@ export async function drainInFlight(
 
 const EMPTY_RESPONSE_RETRY_TEXT =
   "Your previous response contained no visible final answer. " +
-  "Return the final answer now in the assistant output channel.";
+  "Continue the user's task from the current state. If work remains, use the " +
+  "appropriate tools within existing permissions; otherwise return the final " +
+  "answer in the assistant output channel.";
 
 /**
  * Backoff before each empty-response retry of an unattended run (`agenc -p`),
@@ -1752,6 +2198,7 @@ export async function* runTurnKernel(
   opts: RunTurnOptions = {},
 ): AsyncGenerator<PhaseEvent, Terminal> {
   session.rolloutStore?.assertModelExecutionAllowed?.();
+  announceLightRequest(session);
   // T6 gap #119: canonical turn-lifecycle emits. Each `runTurn`
   // invocation must flank its work with a `turn_started` +
   // `turn_context` pair and either a matching `turn_complete` (happy
@@ -1762,6 +2209,8 @@ export async function* runTurnKernel(
   const turnStartedAt = Date.now();
   let turnStarted = false;
   let terminalAttempted = false;
+  let usableFinalAnswer = false;
+  let lastTurnTransportFailure: ReturnType<typeof transportFailureOf>;
   const emitTurnStarted = (turnContextItem: TurnContextItem): void => {
     session.emit({
       id: session.nextInternalSubId(),
@@ -1807,6 +2256,7 @@ export async function* runTurnKernel(
       const messages = {
         max_turns:
           "Turn stopped at the iteration limit before completing the task. Send a new prompt to continue.",
+        task_budget: content || "Task budget reached; work may be incomplete.",
         max_budget_usd:
           "Turn stopped at the cost limit before completing the task. Send a new prompt to continue.",
         no_progress:
@@ -1814,6 +2264,9 @@ export async function* runTurnKernel(
         effect_review_required:
           content ||
           "Turn stopped: a tool effect has an unknown outcome and needs operator review (/resolve). Side-effecting tools stay blocked until it is resolved.",
+        exec_unavailable:
+          content ||
+          "Turn stopped: shell commands are paused because AgenC could not confirm that an earlier command's processes exited.",
         deadline_reached: DEADLINE_REACHED_MESSAGE,
         compact_failed:
           "Turn stopped because compaction could not shrink the context.",
@@ -1826,6 +2279,7 @@ export async function* runTurnKernel(
           ? error.message
           : messages[stopReason],
         stopReason,
+        error,
       );
       return;
     }
@@ -1839,6 +2293,7 @@ export async function* runTurnKernel(
           lastAgentMessage: content,
           completedAt: Date.now(),
           durationMs: Date.now() - turnStartedAt,
+          usableFinalAnswer: content.trim().length > 0,
         },
       },
     });
@@ -1851,18 +2306,24 @@ export async function* runTurnKernel(
   const emitTurnFailed = (
     message: string,
     code = "turn_execution_failed",
+    error?: unknown,
   ): void => {
     if (terminalAttempted) return;
     terminalAttempted = true;
     const completedAt = Date.now();
+    const transportFailure = transportFailureOf(error) ?? (code === "deadline_reached" ? lastTurnTransportFailure : undefined);
+    const deadline = runDeadlineOf(session);
     session.emit({
       id: session.nextInternalSubId(),
       msg: createTurnFailedEvent({
         turnId: ctx.subId,
-        code,
+        code: transportFailure && code === "turn_execution_failed" ? "transport_error" : code,
         message,
         completedAt,
         durationMs: completedAt - turnStartedAt,
+        usableFinalAnswer,
+        ...(transportFailure ? { transportFailure } : {}),
+        ...(deadline ? { remainingDeadlineMs: Math.max(0, deadlineRemainingMs(deadline)) } : {}),
       }),
     });
   };
@@ -1950,8 +2411,14 @@ export async function* runTurnKernel(
     startedAtMs: turnStartedAt,
     ...(rootHumanTurnText !== undefined ? { rootHumanTurnText } : {}),
   });
-  const codeModeTurnWorker = startCodeModeTurnWorker(session);
+  // Nested calls remain bound to this turn. Their permission contexts do
+  // not inherit a skill's allowed-tools grants.
+  const codeModeTurnWorker = startCodeModeTurnWorker(session, ctx);
   const signalCleanups: Array<() => void> = [];
+  // Turn-scoped durability: between this turn's steps, records are written
+  // in order but not fsynced; its end (complete, aborted, failed) and the
+  // release below flush them.
+  const releaseTurnDurability = session.rolloutStore?.deferSyncsForTurn?.();
 
   try {
     return yield* runTurnKernelInner(
@@ -1962,6 +2429,8 @@ export async function* runTurnKernel(
       runningTask,
       {
         turnStartedAt,
+        recordFinalAnswer: () => { usableFinalAnswer = true; },
+        recordTransportFailure: failure => { lastTurnTransportFailure = failure; },
         emitTurnStarted,
         emitTurnComplete,
         emitTurnAborted,
@@ -1976,17 +2445,29 @@ export async function* runTurnKernel(
       },
     );
   } catch (error) {
+    session.writeBehind?.finish();
     if (turnStarted) {
-      emitTurnFailed(error instanceof Error ? error.message : String(error));
+      emitTurnFailed(error instanceof Error ? error.message : String(error), undefined, error);
     }
     throw error;
   } finally {
-    for (const cleanup of signalCleanups) cleanup();
-    codeModeTurnWorker.dispose();
-    // `onTaskFinished` is emitted uniformly from the spawn site so every
-    // task-kind shares the same lifecycle. The kernel BOTH runs the task
-    // body AND owns its finish emit.
-    await session.onTaskFinished(ctx.subId);
+    try { session.writeBehind?.finish(); }
+    finally {
+      try {
+        for (const cleanup of signalCleanups) cleanup();
+        codeModeTurnWorker.dispose();
+      } finally {
+        try {
+          // The turn boundary: whatever this turn wrote is fsynced before
+          // the turn reports done.
+          releaseTurnDurability?.("sync");
+        } finally {
+          // A failed persistence barrier must still release the task's done
+          // signal, otherwise Stop can wait forever for this failed turn.
+          await session.onTaskFinished(ctx.subId);
+        }
+      }
+    }
   }
 }
 
@@ -2006,7 +2487,9 @@ interface RunTurnKernelCommons {
     error?: unknown,
   ) => void;
   readonly emitTurnAborted: (reason: string) => void;
-  readonly emitTurnFailed: (message: string) => void;
+  readonly emitTurnFailed: (message: string, code?: string, error?: unknown) => void;
+  readonly recordFinalAnswer: () => void;
+  readonly recordTransportFailure: (failure: ReturnType<typeof transportFailureOf>) => void;
   readonly referenceContextItem: TurnContextItem;
   readonly sessionOwner: Session & {
     consumePendingProviderSwitch?: () => Promise<void>;
@@ -2021,29 +2504,19 @@ interface RunTurnKernelCommons {
   readonly signalCleanups: Array<() => void>;
 }
 
-async function* runTurnKernelInner(
+type TurnStopReason = Extract<PhaseEvent, { type: "turn_complete" }>["stopReason"];
+/** How an exit ends the turn: the kernel's terminal and the last phase event. */
+interface TurnEnding {
+  readonly terminal: Terminal;
+  readonly event: PhaseEvent;
+}
+
+async function resolveInitialTurnInstructions(
   session: Session,
   ctx: TurnContext,
-  userContent: string | LLMContentPart[],
   opts: RunTurnOptions,
-  runningTask: RunningTask,
-  commons: RunTurnKernelCommons,
-): AsyncGenerator<PhaseEvent, Terminal> {
-  const {
-    emitTurnStarted,
-    emitTurnComplete,
-    emitTurnAborted,
-    emitTurnFailed,
-    referenceContextItem,
-    sessionOwner,
-    turnStartedAt,
-  } = commons;
-
-  // Seed the initial TurnState BEFORE pre-sampling compact so the
-  // dispatcher can splice post-compact messages back into state and the
-  // first `prepareContext` call reads the compacted view. The phase
-  // machine reads `state.messages`, so the compact result has to land
-  // there.
+  ledgerRootTurnGuidance?: string,
+) {
   const ctxBaseInstructions =
     typeof (ctx as TurnContext & { baseInstructions?: unknown })
       .baseInstructions === "string"
@@ -2064,31 +2537,170 @@ async function* runTurnKernelInner(
   const instructionEnvelope = await resolveLiveInstructionEnvelope({
     session,
     ctx,
-    baseInstructions: rawSystemPrompt ?? "",
+    baseInstructions: applyWebSearchInstruction(rawSystemPrompt ?? "", resolveWebSearchMode(
+      session.services.providerEnvironment ?? {}, session.services.configStore?.current().web_search,
+    )),
     ...(opts.instructionPolicy !== undefined
       ? { policy: opts.instructionPolicy }
       : {}),
   });
   const resolvedReferenceContextItem: TurnContextItem = {
-    ...referenceContextItem,
+    ...toTurnContextItem(ctx),
     instructionEvidence: instructionEnvelope.evidence,
   };
+  // With session-tail caching on, per-turn guidance rides after the volatile
+  // marker so the session-fixed part of the prompt stays byte-identical
+  // across turns and remains in the provider's cached prefix.
+  const volatileTurnGuidance =
+    ledgerRootTurnGuidance !== undefined &&
+    sessionTailCacheEnabled(
+      session.services.userShell?.childEnvironment ??
+        session.services.providerEnvironment,
+      ctx.modelProviderId,
+    );
   const systemPromptWithTrustedTurnGuidance =
-    commons.ledgerRootTurnGuidance === undefined
+    ledgerRootTurnGuidance === undefined || volatileTurnGuidance
       ? instructionEnvelope.text
-      : [instructionEnvelope.text, commons.ledgerRootTurnGuidance]
+      : [instructionEnvelope.text, ledgerRootTurnGuidance]
           .filter(
             (value): value is string =>
               typeof value === "string" && value.length > 0,
           )
           .join("\n\n");
-  const effectiveSystemPrompt =
+  const resolvedSystemPrompt =
     systemPromptWithTrustedTurnGuidance.length > 0
       ? resolveModelInstructionsForTurn(
           ctx,
           systemPromptWithTrustedTurnGuidance,
         )
       : "";
+  const effectiveSystemPrompt = volatileTurnGuidance
+    ? appendVolatileInstructions(resolvedSystemPrompt, [ledgerRootTurnGuidance!])
+    : resolvedSystemPrompt;
+  return { effectiveSystemPrompt, resolvedReferenceContextItem };
+}
+
+/** Refuse only an indivisible incoming unit, never compactable conversation history. */
+async function assertSeedUserPromptFits(
+  session: Session,
+  ctx: TurnContext,
+  user: LLMMessage,
+  modelInstructions: string,
+  signal: AbortSignal,
+  priorMessages: readonly LLMMessage[] = [],
+): Promise<void> {
+  const window = modelContextWindow(ctx) ?? ctx.modelInfo.contextWindow;
+  if (window === undefined || !Number.isFinite(window) || window <= 0) return;
+  // Invocation channels are one authenticated input unit. The last user
+  // channel alone cannot be canonicalized or sized without its policy and
+  // task channels. Ordinary conversation history stays on the compaction path.
+  const invocation = user.runtimeOnly?.agentInvocation;
+  const seedMessages = invocation === undefined
+    ? [user]
+    : [...priorMessages.slice(Math.max(0, priorMessages.length - invocation.channelIndex)), user];
+  validateAgentInvocationMessageSequence(seedMessages);
+  const state = buildInitialTurnState(ctx, user, {
+    modelInstructions,
+    priorMessages: seedMessages.slice(0, -1),
+  });
+  // Mirror the final image projection without consuming attachments, pruning
+  // retained history, or emitting notices. Large images already replaced by
+  // placeholders must retain that path rather than causing a false refusal.
+  const imagePolicy = modelImagePolicy(session, ctx, state,
+    session.services.configStore?.current() ?? ctx.config as AgenCConfig);
+  const visible = withholdImagesForModel(seedMessages, imagePolicy, rejectedImagesFor(session, imagePolicy.route));
+  const imageProvider = ctx.modelProviderId ?? session.services.provider.name;
+  const bounded = boundContextImagesForProvider(visible.messages, resolveContextImageBudgetBytes(
+    session.services.userShell?.childEnvironment ?? process.env,
+    imageProvider,
+  ), imageProvider, contextImageShownBefore(session));
+  state.messagesForQuery = withholdUndecodableToolImages(bounded.messages).messages;
+  const request = buildSamplingRequestContract(state, session, ctx);
+  const model = skillInvocationRequestModel(session, ctx) ??
+    session.config?.model ?? ctx.config.model ?? ctx.modelInfo.slug;
+  let pressure: PreparedRequestContextPressure;
+  let baseline: PreparedRequestContextPressure;
+  try {
+    pressure = await preparedRequestContextPressure(request, session, ctx, signal, model, "prompt_preflight");
+    if (pressure.fits || !Number.isFinite(pressure.inputTokens)) return;
+    baseline = await preparedRequestContextPressure(
+      { ...request, input: [{ role: "user", content: "" }] }, session, ctx, signal, model, "prompt_baseline",
+    );
+  } catch (error) {
+    if (signal.aborted) throw signal.reason ?? error;
+    // This early size check is advisory. The normal dispatch boundary still
+    // owns admission when a counter or its provider projection is unavailable.
+    // A proven byte-cap violation remains an immediate input refusal.
+    if (!(error instanceof TokenAccountingError) || error.code !== "request_too_large") return;
+    // The cap includes fixed instructions and tools. Prove that envelope
+    // fits without the incoming unit before attributing the excess to it.
+    // Otherwise final admission must report the configuration failure.
+    try {
+      await preparedRequestContextPressure(
+        { ...request, input: [{ role: "user", content: "" }] }, session, ctx, signal, model, "prompt_baseline",
+      );
+    } catch (baselineError) {
+      if (signal.aborted) throw signal.reason ?? baselineError;
+      return;
+    }
+    const bytes = Buffer.byteLength(JSON.stringify(invocation === undefined ? user.content : seedMessages), "utf8");
+    throw new Error(
+      `This prompt is too large to process: ${bytes.toLocaleString("en-US")} bytes; ` +
+      `the input-size limit is ${MAX_TOKEN_ACCOUNTING_REQUEST_BYTES.toLocaleString("en-US")} bytes. ` +
+      "Trim the text or save it to a file and reference the file instead of pasting it.",
+    );
+  }
+  // An oversized fixed envelope is a configuration problem, not a user-prompt
+  // size error. Let normal admission report it without mislabelling the input.
+  if (!baseline.fits || !Number.isFinite(baseline.inputTokens)) return;
+  const promptTokens = Math.max(0, pressure.inputTokens - baseline.inputTokens);
+  const promptLimit = Math.max(0, pressure.inputTokenLimit - baseline.inputTokens);
+  throw new Error(
+    `This prompt is too large: about ${promptTokens.toLocaleString("en-US")} tokens; ` +
+    `the limit is ${promptLimit.toLocaleString("en-US")} after instructions, tools and room for a reply. ` +
+    "Trim the text or save it to a file and reference the file instead of pasting it.",
+  );
+}
+
+/** Daemon ingress uses the same check before publishing the visible user message. */
+export async function assertUserPromptFits(
+  session: Session,
+  ctx: TurnContext,
+  input: string | readonly LLMContentPart[],
+): Promise<void> {
+  const displayText = userContentDisplayText(typeof input === "string" ? input : [...input]);
+  const guidance = hasExactLedgerMention(displayText) ? LEDGER_ROOT_TURN_ROUTING_GUIDANCE
+    : hasLedgerWalletCliMention(displayText) ? LEDGER_WALLET_CLI_ROUTING_GUIDANCE : undefined;
+  const { effectiveSystemPrompt } = await resolveInitialTurnInstructions(session, ctx, {}, guidance);
+  await assertSeedUserPromptFits(session, ctx, { role: "user", content: typeof input === "string" ? input : [...input] },
+    effectiveSystemPrompt, session.abortController.signal);
+}
+
+async function* runTurnKernelInner(
+  session: Session,
+  ctx: TurnContext,
+  userContent: string | LLMContentPart[],
+  opts: RunTurnOptions,
+  runningTask: RunningTask,
+  commons: RunTurnKernelCommons,
+): AsyncGenerator<PhaseEvent, Terminal> {
+  const {
+    emitTurnStarted,
+    emitTurnComplete,
+    emitTurnAborted,
+    emitTurnFailed,
+    sessionOwner,
+    turnStartedAt,
+  } = commons;
+
+  // Seed the initial TurnState BEFORE pre-sampling compact so the
+  // dispatcher can splice post-compact messages back into state and the
+  // first `prepareContext` call reads the compacted view. The phase
+  // machine reads `state.messages`, so the compact result has to land
+  // there.
+  const { effectiveSystemPrompt, resolvedReferenceContextItem } = await resolveInitialTurnInstructions(
+    session, ctx, opts, commons.ledgerRootTurnGuidance,
+  );
   const { system, prior, user } = buildSeedMessages(
     effectiveSystemPrompt.length > 0
       ? { ...opts, systemPrompt: effectiveSystemPrompt }
@@ -2103,6 +2715,10 @@ async function* runTurnKernelInner(
       (part, index, all) => part.length > 0 && all.indexOf(part) === index,
     )
     .join("\n\n");
+  if (opts.resume === undefined) {
+    await assertSeedUserPromptFits(session, ctx, user, modelInstructions,
+      opts.signal ?? runningTask.abortController.signal, prior);
+  }
   const priorExisting = prior;
   const realtimeBaseline = readRealtimeUpdateBaseline(session);
   const realtimeInstructionUpdate = buildRealtimeInstructionUpdateMessage(
@@ -2143,7 +2759,13 @@ async function* runTurnKernelInner(
     user.runtimeOnly = {
       ...user.runtimeOnly,
       userMessageId: seedUserMessageId,
+      responseItemId: seedUserMessageId,
     };
+  }
+  const liveSeedRequestId = seedUserMessageId ?? user.runtimeOnly?.responseItemId ?? (opts.resume === undefined
+    ? `user-request-${crypto.randomUUID()}` : undefined);
+  if (liveSeedRequestId !== undefined) {
+    user.runtimeOnly = { ...user.runtimeOnly, responseItemId: liveSeedRequestId };
   }
   let state: TurnState = buildInitialTurnState(ctx, user, {
     priorMessages: priorFull,
@@ -2152,6 +2774,115 @@ async function* runTurnKernelInner(
       ? { initialSkipCacheWrite: opts.skipCacheWrite }
       : {}),
   });
+  state.liveUserMessageId = opts.resume !== undefined
+    ? priorFull.findLast((message) => message.role === "user" &&
+        message.runtimeOnly?.compactionHistory === undefined &&
+        message.runtimeOnly?.responseItemId !== undefined)?.runtimeOnly?.responseItemId
+    : liveSeedRequestId;
+  // Phase 4c: restate an active goal at the top of every root human turn. The
+  // goal is session state, not conversation, so a compacted history or a
+  // fresh user prompt still starts from the objective verbatim (goal drift
+  // grows with context length, arXiv:2505.02709).
+  if (commons.rootHumanTurnText !== undefined) {
+    const liveGoal = getSessionGoal(session);
+    if (goalGateApplies(ctx, session, liveGoal)) {
+      const tracking = getAttachmentTrackingState(session);
+      tracking.pendingCriticalReminder ??= buildGoalKickoffMessage(liveGoal);
+    }
+  }
+  let continuedFromFastMode = false;
+  let fastUsage: LLMUsage | undefined;
+  let fastCanonicalResponse: LLMResponse | undefined;
+  let fastTransportFailure: { readonly error: unknown } | undefined;
+  if (opts.resume === undefined && bypassFastModeEnabled(session, ctx)) {
+    session.rolloutStore?.store.enableOneShotFastMode();
+    emitTurnStarted(resolvedReferenceContextItem);
+    const signal = AbortSignal.any([session.abortController.signal, runningTask.abortController.signal,
+      ...(opts.signal ? [opts.signal] : [])]);
+    // Pay empty broker startup once before model latency begins. No shell is
+    // launched here; each command still crosses the manager's live admission.
+    await withOneShotFastMode(() => session.services.unifiedExecManager?.prepareOneShotCommandBoundary?.(
+      String(session.conversationId), session.unifiedExecOwnerBinding, signal,
+    ), String(session.conversationId));
+    let content = "";
+    const fastMessages = state.messages;
+    const loop = runMinimalTurn(session, ctx, fastMessages, modelInstructions, signal, async (modelCalls, lastResponseUsage) => {
+      state.turnCount = modelCalls;
+      state.lastResponseUsage = lastResponseUsage;
+      state.messages = fastMessages;
+      const prepared = await prepareSamplingRequestBoundary(state, ctx, session, signal, [],
+        sessionQuerySourceForTurn(session, opts.querySource));
+      if (state.messages !== fastMessages) {
+        fastMessages.splice(0, fastMessages.length, ...state.messages);
+        state.messages = fastMessages;
+      }
+      return prepared.kind === "request" ? prepared : null;
+    }, {
+      callProvider: (messages, options, samplingContext) => {
+        rememberSentContextImages(session, messages, state.messages);
+        return runAdmittedModelCall({
+          session, provider: session.services.provider, messages, options,
+          stepId: admittedModelStepId(ctx, state, "primary"),
+          sessionId: session.conversationId,
+          model: skillInvocationRequestModel(session, samplingContext) ??
+            session.config?.model ?? samplingContext.config.model,
+          providerName: session.services.provider.name, signal,
+          invoke: admittedOptions => session.services.provider.chatStream(messages, () => {}, admittedOptions),
+        });
+      },
+      requiresResponse: response => {
+        return response.toolCalls.length === 0 || hasConfiguredToolHooks(session) ||
+          (editThenRunEnabled(session.services.runtimeOptions?.lightMode, session.services.providerEnvironment,
+            leanEditMode(session, session.services.provider.name)) &&
+            response.toolCalls.some(call => editThenRunCommand(call, session.services.registry) !== undefined));
+      },
+      completedTool: result => { state.completedToolResults.push(result); },
+    });
+    try {
+      for (;;) {
+        const next = await withOneShotFastMode(() => loop.next(), String(session.conversationId));
+        if (next.done) {
+          if (next.value.reason === "continue_normal") {
+            continuedFromFastMode = true;
+            state.turnCount = next.value.modelCalls;
+            fastUsage = next.value.usage;
+            state.lastResponseUsage = next.value.lastResponseUsage;
+            session.rolloutStore?.store.finishOneShotFastMode();
+            fastCanonicalResponse = next.value.canonicalResponse;
+            fastTransportFailure = next.value.transportFailure;
+            const response = next.value.recoveryResponse;
+            if (response) {
+              state.assistantMessages = [assistantMessageFromResponse(response, false, session.services.provider.name)];
+              state.toolUseBlocks = [];
+              state.needsFollowUp = false;
+              state.truncatedToolCallNames = response.finishReason === "length"
+                ? [...(response.incompleteToolCalls ?? []), ...response.toolCalls].map(call => call.name)
+                : undefined;
+              state.messages.push({ role: "assistant", content: response.content,
+                ...(response.providerContextHistory !== undefined ? { providerContextHistory: response.providerContextHistory } : {}),
+                ...(response.providerReasoningContent !== undefined ? { providerReasoningContent: response.providerReasoningContent } : {}),
+                ...(response.providerReasoningProvenance !== undefined ? { providerReasoningProvenance: response.providerReasoningProvenance } : {}),
+              });
+              await postSampleRecovery(state, ctx, session, signal);
+              if (state.transition === undefined) {
+                throw new Error(response.finishReason === "length"
+                  ? "The model repeatedly reached its output limit. Output recovery is exhausted; the task did not complete."
+                  : state.assistantMessages.at(-1)?.text || `Model stopped with ${response.finishReason}`);
+              }
+              // Recovery has already prepared the next input. Consume this
+              // transition before entering the ordinary sampling loop.
+              state.transition = undefined;
+            }
+            break;
+          }
+          emitTurnComplete(content);
+          return next.value;
+        }
+        if (next.value.type === "turn_complete") content = next.value.content;
+        yield next.value;
+      }
+    } finally { await withOneShotFastMode(() => loop.return({ reason: "cancelled" }), String(session.conversationId)); }
+  }
   const turnQuerySource = sessionQuerySourceForTurn(session, opts.querySource);
   let persistedMessageCount =
     opts.initialHistoryPersistence === "persist_before_turn"
@@ -2183,13 +2914,11 @@ async function* runTurnKernelInner(
     // results ARE new content → persisted on the next syncSessionState so
     // reconstruction sees a fully-paired thread.
     for (const pairing of opts.resume.danglingPairings ?? []) {
-      const content = pairing.halt
-        ? sideEffectHaltMessage(pairing.toolName)
-        : `result not persisted before crash; the read-only tool ${pairing.toolName} was not retried automatically — safe to re-invoke if its result is needed.`;
-      // The bootstrap replay may already have closed this call with its own
-      // persisted result (a restart between the model's calls and their
-      // results). The model's thread still needs the pairing; the rollout
-      // must not receive a second result for the id.
+      const content = resumedToolCallResultContent(pairing.toolName, pairing.halt);
+      // The rollout must not receive a second result for one id. A durable
+      // continuation never gets here with a closed call: resumeTurnFromCheckpoint
+      // refuses it, because a pairing kept out of durable history would make
+      // every later checkpoint hash a different history (#2603).
       const alreadyPersisted =
         session.rolloutStore?.liveToolCallResolved(pairing.callId) === true;
       state.messages.push({
@@ -2221,18 +2950,9 @@ async function* runTurnKernelInner(
     session,
     isRootHumanTurn: commons.rootHumanTurnText !== undefined,
     taskText: commons.rootHumanTurnText,
+    exactOutput: opts.exactOutput,
+    turnStartedAt: commons.turnStartedAt,
   });
-  // Phase 4c: restate an active goal at the top of every root human turn. The
-  // goal is session state, not conversation, so a compacted history or a
-  // fresh user prompt still starts from the objective verbatim (goal drift
-  // grows with context length, arXiv:2505.02709).
-  if (commons.rootHumanTurnText !== undefined) {
-    const liveGoal = getSessionGoal(session);
-    if (goalGateApplies(ctx, session, liveGoal)) {
-      const tracking = getAttachmentTrackingState(session);
-      tracking.pendingCriticalReminder ??= buildGoalKickoffMessage(liveGoal);
-    }
-  }
   const rolloutPersistenceSuspended = (): boolean =>
     session.isRolloutPersistenceSuspended?.() === true;
   const rolloutPersistenceActive = (): boolean =>
@@ -2251,6 +2971,7 @@ async function* runTurnKernelInner(
       ? Math.min(persistedMessageCount, state.messages.length)
       : state.messages.length;
   const onCompactionReplacedHistory = (durableCount: number): void => {
+    state.reasoningCapPolicy = undefined;
     if (rolloutPersistenceActive()) persistedMessageCount = durableCount;
     // The replacement is already durable. Seal any unsent image turn carried
     // across a pre-request compact, then fsync a checkpoint for this exact
@@ -2265,6 +2986,7 @@ async function* runTurnKernelInner(
       payload: resolvedReferenceContextItem,
     });
   };
+  const pendingPersistedIdentities = new WeakSet<object>();
   const persistNewResponseItems = (): void => {
     if (rolloutPersistenceSuspended()) return;
     if (!session.rolloutStore) return;
@@ -2284,28 +3006,37 @@ async function* runTurnKernelInner(
       );
       state.messages[messageIndex] = message;
       if (excludeFromDurableHistory(message)) continue;
-      const durableItem = llmMessageToDurableResponseItem(message);
-      if (
-        message.runtimeOnly?.toolResultIntegrity !== undefined &&
-        durableItem.toolResultIntegrity !== undefined
-      ) {
-        state.messages[messageIndex] = {
-          ...message,
-          runtimeOnly: {
-            ...message.runtimeOnly,
-            toolResultIntegrity: {
-              ...message.runtimeOnly.toolResultIntegrity,
-              persisted: durableItem.toolResultIntegrity.persisted,
-            },
-          },
-        };
+      // Own the integrity object so the queued durable projection can fill its
+      // persisted-body identity without mutating the source message. Session
+      // history and checkpoint captures retain this same identity object.
+      const integrity = message.runtimeOnly?.toolResultIntegrity;
+      const persistedIntegrity = integrity === undefined ? undefined : {
+        ...integrity, original: { ...integrity.original }, persisted: { ...integrity.persisted },
+      };
+      const liveMessage = persistedIntegrity === undefined ? message : {
+        ...message, runtimeOnly: { ...message.runtimeOnly, toolResultIntegrity: persistedIntegrity },
+      };
+      state.messages[messageIndex] = liveMessage;
+      const store = session.rolloutStore;
+      const queue = session.writeBehind;
+      if (queue?.deferring) {
+        const resolve = captureDurableResponseItem(liveMessage);
+        if (persistedIntegrity !== undefined) pendingPersistedIdentities.add(persistedIntegrity);
+        queue.defer("response-item-redaction", () => {
+          const durableItem = resolve();
+          if (persistedIntegrity !== undefined && durableItem.toolResultIntegrity !== undefined) {
+            persistedIntegrity.persisted = durableItem.toolResultIntegrity.persisted;
+          }
+          store.appendRollout({ type: "response_item", payload: durableItem });
+          if (persistedIntegrity !== undefined) pendingPersistedIdentities.delete(persistedIntegrity);
+        });
       } else {
-        state.messages[messageIndex] = message;
+        const durableItem = llmMessageToDurableResponseItem(liveMessage);
+        if (persistedIntegrity !== undefined && durableItem.toolResultIntegrity !== undefined) {
+          persistedIntegrity.persisted = durableItem.toolResultIntegrity.persisted;
+        }
+        store.appendRollout({ type: "response_item", payload: durableItem });
       }
-      session.rolloutStore.appendRollout({
-        type: "response_item",
-        payload: durableItem,
-      });
     }
     persistedMessageCount = state.messages.length;
   };
@@ -2369,6 +3100,21 @@ async function* runTurnKernelInner(
     });
   };
 
+  const syncAbortedSessionState = async (reason: TurnAbortReason | undefined): Promise<void> => {
+    if (reason === "interrupted") {
+      // A cancelled stream need not return an assistant message. Persist a
+      // nonempty assistant boundary so the next prompt does not leave two
+      // unanswered user requests, including after resume or in a child session.
+      // Do this after draining tools, without replaying incomplete tool calls
+      // or provider-specific reasoning from the cancelled sample.
+      state.messages.push({
+        role: "assistant",
+        content: "[The user stopped this response before it finished. Do not continue the previous request unless the user asks you to.]",
+      });
+    }
+    await syncSessionState();
+  };
+
   // ── GOAL #4b Stage 1 — durable iteration checkpoint emit ──────────────
   // The checkpoint promotes the already-consistent CB-Iteration boundary
   // (assistant + all its tool results appended; message threading valid) to
@@ -2380,6 +3126,9 @@ async function* runTurnKernelInner(
   // rollout) — only the cursor + content hash + the resumable TurnState
   // slice (incl. the DERIVED taskBudgetRemaining, never a raw clock).
   const durableTurnsCfg = resolveDurableTurnsConfig(ctx.config);
+  // Session-scoped: each message is projected and encoded once, and every
+  // later checkpoint (in this turn or a later one) replays its record.
+  const checkpointPrefix = checkpointPrefixTrackerFor(session);
   let checkpointSeq = opts.resume?.fromCheckpointSeq ?? 0;
   let iterationIndex = opts.resume?.fromIteration ?? 0;
   let lastCheckpointAtMs = 0;
@@ -2389,7 +3138,7 @@ async function* runTurnKernelInner(
     boundary: "iteration" | "postAssistant",
     options: { readonly force?: boolean } = {},
   ): void => {
-    if (!durableTurnsCfg.checkpointEnabled) return;
+    if (oneShotFastModeActive(String(session.conversationId)) || !durableTurnsCfg.checkpointEnabled) return;
     if (rolloutPersistenceSuspended()) return;
     if (!session.rolloutStore) return;
     if (options.force !== true && durableTurnsCfg.checkpointMinIntervalMs > 0) {
@@ -2413,33 +3162,42 @@ async function* runTurnKernelInner(
     // index. Tool-result entries contribute their authenticated persisted-body
     // identity, so the hash still represents the exact durable body even after
     // the corresponding in-memory content has been bounded.
-    const durablePrefix = state.messages
-      .slice(durableHistoryStartIndex(state.messages))
-      .filter((message) => !excludeFromDurableHistory(message))
-      .map((message) => llmMessageToCheckpointResponseItem(message));
-    for (const message of durablePrefix) requireSealedToolResult(message);
-    const prefixHash = computeCheckpointPrefixHashV3(
-      durablePrefix,
-      durablePrefix.length,
+    // A deferred build captures live content before future compaction or
+    // retention can change it. The private integrity identity is shared with
+    // the earlier response-item job, which fills its persisted seal before
+    // this FIFO checkpoint job.
+    const deferring = session.writeBehind?.deferring === true && session.emitDeferred !== undefined;
+    const prefix = checkpointPrefix.capture(
+      state.messages
+        .slice(durableHistoryStartIndex(state.messages))
+        .filter((message) => !excludeFromDurableHistory(message)),
+      { deferring, pendingIntegrity: (integrity) => pendingPersistedIdentities.has(integrity) },
     );
-    session.emit({
-      id: session.nextInternalSubId(),
-      msg: {
+    const capturedIteration = iterationIndex;
+    const capturedCheckpoint = checkpointSeq;
+    const slice = toCheckpointSlice(state);
+    const resumableState = deferring ? structuredClone(slice) : slice;
+    const buildMsg = (): Extract<EventMsg, { type: "turn_checkpoint" }> => {
+      const { prefixHash, persistedMessageCount } = prefix.build();
+      return {
         type: "turn_checkpoint",
         payload: {
           turnId: ctx.subId,
-          iterationIndex,
+          iterationIndex: capturedIteration,
           boundary,
-          checkpointSeq,
-          persistedMessageCount: durablePrefix.length,
+          checkpointSeq: capturedCheckpoint,
+          persistedMessageCount,
           prefixHash,
           checkpointVersion: DURABLE_CHECKPOINT_WRITE_VERSION,
           toolResultIntegrityVersion: 1,
-          prefixHashVersion: 3,
-          resumableState: toCheckpointSlice(state),
+          prefixHashVersion: 4,
+          resumableState,
         },
-      },
-    });
+      };
+    };
+    const envelope = { id: session.nextInternalSubId() };
+    if (session.emitDeferred !== undefined) session.emitDeferred(envelope, buildMsg);
+    else session.emit({ ...envelope, msg: buildMsg() });
   };
 
   // Per-turn guardian-denial counters reset at the top of every new
@@ -2449,7 +3207,7 @@ async function* runTurnKernelInner(
   // cannot bleed into this turn's `isOpen(ctx.subId)` check below.
   session.services.guardianRejectionCircuitBreaker?.clearTurn(ctx.subId);
 
-  emitTurnStarted(resolvedReferenceContextItem);
+  if (!continuedFromFastMode) emitTurnStarted(resolvedReferenceContextItem);
   persistTurnRolloutBaseline();
   session.budgetTracker?.resetForTurn();
 
@@ -2548,20 +3306,43 @@ async function* runTurnKernelInner(
     session.rolloutStore.flushDurable();
   }
 
+  let usage: LLMUsage = fastUsage ?? {
+    promptTokens: 0,
+    completionTokens: 0,
+    totalTokens: 0,
+    availability: "unknown",
+    provenance: "synthetic",
+  };
+  let lastContent = "";
+  const stepTrail = new StepLimitTrail();
+  const taskBudget = taskBudgetOf(session);
+
   // Run pre-sampling compact before any phase runs. Returns
   // whether compaction happened. (No prewarmed client session exists
   // today, so there is nothing to reset on compaction.)
-  let deferredCompaction = false;
+  // The fast loop can hand over an oversized request before any canonical
+  // sample has established compaction pressure. Check that request before send.
+  let handoverFitPending = continuedFromFastMode;
+  let compactionRefusals = 0;
+  let dispatchCalls = 0;
+  let retryCompactionAt = 0;
   let requiredCompactionAttempted = false;
+  // One proactive attempt per prepared dispatch. The re-prepared request is
+  // admitted when it fits; it is not compacted a second time in that retry.
+  let proactiveDispatchCompactionAttempted = false;
   const deferCompactionRefusal = (): void => {
-    deferredCompaction = true;
+    const compactionBackoffCalls = Math.min(20, 5 * 2 ** Math.min(compactionRefusals++, 2));
+    retryCompactionAt = dispatchCalls + compactionBackoffCalls;
+    // A fresh dispatch after backoff starts a new bounded ladder episode.
+    state.compactionLadder = undefined;
+    if (state.autoCompactTracking) state.autoCompactTracking = { ...state.autoCompactTracking, consecutiveFailures: 0 };
     session.emit({
       id: session.nextInternalSubId(),
       msg: {
         type: "warning",
         payload: {
           cause: "auto_compact_deferred",
-          message: "Compaction could not safely reduce history. Continuing with the unchanged history only while the next full request fits the context window.",
+          message: `Compaction could not safely reduce history. Retrying after ${compactionBackoffCalls} model calls while the next full request fits the context window.`,
         },
       },
     });
@@ -2587,54 +3368,6 @@ async function* runTurnKernelInner(
     mergedSession.dispose,
     mergedTask.dispose,
   );
-  try {
-    await runPreSamplingCompact(session, ctx, turnQuerySource, state, {
-      onAdvisoryRefusal: deferCompactionRefusal,
-      onDurableHistoryReplaced: onCompactionReplacedHistory,
-    });
-  } catch (error) {
-    const underlying = compactFailureError(error);
-    if (signal.aborted) {
-      await drainInFlight(state, ctx, session);
-      await syncSessionState();
-      emitTurnAborted(turnSignalAbortReason(signal.reason));
-      const terminal: Terminal = { reason: "cancelled" };
-      yield {
-        type: "turn_complete",
-        content: "",
-        usage: EMPTY_SYNTHETIC_USAGE,
-        stopReason: "cancelled",
-        error: underlying,
-      };
-      return terminal;
-    }
-    emitTurnWarning(
-      session,
-      PRE_SAMPLING_COMPACT_FAILED_CAUSE,
-      underlying.message,
-    );
-    // Pre-compact failure ends the turn; the daemon session must stay
-    // promptable.
-    await syncSessionState();
-    emitTurnComplete("", "compact_failed", underlying);
-    const terminal: Terminal = { reason: "completed", error: underlying };
-    yield compactFailedTurnComplete("", EMPTY_SYNTHETIC_USAGE, underlying);
-    return terminal;
-  }
-  // Keep the deadline's existing start point after pre-request compaction.
-  commons.signalCleanups.push(armRunDeadline(session, runningTask.abortController));
-  let deadlineTurnReminderInjected = false;
-
-  let usage: LLMUsage = {
-    promptTokens: 0,
-    completionTokens: 0,
-    totalTokens: 0,
-    availability: "unknown",
-    provenance: "synthetic",
-  };
-  let lastContent = "";
-  let emptyResponseRetryCount =
-    state.modelSampleResumePrompt === "empty_response" ? 1 : 0;
   // The deadline stop (#2503): a bounded failure, not a cancellation, so the
   // turn reports `turn_failed deadline_reached` and the print-mode CLI exits
   // with its own code instead of the one for an operator interrupt.
@@ -2648,7 +3381,7 @@ async function* runTurnKernelInner(
       DEADLINE_REACHED_CAUSE,
       DEADLINE_REACHED_MESSAGE,
     );
-    emitTurnComplete(DEADLINE_REACHED_MESSAGE, "deadline_reached");
+    emitTurnComplete(DEADLINE_REACHED_MESSAGE, "deadline_reached", error);
     return {
       terminal: { reason: "deadline_reached" },
       event: {
@@ -2660,16 +3393,16 @@ async function* runTurnKernelInner(
       },
     };
   };
-  const finishCancelledIfAborted = async (
+  // A user stop or an expired deadline ends the turn once in-flight work is
+  // drained and saved. Nothing outranks it, so it publishes right after those
+  // waits.
+  const finishStopped = async (
     error?: Error,
     abortReason?: TurnAbortReason,
-  ): Promise<{
-    readonly terminal: Terminal;
-    readonly event: PhaseEvent;
-  } | null> => {
-    if (!signal.aborted) return null;
+  ): Promise<TurnEnding> => {
+    state.reasoningCapPolicy = undefined;
     await drainInFlight(state, ctx, session);
-    await syncSessionState();
+    await syncAbortedSessionState(abortReason ?? (isDeadlineAbort(signal) ? undefined : turnSignalAbortReason(signal.reason)));
     if (abortReason === undefined && isDeadlineAbort(signal)) return finishDeadlineReached();
     emitTurnAborted(abortReason ?? turnSignalAbortReason(signal.reason));
     return {
@@ -2683,13 +3416,179 @@ async function* runTurnKernelInner(
       },
     };
   };
+  const finishCancelledIfAborted = async (
+    error?: Error,
+    abortReason?: TurnAbortReason,
+  ): Promise<TurnEnding | null> => (signal.aborted ? finishStopped(error, abortReason) : null);
+  // A shell refusal that a yielded code-mode script met (see nested-stop.ts)
+  // ends the turn as the bounded `exec_unavailable` stop, with the reason as
+  // its last words, or the next turn would drop it. This saves the reason.
+  const saveExecStopReason = async (explanation: string): Promise<void> => {
+    await drainInFlight(state, ctx, session);
+    recordBoundedStopExplanation(state, session, "exec_unavailable", explanation);
+    lastContent = explanation;
+    await syncSessionState();
+  };
+  const publishExecUnavailable = (): TurnEnding => {
+    emitTurnComplete(lastContent, "exec_unavailable");
+    return {
+      terminal: { reason: "exec_unavailable" },
+      event: { type: "turn_complete", content: lastContent, usage, stopReason: "exec_unavailable" },
+    };
+  };
+  // The turn's terminal gate. Every exit calls it after its own finalization
+  // waits, with the function that publishes its own terminal: a user stop or
+  // an expired run deadline wins, then a pending refusal ends the turn as the
+  // bounded `exec_unavailable` stop, then the exit's own terminal. The
+  // effect-review stop keeps the rank #2501 gave it above the refusal. With no
+  // refusal involved the exit ends exactly as it would without the gate.
+  // An ending that outranks the one found so far does its waits (the stop's
+  // drain and save, the refusal's reason) before the gate looks again; the
+  // last look and the publication are one synchronous step, so a refusal or a
+  // stop that comes later finds the terminal already published.
+  const terminalGate = async (
+    own: TurnStopReason,
+    publishOwn: () => TurnEnding,
+  ): Promise<TurnEnding> => {
+    if (own === "cancelled" || own === "deadline_reached" || own === "effect_review_required") {
+      return publishOwn();
+    }
+    let publish = publishOwn;
+    // The refusal is this exit's own terminal: its reason is saved already.
+    let refusalSaved = own === "exec_unavailable";
+    for (;;) {
+      if ((refusalSaved || hasCodeModeNestedStop(session)) && signal.aborted) return finishStopped();
+      const explanation = refusalSaved ? undefined : takeCodeModeNestedStop(session);
+      if (explanation === undefined) return publish();
+      await saveExecStopReason(explanation);
+      refusalSaved = true;
+      publish = publishExecUnavailable;
+    }
+  };
+  // A pending refusal ends the turn here, through the gate. Null when there is
+  // none, or when a user stop or an expired deadline came first: nothing is
+  // taken then, and the caller ends the turn as it would have.
+  const finishPendingExecStop = async (): Promise<TurnEnding | null> => {
+    const explanation = signal.aborted ? undefined : takeCodeModeNestedStop(session);
+    if (explanation === undefined) return null;
+    await saveExecStopReason(explanation);
+    return terminalGate("exec_unavailable", publishExecUnavailable);
+  };
+  // The partial-result summary, published through the terminal gate after its
+  // own waits, so a refusal that lands while it is saved is not lost.
+  const finishTaskBudget = async (): Promise<TurnEnding> => {
+    await drainInFlight(state, ctx, session);
+    const partialText = state.assistantMessages.at(-1)?.text;
+    if (partialText) lastContent = partialText;
+    lastContent = taskBudget!.summary(lastContent);
+    state.messages.push({ role: "assistant", content: lastContent });
+    opts.assistantOutputSink?.reset();
+    opts.assistantOutputSink?.writeCanonicalDelta(lastContent);
+    session.emit({ id: session.nextInternalSubId(), msg: {
+      type: "agent_message", payload: { message: lastContent },
+    } });
+    await syncSessionState();
+    return terminalGate("task_budget", () => {
+      emitTurnComplete(lastContent, "task_budget");
+      return {
+        terminal: { reason: "task_budget" },
+        event: { type: "turn_complete", content: lastContent, usage, stopReason: "task_budget" },
+      };
+    });
+  };
+  // An exit found the task budget reached. A pending refusal ends the turn
+  // first, before the checkpoint asks whether to go on (moot when the turn
+  // ends anyway), as at the top of the loop where the stop precedes the budget
+  // check; one that lands while the checkpoint waits ends it too. Null when the
+  // checkpoint lets the turn go on.
+  const finishReachedTaskBudget = async (): Promise<TurnEnding | null> => {
+    const execStop = await finishPendingExecStop();
+    if (execStop !== null) return execStop;
+    if (await continueInteractiveTaskBudget(session, 0, signal)) return null;
+    const lateExecStop = await finishPendingExecStop();
+    if (lateExecStop !== null) return lateExecStop;
+    return finishTaskBudget();
+  };
 
+  try {
+    // A fast sample already consumed this prefix. Finish its response before
+    // any compaction can replace the history its tool calls belong to.
+    if (fastCanonicalResponse === undefined) {
+      await runPreSamplingCompact(session, ctx, turnQuerySource, state, {
+        onAdvisoryRefusal: deferCompactionRefusal,
+        onDurableHistoryReplaced: onCompactionReplacedHistory,
+      });
+    }
+  } catch (error) {
+    const underlying = compactFailureError(error);
+    if (signal.aborted) {
+      await drainInFlight(state, ctx, session);
+      await syncAbortedSessionState(turnSignalAbortReason(signal.reason));
+      emitTurnAborted(turnSignalAbortReason(signal.reason));
+      const terminal: Terminal = { reason: "cancelled" };
+      yield {
+        type: "turn_complete",
+        content: "",
+        usage: EMPTY_SYNTHETIC_USAGE,
+        stopReason: "cancelled",
+        error: underlying,
+      };
+      return terminal;
+    }
+    if (taskBudget?.reached) {
+      const budgetStop = await finishReachedTaskBudget();
+      if (budgetStop !== null) {
+        yield budgetStop.event;
+        return budgetStop.terminal;
+      }
+    }
+    emitTurnWarning(
+      session,
+      PRE_SAMPLING_COMPACT_FAILED_CAUSE,
+      underlying.message,
+    );
+    // Pre-compact failure ends the turn; the daemon session must stay
+    // promptable.
+    await syncSessionState();
+    const endedCompactFailure = await terminalGate("compact_failed", () => {
+      emitTurnComplete("", "compact_failed", underlying);
+      return {
+        terminal: { reason: "completed", error: underlying },
+        event: compactFailedTurnComplete("", EMPTY_SYNTHETIC_USAGE, underlying),
+      };
+    });
+    yield endedCompactFailure.event;
+    return endedCompactFailure.terminal;
+  }
+  // Keep the deadline's existing start point after pre-request compaction.
+  commons.signalCleanups.push(armRunDeadline(session, runningTask.abortController));
+  let deadlineTurnReminderInjected = false;
+  let backgroundEndReminderChecked = false;
+
+  const stepReminders = new Set<number>();
+  let emptyResponseRetryCount =
+    state.modelSampleResumePrompt === "empty_response" ? 1 : 0;
   yield { type: "turn_start", turnIndex: 0 };
 
   // Behavioral backstop (goal #3): resolve the no-progress config once
   // per turn so the top-of-loop evaluate site and the post-tool record
   // site share an identical config object. Pure synchronous resolution.
   const behavioralCfg: BehavioralConfig = resolveBehavioralConfig();
+
+  // The fast loop handed over a model call that failed in transport. That
+  // attempt keeps its admission row (held unknown once dispatched) and its
+  // task-budget charge, and it added nothing to history, so the resample
+  // replays no tool. Like a standard-loop reconnect it spends one re-entry of
+  // the shared recovery ladder, and as a new physical request it takes the
+  // next sample identity, checkpointed before admission by the loop below:
+  // admission refuses the failed attempt's terminal row, which ended such
+  // runs as `execution admission deny: provider_call_failed_after_dispatch`.
+  // The run deadline and the standard retry ladder apply from here on.
+  if (fastTransportFailure !== undefined) {
+    const reservation = await reserveRecoveryReentry(session, state, { triggerName: "reconnect" });
+    if (reservation.kind !== "reserved") throw fastTransportFailure.error;
+    advanceModelSampleOrdinal(state);
+  }
 
   // The phase loop: the "while streaming & tools" outer loop.
   while (true) {
@@ -2698,6 +3597,62 @@ async function* runTurnKernelInner(
       yield cancelledAtLoopStart.event;
       return cancelledAtLoopStart.terminal;
     }
+
+    // A shell refusal that a yielded code-mode script met after the last
+    // check (once a Stop hook's request was written, or during a recovery or
+    // a tool continuation) ends the turn here. The guards below would end it
+    // another way (the iteration limit, a budget, a step-limit summary) and
+    // the next turn would start without it. A user stop or an expired
+    // deadline above still comes first.
+    const reenteredExecStop = await finishPendingExecStop();
+    if (reenteredExecStop !== null) {
+      yield reenteredExecStop.event;
+      return reenteredExecStop.terminal;
+    }
+
+    // Bound all verification samples, including tool continuations and recovery.
+    // The old round counter advanced only on tool-free answers, so a single
+    // gate prompt could launch an arbitrarily long investigation. An
+    // exact-output request for the final answer itself counts too.
+    if (state.completionGate !== undefined && state.completionGateRound > 0 &&
+        (!state.completionGateSettled || state.completionGateFinalAnswerRequested)) {
+      // Older checkpoints have only the round counter. Start conservatively
+      // from the ordinal available there; new checkpoints preserve the allowance.
+      state.completionGateSampleStart ??= Math.max(0, state.modelSampleOrdinal - COMPLETION_GATE_MAX_SAMPLES + 1);
+      if (state.modelSampleOrdinal - state.completionGateSampleStart > COMPLETION_GATE_MAX_SAMPLES) {
+        await drainInFlight(state, ctx, session);
+        await syncSessionState();
+        emitWarning(session.eventLog, session.nextInternalSubId(), "completion_gate_exhausted",
+          "Completion verification reached its sample limit; the final result remains unverified.");
+        // Exact output: the answer that existed before verification began is
+        // still the caller's answer; an internal check that ran out of samples
+        // does not turn the run into a failure.
+        const held = state.completionGate.exactOutput === true
+          ? state.completionGateHeldAnswer : undefined;
+        if (held !== undefined) lastContent = held;
+        const endedGate = await terminalGate(held !== undefined ? "completed" : "max_turns", () => {
+          if (held !== undefined) {
+            emitTurnComplete(lastContent);
+            return { terminal: { reason: "completed" }, event: { type: "turn_complete", content: lastContent, usage, stopReason: "completed" } };
+          }
+          emitTurnComplete(lastContent, "max_turns");
+          return { terminal: { reason: "max_turns" }, event: { type: "turn_complete", content: lastContent, usage, stopReason: "max_turns" } };
+        });
+        yield endedGate.event;
+        return endedGate.terminal;
+      }
+    }
+
+    taskBudgetOf(session); // Include durable usage from delegated work.
+    if (taskBudget?.reached) {
+      const budgetStop = await finishReachedTaskBudget();
+      if (budgetStop !== null) {
+        yield budgetStop.event;
+        return budgetStop.terminal;
+      }
+    }
+    const taskReminder = interactiveTaskBudget(session) && taskBudget?.maxCalls === undefined ? undefined : taskBudget?.reminder();
+    if (taskReminder) state.messages.push(taskReminder);
 
     // Guardian-rejection circuit-breaker interrupt.
     // Detection-site writers call `recordDenial(turnId)` on the breaker
@@ -2728,23 +3683,8 @@ async function* runTurnKernelInner(
       return terminal;
     }
 
-    const maxTurns = resolveMaxTurns(ctx);
-    if (state.turnCount > maxTurns) {
-      await drainInFlight(state, ctx, session);
-      await syncSessionState();
-      emitTurnComplete(lastContent, "max_turns");
-      const terminal: Terminal = { reason: "max_turns" };
-      yield {
-        type: "turn_complete",
-        content: lastContent,
-        usage,
-        stopReason: "max_turns",
-      };
-      return terminal;
-    }
-
     const maxBudgetUsd = ctx.config.maxBudgetUsd;
-    const totalCostUsd = session.services.costSidecar?.getTotalCostUsd();
+    const totalCostUsd = session.services.costSidecar?.getTotalAccountingCostUsd?.() ?? session.services.costSidecar?.getTotalCostUsd();
     if (
       typeof maxBudgetUsd === "number" &&
       Number.isFinite(maxBudgetUsd) &&
@@ -2755,15 +3695,85 @@ async function* runTurnKernelInner(
     ) {
       await drainInFlight(state, ctx, session);
       await syncSessionState();
-      emitTurnComplete(lastContent, "max_budget_usd");
-      const terminal: Terminal = { reason: "max_budget_usd" };
-      yield {
-        type: "turn_complete",
-        content: lastContent,
-        usage,
-        stopReason: "max_budget_usd",
-      };
-      return terminal;
+      const endedCost = await terminalGate("max_budget_usd", () => {
+        emitTurnComplete(lastContent, "max_budget_usd");
+        return {
+          terminal: { reason: "max_budget_usd" },
+          event: { type: "turn_complete", content: lastContent, usage, stopReason: "max_budget_usd" },
+        };
+      });
+      yield endedCost.event;
+      return endedCost.terminal;
+    }
+
+    // A cross-provider allocation covers the final sample too. Reserve one
+    // of its calls without widening the consented allocation.
+    const maxTurns = Math.min(resolveMaxTurns(ctx),
+      opts.stepLimitWrapup?.maxModelCalls !== undefined
+        ? Math.max(0, opts.stepLimitWrapup.maxModelCalls - 1) : Infinity);
+    if (state.turnCount > maxTurns) {
+      await drainInFlight(state, ctx, session);
+      if (opts.stepLimitWrapup !== undefined) {
+        state.messages.push({ role: "user", content: STEP_LIMIT_WRAPUP_INSTRUCTION,
+          runtimeOnly: { excludeFromDurableHistory: true } });
+        await prepareAgenCTurnContext(state, ctx, session, turnQuerySource, signal);
+        state.messagesForQuery = projectRetainedAttachments(
+          state.messagesForQuery,
+          getAttachmentTrackingState(session).retainedAttachments,
+          session.permissionModeRegistry.current().mode,
+        ).messages;
+        projectSamplingImages(state, ctx, session, session.services.configStore!.current());
+        const wrapupRequest = buildSamplingRequestContract(state, session, ctx, undefined, true);
+        rememberSentContextImages(session, wrapupRequest.input, state.messages);
+        const wrapped = await stepLimitWrapup({ session, ctx,
+          request: wrapupRequest, signal,
+          fallback: stepTrail.fallback(lastContent) });
+        const cancelled = await finishCancelledIfAborted();
+        if (cancelled !== null) {
+          yield cancelled.event;
+          return cancelled.terminal;
+        }
+        opts.assistantOutputSink?.reset();
+        opts.assistantOutputSink?.writeCanonicalDelta(wrapped.text);
+        lastContent = wrapped.text;
+        if (wrapped.usage) usage = cumulativeUsage(usage, wrapped.usage);
+        state.messages.push({ role: "assistant", content: lastContent });
+        session.emit({ id: session.nextInternalSubId(), msg: {
+          type: "agent_message", payload: { message: lastContent },
+        } });
+        yield { type: "assistant_text", content: lastContent };
+      }
+      await syncSessionState();
+      // A refusal that lands after the top check, while the step-limit
+      // summary is written or this exit waits, ends the turn as that stop: as
+      // max_turns, a subagent's receipt would say it completed and the next
+      // turn would drop the refusal. A summary already written stays in the
+      // transcript, before the reason.
+      const endedLimit = await terminalGate("max_turns", () => {
+        emitTurnComplete(lastContent, "max_turns");
+        return {
+          terminal: { reason: "max_turns" },
+          event: { type: "turn_complete", content: lastContent, usage, stopReason: "max_turns" },
+        };
+      });
+      yield endedLimit.event;
+      return endedLimit.terminal;
+    }
+    if (opts.stepLimitWrapup !== undefined && !stepReminders.has(state.turnCount)) {
+      const reminder = stepLimitReminder(state.turnCount - 1, maxTurns);
+      if (reminder) {
+        state.messages.push(reminder);
+        stepReminders.add(state.turnCount);
+      }
+    }
+
+    // Background sessions that ended while no exec-family result followed
+    // (the last turn ended first, or the model kept to other tools): one line
+    // each at the start of the turn, runtime-only like the deadline reminder.
+    if (!backgroundEndReminderChecked) {
+      backgroundEndReminderChecked = true;
+      const backgroundEnds = backgroundSessionEndReminder(session);
+      if (backgroundEnds !== undefined) state.messages.push(backgroundEnds);
     }
 
     // Run deadline (#2503): tell the model its remaining budget once per
@@ -2773,7 +3783,7 @@ async function* runTurnKernelInner(
     if (runDeadline !== undefined) {
       const remainingMs = deadlineRemainingMs(runDeadline);
       if (!deadlineTurnReminderInjected) {
-        state.messages.push(deadlineTurnReminder(remainingMs));
+        state.messages.push(deadlineTurnReminder(remainingMs, runDeadline.reserveMs));
         deadlineTurnReminderInjected = true;
       }
       if (
@@ -2852,15 +3862,15 @@ async function* runTurnKernelInner(
 
       await drainInFlight(state, ctx, session); // pair orphan tool_use → tool_result
       await syncSessionState(); // persist history + rollout
-      emitTurnComplete(lastContent, "no_progress");
-      const terminal: Terminal = { reason: "no_progress" };
-      yield {
-        type: "turn_complete",
-        content: lastContent,
-        usage,
-        stopReason: "no_progress",
-      };
-      return terminal;
+      const endedBackstop = await terminalGate("no_progress", () => {
+        emitTurnComplete(lastContent, "no_progress");
+        return {
+          terminal: { reason: "no_progress" },
+          event: { type: "turn_complete", content: lastContent, usage, stopReason: "no_progress" },
+        };
+      });
+      yield endedBackstop.event;
+      return endedBackstop.terminal;
     }
 
     // I-13: pending provider switch — complete this turn cleanly so
@@ -2868,15 +3878,15 @@ async function* runTurnKernelInner(
     if (session.pendingProviderSwitch) {
       await drainInFlight(state, ctx, session);
       await syncSessionState();
-      emitTurnComplete(lastContent);
-      const terminal: Terminal = { reason: "completed" };
-      yield {
-        type: "turn_complete",
-        content: lastContent,
-        usage,
-        stopReason: "completed",
-      };
-      return terminal;
+      const endedSwitch = await terminalGate("completed", () => {
+        emitTurnComplete(lastContent);
+        return {
+          terminal: { reason: "completed" },
+          event: { type: "turn_complete", content: lastContent, usage, stopReason: "completed" },
+        };
+      });
+      yield endedSwitch.event;
+      return endedSwitch.terminal;
     }
 
     resetIterationFields(state);
@@ -2897,10 +3907,29 @@ async function* runTurnKernelInner(
     // read the just-returned model_needs_follow_up signal from
     // `SamplingRequestResult` right before the
     // `token_limit_reached && needs_follow_up` check.
-    let modelNeedsFollowUp = false;
     try {
       const consumedCorrection = currentTextToolCallCorrectionPrompt(state);
-      const result = await runSamplingRequest(
+      const consumeFastResponse = async (): Promise<SamplingRequestResult> => {
+        const response = fastCanonicalResponse!;
+        fastCanonicalResponse = undefined;
+        const assistant = assistantMessageFromResponse(response, false, session.services.provider.name);
+        state.assistantMessages = [assistant];
+        state.toolUseBlocks = parseToolUseBlocks([...assistant.toolCalls]);
+        state.needsFollowUp = state.toolUseBlocks.length > 0;
+        state.lastResponseUsage = response.usage;
+        state.reasoningOnlyRecoveryPending = undefined;
+        state.messages.push({ role: "assistant", content: response.content,
+          ...(assistant.toolCalls.length ? { toolCalls: [...assistant.toolCalls] } : {}),
+          ...(response.providerContextHistory !== undefined ? { providerContextHistory: response.providerContextHistory } : {}),
+          ...(response.providerReasoningContent !== undefined ? { providerReasoningContent: response.providerReasoningContent } : {}),
+          ...(response.providerReasoningProvenance !== undefined ? { providerReasoningProvenance: response.providerReasoningProvenance } : {}),
+        });
+        if (assistant.text) session.emit({ id: session.nextInternalSubId(), msg: {
+          type: "agent_message", payload: { message: assistant.text },
+        } });
+        return finishSamplingRequest(state, ctx, session, signal, pending);
+      };
+      const result = fastCanonicalResponse ? await consumeFastResponse() : await runSamplingRequest(
         state,
         ctx,
         session,
@@ -2909,38 +3938,149 @@ async function* runTurnKernelInner(
         turnQuerySource,
         opts.assistantOutputSink,
         async (request) => {
-          if (!deferredCompaction) return true;
-          if (await preparedRequestFitsContext(
-            request, session, ctx, signal,
-            state.pendingAdmissionFallback?.toModel ??
-              session.config?.model ?? ctx.config.model ?? ctx.modelInfo.slug,
-          )) {
-            if (requiredCompactionAttempted) deferredCompaction = false;
+          const requestedModel = state.pendingAdmissionFallback?.toModel ??
+            skillInvocationRequestModel(session, ctx) ??
+            session.config?.model ?? ctx.config.model ?? ctx.modelInfo.slug;
+          // A final refusal no compaction tier can overcome: the candidate
+          // cannot fit, or only the live request and newest results remain.
+          let structuralDecline: StructuralCompactionDecline | undefined;
+          const compactPreparedRequest = async (mandatory: boolean): Promise<boolean> => {
+            try {
+              return await runAutoCompact(
+                session, ctx, "before_last_user_message", "context_limit", "in_turn", state,
+                {
+                  querySource: turnQuerySource,
+                  durableMessageCount: compactionDurableCount(),
+                  onDurableHistoryReplaced: onCompactionReplacedHistory,
+                  ...(mandatory ? {} : { onAdvisoryRefusal: deferCompactionRefusal }),
+                  onStructuralDecline: (decline) => { structuralDecline = decline; },
+                  propagateErrors: true,
+                },
+              );
+            } catch (error) {
+              throw new PreparedCompactionFailure(compactFailureError(error));
+            }
+          };
+          let pressure: Promise<PreparedRequestContextPressure> | undefined;
+          const requestPressure = () => pressure ??= preparedRequestContextPressure(
+            request, session, ctx, signal, requestedModel,
+          );
+          /*
+           * The last reduction, after compaction did what it could: shorten
+           * this request's tool results (earlier ones first, then the newest)
+           * so it fits with room for the reply. The turn ends only when even
+           * the shortest form cannot fit; history keeps every exact result.
+           */
+          const fitOrFail = async (current: PreparedRequestContextPressure): Promise<StreamModelRequestContract> => {
+            const fitted = await fitPreparedRequestToContext({
+              request, pressure: current, session, ctx, signal, requestedModel,
+            });
+            if (structuralDecline !== undefined) {
+              emitStructuralCompactionDecline(session, structuralDecline, fitted.kind === "fitted");
+            }
+            if (fitted.kind === "too_small") {
+              throw new DeferredCompactionError(contextTooSmallMessage(
+                fitted.pressure, session.services?.runtimeOptions?.nonInteractive === true,
+              ));
+            }
+            // The shortened request is dispatched as is; the next sample makes
+            // a fresh compaction decision over the history it then holds.
+            handoverFitPending = false;
+            retryCompactionAt = 0;
             requiredCompactionAttempted = false;
-            return true;
+            proactiveDispatchCompactionAttempted = false;
+            emitContextFitNotice(session, fitted, current);
+            dispatchCalls += 1;
+            return fitted.request;
+          };
+          // Every physical model dispatch measures the assembled request,
+          // including the first sample, native counts, images and fresh tools.
+          const measuredPressure = await requestPressure();
+          const handoverFitOnly = handoverFitPending;
+          handoverFitPending = false;
+          const backingOff = dispatchCalls < retryCompactionAt;
+          const admitUnchanged = (): true => { dispatchCalls += 1; return true; };
+          if (proactiveDispatchCompactionAttempted || requiredCompactionAttempted) {
+            // A successful shrink may fall below the proactive threshold
+            // while admission's calibrated or native count still cannot fit.
+            // Every re-prepared request must pass the same hard fit check.
+            proactiveDispatchCompactionAttempted = false;
+            requiredCompactionAttempted = false;
+            retryCompactionAt = 0;
+            compactionRefusals = 0;
+            const current = await requestPressure();
+            return current.fits ? admitUnchanged() : fitOrFail(current);
           }
-          if (requiredCompactionAttempted) {
-            throw new DeferredCompactionError(
-              "Compaction could not fit the next request and reserved output within the context window.",
-            );
+          const autoCompactLimit = getPreSamplingAutoCompactTokenLimit(ctx);
+          /*
+           * The post-tool gate measures the query that was just sent. Tool
+           * results appended after that snapshot can push the next prepared
+           * request past the proactive threshold — and past the window —
+           * before that gate runs again. On a provider without a native
+           * tokenizer the conservative-fallback estimate is already the
+           * number admission will refuse on, so compact from it while the
+           * request is still unsent (#2520). Check the first sample and every
+           * later physical dispatch, including provider-native token counts.
+           */
+          const preparedOverThreshold =
+            !backingOff && !handoverFitOnly &&
+            autoCompactLimit !== undefined &&
+            // Admission learns conservative fallback calibration from prior
+            // provider usage. Keep that scoped factor on the proactive path
+            // too; the synchronous estimate omits it.
+            measuredPressure.inputTokens >= autoCompactLimit;
+          if (preparedOverThreshold) {
+            proactiveDispatchCompactionAttempted = true;
+            persistNewResponseItems();
+            const compacted = await compactPreparedRequest(false);
+            // A rejected summary can still have reported provider usage and
+            // raised this conversation's calibration. Recount before deciding
+            // whether the unchanged request fits after a refusal.
+            pressure = undefined;
+            if (compacted) {
+              retryCompactionAt = 0;
+              compactionRefusals = 0;
+              session.bindProviderConversation();
+              return false;
+            }
+            proactiveDispatchCompactionAttempted = false;
+            if (structuralDecline === undefined && dispatchCalls >= retryCompactionAt) {
+              // A disabled gate or missing owner is not an exhausted attempt.
+              throw new DeferredCompactionError(
+                "The conversation is too large for the next reply. " +
+                  (session.services?.runtimeOptions?.nonInteractive !== true ? "Run /compact to retry, or start a new conversation with /clear." : ""),
+              );
+            }
+            const current = await requestPressure();
+            if (current.fits) {
+              if (structuralDecline !== undefined) {
+                emitStructuralCompactionDecline(session, structuralDecline, true);
+                if (dispatchCalls >= retryCompactionAt) deferCompactionRefusal();
+              }
+              return admitUnchanged();
+            }
+            if (structuralDecline !== undefined) return fitOrFail(current);
+          }
+          // Backoff and handover never bypass the hard window, even below
+          // the threshold. Recount after refusals can include new calibration.
+          if ((await requestPressure()).fits) {
+            requiredCompactionAttempted = false;
+            proactiveDispatchCompactionAttempted = false;
+            return admitUnchanged();
           }
           requiredCompactionAttempted = true;
           persistNewResponseItems();
-          const compacted = await runAutoCompact(
-            session, ctx, "before_last_user_message", "context_limit", "in_turn", state,
-            {
-              querySource: turnQuerySource,
-              durableMessageCount: compactionDurableCount(),
-              onDurableHistoryReplaced: onCompactionReplacedHistory,
-            },
-          );
+          const compacted = await compactPreparedRequest(true);
           if (!compacted) {
-            const tiers = state.compactionLadder?.tiersAttempted ?? [];
-            throw new DeferredCompactionError(
-              "Compaction could not shrink the context enough for the next request and reserved output." +
-                (tiers.length > 0 ? ` (compact_ladder_exhausted: tiers=[${tiers.join(",")}])` : "") +
-                (session.services?.runtimeOptions?.nonInteractive !== true ? "; run /compact to retry manually" : ""),
-            );
+            if (structuralDecline === undefined) {
+              throw new DeferredCompactionError(
+                "The conversation is too large for the next reply. " +
+                  (session.services?.runtimeOptions?.nonInteractive !== true ? "Run /compact to retry, or start a new conversation with /clear." : ""),
+              );
+            }
+            // The fit re-measures every shortened request; this count only
+            // sizes the first cut.
+            return fitOrFail(await requestPressure());
           }
           session.bindProviderConversation();
           return false;
@@ -2951,6 +4091,12 @@ async function* runTurnKernelInner(
           emitTurnCheckpoint("iteration", { force: true });
           checkpointedModelSampleOrdinal = state.modelSampleOrdinal;
         },
+        opts.childRoutingOwnsRetries,
+        () => {
+          persistNewResponseItems();
+          emitTurnCheckpoint("iteration", { force: true });
+        },
+        commons.recordTransportFailure,
       );
       for (const ev of pending) {
         yield ev;
@@ -2959,6 +4105,10 @@ async function* runTurnKernelInner(
       // sampling request so the terminal turn_complete event carries
       // cumulative token consumption across continuation iterations.
       usage = cumulativeUsage(usage, result.usage);
+      // Preserve visible text before a recovery transition resets sample state.
+      if (result.assistantText.length > 0) lastContent = result.assistantText;
+      if (result.assistantText.trim().length > 0 && state.toolUseBlocks.length === 0 &&
+          state.transition === undefined && result.terminal === undefined) commons.recordFinalAnswer();
       const removedCorrectionIndex = clearTextToolCallCorrectionPrompt(state, consumedCorrection);
       if (removedCorrectionIndex !== undefined && removedCorrectionIndex < persistedMessageCount) {
         persistedMessageCount -= 1;
@@ -2968,25 +4118,44 @@ async function* runTurnKernelInner(
       // anywhere; it was never brought back down, so five transient
       // reconnects spread over a long turn ended it as if it had looped.
       resetRecoveryReentriesAfterProgress(state);
-      modelNeedsFollowUp = result.needsFollowUp;
       if (result.terminal) {
+        // The last admitted response may contain useful partial work even when
+        // its output recovery cannot fit another call in the task allocation.
         if (result.assistantText.length > 0) {
           lastContent = result.assistantText;
         }
+        if (taskBudget?.reached) {
+          const budgetStop = await finishReachedTaskBudget();
+          if (budgetStop !== null) {
+            yield budgetStop.event;
+            return budgetStop.terminal;
+          }
+        }
         await syncSessionState();
-        emitTurnComplete(
-          lastContent,
-          terminalToStopReason(result.terminal.reason),
-          result.terminal.error,
-        );
-        yield {
-          type: "turn_complete",
-          content: lastContent,
-          usage,
-          stopReason: terminalToStopReason(result.terminal.reason),
-        };
-        return result.terminal;
+        // A refusal that a yielded script met while this response was written
+        // or saved ends the turn as that stop instead of the response's own
+        // terminal.
+        const sampledTerminal = result.terminal;
+        const endedTerminal = await terminalGate(terminalToStopReason(sampledTerminal.reason), () => {
+          emitTurnComplete(
+            lastContent,
+            terminalToStopReason(sampledTerminal.reason),
+            sampledTerminal.error,
+          );
+          return {
+            terminal: sampledTerminal,
+            event: {
+              type: "turn_complete",
+              content: lastContent,
+              usage,
+              stopReason: terminalToStopReason(sampledTerminal.reason),
+            },
+          };
+        });
+        yield endedTerminal.event;
+        return endedTerminal.terminal;
       }
+      clearReasoningCapPolicyForTransition(state);
       state.modelSampleResumePrompt = undefined;
       advanceModelSampleOrdinal(state);
       if (state.transition?.reason === "continuation_nudge") {
@@ -2995,6 +4164,7 @@ async function* runTurnKernelInner(
         state.modelSampleResumePrompt = "text_tool_call_correction";
       }
     } catch (error) {
+      state.reasoningCapPolicy = undefined;
       await drainInFlight(state, ctx, session);
       for (const ev of pending) {
         yield ev;
@@ -3003,11 +4173,12 @@ async function* runTurnKernelInner(
       const underlying =
         (sme?.cause instanceof Error ? sme.cause : undefined) ??
         (error instanceof Error ? error : new Error(String(error)));
-      if (signal.aborted) {
+      if (signal.aborted || underlying instanceof RunDeadlineReachedError) {
         // T6 gap #119: cancelled-with-error still gets `turn_aborted`
         // so rollout reconstruction sees a closed turn boundary.
-        await syncSessionState();
-        if (isDeadlineAbort(signal)) {
+        await syncAbortedSessionState(isDeadlineAbort(signal) || underlying instanceof RunDeadlineReachedError
+          ? undefined : turnSignalAbortReason(signal.reason));
+        if (isDeadlineAbort(signal) || underlying instanceof RunDeadlineReachedError) {
           const stopped = finishDeadlineReached(underlying);
           yield stopped.event;
           return stopped.terminal;
@@ -3023,33 +4194,74 @@ async function* runTurnKernelInner(
         };
         return terminal;
       }
+      if (taskBudget?.reached) {
+        const budgetStop = await finishReachedTaskBudget();
+        if (budgetStop !== null) {
+          yield budgetStop.event;
+          return budgetStop.terminal;
+        }
+      }
+      // A refusal that a yielded script met before or while this failure is
+      // saved ends the turn as that stop instead. A compaction failure that
+      // leaves history needing reconstruction is still raised below; that
+      // outcome is not replaced.
+      const unrecoverableCompaction = underlying instanceof PreparedCompactionFailure &&
+        (underlying.original instanceof CompactionTransactionError ||
+          underlying.original instanceof CompactionReconstructionRequiredError);
       if (underlying instanceof DeferredCompactionError) {
+        const compactionError = underlying instanceof PreparedCompactionFailure
+          ? underlying.original : underlying;
+        emitTurnWarning(session, MID_TURN_COMPACT_FAILED_CAUSE,
+          `mid_turn_compact_skipped: ${compactionError.message}`);
         await syncSessionState();
-        emitTurnComplete(lastContent, "compact_failed", underlying);
-        yield compactFailedTurnComplete(lastContent, usage, underlying);
-        return { reason: "completed", error: underlying };
+        const publishCompactFailed = (): TurnEnding => {
+          emitTurnComplete(lastContent, "compact_failed", compactionError);
+          return {
+            terminal: { reason: "completed", error: compactionError },
+            event: compactFailedTurnComplete(lastContent, usage, compactionError),
+          };
+        };
+        const endedCompaction = unrecoverableCompaction
+          ? publishCompactFailed()
+          : await terminalGate("compact_failed", publishCompactFailed);
+        yield endedCompaction.event;
+        if (unrecoverableCompaction) throw compactionError;
+        return endedCompaction.terminal;
       }
       await syncSessionState();
-      emitTurnFailed(
-        underlying instanceof Error && underlying.message.trim().length > 0
-          ? underlying.message
-          : "turn failed",
-      );
-      const terminal: Terminal = { reason: "completed", error: underlying };
-      yield {
-        type: "turn_complete",
-        content: lastContent,
-        usage,
-        stopReason: "error",
-        error: underlying,
-      };
-      return terminal;
+      const endedFailure = await terminalGate("error", () => {
+        emitTurnFailed(
+          underlying instanceof Error && underlying.message.trim().length > 0
+            ? underlying.message
+            : "turn failed",
+          underlying instanceof StreamProgressError ? underlying.reason : undefined,
+          underlying,
+        );
+        return {
+          terminal: { reason: "model_error", error: underlying },
+          event: { type: "turn_complete", content: lastContent, usage, stopReason: "error", error: underlying },
+        };
+      });
+      yield endedFailure.event;
+      return endedFailure.terminal;
     }
 
     const cancelledAfterSampling = await finishCancelledIfAborted();
     if (cancelledAfterSampling !== null) {
       yield cancelledAfterSampling.event;
       return cancelledAfterSampling.terminal;
+    }
+
+    // Finish only after tool blocks from the admitted response are dispatched.
+    // Pending blocks are handled below, before the post-tool budget check.
+    // A refusal that a yielded script met while this answer was written ends
+    // the turn as that stop; the budget's ending would drop it.
+    if (taskBudget?.reached && state.toolUseBlocks.length === 0) {
+      const budgetStop = await finishReachedTaskBudget();
+      if (budgetStop !== null) {
+        yield budgetStop.event;
+        return budgetStop.terminal;
+      }
     }
 
     // Recovery re-entry? postSampleRecovery or continuationNudge may
@@ -3063,196 +4275,19 @@ async function* runTurnKernelInner(
       ) {
         await sessionOwner.consumePendingProviderSwitch();
       }
+      clearReasoningCapPolicyForTransition(state);
       state.transition = undefined;
       continue;
     }
 
-    // Mid-turn compaction. When the
-    // just-finished sampling step pushed total token usage at or past
-    // the current model's auto-compact limit AND a follow-up is still
-    // required (tool calls pending or mailbox has queued user input),
-    // compact before the next sampling request instead of letting the
-    // next prepareContext stage blow through the window.
-    //
-    // Contract:
-    //   token_limit_reached = total_usage_tokens >= auto_compact_limit
-    //   needs_follow_up     = model_needs_follow_up || has_pending_input
-    //   if both: run_auto_compact(MidTurn) -> reset_websocket_session -> continue
-    //
-    // AgenC signal mapping:
-    //   model_needs_follow_up ← `result.needsFollowUp` (set by stream-model
-    //     when `toolUseBlocks.length > 0`; cleared by execute-tools after
-    //     dispatch, so we must evaluate BEFORE execute-tools runs below).
-    //   has_pending_input     ← `session.hasPendingInput()` (mailbox queue).
-    //   total_usage_tokens    ← `getTotalTokenUsage(session)` reads the
-    //     cross-turn cumulative `SessionState.totalTokenUsage` maintained
-    //     by the stream-model writer (phases/stream-model.ts) after every
-    //     provider response.
-    //   auto_compact_limit    ← `ctx.modelInfo.autoCompactTokenLimit`.
-    //
-    // Provider continuity reset:
-    //   `runAutoCompact` → `autoCompactIfNeeded` → `runPostCompactCleanup`
-    //   → `context.clearProviderResponseId()` wires through
-    //   `session.clearProviderResponseId()`, which is AgenC's equivalent.
-    //   That covers the reset when compaction actually runs; we add an
-    //   explicit `session.bindProviderConversation()` rebind after
-    //   compaction so the next sampling request looks like a fresh
-    //   conversation.
-    //
-    // AgenC behavior: mid-turn compaction must re-inject the current
-    // reference-context snapshot immediately before the last real user
-    // message in the compacted replacement history. That wiring is
-    // carried by `before_last_user_message` through runAutoCompact →
-    // autoCompactIfNeeded → compactConversation/session-memory compact.
-    const hasPendingInput = session.hasPendingInput(
-      pendingInputOwnershipForTurn(),
-    );
-    const pendingAssistantToolCalls =
-      state.assistantMessages.at(-1)?.toolCalls.length ?? 0;
-    const needsFollowUpForCompact =
-      modelNeedsFollowUp ||
-      state.toolUseBlocks.length > 0 ||
-      pendingAssistantToolCalls > 0 ||
-      hasPendingInput;
-    /*
-     * Tool calls the model just emitted are already running: the streaming
-     * tool executor starts them as their input completes. A compaction begun
-     * here raced them (observed live: the tool's admission and effect records
-     * landed in the rollout while the summary call was in flight, and the
-     * transaction refused to commit over a rollout that "advanced outside
-     * the compaction admission journal"). Tools do not consume model
-     * context; only the next sample does. So when tool work is pending the
-     * post-tool gate compacts instead, once the results are canonical.
-     */
-    const toolWorkPending =
-      state.toolUseBlocks.length > 0 || pendingAssistantToolCalls > 0;
-    const autoCompactLimit =
-      getPreSamplingAutoCompactTokenLimit(ctx) ?? Number.POSITIVE_INFINITY;
-    // Mirror the donor's `tokenCountWithEstimation` (utils/tokens.ts:418):
-    // anchor on the LAST provider-reported prompt size (single sample, not
-    // cumulative) and treat that as the projected cost of the NEXT API
-    // request. The previous logic took `Math.max(getTotalTokenUsage,
-    // usage.totalTokens, lastResponseUsage.totalTokens)` where the first
-    // two are CUMULATIVE counters that sum every sample's `totalTokens`
-    // additively across the turn (see stream-model.ts; these are
-    // cumulative cost-tracking surfaces, not context-window-pressure
-    // signals). After 19
-    // samples in a single turn each ~13k, the cumulative total reached
-    // 248k and falsely tripped the 236k threshold even though no single
-    // prompt was anywhere near it. Use the latest sample's
-    // `promptTokens` (input-side, what the model just received as
-    // context); on turn 0 with no prior response, fall back to 0 so the
-    // first sample is always allowed through.
-    /*
-     * Measure what admission measures. Admission compares the token
-     * ACCOUNTING estimate (bytes-derived for any provider without a native
-     * tokenizer, plus margin and reserved output) against the window, while
-     * this gate used the provider's reported prompt size. On grok-4.6 the
-     * estimate ran 2.12x the reported number, so admission's real ceiling
-     * was ~224k while this gate waited for 462k of provider tokens: an
-     * observed 306-iteration turn died on `context_window_exceeded` having
-     * never once called auto-compaction. Reading the same scale here makes
-     * the safety net reachable; it crossed the threshold 91 iterations
-     * before that run was killed.
-     */
-    const totalUsageTokens = Math.max(
-      state.lastResponseUsage?.promptTokens ?? 0,
-      getActiveContextTokenUsage(session, ctx, state),
-    );
-    const tokenLimitReached = totalUsageTokens >= autoCompactLimit;
-
-    if (
-      tokenLimitReached &&
-      !deferredCompaction &&
-      needsFollowUpForCompact &&
-      !toolWorkPending
-    ) {
-      let midTurnCompacted = false;
-      try {
-        midTurnCompacted = await runAutoCompact(
-          session,
-          ctx,
-          "before_last_user_message",
-          "context_limit",
-          "in_turn",
-          state,
-          {
-            querySource: turnQuerySource,
-            durableMessageCount: compactionDurableCount(),
-            onDurableHistoryReplaced: onCompactionReplacedHistory,
-            onAdvisoryRefusal: deferCompactionRefusal,
-          },
-        );
-      } catch (error) {
-        const cancelled = await finishCancelledIfAborted(
-          compactFailureError(error),
-        );
-        if (cancelled !== null) {
-          yield cancelled.event;
-          return cancelled.terminal;
-        }
-        // Mid-turn compact failure: end
-        // the turn with a warning plus compact_failed so rollout
-        // reducers see a closed boundary without killing the run.
-        await drainInFlight(state, ctx, session);
-        const underlying = compactFailureError(error);
-        emitTurnWarning(
-          session,
-          MID_TURN_COMPACT_FAILED_CAUSE,
-          underlying.message,
-        );
-        await syncSessionState();
-        emitTurnComplete(lastContent, "compact_failed", underlying);
-        const terminal: Terminal = { reason: "completed", error: underlying };
-        yield compactFailedTurnComplete(lastContent, usage, underlying);
-        return terminal;
-      }
-
-      if (!midTurnCompacted && !deferredCompaction) {
-        // The catch arm above fires only on dispatcher failure. If
-        // the dispatcher ran but reported `wasCompacted=false` (circuit
-        // breaker tripped, feature disabled, or threshold logic inside
-        // the compact module disagreed with our outer check), we do NOT
-        // loop — that would spin forever with unchanged state. Surface
-        // the token-limit condition as a per-turn compact_failed.
-        await drainInFlight(state, ctx, session);
-        const reasonText = compactionExhaustedReasonText({
-          tiersAttempted: state.compactionLadder?.tiersAttempted ?? [],
-          lastSamplePromptTokens: totalUsageTokens,
-          limit: autoCompactLimit,
-          interactive: session.services?.runtimeOptions?.nonInteractive !== true,
-        });
-        emitTurnWarning(
-          session,
-          MID_TURN_COMPACT_FAILED_CAUSE,
-          reasonText,
-        );
-        await syncSessionState();
-        const underlying = new Error(reasonText);
-        emitTurnComplete(lastContent, "compact_failed", underlying);
-        const terminal: Terminal = { reason: "completed", error: underlying };
-        yield compactFailedTurnComplete(lastContent, usage, underlying);
-        return terminal;
-      }
-
-      // Provider continuity reset.
-      // `runAutoCompact` → `runPostCompactCleanup` already called
-      // `session.clearProviderResponseId()` via the compact context;
-      // rebind the provider HTTP client to the current conversation
-      // so the next request opens a fresh continuation under the same
-      // conversationId.
-      if (midTurnCompacted) session.bindProviderConversation();
-      // There is no separate "can drain pending input" gate on the outer
-      // loop's next iteration: the phase machine drains pending input
-      // whenever `prepareContext` decides, so there is nothing to set
-      // here; the session mailbox fires naturally on the
-      // next iteration.
-      if (midTurnCompacted) continue;
-    }
+    // Proactive compaction is owned by the next fully prepared request.
+    // History and the previous sample omit fresh tools and provider image/
+    // output projection, so they cannot supply the authoritative gate tuple.
 
     const lastAssistant = state.assistantMessages.at(-1);
     const assistantText = lastAssistant?.text ?? "";
-    if (assistantText.length > 0) lastContent = assistantText;
+    const hasAssistantText = assistantText.trim().length > 0;
+    if (hasAssistantText) lastContent = assistantText;
     // No tool calls + no transition → commit + terminate.
     if (!state.needsFollowUp && state.toolUseBlocks.length === 0) {
       // Reasoning providers can occasionally complete a response after
@@ -3264,7 +4299,7 @@ async function* runTurnKernelInner(
       // broken provider from creating an unbounded sampling loop. The retry
       // happens before commit(), so it never consumes a maxTurns iteration.
       if (
-        assistantText.length === 0 &&
+        !hasAssistantText &&
         emptyResponseRetryCount < emptyResponseRetryLimit(session)
       ) {
         emptyResponseRetryCount += 1;
@@ -3295,30 +4330,49 @@ async function* runTurnKernelInner(
         }
         continue;
       }
+      // Exact output: the completion gate settled on the answer it held while
+      // its checklist rounds ran, so the turn ends with those exact bytes. A
+      // reply to its request for the final answer is that answer as sampled.
+      if (state.completionGateFinalAnswer !== undefined) {
+        lastContent = state.completionGateFinalAnswer;
+        state.completionGateFinalAnswer = undefined;
+      }
+      state.completionGateFinalAnswerRequested = false;
+      // A shell refusal inside a code-mode script that yielded earlier can
+      // arrive while this answer was sampled or while a Stop hook runs, with
+      // no tool batch left to take it. The turn ends as that stop rather than
+      // as a completed answer (the next turn would otherwise start without
+      // it). commit looks for it once the hooks have answered, so a hook
+      // cannot send the turn back to work and its request stays out of the
+      // history.
       await commit(state, ctx, session, signal, {
         querySource: turnQuerySource,
+        boundedStop: () => hasCodeModeNestedStop(session),
       });
       await syncSessionState();
-      // commit may set a stop-hook transition (I-17). If so, re-enter.
+      // commit may set a stop-hook transition (I-17). If so, re-enter: the
+      // hook answered before any refusal. A refusal that came after it is
+      // taken at the top of the loop, before anything else can end the turn.
       if (state.transition !== undefined) {
+        clearReasoningCapPolicyForTransition(state);
         state.transition = undefined;
         continue;
       }
       const stopReason =
-        assistantText.length === 0 ? "empty_response" : "completed";
+        hasAssistantText ? "completed" : "empty_response";
       launchTerminalPostSampling(state, session, ctx, turnQuerySource, signal);
-      if (stopReason === "empty_response") {
-        lastContent = emptyResponseExhaustedMessage(emptyResponseRetryCount);
-      }
-      emitTurnComplete(lastContent, stopReason);
-      const terminal: Terminal = { reason: "completed" };
-      yield {
-        type: "turn_complete",
-        content: lastContent,
-        usage,
-        stopReason,
-      };
-      return terminal;
+      const endedAnswer = await terminalGate(stopReason, () => {
+        if (stopReason === "empty_response") {
+          lastContent = emptyResponseExhaustedMessage(emptyResponseRetryCount);
+        }
+        emitTurnComplete(lastContent, stopReason);
+        return {
+          terminal: { reason: "completed" },
+          event: { type: "turn_complete", content: lastContent, usage, stopReason },
+        };
+      });
+      yield endedAnswer.event;
+      return endedAnswer.terminal;
     }
 
     // GOAL #4b Stage 1 — CB-PostAssistant durable checkpoint. The assistant
@@ -3345,6 +4399,7 @@ async function* runTurnKernelInner(
     // around the dispatch.
     if (lastAssistant && lastAssistant.toolCalls.length > 0) {
       for (const toolCall of lastAssistant.toolCalls) {
+        stepTrail.record(toolCall);
         const event: PhaseEvent = { type: "tool_call", toolCall };
         yield event;
       }
@@ -3352,6 +4407,7 @@ async function* runTurnKernelInner(
     const sleepRan = state.toolUseBlocks.some(
       (block) => block.name === SLEEP_TOOL_NAME,
     );
+    session.writeBehind?.finish();
     await executeTools(state, ctx, session, signal);
     const cancelledAfterTools = await finishCancelledIfAborted();
     if (cancelledAfterTools !== null) {
@@ -3409,6 +4465,26 @@ async function* runTurnKernelInner(
         };
       }
     }
+    const mcpFilesystemApprovalFailure = state.completedToolResults.find(
+      (result) => result.isError === true && typeof result.metadata?.mcpFilesystemApprovalRequired === "string",
+    );
+    if (mcpFilesystemApprovalFailure !== undefined) {
+      // This is missing trusted configuration, not a model-repairable tool
+      // error. Stop before completion gates or equivalent calls can retry it.
+      lastContent = mcpFilesystemApprovalFailure.metadata!.mcpFilesystemApprovalRequired as string;
+      const error = new Error(lastContent);
+      state.messages.push({ role: "assistant", content: lastContent });
+      await syncSessionState();
+      const endedApproval = await terminalGate("error", () => {
+        emitTurnComplete(lastContent, "error", error);
+        return {
+          terminal: { reason: "aborted_tools", error },
+          event: { type: "turn_complete", content: lastContent, usage, stopReason: "error", error },
+        };
+      });
+      yield endedApproval.event;
+      return endedApproval.terminal;
+    }
     const workflowApprovalFailure = isWorkflowApprovalSession(session)
       ? state.completedToolResults
           // A person's denial ends the turn as their stop, below, in a
@@ -3421,9 +4497,15 @@ async function* runTurnKernelInner(
       lastContent = workflowApprovalFailure.message;
       state.messages.push({ role: "assistant", content: lastContent });
       await syncSessionState();
-      emitTurnComplete(lastContent, "error", workflowApprovalFailure);
-      yield { type: "turn_complete", content: lastContent, usage, stopReason: "error", error: workflowApprovalFailure };
-      return { reason: "aborted_tools", error: workflowApprovalFailure };
+      const endedWorkflow = await terminalGate("error", () => {
+        emitTurnComplete(lastContent, "error", workflowApprovalFailure);
+        return {
+          terminal: { reason: "aborted_tools", error: workflowApprovalFailure },
+          event: { type: "turn_complete", content: lastContent, usage, stopReason: "error", error: workflowApprovalFailure },
+        };
+      });
+      yield endedWorkflow.event;
+      return endedWorkflow.terminal;
     }
     if (state.preventContinuation) {
       state.toolUseBlocks = [];
@@ -3442,9 +4524,10 @@ async function* runTurnKernelInner(
         // A denial the user made is their decision, not a failure: the turn
         // stops the way a user Stop does (the session already holds as
         // stopped by the user) and waits for the next prompt. A call denied
-        // before execution never ran; a denied unsandboxed retry keeps the
-        // effect records of the sandboxed attempt that did run. The stable
-        // reason lets clients say what was denied instead of "errored".
+        // before execution never ran, nor did one the sandbox refused before
+        // it ran; a denied unsandboxed retry of a call that started inside
+        // the sandbox keeps that attempt's effect records. The stable reason
+        // lets clients say what was denied instead of "errored".
         const error = new Error(lastContent);
         state.messages.push({ role: "assistant", content: lastContent });
         await syncSessionState();
@@ -3454,7 +4537,22 @@ async function* runTurnKernelInner(
       }
       await commit(state, ctx, session, signal, {
         querySource: turnQuerySource,
+        // A refused shell call ends the turn: a Stop hook asking for more
+        // work cannot send it back, since every shell call would be refused.
+        // commit reads this once the hooks have answered, so a refusal that a
+        // yielded code-mode script meets while they run counts too.
+        boundedStop: () =>
+          state.execUnavailableStop !== undefined || hasCodeModeNestedStop(session),
       });
+      // Such a refusal ends this turn here, unless a hook that answered
+      // before it sent the turn back to work; the top of the loop takes it
+      // then.
+      if (state.transition === undefined) {
+        const lateExecStop = takeCodeModeNestedStop(session);
+        if (lateExecStop !== undefined) state.execUnavailableStop ??= { explanation: lateExecStop };
+      }
+      // Nor does any other continuation outrank that stop.
+      if (state.execUnavailableStop !== undefined) state.transition = undefined;
       // A tool-phase guard that found the turn going nowhere (one call
       // failing the same way over and over) ends it as the behavioral
       // backstop would: the explanation goes into the transcript and the
@@ -3462,7 +4560,9 @@ async function* runTurnKernelInner(
       // not mistake the halt for a completed turn.
       // The live-effect gate refusing a call nobody can review now is the
       // other bounded tool-phase stop (`effect_review_required`, #2501); it
-      // is reported the same way and never as a completed answer.
+      // is reported the same way and never as a completed answer. So is a
+      // shell tool refused while unified exec is paused after an unproven
+      // process cleanup (`exec_unavailable`).
       const boundedStop =
         state.transition !== undefined
           ? undefined
@@ -3472,46 +4572,40 @@ async function* runTurnKernelInner(
                 cause: "effect_review_required",
                 explanation: state.effectReviewStop.explanation,
               }
-            : state.noProgressStop !== undefined
+            : state.execUnavailableStop !== undefined
               ? {
-                  stopReason: "no_progress" as const,
-                  cause: "no_progress_detected",
-                  explanation: state.noProgressStop.explanation,
+                  stopReason: "exec_unavailable" as const,
+                  cause: "exec_unavailable",
+                  explanation: state.execUnavailableStop.explanation,
                 }
-              : undefined;
+              : state.noProgressStop !== undefined
+                ? {
+                    stopReason: "no_progress" as const,
+                    cause: "no_progress_detected",
+                    explanation: state.noProgressStop.explanation,
+                  }
+                : undefined;
       if (boundedStop !== undefined) {
-        state.messages.push({
-          role: "assistant",
-          content: boundedStop.explanation,
-        });
+        recordBoundedStopExplanation(state, session, boundedStop.cause, boundedStop.explanation);
         lastContent = boundedStop.explanation;
-        session.emit({
-          id: session.nextInternalSubId(),
-          msg: {
-            type: "warning",
-            payload: {
-              cause: boundedStop.cause,
-              message: boundedStop.explanation,
-            },
-          },
-        });
       }
       await syncSessionState();
       if (state.transition !== undefined) {
+        clearReasoningCapPolicyForTransition(state);
         state.transition = undefined;
         continue;
       }
       launchTerminalPostSampling(state, session, ctx, turnQuerySource, signal);
       const stopReason = boundedStop?.stopReason ?? "completed";
-      emitTurnComplete(lastContent, stopReason);
-      const terminal: Terminal = { reason: stopReason };
-      yield {
-        type: "turn_complete",
-        content: lastContent,
-        usage,
-        stopReason,
-      };
-      return terminal;
+      const endedBatch = await terminalGate(stopReason, () => {
+        emitTurnComplete(lastContent, stopReason);
+        return {
+          terminal: { reason: stopReason },
+          event: { type: "turn_complete", content: lastContent, usage, stopReason },
+        };
+      });
+      yield endedBatch.event;
+      return endedBatch.terminal;
     }
     const drainedQueuedCommandEvents = drainQueuedCommandsAfterTools({
       state,
@@ -3524,79 +4618,21 @@ async function* runTurnKernelInner(
       yield event;
     }
 
-    const postToolAutoCompactLimit =
-      getPreSamplingAutoCompactTokenLimit(ctx) ?? Number.POSITIVE_INFINITY;
-    // Same correctness fix as the mid-turn check above: anchor on the
-    // last sample's `promptTokens` (per-sample) rather than the cumulative
-    // session counter, so post-tool-loop compaction triggers on the
-    // projected next-sample prompt size, not on summed throughput — and on
-    // admission's own scale, so the net sits ahead of the trap.
-    const postToolTokenLimitReached =
-      Math.max(
-        state.lastResponseUsage?.promptTokens ?? 0,
-        getActiveContextTokenUsage(session, ctx, state),
-      ) >= postToolAutoCompactLimit;
-    if (
-      postToolTokenLimitReached &&
-      !deferredCompaction &&
-      (state.needsFollowUp || state.toolResults.length > 0)
-    ) {
-      // The results that just came back are the newest context and the
-      // reason the history is over the limit. Make them canonical first so
-      // the transaction can summarize them along with everything else,
-      // instead of finding them unmapped and refusing to compact.
-      persistNewResponseItems();
-      let midTurnCompacted: boolean;
-      try {
-        midTurnCompacted = await runAutoCompact(
-          session,
-          ctx,
-          "before_last_user_message",
-          "context_limit",
-          "in_turn",
-          state,
-          {
-            querySource: turnQuerySource,
-            durableMessageCount: compactionDurableCount(),
-            onDurableHistoryReplaced: onCompactionReplacedHistory,
-            onAdvisoryRefusal: deferCompactionRefusal,
-          },
-        );
-      } catch (error) {
-        const cancelled = await finishCancelledIfAborted(
-          compactFailureError(error),
-        );
-        if (cancelled !== null) {
-          yield cancelled.event;
-          return cancelled.terminal;
-        }
-        throw error;
-      }
-      if (midTurnCompacted) {
-        session.bindProviderConversation();
-        continue;
-      }
-      if (!deferredCompaction) {
-        await drainInFlight(state, ctx, session);
-        const postToolUsageTokens = Math.max(
-          state.lastResponseUsage?.promptTokens ?? 0,
-          getActiveContextTokenUsage(session, ctx, state),
-        );
-        const reasonText = compactionExhaustedReasonText({
-          tiersAttempted: state.compactionLadder?.tiersAttempted ?? [],
-          lastSamplePromptTokens: postToolUsageTokens,
-          limit: postToolAutoCompactLimit,
-          interactive: session.services?.runtimeOptions?.nonInteractive !== true,
-        });
-        emitTurnWarning(session, MID_TURN_COMPACT_FAILED_CAUSE, reasonText);
-        await syncSessionState();
-        const underlying = new Error(reasonText);
-        emitTurnComplete(lastContent, "compact_failed", underlying);
-        const terminal: Terminal = { reason: "completed", error: underlying };
-        yield compactFailedTurnComplete(lastContent, usage, underlying);
-        return terminal;
+    // Actual usage may have crossed the cap. Tool results are now available;
+    // persist them with the partial summary instead of attempting compaction.
+    // A refusal that a yielded script met after the batch took its stops (while
+    // the results above were delivered) ends the turn as that stop instead.
+    if (taskBudget?.reached) {
+      const budgetStop = await finishReachedTaskBudget();
+      if (budgetStop !== null) {
+        yield budgetStop.event;
+        return budgetStop.terminal;
       }
     }
+
+    // Commit the newest tool exchange before the next prepared request's
+    // gate can start compaction. Never race streamed tool effects or count
+    // raw resident tool bodies instead of the provider request projection.
 
     // Phase 6 — commit iteration. Stop-hook may request re-entry.
     await commit(state, ctx, session, signal, { querySource: turnQuerySource });
@@ -3614,6 +4650,7 @@ async function* runTurnKernelInner(
     if (state.pendingBudgetDecision?.kind === "stop") {
       await applyPendingBudgetContinuation(state, ctx, session, signal);
       if (state.transition !== undefined) {
+        clearReasoningCapPolicyForTransition(state);
         state.transition = undefined;
         continue;
       }
@@ -3636,6 +4673,9 @@ export function runTurn(
       userMessage: string | readonly LLMContentPart[],
       opts?: {
         ctx?: TurnContext;
+        exactOutput?: boolean;
+        stepLimitWrapup?: RunTurnOptions["stepLimitWrapup"];
+        childRoutingOwnsRetries?: (error: unknown) => boolean;
         systemPrompt?: string;
         history?: readonly LLMMessage[];
         initialHistoryPersistence?: RunTurnOptions["initialHistoryPersistence"];
@@ -3657,6 +4697,9 @@ export function runTurn(
   if (typeof sessionOwner.runTurn === "function") {
     return sessionOwner.runTurn(userMessage, {
       ctx,
+      exactOutput: opts.exactOutput,
+      stepLimitWrapup: opts.stepLimitWrapup,
+      childRoutingOwnsRetries: opts.childRoutingOwnsRetries,
       systemPrompt: opts.systemPrompt,
       history: opts.history,
       initialHistoryPersistence: opts.initialHistoryPersistence,
@@ -3709,3 +4752,18 @@ export type {
   PlanSegment,
   PlanTurnItem,
 } from "./plan-mode.js";
+
+/**
+ * Interactive Light on a DeepSeek model (tools/light-profile.ts lightUsesDeepSeekWorkRules), by the session's own model binding (a delegated child's turn
+ * config can name the root model): the first message carries the workspace's file names
+ * (prompts/attachments/workspace-files.ts).
+ */
+function lightWorkspaceFilesFor(session: Session, ctx: TurnContext): boolean {
+  const options = session.services.runtimeOptions;
+  if (options?.lightMode !== true || options.nonInteractive === true) return false;
+  const binding = session.providerService?.current();
+  return lightUsesDeepSeekWorkRules(
+    binding?.provider ?? session.services.provider.name,
+    binding?.model ?? ctx.modelInfo.slug ?? ctx.config.model,
+  );
+}

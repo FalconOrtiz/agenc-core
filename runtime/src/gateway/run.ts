@@ -66,6 +66,7 @@ import type {
   GatewayChannelPolicy,
   GatewayConfig,
   GatewayDaemonClient,
+  InboundChannelMessage,
 } from "./types.js";
 import { captureSecureStorageIngress } from "../utils/secureStorage/home.js";
 
@@ -258,7 +259,7 @@ export async function startGateway(
   ] as const) {
     if (requested) {
       log(
-        `gateway: ${feature} direct route fail-closed — ${GATEWAY_DIRECT_PROVIDER_ADMISSION_DIAGNOSTIC}`,
+        `gateway: ${feature} direct route fail-closed: ${GATEWAY_DIRECT_PROVIDER_ADMISSION_DIAGNOSTIC}`,
       );
     }
   }
@@ -272,6 +273,20 @@ export async function startGateway(
     ...TELEGRAM_OWNER_COMMANDS,
     ...publicTelegramCommands,
   ];
+
+  const controlPlane =
+    telegramAdminPeerIds.length > 0 ||
+    (telegramOwnerClaimCode !== undefined && telegramOwnerClaimCode.length > 0)
+      ? new TelegramOwnerControl({
+          agencHome: options.agencHome,
+          adminPeerIds: telegramAdminPeerIds,
+          ...(telegramOwnerClaimCode !== undefined &&
+          telegramOwnerClaimCode.length > 0
+            ? { ownerClaimCode: telegramOwnerClaimCode }
+            : {}),
+          log,
+        })
+      : undefined;
 
   const telegramToken =
     options.telegramToken ?? env.AGENC_TELEGRAM_BOT_TOKEN?.trim();
@@ -302,6 +317,15 @@ export async function startGateway(
         richMessages: envTelegramRichMessages(env.AGENC_TELEGRAM_RICH_MESSAGES),
         ...(env.AGENC_TELEGRAM_BOT_USERNAME !== undefined
           ? { botUsername: env.AGENC_TELEGRAM_BOT_USERNAME.trim() }
+          : {}),
+        // An owner's /stop, /start, /status or /help is answered by the
+        // control plane without a turn, so it does not wait for running
+        // turns. Nothing else skips the adapter's limit and queue.
+        ...(controlPlane !== undefined
+          ? {
+              isControlMessage: (message: InboundChannelMessage) =>
+                controlPlane.isOwnerControlMessage(message),
+            }
           : {}),
         log,
       }),
@@ -352,7 +376,7 @@ export async function startGateway(
     (slackAppToken !== undefined && slackAppToken.length > 0)
   ) {
     log(
-      "gateway: slack needs BOTH AGENC_SLACK_BOT_TOKEN (xoxb-) and AGENC_SLACK_APP_TOKEN (xapp-, Socket Mode) — channel not started",
+      "gateway: slack needs BOTH AGENC_SLACK_BOT_TOKEN (xoxb-) and AGENC_SLACK_APP_TOKEN (xapp-, Socket Mode); channel not started",
     );
   }
 
@@ -440,7 +464,7 @@ export async function startGateway(
     options.hooks === true || loaded.hooks?.enabled === true;
   if (adapters.length === 0 && !heartbeatRequested && !hooksRequested) {
     throw new Error(
-      "gateway run: no channels enabled — pass --stdio, --webchat, --heartbeat, --hooks, set AGENC_TELEGRAM_BOT_TOKEN, or configure a channel",
+      "gateway run: no channels enabled. Pass --stdio, --webchat, --heartbeat, --hooks, set AGENC_TELEGRAM_BOT_TOKEN, or configure a channel",
     );
   }
 
@@ -465,20 +489,6 @@ export async function startGateway(
         unattendedDeny:
           envOptionalList(env.AGENC_GATEWAY_AGENT_UNATTENDED_DENY) ?? [],
       }));
-
-  const controlPlane =
-    telegramAdminPeerIds.length > 0 ||
-    (telegramOwnerClaimCode !== undefined && telegramOwnerClaimCode.length > 0)
-      ? new TelegramOwnerControl({
-          agencHome: options.agencHome,
-          adminPeerIds: telegramAdminPeerIds,
-          ...(telegramOwnerClaimCode !== undefined &&
-          telegramOwnerClaimCode.length > 0
-            ? { ownerClaimCode: telegramOwnerClaimCode }
-            : {}),
-          log,
-        })
-      : undefined;
 
   const gateway = new ChannelGateway({
     agencHome: options.agencHome,
@@ -510,7 +520,7 @@ export async function startGateway(
   ]) {
     if (started.includes(channelId) && config.channels[channelId] === undefined) {
       log(
-        `gateway: ${channelId} channel has no policy in config.toml [gateway.channels] — using the pairing default (unknown senders must pair)`,
+        `gateway: ${channelId} channel has no policy in config.toml [gateway.channels]; using the pairing default (unknown senders must pair)`,
       );
     }
   }

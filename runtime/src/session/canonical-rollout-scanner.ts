@@ -1,3 +1,5 @@
+import { drainRolloutWriteBehind } from "./write-behind.js";
+import { assertOneShotRecoverable } from "../durability/one-shot-durability.js";
 import { createHash } from "node:crypto";
 import {
   closeSync,
@@ -10,7 +12,7 @@ import {
 } from "node:fs";
 import type { BigIntStats } from "node:fs";
 import { join } from "node:path";
-import Database from "better-sqlite3";
+import { openSqliteDatabase } from "../state/sqlite-engine.js";
 import { timed } from "../utils/slow-store-op.js";
 import type BetterSqlite3 from "better-sqlite3";
 
@@ -68,8 +70,43 @@ import {
 const MAX_COMPACTION_LIFECYCLE_RECORDS = MAX_COMPACTION_PIN_HISTORY_TOTAL * 6;
 const COMPACTION_PAYLOAD_REGISTRY_CACHE_KIB = 1_024;
 
-/** Disk-backed payload spool keeps manifest replay bounded by one payload. */
+/** Plain journals need no payload spool; validation itself remains eager. */
 class DiskCompactionPayloadRegistry {
+  #spool: DiskCompactionPayloadSpool | undefined;
+  #closed = false;
+
+  constructor(private readonly temporaryRoot: string) {}
+
+  add(chunk: CompactionPayloadChunkV1): void {
+    this.#getSpool().add(chunk);
+  }
+
+  reconstruct(manifest: CompactionPayloadManifestV1, retained = true): unknown {
+    return this.#getSpool().reconstruct(manifest, retained);
+  }
+
+  get retainedPayloadBytes(): number {
+    return this.#spool?.retainedPayloadBytes ?? 0;
+  }
+
+  hasComplete(manifest: CompactionPayloadManifestV1): boolean {
+    return this.#getSpool().hasComplete(manifest);
+  }
+
+  close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#spool?.close();
+  }
+
+  #getSpool(): DiskCompactionPayloadSpool {
+    if (this.#closed) throw new Error("compaction payload registry is closed");
+    return this.#spool ??= new DiskCompactionPayloadSpool(this.temporaryRoot);
+  }
+}
+
+/** Disk-backed payload spool keeps manifest replay bounded by one payload. */
+class DiskCompactionPayloadSpool {
   readonly #directory: string;
   readonly #database: BetterSqlite3.Database;
   readonly #insert: BetterSqlite3.Statement<[string, string, number, string]>;
@@ -82,7 +119,7 @@ class DiskCompactionPayloadRegistry {
     const directory = mkdtempSync(join(temporaryRoot, "agenc-c2-payloads-"));
     let database: BetterSqlite3.Database | undefined;
     try {
-      database = new Database(join(directory, "payloads.sqlite"));
+      database = openSqliteDatabase(join(directory, "payloads.sqlite"));
       database.pragma("journal_mode = OFF");
       database.pragma("synchronous = OFF");
       database.pragma(
@@ -400,7 +437,8 @@ interface PrefixOwner {
  * payload, and a prefix keyed to one attempt, are released once they have
  * answered.
  *
- * Every prefix owns two disk registries, so a scanner must be closed.
+ * Every prefix owns an identity registry and a lazy payload spool, so a
+ * scanner must be closed even when no payloads were encountered.
  */
 export class CanonicalRolloutScanner {
   readonly #owner: PrefixOwner = { prefixes: [] };
@@ -409,6 +447,7 @@ export class CanonicalRolloutScanner {
     rolloutPath: string,
     options: CanonicalRolloutScanOptions,
   ): CanonicalRolloutScan {
+    drainRolloutWriteBehind(rolloutPath);
     return timed("canonical_rollout_scan", () =>
       scanCanonicalRolloutUntimed(rolloutPath, options, this.#owner),
     );
@@ -461,6 +500,7 @@ function scanCanonicalRolloutUntimed(
   checkOperationalBudget();
   const fd = openSync(rolloutPath, fsConstants.O_RDONLY);
   try {
+    assertOneShotRecoverable(rolloutPath, fd);
     const snapshot = fstatSync(fd, { bigint: true });
     if (!snapshot.isFile()) {
       throw new Error("canonical rollout source is not a regular file");
@@ -1352,7 +1392,9 @@ function assertAttemptsReconstructed(
       attempt.persistedIntent !== undefined &&
       attempt.sourceHistoryValidated !== true &&
       !attempt.records.some(
-        (record) => record.item.type === "compaction_source_release",
+        (record) =>
+          record.item.type === "compaction_source_release" ||
+          record.item.type === "compaction_failed",
       )
     ) {
       throw new Error(
@@ -1406,10 +1448,38 @@ function nextPostCommitBookkeeping(
 ): PostCommitBookkeeping | "later_work" {
   if (isUsageObservation(item)) return current;
   if (
+    item.type === "compaction_retention_extended" &&
+    committed.intent !== undefined &&
+    item.payload.attempt_id === committed.intent.attempt_id &&
+    item.payload.commit_sha256 === committed.commitSha256 &&
+    item.payload.source_sha256 === committed.intent.source.source_sha256 &&
+    item.payload.source_session_id === committed.intent.source.session_id &&
+    item.payload.source_epoch === committed.intent.source.epoch
+  ) {
+    // Extending this exact commit's rollback window changes no conversation
+    // work. The strict reader checks the extension digest, and normal
+    // lifecycle processing still checks its binding to the hydrated commit.
+    return current;
+  }
+  if (
     item.type === "compaction_cleanup_pending" &&
     item.payload.attempt_id === committed.intent?.attempt_id
   ) {
     return current;
+  }
+  if (
+    current === "await_context" &&
+    committed.intent?.automatic === false &&
+    item.type === "event_msg" &&
+    item.payload.msg.type === "transcript_epoch" &&
+    item.payload.msg.payload.reason === "partial_compact" &&
+    item.payload.eventId ===
+      `transcript-epoch:history-replaced-${committed.intent.attempt_id}`
+  ) {
+    // The daemon's single transcript reset is the display projection of this
+    // exact manual commit. A later reset or any other work still blocks an
+    // in-place rollback.
+    return "complete";
   }
   if (
     current === "await_context" &&

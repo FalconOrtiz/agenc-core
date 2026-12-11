@@ -1,3 +1,4 @@
+import { drainRolloutWriteBehind } from "../session/write-behind.js";
 /** Thread-store persistence boundary for live and on-disk AgenC threads. */
 
 import {
@@ -12,6 +13,8 @@ import {
   readFileSync,
   realpathSync,
   renameSync,
+  rmdirSync,
+  rmSync,
   statSync,
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
@@ -45,6 +48,7 @@ import {
   readAndValidateSchemaVersion,
   SessionLock,
   SessionLockedError,
+  type RolloutCommitNotice,
 } from "../session/session-store.js";
 import {
   LOGS_DATABASE_FILENAME,
@@ -168,6 +172,8 @@ export interface ListThreadsParams {
  *  policy, git info, full preview, and cli version are not populated. */
 export interface StoredThread {
   readonly threadId: ThreadId;
+  /** Presentation profile from the matching durable agent run, when recorded. */
+  readonly lightMode?: boolean;
   readonly parentThreadId?: ThreadId;
   readonly rolloutPath?: string;
   readonly forkedFromId?: ThreadId;
@@ -276,6 +282,16 @@ export interface ThreadStore {
   readThread(params: ReadThreadParams): StoredThread;
   /** Publish snapshot text against the thread's current canonical rollout. */
   publishTranscriptArtifact?(threadId: ThreadId, observedRolloutPath: string, bytes: Buffer): string;
+  /** Read only the authoritative profile; caller-supplied metadata is ignored. */
+  readThreadLightMode?(threadId: ThreadId, verifiedProjectDir?: string): boolean | undefined;
+  /**
+   * The runtime options the thread's run recorded when it was created
+   * (`agent_runs.metadata_json.runtimeOptions`), not yet validated.
+   */
+  readThreadRuntimeOptions?(
+    threadId: ThreadId,
+    verifiedProjectDir?: string,
+  ): Readonly<Record<string, unknown>> | undefined;
   readThreadByRolloutPath(params: ReadThreadByRolloutPathParams): StoredThread;
   listThreads(params: ListThreadsParams): ThreadPage;
   /** Indexed count for latency-sensitive health probes. */
@@ -318,6 +334,8 @@ interface RegistrySnapshot {
 const REGISTRY_VERSION = 1;
 
 export interface FileThreadStoreOpts {
+  /** Defer the unused logs connection for a session-owned metadata store. */
+  readonly deferLogs?: boolean;
   /**
    * The cwd used to resolve the per-project state path
    * (`getProjectDir(cwd, projectRootMarkers)`). Defaults
@@ -342,6 +360,31 @@ export interface FileThreadStoreOpts {
 }
 
 /**
+ * A session directory whose rollout moved to archived_sessions/ keeps only the
+ * advisory index snapshot, which is rebuilt from the rollout when needed.
+ * Remove it and the directory, so an archived thread leaves nothing under
+ * sessions/. A directory that still holds a rollout file is left as it is.
+ */
+function removeArchivedSessionDir(sessionDir: string): void {
+  removeDisplayArtifacts(sessionDir);
+  let names: string[];
+  try {
+    names = readdirSync(sessionDir);
+  } catch {
+    return;
+  }
+  if (names.some((name) => name.startsWith("rollout-"))) return;
+  for (const name of ["index.json", "index.json.tmp"]) {
+    rmSync(join(sessionDir, name), { force: true });
+  }
+  try {
+    rmdirSync(sessionDir);
+  } catch {
+    // Another file still lives here: keep the directory.
+  }
+}
+
+/**
  * Default filesystem-backed `ThreadStore`. Tracks live thread writers
  * (via the caller-supplied `RolloutStore` per thread) in memory, and
  * persists thread metadata in the per-project AgenC state database.
@@ -352,6 +395,12 @@ export interface FileThreadStoreOpts {
  *   - No on-disk `ThreadNameUpdated` rows: name updates only rewrite the
  *     state row. Memory-mode updates append a new `session_meta` row.
  */
+/**
+ * How long in-turn commits of a live rollout may wait for their SQLite mirror
+ * (see `FileThreadStore.bindLiveRecorder`).
+ */
+export const LIVE_ROLLOUT_INDEX_DELAY_MS = 500;
+
 export class FileThreadStore implements ThreadStore {
   private readonly registryPath: string;
   private readonly projectDir: string;
@@ -360,6 +409,11 @@ export class FileThreadStore implements ThreadStore {
   private readonly stateDriver: StateSqliteDriver;
   private readonly threadIndex: StateThreadRepository;
   private readonly liveRecorders = new Map<ThreadId, RolloutStore>();
+  /**
+   * Live rollouts whose newest in-turn commits are not mirrored yet, with the
+   * timer that mirrors them (see `scheduleLiveRolloutIndex`).
+   */
+  private readonly pendingLiveIndexes = new Map<string, ReturnType<typeof setTimeout>>();
   private closed = false;
   /** One legacy sessions-dir import per store instance (see readRegistryUnlocked). */
   private legacyImportDone = false;
@@ -381,12 +435,13 @@ export class FileThreadStore implements ThreadStore {
               ? { agencHome: opts.agencHome }
               : {}),
             projectRootMarkers: markers,
+            deferLogs: opts.deferLogs,
           })
         : openStateDatabasePaths({
             projectDir,
             stateDbPath: join(projectDir, STATE_DATABASE_FILENAME),
             logsDbPath: join(projectDir, LOGS_DATABASE_FILENAME),
-          });
+          }, undefined, { deferLogs: opts.deferLogs });
     this.threadIndex = new StateThreadRepository(this.stateDriver);
     this.readLegacyThreadsJson();
     this.finishPendingUnarchiveCleanup();
@@ -413,7 +468,7 @@ export class FileThreadStore implements ThreadStore {
         : canonicalizeThreadSource(params.source);
     this.prepareLiveRecorder(params.rolloutStore);
 
-    this.updateRegistry((registry) => {
+    this.updateRegistry(threadId, (registry) => {
       const now = new Date().toISOString();
       const existing = registry.get(threadId);
       const entry: RegistryEntry = {
@@ -470,7 +525,7 @@ export class FileThreadStore implements ThreadStore {
         `thread ${threadId} already has a live local writer`,
       );
     }
-    this.updateRegistry((registry) => {
+    this.updateRegistry(threadId, (registry) => {
       const existing = registry.get(threadId);
       if (
         existing?.archivedAt !== undefined &&
@@ -577,7 +632,7 @@ export class FileThreadStore implements ThreadStore {
         updatedAt: new Date().toISOString(),
       });
       this.writeRegistryUnlocked(registry);
-      if (archivedSessionDir !== undefined) removeDisplayArtifacts(archivedSessionDir);
+      if (archivedSessionDir !== undefined) removeArchivedSessionDir(archivedSessionDir);
     });
   }
 
@@ -639,7 +694,50 @@ export class FileThreadStore implements ThreadStore {
           includeArchived: params.includeArchived,
         })
       : undefined;
-    return toStoredThread(entry, this.defaultModelProviderId, history);
+    return this.toStoredThread(entry, history);
+  }
+
+  readThreadRuntimeOptions(
+    threadId: ThreadId,
+    verifiedProjectDir?: string,
+  ): Readonly<Record<string, unknown>> | undefined {
+    this.assertOpen();
+    if (verifiedProjectDir !== undefined && resolve(verifiedProjectDir) !== resolve(this.projectDir)) {
+      throw new ThreadStoreInvalidRequestError("runtime profile project does not match the verified resume source");
+    }
+    const row = this.stateDriver.prepareState<[string], { metadata_json: string | null }>(
+      "SELECT metadata_json FROM agent_runs WHERE id = ?",
+    ).get(threadId);
+    if (row?.metadata_json == null) return undefined;
+    let metadata: unknown;
+    try {
+      metadata = JSON.parse(row.metadata_json);
+    } catch {
+      throw new ThreadStoreInvalidRequestError("invalid persisted run metadata");
+    }
+    if (!isRecord(metadata) || metadata.runtimeOptions === undefined) return undefined;
+    const options = metadata.runtimeOptions;
+    if (!isRecord(options)) {
+      throw new ThreadStoreInvalidRequestError("invalid persisted runtime options");
+    }
+    return options;
+  }
+
+  readThreadLightMode(threadId: ThreadId, verifiedProjectDir?: string): boolean | undefined {
+    const options = this.readThreadRuntimeOptions(threadId, verifiedProjectDir);
+    if (options?.lightMode === undefined) return undefined;
+    if (typeof options.lightMode !== "boolean") {
+      throw new ThreadStoreInvalidRequestError("invalid persisted Light mode");
+    }
+    return options.lightMode;
+  }
+
+  private toStoredThread(entry: RegistryEntry, history?: StoredThreadHistory): StoredThread {
+    const lightMode = this.readThreadLightMode(entry.threadId);
+    return {
+      ...toStoredThread(entry, this.defaultModelProviderId, history),
+      ...(lightMode !== undefined ? { lightMode } : {}),
+    };
   }
 
   publishTranscriptArtifact(threadId: ThreadId, observedRolloutPath: string, bytes: Buffer): string {
@@ -785,7 +883,7 @@ export class FileThreadStore implements ThreadStore {
       const last = page.items.at(-1);
       return {
         items: page.items.map((entry) =>
-          toStoredThread(entry, this.defaultModelProviderId),
+          this.toStoredThread(entry),
         ),
         ...(page.hasMore && last !== undefined
           ? {
@@ -831,7 +929,7 @@ export class FileThreadStore implements ThreadStore {
           })
         : undefined;
     return {
-      items: sliced.map((e) => toStoredThread(e, this.defaultModelProviderId)),
+      items: sliced.map((e) => this.toStoredThread(e)),
       ...(nextCursor !== undefined ? { nextCursor } : {}),
     };
   }
@@ -872,7 +970,7 @@ export class FileThreadStore implements ThreadStore {
       );
     }
     let result: StoredThread | undefined;
-    this.updateRegistry((registry) => {
+    this.updateRegistry(params.threadId, (registry) => {
       const existing = registry.get(params.threadId);
       if (existing === undefined) {
         throw new ThreadNotFoundError(params.threadId);
@@ -894,7 +992,7 @@ export class FileThreadStore implements ThreadStore {
         this.indexReadableRollout(updated);
       }
       registry.set(params.threadId, updated);
-      result = toStoredThread(updated, this.defaultModelProviderId);
+      result = this.toStoredThread(updated);
     });
     return result!;
   }
@@ -926,7 +1024,7 @@ export class FileThreadStore implements ThreadStore {
             if (existing.rolloutPath && (archivedRolloutPath !== undefined || !existsSync(existing.rolloutPath))) archivedSessionDir = dirname(existing.rolloutPath);
           }
           this.writeRegistryUnlocked(registry);
-          if (archivedSessionDir !== undefined) removeDisplayArtifacts(archivedSessionDir);
+          if (archivedSessionDir !== undefined) removeArchivedSessionDir(archivedSessionDir);
           if (archiveArtifactDir !== undefined && archiveArtifactDir !== archivedSessionDir) removeDisplayArtifacts(archiveArtifactDir);
           return;
         }
@@ -946,7 +1044,7 @@ export class FileThreadStore implements ThreadStore {
           ...(archivedRolloutPath !== undefined ? { archivedRolloutPath } : {}),
         });
         this.writeRegistryUnlocked(registry);
-        if (archivedSessionDir !== undefined) removeDisplayArtifacts(archivedSessionDir);
+        if (archivedSessionDir !== undefined) removeArchivedSessionDir(archivedSessionDir);
         if (archiveArtifactDir !== undefined && archiveArtifactDir !== archivedSessionDir) removeDisplayArtifacts(archiveArtifactDir);
       }),
     );
@@ -956,14 +1054,14 @@ export class FileThreadStore implements ThreadStore {
     this.assertOpen();
     let result: StoredThread | undefined;
     let archiveArtifactDir: string | undefined;
-    this.updateRegistry((registry) => {
+    this.updateRegistry(params.threadId, (registry) => {
       const existing = registry.get(params.threadId);
       if (existing === undefined) {
         throw new ThreadNotFoundError(params.threadId);
       }
       if (existing.archivedAt === undefined) {
         if (existing.archivedRolloutPath !== undefined) archiveArtifactDir = dirname(existing.archivedRolloutPath);
-        result = toStoredThread(existing, this.defaultModelProviderId);
+        result = this.toStoredThread(existing);
         return;
       }
       const now = new Date().toISOString();
@@ -992,7 +1090,7 @@ export class FileThreadStore implements ThreadStore {
           : {}),
       };
       registry.set(params.threadId, updated);
-      result = toStoredThread(updated, this.defaultModelProviderId);
+      result = this.toStoredThread(updated);
     });
     if (archiveArtifactDir !== undefined) this.finishPendingUnarchiveCleanup(params.threadId);
     return result!;
@@ -1000,7 +1098,7 @@ export class FileThreadStore implements ThreadStore {
 
   private finishPendingUnarchiveCleanup(threadId?: ThreadId): void {
     const entries = threadId === undefined
-      ? this.threadIndex.listThreads()
+      ? this.threadIndex.listPendingUnarchiveCleanup()
       : [this.threadIndex.getThread(threadId)];
     for (const entry of entries) {
       if (entry === undefined || entry.archivedAt !== undefined || entry.archivedRolloutPath === undefined) continue;
@@ -1020,6 +1118,11 @@ export class FileThreadStore implements ThreadStore {
 
   close(): void {
     if (this.closed) return;
+    // Bring every live mirror up to its rollout before the database closes,
+    // as when each commit was mirrored at once.
+    for (const rolloutPath of [...this.pendingLiveIndexes.keys()]) {
+      this.catchUpLiveRolloutIndex(rolloutPath);
+    }
     this.closed = true;
     for (const recorder of this.liveRecorders.values()) {
       recorder.setOnRolloutCommitted(undefined);
@@ -1124,6 +1227,7 @@ export class FileThreadStore implements ThreadStore {
     const live = this.liveRecorders.get(entry.threadId);
     const rolloutPath = live?.rolloutPath ?? this.readableRolloutPath(entry);
     if (rolloutPath === undefined || !existsSync(rolloutPath)) return undefined;
+    drainRolloutWriteBehind(rolloutPath);
     return readFirstUserMessageFromRollout(rolloutPath);
   }
 
@@ -1135,6 +1239,7 @@ export class FileThreadStore implements ThreadStore {
   }
 
   private readRolloutItems(rolloutPath: string): RolloutItem[] {
+    drainRolloutWriteBehind(rolloutPath);
     if (!existsSync(rolloutPath)) {
       throw new ThreadStoreInvalidRequestError(
         `rollout file does not exist: ${rolloutPath}`,
@@ -1163,7 +1268,8 @@ export class FileThreadStore implements ThreadStore {
   ): void {
     const live = this.liveRecorders.get(entry.threadId);
     if (live !== undefined) {
-      const latest = latestSessionMeta(live.readAll());
+      // A metadata line an open compaction attempt holds is the latest one.
+      const latest = latestSessionMeta(live.readAllIncludingHeldLines());
       live.appendRollout(
         {
           type: "session_meta",
@@ -1273,6 +1379,8 @@ export class FileThreadStore implements ThreadStore {
   }
 
   private indexRolloutFile(rolloutPath: string): void {
+    // This index covers every line a pending in-turn index would have read.
+    this.cancelPendingLiveRolloutIndex(rolloutPath);
     backfillRolloutFile({
       rolloutPath,
       threads: this.threadIndex,
@@ -1284,14 +1392,58 @@ export class FileThreadStore implements ThreadStore {
    * flushes. Sessions normally append via `RolloutStore` directly, so
    * without this hook the mirror only updates on explicit store calls
    * (`appendItems`, metadata patches, path lookups).
+   *
+   * Outside a turn every commit is mirrored at once. Inside a turn the
+   * commits of one step (a model reply, its tool calls, the checkpoints and
+   * the next request's admission: a dozen appends between two model
+   * requests, more while a reply streams) are mirrored together, at most
+   * {@link LIVE_ROLLOUT_INDEX_DELAY_MS} after the first of them, instead of
+   * one SQLite transaction per append on the path to the next model request.
+   * The mirror is rebuildable: its receipts record the indexed size, so the
+   * later pass reads exactly the appended tail, and a crash before it only
+   * leaves that tail for the next index of the file. The end of the turn
+   * (the journal announces it), explicit reads, unbinding, closing and every
+   * commit outside a turn mirror at once, so the mirror is current at each
+   * turn boundary as before.
    */
   private bindLiveRecorder(threadId: ThreadId, rolloutStore: RolloutStore): void {
-    rolloutStore.setOnRolloutCommitted((rolloutPath) => {
+    rolloutStore.setOnRolloutCommitted((rolloutPath, commit: RolloutCommitNotice) => {
       if (this.closed) return;
       if (this.liveRecorders.get(threadId) !== rolloutStore) return;
-      this.indexRolloutFile(rolloutPath);
+      if (commit.withinTurn) this.scheduleLiveRolloutIndex(rolloutPath);
+      else this.indexRolloutFile(rolloutPath);
     });
     this.liveRecorders.set(threadId, rolloutStore);
+  }
+
+  private scheduleLiveRolloutIndex(rolloutPath: string): void {
+    if (this.pendingLiveIndexes.has(rolloutPath)) return;
+    const timer = setTimeout(() => {
+      if (this.pendingLiveIndexes.get(rolloutPath) !== timer) return;
+      this.catchUpLiveRolloutIndex(rolloutPath);
+    }, LIVE_ROLLOUT_INDEX_DELAY_MS);
+    timer.unref?.();
+    this.pendingLiveIndexes.set(rolloutPath, timer);
+  }
+
+  private cancelPendingLiveRolloutIndex(rolloutPath: string): boolean {
+    const timer = this.pendingLiveIndexes.get(rolloutPath);
+    if (timer === undefined) return false;
+    clearTimeout(timer);
+    this.pendingLiveIndexes.delete(rolloutPath);
+    return true;
+  }
+
+  /** Mirror a live rollout's pending in-turn commits now, if it has any. */
+  private catchUpLiveRolloutIndex(rolloutPath: string): void {
+    if (!this.cancelPendingLiveRolloutIndex(rolloutPath) || this.closed) return;
+    try {
+      this.indexRolloutFile(rolloutPath);
+    } catch {
+      // As when the commit callback indexed directly: the mirror is
+      // best-effort and rebuildable, and the next index of this file reads the
+      // tail its receipts do not cover yet.
+    }
   }
 
   private prepareLiveRecorder(rolloutStore: RolloutStore): void {
@@ -1304,6 +1456,9 @@ export class FileThreadStore implements ThreadStore {
     threadId: ThreadId,
     rolloutStore: RolloutStore,
   ): void {
+    // A pending in-turn index must run before the file can move (archive) or
+    // lose its writer.
+    this.catchUpLiveRolloutIndex(rolloutStore.rolloutPath);
     if (this.liveRecorders.get(threadId) === rolloutStore) {
       this.liveRecorders.delete(threadId);
     }
@@ -1390,10 +1545,13 @@ export class FileThreadStore implements ThreadStore {
   }
 
   private updateRegistry(
+    threadId: ThreadId,
     mutator: (registry: Map<ThreadId, RegistryEntry>) => void,
   ): void {
     this.withRegistryLock(() => {
-      const registry = this.readRegistryUnlocked(true);
+      const entry = this.readRegistryEntryUnlocked(threadId);
+      const registry = new Map<ThreadId, RegistryEntry>();
+      if (entry !== undefined) registry.set(threadId, entry);
       mutator(registry);
       this.writeRegistryUnlocked(registry);
     });
@@ -1402,31 +1560,29 @@ export class FileThreadStore implements ThreadStore {
   private readRegistryUnlocked(
     includeLegacy: boolean,
   ): Map<ThreadId, RegistryEntry> {
+    if (includeLegacy) this.importLegacyRegistryOnce();
     const result = new Map<ThreadId, RegistryEntry>();
     for (const entry of this.threadIndex.listThreads()) {
       const normalized = normalizeRegistryEntry(entry);
       if (normalized !== undefined) result.set(normalized.threadId, normalized);
     }
-    if (!includeLegacy) {
-      return result;
-    }
+    return result;
+  }
 
-    // The legacy import walks sessions/ + archived_sessions/ and stats every
-    // rollout — and every imported entry is upserted into the SQLite index,
-    // so later reads see it from `threadIndex.listThreads()` above. Running
-    // it once per store instance is therefore sufficient; before this guard
-    // it re-ran per readRegistry call (O(N²) directory walks when listing N
-    // threads — audit finding #1).
-    if (this.legacyImportDone) {
-      return result;
-    }
+  private readRegistryEntryUnlocked(threadId: ThreadId): RegistryEntry | undefined {
+    this.importLegacyRegistryOnce();
+    // Always read SQLite under the caller's registry lock. The legacy-import
+    // guard is not a cache of thread metadata or archive/permission state.
+    return normalizeRegistryEntry(this.threadIndex.getThread(threadId));
+  }
+
+  private importLegacyRegistryOnce(): void {
+    if (this.legacyImportDone) return;
     for (const [threadId, entry] of this.importLegacyRegistry()) {
-      const merged = mergeLegacyEntry(result.get(threadId), entry);
-      result.set(threadId, merged);
-      this.threadIndex.upsertThread(merged);
+      const existing = normalizeRegistryEntry(this.threadIndex.getThread(threadId));
+      this.threadIndex.upsertThread(mergeLegacyEntry(existing, entry));
     }
     this.legacyImportDone = true;
-    return result;
   }
 
   private writeRegistryUnlocked(registry: Map<ThreadId, RegistryEntry>): void {

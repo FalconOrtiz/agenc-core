@@ -20,6 +20,11 @@ export interface StartupSandboxBypass {
   readonly dangerouslyBypassApprovalsAndSandbox: boolean;
   /** One operator-facing line to write to stderr, when the sandbox was dropped. */
   readonly notice?: string;
+  /**
+   * The same fact, short enough for the TUI footer. The TUI takes over the
+   * terminal, so the stderr line is never seen there.
+   */
+  readonly tuiNotice?: string;
 }
 
 export interface StartupSandboxBypassOptions {
@@ -53,6 +58,18 @@ export function sandboxUnavailableNotice(status: SandboxExecutionStatus): string
   );
 }
 
+/** The TUI footer form of {@link sandboxUnavailableNotice}. */
+export function sandboxUnavailableTuiNotice(
+  status: SandboxExecutionStatus,
+  platform: NodeJS.Platform = status.platform,
+): string {
+  if (platform === "win32") {
+    return "No sandbox on Windows: commands run with your full Windows permissions.";
+  }
+  const reason = status.reason ?? "the platform sandbox is unavailable";
+  return `No sandbox on this host (${reason}): commands run with your full permissions. Run agenc doctor to repair it.`;
+}
+
 /**
  * Resolve the runtime sandbox flag for this startup from the parsed CLI flags.
  *
@@ -72,32 +89,45 @@ export function resolveStartupSandboxBypass(
     return { dangerouslyBypassApprovalsAndSandbox: false };
   }
   const probe = options.probe ?? defaultProbe;
+  const platform = options.platform ?? process.platform;
   const status = probe({
     cwd: options.cwd,
     env: options.env,
-    platform: options.platform ?? process.platform,
+    platform,
   });
   if (status.kind === "unavailable") {
     return {
       dangerouslyBypassApprovalsAndSandbox: true,
       notice: sandboxUnavailableNotice(status),
+      tuiNotice: sandboxUnavailableTuiNotice(status, platform),
     };
   }
   return { dangerouslyBypassApprovalsAndSandbox: false };
 }
 
+/** One notice latch per caller: process entry or daemon print invocation. */
+export function createStartupSandboxBypassNoticeWriter() {
+  let noticeWritten = false;
+  return (
+    resolution: StartupSandboxBypass,
+    stderr: { write(chunk: string): unknown } = process.stderr,
+  ): void => {
+    if (resolution.notice === undefined || noticeWritten) return;
+    noticeWritten = true;
+    stderr.write(`${resolution.notice}\n`);
+  };
+}
+
 /** Write the notice, if any, exactly once per process. */
-let noticeWritten = false;
+let processNoticeWriter = createStartupSandboxBypassNoticeWriter();
 export function writeStartupSandboxBypassNotice(
   resolution: StartupSandboxBypass,
   stderr: { write(chunk: string): unknown } = process.stderr,
 ): void {
-  if (resolution.notice === undefined || noticeWritten) return;
-  noticeWritten = true;
-  stderr.write(`${resolution.notice}\n`);
+  processNoticeWriter(resolution, stderr);
 }
 
 /** Test-only reset for the once-per-process notice latch. */
 export function resetStartupSandboxBypassNoticeForTests(): void {
-  noticeWritten = false;
+  processNoticeWriter = createStartupSandboxBypassNoticeWriter();
 }

@@ -1,4 +1,8 @@
+import { runtimeOptionsForChildSession } from "../one-shot-fast-mode.js";
+import { childSessionAuthority } from "./session-authority.js";
+import { legacyCacheCreationUsage } from "../llm/usage.js";
 import type { ContentBlockParam } from "@anthropic-ai/sdk/resources/index.mjs";
+import { attachExecOwnerBinding, execOwnerBindingFromToolArgs } from "../unified-exec/process-ownership.js";
 import { randomUUID, type UUID } from "node:crypto";
 import type { z } from "zod/v4";
 
@@ -47,7 +51,7 @@ import {
 import { frameUntrustedToolHistoryMessages } from "../tools/untrusted-tool-result-framing.js";
 import type { AttachmentMessage, Message } from "../types/message.js";
 import { appendSystemContext, prependUserContext } from "../utils/api.js";
-import { createAttachmentMessage } from "../utils/attachments.js";
+import { createAttachmentMessage } from "../utils/attachment-message.js";
 import {
   createAssistantAPIErrorMessage,
   createAssistantMessage,
@@ -136,6 +140,12 @@ function createStatelessProviderSessionView(
     chatStream: (messages, onChunk, options) =>
       provider.chatStream(messages, onChunk, options),
     healthCheck: () => provider.healthCheck(),
+    ...(provider.validateRequest !== undefined
+      ? { validateRequest: (messages, options) => provider.validateRequest!(messages, options) }
+      : {}),
+    ...(provider.projectRequestForAccounting !== undefined
+      ? { projectRequestForAccounting: (messages, options) => provider.projectRequestForAccounting!(messages, options) }
+      : {}),
     ...(provider.getExecutionProfile !== undefined
       ? {
           getExecutionProfile: (options) =>
@@ -225,90 +235,97 @@ export async function createTurnCompatSession(
     readonly executionAdmission?: ExecutionAdmissionClient;
   } = {},
 ): Promise<TurnCompatSession> {
-  assertTurnCompatAgentCatalog(parent, params.toolUseContext);
-  const catalogWorkspaceId =
-    params.toolUseContext.options.agentDefinitions.agentRoleWorkspaceId;
-  if (catalogWorkspaceId === undefined) {
-    throw new Error("turn compatibility agent catalog provenance is missing");
-  }
-  const scopedAgentDefinitions = {
-    ...params.toolUseContext.options.agentDefinitions,
-    agentRoleWorkspaceId: catalogWorkspaceId,
+  const conversationId = opts.conversationId ?? params.toolUseContext.agentId ??
+    `${parent.conversationId}:turn:${randomUUID()}`;
+  const execOwnerBinding = parent.acquireCompatibilityExecBinding?.(conversationId);
+  let providerLease: TurnCompatProviderLease | undefined;
+  const disposeProjection = (): Promise<void> => {
+    // Revoke synchronously: provider disposal may yield or fail.
+    execOwnerBinding?.release();
+    return providerLease?.disposeOwnedProvider() ?? Promise.resolve();
   };
-  const appState = params.toolUseContext.getAppState();
-  const foregroundMemoryScope = resolveForegroundAgentMemoryScope(
-    appState.agent,
-    scopedAgentDefinitions.activeAgents,
-  );
-  const model = params.toolUseContext.options.mainLoopModel;
-  const systemPrompt = appendSystemContext(
-    params.systemPrompt,
-    params.systemContext,
-  ).join("\n\n");
-  const { history, userMessage } = splitMessagesForTurn(
-    prependUserContext([...params.messages], params.userContext),
-  );
-  const effectiveCwd =
-    getCwdOverrideForCurrentContext() ??
-    parent.sessionConfiguration.cwd ??
-    parent.config.cwd;
-  const livePermissionContext = appState.toolPermissionContext as unknown as
-    ToolPermissionContext;
-  const inheritedPermissionContext = transitionPermissionMode(
-    livePermissionContext.mode,
-    livePermissionContext.mode,
-    livePermissionContext,
-    { workspacePath: effectiveCwd },
-  );
-  if ("error" in inheritedPermissionContext) {
-    throw new Error(
-      "turn compatibility cannot inherit bypassPermissions without exact canonical cwd consent",
-    );
-  }
-  const sandboxExecutionBroker =
-    parent.services.sandboxExecutionBroker?.forkForCwd(effectiveCwd);
-  const scopedToolUseContext =
-    sandboxExecutionBroker === undefined
-      ? params.toolUseContext
-      : ({
-          ...params.toolUseContext,
-          services: {
-            ...(
-              params.toolUseContext as ToolUseContext & {
-                readonly services?: Record<string, unknown>;
-              }
-            ).services,
-            sandboxExecutionBroker,
-          },
-        } as ToolUseContext);
-  const registry = await createToolRegistryFromToolContext({
-    tools: scopedToolUseContext.options.tools,
-    toolUseContext: scopedToolUseContext,
-    canUseTool: params.canUseTool,
-  });
-  const sessionConfiguration = {
-    ...parent.sessionConfiguration,
-    cwd: effectiveCwd,
-    collaborationMode: {
-      ...parent.sessionConfiguration.collaborationMode,
-      model,
-    },
-  };
-  const selectedProvider = params.toolUseContext.provider ??
-    parent.services.provider;
-  const providerLease = createTurnCompatProviderLease({
-    provider: selectedProvider,
-    cwd: effectiveCwd,
-    sandboxExecutionBroker,
-  });
-  let session: Session;
   try {
-    session = new Session({
+    assertTurnCompatAgentCatalog(parent, params.toolUseContext);
+    const catalogWorkspaceId =
+      params.toolUseContext.options.agentDefinitions.agentRoleWorkspaceId;
+    if (catalogWorkspaceId === undefined) {
+      throw new Error("turn compatibility agent catalog provenance is missing");
+    }
+    const scopedAgentDefinitions = {
+      ...params.toolUseContext.options.agentDefinitions,
+      agentRoleWorkspaceId: catalogWorkspaceId,
+    };
+    const appState = params.toolUseContext.getAppState();
+    const foregroundMemoryScope = resolveForegroundAgentMemoryScope(
+      appState.agent,
+      scopedAgentDefinitions.activeAgents,
+    );
+    const model = params.toolUseContext.options.mainLoopModel;
+    const systemPrompt = appendSystemContext(
+      params.systemPrompt,
+      params.systemContext,
+    ).join("\n\n");
+    const { history, userMessage } = splitMessagesForTurn(
+      prependUserContext([...params.messages], params.userContext),
+      parent.services.runtimeOptions?.lightMode === true,
+    );
+    const effectiveCwd =
+      getCwdOverrideForCurrentContext() ??
+      parent.sessionConfiguration.cwd ??
+      parent.config.cwd;
+    const livePermissionContext = appState.toolPermissionContext as unknown as
+      ToolPermissionContext;
+    const inheritedPermissionContext = transitionPermissionMode(
+      livePermissionContext.mode,
+      livePermissionContext.mode,
+      livePermissionContext,
+      { workspacePath: effectiveCwd },
+    );
+    if ("error" in inheritedPermissionContext) {
+      throw new Error(
+        "turn compatibility cannot inherit bypassPermissions without exact canonical cwd consent",
+      );
+    }
+    const sandboxExecutionBroker =
+      parent.services.sandboxExecutionBroker?.forkForCwd(effectiveCwd);
+    const scopedToolUseContext =
+      sandboxExecutionBroker === undefined
+        ? params.toolUseContext
+        : ({
+            ...params.toolUseContext,
+            services: {
+              ...(
+                params.toolUseContext as ToolUseContext & {
+                  readonly services?: Record<string, unknown>;
+                }
+              ).services,
+              sandboxExecutionBroker,
+            },
+          } as ToolUseContext);
+    const registry = await createToolRegistryFromToolContext({
+      tools: scopedToolUseContext.options.tools,
+      toolUseContext: scopedToolUseContext,
+      canUseTool: params.canUseTool,
+    });
+    const sessionConfiguration = {
+      ...parent.sessionConfiguration,
+      cwd: effectiveCwd,
+      collaborationMode: {
+        ...parent.sessionConfiguration.collaborationMode,
+        model,
+      },
+    };
+    const selectedProvider = params.toolUseContext.provider ??
+      parent.services.provider;
+    providerLease = createTurnCompatProviderLease({
+      provider: selectedProvider,
+      cwd: effectiveCwd,
+      sandboxExecutionBroker,
+    });
+    const session = new Session({
       fileReadScope: parent.fileReadScope,
-      conversationId:
-        opts.conversationId ??
-        params.toolUseContext.agentId ??
-        `${parent.conversationId}:turn:${randomUUID()}`,
+      conversationId,
+      unifiedExecOwnership: { kind: "borrowed", binding: execOwnerBinding },
       roleWorkspace: parent.roleWorkspace,
       agentDefinitions: scopedAgentDefinitions,
       initialState: {
@@ -319,6 +336,10 @@ export async function createTurnCompatSession(
       mcpManagerOwnership: "borrowed",
       services: {
         ...parent.services,
+        runtimeOptions: runtimeOptionsForChildSession(parent.services.runtimeOptions),
+        // The compat child's own copy of the parent's tool authority, taken
+        // at creation: its tools never fall back to the parent's at call time.
+        ...childSessionAuthority(parent),
         // The compat child owns its selected model/provider revision. Sharing
         // the parent's provider service would silently retain the parent model.
         providerService: undefined,
@@ -363,27 +384,27 @@ export async function createTurnCompatSession(
           : {}),
       },
     });
+    session.onBeforeDurableClose(disposeProjection);
+    attachToolContextSurface(session, scopedToolUseContext);
+    return {
+      session,
+      history,
+      userMessage,
+      systemPrompt,
+      foregroundMemoryScope,
+      disposeOwnedProvider: disposeProjection,
+    };
   } catch (error) {
     try {
-      await providerLease.disposeOwnedProvider();
+      await disposeProjection();
     } catch (cleanupError) {
       throw new AggregateError(
         [error, cleanupError],
-        "turn compatibility session construction and provider cleanup failed",
+        "turn compatibility construction and provider cleanup failed",
       );
     }
     throw error;
   }
-  session.onBeforeDurableClose(providerLease.disposeOwnedProvider);
-  attachToolContextSurface(session, scopedToolUseContext);
-  return {
-    session,
-    history,
-    userMessage,
-    systemPrompt,
-    foregroundMemoryScope,
-    disposeOwnedProvider: providerLease.disposeOwnedProvider,
-  };
 }
 
 export function assertTurnCompatAgentCatalog(
@@ -954,6 +975,7 @@ function llmUsageToLegacyUsage(usage: LLMUsage): Record<string, unknown> {
       ephemeral_1h_input_tokens: 0,
       ephemeral_5m_input_tokens: 0,
     },
+    ...legacyCacheCreationUsage(usage),
     inference_geo: null,
     iterations: null,
     speed: null,
@@ -986,11 +1008,11 @@ function attachToolContextSurface(
   });
 }
 
-function splitMessagesForTurn(messages: readonly Message[]): {
+function splitMessagesForTurn(messages: readonly Message[], compactWorkspace = false): {
   readonly history: LLMMessage[];
   readonly userMessage: string | readonly LLMContentPart[];
 } {
-  const converted = messagesToLlmMessages(messages);
+  const converted = messagesToLlmMessages(messages, compactWorkspace);
   for (let index = converted.length - 1; index >= 0; index -= 1) {
     const message = converted[index];
     if (message?.role !== "user") continue;
@@ -1005,7 +1027,7 @@ function splitMessagesForTurn(messages: readonly Message[]): {
   };
 }
 
-function messagesToLlmMessages(messages: readonly Message[]): LLMMessage[] {
+function messagesToLlmMessages(messages: readonly Message[], compactWorkspace = false): LLMMessage[] {
   const converted: LLMMessage[] = [];
   let pendingCompatMessages: Message[] = [];
   const flushPendingCompatMessages = (): void => {
@@ -1032,7 +1054,7 @@ function messagesToLlmMessages(messages: readonly Message[]): LLMMessage[] {
     pendingCompatMessages.push(message);
   }
   flushPendingCompatMessages();
-  return frameUntrustedToolHistoryMessages(converted);
+  return frameUntrustedToolHistoryMessages(converted, compactWorkspace);
 }
 
 function messageToLlmMessages(message: Message): LLMMessage[] {
@@ -1056,6 +1078,9 @@ function messageToLlmMessages(message: Message): LLMMessage[] {
             role: "tool",
             toolCallId: part.tool_use_id,
             content: toolResultContentToText(part.content),
+            ...(part.is_error === true
+              ? { runtimeOnly: { toolResultIsError: true as const } }
+              : {}),
           });
         } else if (part.type === "text") {
           userParts.push({ type: "text", text: part.text });
@@ -1397,6 +1422,14 @@ function copyExecutionBoundary(
   source: Record<string, unknown>,
   target: Record<string, unknown>,
 ): void {
+  attachExecOwnerBinding(target, execOwnerBindingFromToolArgs(source));
+  for (const key of ["__agencSessionId", "__agencSessionIdSig"]) {
+    if (typeof source[key] === "string") {
+      Object.defineProperty(target, key, {
+        value: source[key], enumerable: false, configurable: true,
+      });
+    }
+  }
   const runtimeContext = readToolRuntimeContext(source);
   if (runtimeContext !== undefined) {
     attachToolRuntimeContext(target, runtimeContext);

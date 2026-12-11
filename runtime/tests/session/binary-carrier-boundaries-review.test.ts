@@ -8,7 +8,7 @@ import { llmMessageToDurableResponseItem, responseItemToLlmMessage } from "../..
 import { compactConversation } from "../../src/services/compact/compact.js";
 import { toAgenCRuntimeMessages } from "../../src/session/runtime-message-conversion.js";
 import { createCompactionTransactionHarness } from "../helpers/compaction-transaction-harness.js";
-import { isCanonicalBase64Image, syntheticPng } from "../helpers/redacted-inline-image-fixture.js";
+import { isCanonicalBase64Image, syntheticPng, syntheticPngWithAccessKeyId } from "../helpers/redacted-inline-image-fixture.js";
 
 describe("independent binary carrier boundary review", () => {
   test("validates five MiB of canonical base64 without a regex stack overflow", () => {
@@ -95,7 +95,8 @@ describe("independent binary carrier boundary review", () => {
       { role: "user", content: [
         { type: "text", text: Array.from({ length: 400 }, (_, index) =>
           `synthetic user attachment ${index}: measured item=${index};\n`).join("") },
-        { type: "image_url", image_url: { url: syntheticPng(collision) } },
+        // The durable record omits an image whose base64 a secret rule other than the base58 one matches.
+        { type: "image_url", image_url: { url: collision ? syntheticPngWithAccessKeyId() : syntheticPng(false) } },
       ] },
     ];
     const harness = createCompactionTransactionHarness([], {
@@ -112,7 +113,7 @@ describe("independent binary carrier boundary review", () => {
   });
 
   test("a media projection must not hide changed ordinary user text", async () => {
-    const wire: LLMMessage[] = [{ role: "user", content: [
+    const wire: LLMMessage[] = [...Array.from({ length: 18 }, (_, index): LLMMessage => ({ role: index % 2 ? "assistant" : "user", content: `old-${index}:${"x".repeat(4000)}` })), { role: "user", content: [
       { type: "text", text: "original user instruction" },
       { type: "image_url", image_url: { url: syntheticPng(true) } },
     ] }];
@@ -120,10 +121,10 @@ describe("independent binary carrier boundary review", () => {
       sessionId: "user-media-pin-tampered-text", compactionMode: "automatic",
     });
     try {
-      harness.store.appendRollout({
-        type: "response_item", payload: llmMessageToDurableResponseItem(wire[0]!),
+      for (const message of wire) harness.store.appendRollout({
+        type: "response_item", payload: llmMessageToDurableResponseItem(message),
       }, { durable: true });
-      wire[0] = { role: "user", content: [
+      wire[wire.length - 1] = { role: "user", content: [
         { type: "text", text: "different forged instruction" },
         { type: "image_url", image_url: { url: syntheticPng(true) } },
       ] };

@@ -14,6 +14,7 @@
  * and killed the AgenC CLI and its process brokers in a Terminal-Bench run.
  */
 import type { Tool, ToolResult } from "../types.js";
+import { formatSessionEndNotice } from "./exec-result-format.js";
 import { validationErrorToolResult } from "../results.js";
 import { createToolEffectDispositionEvidence } from "../effect-boundary.js";
 import { safeStringify } from "../types.js";
@@ -22,8 +23,9 @@ import type {
   TerminateOwnedProcessesOutcome,
   UnifiedExecProcessManagerLike,
 } from "../../unified-exec/types.js";
-import { processOwnerIdFromToolArgs, isLiveOwnedProcess } from "../../unified-exec/process-ownership.js";
-import { UnifiedExecError } from "../../unified-exec/types.js";
+import { processOwnerIdFromToolArgs, isLiveOwnedProcess, execOwnerBindingFromToolArgs } from "../../unified-exec/process-ownership.js";
+import { UnifiedExecError, UnifiedExecUnavailableError } from "../../unified-exec/types.js";
+import { execUnavailableToolResult } from "./exec-unavailable.js";
 
 export interface KillProcessToolConfig {
   readonly cwd?: string;
@@ -146,7 +148,7 @@ export function createKillProcessTool(config?: KillProcessToolConfig): Tool {
   return {
     name: "kill_process",
     description:
-      "Terminate background processes started by exec_command in this conversation. Pass session_id for one, session_ids for several, or all=true to stop every session this conversation still has running. Reports terminated=false for a session that already exited (a benign race, not an error) and always lists the owned sessions that remain live, so cleanup is driven by session ids. Never clean up by scanning the process table for task filenames or command text: such a match also selects AgenC's own CLI and process brokers. Another conversation's sessions are refused.",
+      "Stop background sessions exec_command started in this conversation: session_id for one, session_ids for several, all=true for every one still running. terminated=false means the session had already exited; the result lists your sessions still live. Never stop processes by searching the process table for file names or command text: that also matches AgenC's own processes. Other conversations' sessions are refused.",
     metadata: {
       family: "terminal",
       source: "builtin",
@@ -185,19 +187,16 @@ export function createKillProcessTool(config?: KillProcessToolConfig): Tool {
       properties: {
         session_id: {
           type: "number",
-          description:
-            "The session_id returned by exec_command for the process to terminate.",
+          description: "Session to stop.",
         },
         session_ids: {
           type: "array",
           items: { type: "number" },
-          description:
-            "Several session_ids to terminate together. Every id is ownership-checked before any signal is sent.",
+          description: "Several sessions to stop.",
         },
         all: {
           type: "boolean",
-          description:
-            "Stop every background session this conversation started that is still running. Never touches another conversation's sessions.",
+          description: "Stop every session this conversation still has running.",
         },
       },
       additionalProperties: false,
@@ -224,6 +223,10 @@ export function createKillProcessTool(config?: KillProcessToolConfig): Tool {
       const ownerId = processOwnerIdFromToolArgs(args);
       const ownerArg = ownerId !== undefined ? { ownerId } : {};
       try {
+        // Admission below is synchronous; a pause after an unproven cleanup
+        // is checked again first.
+        await manager.recheckCleanupAdmission?.();
+        manager.assertOwnerAdmission?.(ownerId, execOwnerBindingFromToolArgs(args));
         let body: Record<string, unknown>;
         switch (selection.kind) {
           case "one": {
@@ -279,9 +282,13 @@ export function createKillProcessTool(config?: KillProcessToolConfig): Tool {
         }
         const remaining = ownedLiveSessions(ownerId);
         const stopping = remaining === undefined ? [] : ownedStoppingSessions(ownerId);
+        // Background sessions that ended on their own since the last
+        // exec-family result; the ones stopped here get no notice.
+        const ended = manager.takeSessionEndNotices?.(ownerArg) ?? [];
         return {
           content: safeStringify({
             ...body,
+            ...(ended.length > 0 ? { ended_sessions: ended.map(formatSessionEndNotice) } : {}),
             ...(remaining !== undefined
               ? {
                   owned_live_sessions: remaining,
@@ -296,6 +303,9 @@ export function createKillProcessTool(config?: KillProcessToolConfig): Tool {
           }),
         };
       } catch (error) {
+        if (error instanceof UnifiedExecUnavailableError) {
+          return execUnavailableToolResult(error, "tool:system.kill-process:exec-unavailable");
+        }
         const message =
           error instanceof Error ? error.message : String(error);
         return {

@@ -39,6 +39,22 @@ afterEach(() => { vi.useRealTimers(); });
 
 describe("daemon native worker inventory projection", () => {
 
+  it("does not count the runtime's memory extraction child as the user's agent", async () => {
+    const extraction: SessionNativeWorkerSnapshot = {
+      agentId: "memory-child", agentPath: "/root/memory_extraction", nickname: "memory_extraction",
+      role: "default", status: "running", prompt: "update memories", toolUseCount: 1, tokenCount: 50,
+    };
+    const f = fixture([worker, extraction]);
+    try {
+      await drainMicrotasks(20);
+      expect(f.task()).toMatchObject({ status: "completed", description: "backend" });
+      expect(f.state().tasks[extraction.agentId]).toBeUndefined();
+      const running = Object.values(f.state().tasks).filter(task =>
+        task.type === "local_agent" && (task.status === "running" || task.status === "pending"));
+      expect(running).toEqual([]);
+    } finally { f.close(); }
+  });
+
   it("skips unchanged projections, deduplicates offline errors, and coalesces event refreshes", async () => {
     const f = fixture();
     try {
@@ -95,6 +111,27 @@ describe("daemon native worker inventory projection", () => {
       await drainMicrotasks(20);
       expect(f.task().status).toBe("running");
       expect(f.task().daemonWorker).toBeDefined();
+    } finally { f.close(); }
+  });
+
+  it("does not resurrect cancelled workers when their interrupted inventory is refreshed", async () => {
+    const f = fixture([{ ...worker, status: "running" }]);
+    try {
+      await drainMicrotasks(20);
+      expect(f.task().status).toBe("running");
+      const cancelled = { type: "collab_agent_status", payload: { threadId: worker.agentId, status: "killed" } };
+      f.emit(cancelled);
+      syncCollabAgentEventToAppState(cancelled, f.setState as never);
+      expect(f.task().status).toBe("killed");
+      f.read.mockResolvedValue(snapshot([{ ...worker, status: "interrupted" }]));
+      await vi.advanceTimersByTimeAsync(250);
+      expect(f.task().status).toBe("killed");
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(f.task().status).toBe("killed");
+      // A genuinely new assignment can still use the same worker.
+      f.read.mockResolvedValue(snapshot([{ ...worker, status: "running" }]));
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(f.task().status).toBe("running");
     } finally { f.close(); }
   });
 

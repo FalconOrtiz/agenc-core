@@ -57,7 +57,6 @@ import {
   type ToolLatencyConfig,
 } from "../tools/tool-latency-store.js";
 import { initMagicDocs } from "../services/MagicDocs/magicDocs.js";
-import { configurePolicyLimitsService } from "../services/policyLimits/index.js";
 import type { RolloutItem } from "../session/rollout-item.js";
 import type { RolloutStore } from "../session/rollout-store.js";
 import { FileThreadStore, ThreadNotFoundError } from "../thread-store/store.js";
@@ -110,7 +109,6 @@ import type { ConfigStore } from "../config/store.js";
 import type { ToolRegistry } from "../tool-registry.js";
 import type { UnifiedExecProcessManagerLike } from "../unified-exec/types.js";
 import type { SandboxExecutionBrokerLike } from "../sandbox/execution-broker.js";
-import type { AuthBackend, AuthSubscriptionTier } from "../auth/backend.js";
 import { isRecord } from "../utils/record.js";
 import type { ExecutionAdmissionClient } from "../budget/admission-client.js";
 import { bindExecutionAdmissionJournal } from "../session/execution-admission-journal.js";
@@ -137,10 +135,10 @@ interface BootstrapShellSnapshot {
 }
 
 export interface BootstrapSessionServicesOptions {
+  readonly deferThreadProjection?: (setup: () => Promise<void>) => void;
+  readonly flushStartupLogIndex?: () => void;
   readonly provider: LLMProvider;
   readonly providerName: string;
-  readonly authBackend?: AuthBackend;
-  readonly authSubscriptionTier?: AuthSubscriptionTier;
   readonly registry: ToolRegistry;
   readonly mcpManager: SessionServices["mcpManager"];
   readonly unifiedExecManager: UnifiedExecProcessManagerLike;
@@ -677,38 +675,28 @@ export function buildBootstrapSessionServices(
     opts.sessionConfiguration,
   );
   const modelClient = new BootstrapModelClient(opts.provider);
-  const providerOptions = readProviderFactoryOptions(opts.provider);
-  const policyApiKey = providerOptions.apiKey;
-  const policyLimits = configurePolicyLimitsService({
-    agencHome: opts.agencHome,
-    providerName: opts.providerName,
-    ...(providerOptions.baseURL !== undefined
-      ? { baseURL: providerOptions.baseURL }
-      : {}),
-    ...(policyApiKey !== undefined ? { apiKey: policyApiKey } : {}),
-    ...(opts.authBackend !== undefined
-      ? { authBackend: opts.authBackend }
-      : {}),
-    ...(opts.authSubscriptionTier !== undefined
-      ? { authSubscriptionTier: opts.authSubscriptionTier }
-      : {}),
-    sessionId: opts.conversationId,
-    env: opts.env,
-  });
-  policyLimits.initializePolicyLimitsLoadingPromise();
-  void policyLimits.loadPolicyLimits();
   const codeModeService =
     opts.codeModeService ?? createCodeModeService({ env: opts.env });
   const rolloutRecorder = new BootstrapRolloutRecorderFacade();
   const rolloutTrace = createRolloutTraceRecorder({
     threadId: opts.conversationId,
   });
-  const fileThreadStore = new FileThreadStore({
+  const createFileThreadStore = () => new FileThreadStore({
+    deferLogs: true,
     cwd: opts.workspaceRoot,
     agencHome: opts.agencHome,
     defaultModelProviderId: opts.providerName,
     projectRootMarkers: opts.configStore.current().project_root_markers,
   });
+  let resolvedFileThreadStore: FileThreadStore | undefined;
+  const fileThreadStore = opts.deferThreadProjection !== undefined ? new Proxy({} as FileThreadStore, {
+    get(_target, property) {
+      if (property === "close" && resolvedFileThreadStore === undefined) return () => {};
+      resolvedFileThreadStore ??= createFileThreadStore();
+      const value = Reflect.get(resolvedFileThreadStore, property);
+      return typeof value === "function" ? value.bind(resolvedFileThreadStore) : value;
+    },
+  }) : createFileThreadStore();
   const threadNameStore = new BootstrapThreadNameStore(fileThreadStore);
   const mcpConnectionManager = new BootstrapMcpConnectionManager(
     opts.mcpManager,
@@ -831,17 +819,16 @@ export function buildBootstrapSessionServices(
           initialModel: opts.model,
         }
       : {}),
+    // The root session's own provider state: its environment and the home
+    // its providers read stored sign-ins from (bootstrap.ts credentialHome).
     environment: providerEnvironment,
+    ...(opts.configStore.homeContext !== undefined
+      ? { credentialHome: opts.configStore.homeContext }
+      : {}),
     ...(opts.readSavedApiKey !== undefined
       ? { readSavedApiKey: opts.readSavedApiKey }
       : {}),
-    ...(opts.authBackend !== undefined
-      ? { authBackend: opts.authBackend }
-      : {}),
     sessionId: opts.conversationId,
-    ...(opts.authSubscriptionTier !== undefined
-      ? { subscriptionTier: opts.authSubscriptionTier }
-      : {}),
     ...(opts.resolveProviderPreparationRequest !== undefined
       ? {
           resolvePreparationRequest:
@@ -851,6 +838,9 @@ export function buildBootstrapSessionServices(
   });
 
   const services: SessionServices = {
+    ...(opts.flushStartupLogIndex !== undefined
+      ? { flushStartupLogIndex: opts.flushStartupLogIndex }
+      : {}),
     runtimeOptions: opts.runtimeOptions,
     hookExecutionAuthority,
     mcpConnectionManager,
@@ -879,12 +869,6 @@ export function buildBootstrapSessionServices(
       provider: opts.provider,
       providerName: opts.providerName,
     }),
-    ...(opts.authBackend !== undefined
-      ? { authBackend: opts.authBackend }
-      : {}),
-    ...(opts.authSubscriptionTier !== undefined
-      ? { authSubscriptionTier: opts.authSubscriptionTier }
-      : {}),
     toolLatencyStore: new ToolLatencyStore(resolveToolLatencyConfig(opts.env)),
     modelsManager: opts.modelsManager,
     toolApprovals: {
@@ -947,7 +931,10 @@ export function buildBootstrapSessionServices(
     modelClient,
     codeModeService,
     providerService,
+    // The root session's authority, set here explicitly (its provider
+    // service above holds the live copy tools read).
     providerEnvironment,
+    credentialHome: opts.configStore.homeContext,
     provider: opts.provider,
     registry: opts.registry,
     ...(opts.executionAdmission !== undefined
@@ -961,7 +948,6 @@ export function buildBootstrapSessionServices(
     }),
     permissionModeRegistry: opts.permissionModeRegistry,
     configStore: opts.configStore,
-    policyLimits,
   };
 
   return {
@@ -981,6 +967,7 @@ export function buildBootstrapSessionServices(
     },
     bindRolloutStore: (binding: BootstrapRolloutBinding) => {
       rolloutRecorder.attach(binding.rolloutStore);
+      const projectThread = (): LiveThread => {
       const liveThread = binding.resume
         ? resumeLiveThread({
             threadId: binding.session.conversationId,
@@ -1010,6 +997,19 @@ export function buildBootstrapSessionServices(
         providerName: opts.providerName,
       });
       return liveThread;
+      };
+      if (opts.deferThreadProjection !== undefined && !binding.resume) {
+        opts.deferThreadProjection(async () => {
+          binding.session.abortController.signal.throwIfAborted();
+          projectThread();
+        });
+        const pendingThread = createLiveThread({
+          threadId: binding.session.conversationId, rolloutStore: binding.rolloutStore,
+        });
+        (services as { liveThread?: LiveThread }).liveThread = pendingThread;
+        return pendingThread;
+      }
+      return projectThread();
     },
     shutdown: async () => {
       unsubscribeExecutionAdmission?.();
@@ -1023,7 +1023,6 @@ export function buildBootstrapSessionServices(
       rolloutTrace.flush();
       rolloutTrace.close();
       services.shellSnapshotTx.complete();
-      policyLimits.stopBackgroundPolling();
       fileThreadStore.close();
     },
   };

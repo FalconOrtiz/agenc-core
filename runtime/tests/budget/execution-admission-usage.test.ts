@@ -1,11 +1,19 @@
+import { GrokProvider } from "../../src/llm/providers/grok/adapter.js";
+import { conservativeModelCost } from "../../src/session/cost.js";
+import type { LLMProvider } from "../../src/llm/types.js";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ExecutionAdmissionClient } from "../../src/budget/admission-client.js";
 import type { AdmissionUsageSummary } from "../../src/budget/admission-types.js";
 import { ExecutionAdmissionKernel } from "../../src/budget/execution-admission-kernel.js";
+import { runAdmittedModelCall } from "../../src/budget/admitted-model-call.js";
+import { GeminiProvider } from "../../src/llm/providers/gemini/index.js";
+import { createGeminiEndpointPlan } from "../../src/llm/providers/gemini/endpoint-plan.js";
+import { isLLMPreGenerationRejection } from "../../src/llm/errors.js";
+import type { Session } from "../../src/session/session.js";
 
 let home: string;
 let workspace: string;
@@ -19,6 +27,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   kernel.close();
   rmSync(home, { recursive: true, force: true });
   rmSync(workspace, { recursive: true, force: true });
@@ -51,6 +60,164 @@ function observe(client: ExecutionAdmissionClient) {
 }
 
 describe("canonical allocation usage observers", () => {
+  it("releases every rejected model attempt under a $20 Goal cap", async () => {
+    const parent = kernel.bindClient({
+      cwd: workspace,
+      scope: { runId: "goal", sessionId: "goal", autonomous: true, maxCostUsd: 20, maxTokens: 156_392 },
+    });
+    const child = parent.forSession({ runId: "worker", sessionId: "worker" });
+    const acquireModel = child.acquire.bind(child);
+    vi.spyOn(child, "acquire").mockImplementation((input) => acquireModel({
+      ...input, maxInputTokens: 150_000, maxOutputTokens: 6_392, maxCostUsd: 1.02,
+    }));
+    const session = { services: { executionAdmission: child } } as unknown as Session;
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () =>
+      Response.json({ error: { message: "Too many requests" } }, {
+        status: 429, headers: { "retry-after": "30" },
+      }));
+    const provider = new GrokProvider({ apiKey: "xai-test", model: "grok-4.5", fetchImpl });
+    vi.spyOn(provider, "getExecutionProfile").mockResolvedValue({
+      usageReporting: "authoritative", supportsMaxOutputTokens: true,
+    });
+    const messages = [{ role: "user" as const, content: "hello" }];
+    for (let attempt = 0; attempt < 25; attempt += 1) {
+      await expect(runAdmittedModelCall({
+        session, provider, messages, options: { maxOutputTokens: 6_392 },
+        stepId: `retry:${attempt}`, model: "grok-4.5", providerName: "grok",
+        invoke: (options) => provider.chatStream(messages, () => {}, options),
+      })).rejects.toMatchObject({ name: "LLMRateLimitError", retryAfterMs: 30_000 });
+      expect(parent.getUsageSummary?.()).toMatchObject({
+        costUsd: 0, totalTokens: 0, heldCostUsd: 0, hasUnknownCost: false,
+      });
+    }
+    expect(fetchImpl).toHaveBeenCalledTimes(25);
+    const journal = child.replayJournal?.() ?? [];
+    expect(journal.filter((event) => event.event === "allowed")).toHaveLength(25);
+    expect(journal.filter((event) => event.event === "reconciled")).toHaveLength(25);
+    expect(journal.filter((event) => event.event === "held_unknown")).toHaveLength(0);
+  });
+
+  it("keeps reset-after-dispatch holds and denies retries beyond the $20 Goal cap", async () => {
+    const parent = kernel.bindClient({
+      cwd: workspace,
+      scope: { runId: "goal", sessionId: "goal", autonomous: true, maxCostUsd: 20 },
+    });
+    const child = parent.forSession({ runId: "worker", sessionId: "worker" });
+    const acquireModel = child.acquire.bind(child);
+    vi.spyOn(child, "acquire").mockImplementation((input) => acquireModel({
+      ...input, maxInputTokens: 150_000, maxOutputTokens: 6_392, maxCostUsd: 1.02,
+    }));
+    const session = { services: { executionAdmission: child } } as unknown as Session;
+    const provider = {
+      name: "grok",
+      getExecutionProfile: async () => ({ usageReporting: "authoritative", supportsMaxOutputTokens: true }),
+    } as unknown as LLMProvider;
+    const error = Object.assign(new Error("Connection error."), { code: "ECONNRESET" });
+    const invoke = vi.fn(async () => { throw error; });
+    const attempt = (index: number) => runAdmittedModelCall({
+      session, provider, messages: [], options: { maxOutputTokens: 6_392 },
+      stepId: `retry:${index}`, model: "grok-4.5", providerName: "grok", invoke,
+    });
+    for (let index = 0; index < 19; index += 1) {
+      await expect(attempt(index)).rejects.toBe(error);
+      expect(parent.getUsageSummary?.()).toMatchObject({
+        costUsd: 0, totalTokens: 0, hasUnknownCost: true,
+      });
+      expect(parent.getUsageSummary?.().heldCostUsd).toBeCloseTo((index + 1) * 1.02);
+    }
+    await expect(attempt(19)).rejects.toMatchObject({
+      code: "ADMISSION_DENIED", reason: "budget_exceeded",
+    });
+    expect(invoke).toHaveBeenCalledTimes(19);
+    const journal = child.replayJournal?.() ?? [];
+    expect(journal.filter((event) => event.event === "dispatched")).toHaveLength(19);
+    expect(journal.filter((event) => event.event === "held_unknown")).toHaveLength(19);
+    expect(journal.filter((event) => event.event === "reconciled")).toHaveLength(0);
+  });
+
+  it("runs an unpriced model under a hard cap, persists estimated usage and stops at the ceiling", async () => {
+    const rates = conservativeModelCost();
+    const cost = 100 / 1000 * rates.inputUsdPer1K + 200 / 1000 * rates.outputUsdPer1K;
+    const client = kernel.bindClient({ cwd: workspace,
+      scope: { runId: "estimated-goal", sessionId: "estimated-goal", autonomous: false, maxCostUsd: cost },
+    });
+    const events: import("../../src/budget/admission-types.js").AdmissionJournalEvent[] = [];
+    client.subscribe(event => events.push(event));
+    const provider = {
+      name: "meta",
+      getExecutionProfile: async () => ({ usageReporting: "authoritative", supportsMaxOutputTokens: true }),
+      tokenCountCapability: { capabilityVersion: "test", adapterRevision: "1", configurationRevision: "1",
+        countTokens: async () => ({ inputTokens: 100, complete: true, confidence: "exact",
+          countedComponents: ["system", "messages", "tools", "provider_framing"] }) },
+    } as unknown as LLMProvider;
+    const session = { conversationId: "estimated-goal", services: { executionAdmission: client, admissionRequired: true },
+      abortTerminal: vi.fn() } as unknown as Session;
+    const invoke = vi.fn(async () => ({ model: "muse-spark-future", content: "ok", toolCalls: [], finishReason: "stop" as const,
+      usage: { promptTokens: 100, completionTokens: 200, totalTokens: 300, cachedInputTokens: 20,
+        availability: "reported" as const, provenance: "provider" as const } }));
+    const call = (stepId: string) => runAdmittedModelCall({ session, provider, messages: [{role: "user", content: "hi"}],
+      options: { maxOutputTokens: 200 }, model: "muse-spark-future", providerName: "meta", stepId, invoke });
+    await expect(call("first")).resolves.toMatchObject({ content: "ok" });
+    expect(events.find(event => event.event === "allowed")).toMatchObject({ reservedCostUsd: cost, details: {costEstimated: true} });
+    expect(events.find(event => event.event === "reconciled")).toMatchObject({ actualCostUsd: cost, reason: "estimated_model_price", details: {costEstimated: true} });
+    expect(client.getUsageSummary?.()).toMatchObject({ costUsd: cost, costEstimated: true, hasUnknownCost: false });
+    await expect(call("second")).rejects.toMatchObject({ reason: "budget_exceeded" });
+    expect(invoke).toHaveBeenCalledTimes(1);
+    kernel.close();
+    kernel = new ExecutionAdmissionKernel({ agencHome: home });
+    const restored = kernel.bindClient({ cwd: workspace, scope: { runId: "estimated-goal", sessionId: "estimated-goal", autonomous: false, maxCostUsd: cost } });
+    expect(restored.getUsageSummary?.()).toMatchObject({ costUsd: cost, costEstimated: true });
+  });
+
+  it("does not exhaust a Goal on rejected Gemini calls, but retains uncertain spend and bills successful cached/thinking usage", async () => {
+    // Gemini 3.8 Flash's introductory rates hold through 2026-12-31; the
+    // amounts below are priced on a day inside that window.
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.parse("2026-10-28T12:00:00Z"), shouldAdvanceTime: true });
+    const parent = kernel.bindClient({ cwd: workspace,
+      scope: { runId: "goal", sessionId: "goal", autonomous: false, maxCostUsd: 20 },
+    });
+    const child = parent.forSession({ runId: "child", sessionId: "child" });
+    const uncertain = await acquire(child, "disconnected", 0.5);
+    child.markDispatched(uncertain.reservation.reservationId, { boundary: "provider_wire" });
+    child.holdUnknown(uncertain.reservation.reservationId, "connection lost");
+    let status = 429;
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async (url) => {
+      if (String(url).includes(":countTokens")) return Response.json({ totalTokens: 23_917 });
+      if (status !== 200) return Response.json({ error: { code: status, message: "request rejected" } }, { status });
+      return new Response(`data: ${JSON.stringify({
+        candidates: [{ content: { parts: [{ text: "ok" }] }, finishReason: "STOP" }],
+        usageMetadata: { promptTokenCount: 100, cachedContentTokenCount: 20,
+          candidatesTokenCount: 5, thoughtsTokenCount: 10, totalTokenCount: 115 },
+      })}\n\n`, { headers: { "content-type": "text/event-stream" } });
+    });
+    const provider = new GeminiProvider({ model: "gemini-3.8-flash", fetchImpl,
+      endpointPlan: createGeminiEndpointPlan(),
+      credentialPlan: { kind: "api-key", credential: "test-only", source: "factory" },
+    });
+    const session = { conversationId: "child", services: { executionAdmission: child, admissionRequired: true }, abortTerminal: vi.fn() } as unknown as Session;
+    const messages = [{ role: "user" as const, content: "hello" }];
+    const call = (stepId: string) => runAdmittedModelCall({ session, provider, messages,
+      options: { maxOutputTokens: 65_536 }, stepId, model: "gemini-3.8-flash", providerName: "gemini",
+      invoke: options => provider.chatStream(messages, () => {}, options),
+    });
+    // 80 x $0.26369775 would exceed the $20 cap if rejections kept their holds.
+    for (let attempt = 0; attempt < 80; attempt++) {
+      status = attempt < 78 ? 429 : 402;
+      const error = await call(`rejected:${attempt}`).catch(error => error);
+      expect(isLLMPreGenerationRejection(error, "gemini"), String(error)).toBe(true);
+    }
+    expect(parent.getUsageSummary?.()).toMatchObject({ costUsd: 0, heldCostUsd: 0.5, hasUnknownCost: true, totalTokens: 0 });
+    status = 200;
+    await call("success");
+    expect(parent.getUsageSummary?.()).toMatchObject({ costUsd: 0.00011775, heldCostUsd: 0.5, totalTokens: 115 });
+    // The failed request's cost stays conservative across restart too.
+    kernel.close();
+    kernel = new ExecutionAdmissionKernel({ agencHome: home });
+    const restored = kernel.bindClient({ cwd: workspace,
+      scope: { runId: "goal", sessionId: "goal", autonomous: false, maxCostUsd: 20 },
+    });
+    expect(restored.getUsageSummary?.()).toMatchObject({ costUsd: 0.00011775, heldCostUsd: 0.5, hasUnknownCost: true });
+  });
   it("reports descendants once without rewriting their journal identity", async () => {
     const parent = bind("parent");
     const child = parent.forSession({ runId: "child", sessionId: "child" });

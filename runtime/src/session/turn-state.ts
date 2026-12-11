@@ -1,3 +1,4 @@
+import { readReasoningCapPolicy, type ReasoningCapPolicyState } from "./reasoning-cap-policy.js";
 /**
  * TurnState — mutable working set carried across phase-machine iterations.
  *
@@ -18,7 +19,7 @@
 
 import type { CompactionLadderTier } from "../services/compact/ladder.js";
 import type { LLMMessage, LLMToolCall, LLMUsage } from "../llm/types.js";
-import type { CompletionGatePlan } from "../phases/completion-gate.js";
+import type { CompletionGatePlan, CompletionGateRequest } from "../phases/completion-gate.js";
 import { readTextToolCallCorrection, type TextToolCallCorrection } from "../recovery/rejected-text-tool-call.js";
 import type { TokenBudgetDecision as BoundaryTokenBudgetDecision } from "../conversation/token-budget.js";
 import type { StreamingToolExecutor } from "../tools/streaming-executor.js";
@@ -99,10 +100,12 @@ export type TerminalReason =
   | "stop_hook_prevented"
   | "hook_stopped"
   | "max_turns"
-  | "max_budget_usd"
+  | "task_budget"
+        | "max_budget_usd"
   | "cancelled"
   | "no_progress" // behavioral backstop (semantic non-termination, goal #3)
   | "effect_review_required" // live-effect gate refused a call nobody can unblock now (#2501)
+  | "exec_unavailable" // shell tools are paused: an earlier command's cleanup is unproven
   | "deadline_reached"; // the run's --deadline passed (#2503)
 
 export interface Terminal {
@@ -279,6 +282,9 @@ export interface TurnState {
    *  assistant message + tool results. */
   messages: LLMMessage[];
 
+  /** Actual caller request, distinct from synthetic output-recovery prompts. */
+  liveUserMessageId?: string;
+
   /** Post-compact/post-snip/post-microcompact projection of `messages`
    *  used for the actual model request. Rebuilt each iteration from
    *  `getMessagesAfterCompactBoundary(messages)` then mutated by
@@ -310,6 +316,9 @@ export interface TurnState {
    * iteration's calls. Captured before streaming starts, never recomputed
    * from a mutable registry/discovery set during tool execution. */
   samplingRequestToolNames?: readonly string[];
+
+  /** Output ceiling of the sampled request, including completion-gate caps. */
+  samplingRequestMaxOutputTokens?: number;
 
   /** Auto-compact tracking (turn counter since last compact, consecutive
    *  failure count for circuit breaker). AgenC query.ts:371, 531.
@@ -386,10 +395,15 @@ export interface TurnState {
   /** Carry fire-and-forget fork cache-write suppression into provider options. */
   skipCacheWrite: boolean | undefined;
 
-  /** Consecutive max-output-tokens recovery attempts. Cap at
-   *  MAX_OUTPUT_TOKENS_RECOVERY_LIMIT=3 (query.ts:162) before giving
-   *  up. AgenC query.ts:1273. */
+  /** Names only: incomplete argument bytes never become executable history. */
+  truncatedToolCallNames?: readonly string[];
+  /** Cumulative non-thinking-off retry spending; not forgiven by productive recovery. */
   maxOutputTokensRecoveryCount: number;
+  /** Durable intent for the next sample only; transport retries reuse it. */
+  reasoningOnlyRecoveryPending?: true;
+  reasoningCapPolicy?: ReasoningCapPolicyState;
+  /** Unproductive native reasoning-only retries since the last productive recovery. */
+  reasoningOnlyRecoveryCount?: number;
 
   /** Count of recovery re-entries this turn. Enforces I-42 (recovery
    *  re-entry cap). Wired in T8 — incremented at each recovery
@@ -428,8 +442,15 @@ export interface TurnState {
   completionGate: CompletionGatePlan | undefined;
   /** Verification prompts injected this turn. Checkpointed; bounds the loop. */
   completionGateRound: number;
+  /** Sample ordinal at the first verification request, persisted across resume. */
+  completionGateSampleStart: number | undefined;
   /** `completedToolResults.length` when the last gate prompt was injected. */
   completionGateToolLedgerMark: number;
+  /**
+   * The verdict the last gate prompt was built from. Runtime-only like the
+   * ledger mark: a resumed turn has none, so it is asked once more.
+   */
+  completionGateLastRequest: CompletionGateRequest | undefined;
   /** Latched once a final answer was accepted (verified, exhausted or skipped). */
   completionGateSettled: boolean;
   /**
@@ -439,6 +460,21 @@ export interface TurnState {
    * it. Turn-scoped like the ledger mark, and deliberately not journaled.
    */
   completionGateUnavailablePrompted: boolean;
+  /**
+   * Exact output: the candidate answer's exact text, held while the
+   * verification rounds run as internal work. Runtime-only; a resumed turn
+   * holds none and asks for its final answer instead.
+   */
+  completionGateHeldAnswer: string | undefined;
+  /** Exact output: a verification reply said the held answer must change. */
+  completionGateAnswerChanged: boolean;
+  /** Exact output: the gate asked for the final answer itself after verification. */
+  completionGateFinalAnswerRequested: boolean;
+  /**
+   * Exact output: the text the turn ends with, set when the gate settles on a
+   * held answer and consumed by the turn's completion.
+   */
+  completionGateFinalAnswer: string | undefined;
 
   // ── Phase 4c — goal gate (`/goal`) — turn-scoped ──
   /**
@@ -476,6 +512,13 @@ export interface TurnState {
    * ends with the bounded `effect_review_required` terminal.
    */
   effectReviewStop?: { readonly explanation: string };
+
+  /**
+   * Set alongside `preventContinuation` when a shell tool was refused because
+   * unified exec is paused after an unproven process cleanup. The turn ends
+   * with the bounded `exec_unavailable` terminal and the reason.
+   */
+  execUnavailableStop?: { readonly explanation: string };
 
   /** Cached token-budget decision captured mid-stream (I-22). Acted on
    *  in commit phase to decide continuation vs terminate. */
@@ -600,9 +643,15 @@ export function buildInitialTurnState(
     // Phase 4b
     completionGate: undefined,
     completionGateRound: 0,
+    completionGateSampleStart: undefined,
     completionGateToolLedgerMark: 0,
+    completionGateLastRequest: undefined,
     completionGateSettled: false,
     completionGateUnavailablePrompted: false,
+    completionGateHeldAnswer: undefined,
+    completionGateAnswerChanged: false,
+    completionGateFinalAnswerRequested: false,
+    completionGateFinalAnswer: undefined,
     goalGateToolLedgerMark: 0,
     // Phase 5
     streamingToolExecutor: null,
@@ -659,10 +708,14 @@ export function toCheckpointSlice(state: TurnState): TurnCheckpointSlice {
     turnCount: number;
     recoveryReentryCount: number;
     maxOutputTokensRecoveryCount: number;
+    reasoningOnlyRecoveryPending?: true;
+    reasoningCapPolicy?: ReasoningCapPolicyState;
+    reasoningOnlyRecoveryCount?: number;
     continuationNudgeCount: number;
     stopHookBlockingCount: number;
     planToolRequiredRetryCount?: number;
     completionGateRound?: number;
+    completionGateSampleStart?: number;
     pendingAdmissionFallback?: PendingAdmissionFallback;
     modelSampleOrdinal?: number;
     modelSampleResumePrompt?: ModelSampleResumePrompt;
@@ -685,6 +738,18 @@ export function toCheckpointSlice(state: TurnState): TurnCheckpointSlice {
   };
   if (state.completionGateRound > 0) {
     slice.completionGateRound = state.completionGateRound;
+  }
+  if (state.completionGateSampleStart !== undefined) {
+    slice.completionGateSampleStart = state.completionGateSampleStart;
+  }
+  if (state.reasoningCapPolicy !== undefined) {
+    slice.reasoningCapPolicy = readReasoningCapPolicy(state.reasoningCapPolicy);
+  }
+  if (state.reasoningOnlyRecoveryCount !== undefined) {
+    slice.reasoningOnlyRecoveryCount = state.reasoningOnlyRecoveryCount;
+  }
+  if (state.reasoningOnlyRecoveryPending === true) {
+    slice.reasoningOnlyRecoveryPending = true;
   }
   if (state.pendingAdmissionFallback !== undefined) {
     const fallback = validatePendingAdmissionFallbackSlice(
@@ -780,6 +845,9 @@ export function restoreFromCheckpoint(
     state.textToolCallCorrectionCount = slice.textToolCallCorrectionCount;
   }
   state.textToolCallCorrection = readTextToolCallCorrection(slice.textToolCallCorrection);
+  state.reasoningOnlyRecoveryPending = slice.reasoningOnlyRecoveryPending === true ? true : undefined;
+  state.reasoningOnlyRecoveryCount = slice.reasoningOnlyRecoveryCount;
+  state.reasoningCapPolicy = readReasoningCapPolicy(slice.reasoningCapPolicy);
   if (state.modelSampleResumePrompt === "text_tool_call_correction" &&
       (!state.textToolCallCorrection || state.textToolCallCorrectionCount < 1)) {
     throw new Error("Cannot resume tool-call correction without its validated identity and spent correction count.");
@@ -805,6 +873,10 @@ export function restoreFromCheckpoint(
     slice.completionGateRound >= 0
   ) {
     state.completionGateRound = slice.completionGateRound;
+  }
+  if (slice.completionGateSampleStart !== undefined &&
+      Number.isSafeInteger(slice.completionGateSampleStart) && slice.completionGateSampleStart >= 0) {
+    state.completionGateSampleStart = slice.completionGateSampleStart;
   }
   if (
     slice.pendingAdmissionFallback !== undefined &&
@@ -890,6 +962,7 @@ export function resetIterationFields(state: TurnState): void {
   state.preventContinuation = false;
   state.noProgressStop = undefined;
   state.effectReviewStop = undefined;
+  state.execUnavailableStop = undefined;
   state.snipTokensFreed = 0;
   state.pendingBudgetDecision = undefined;
   state.lastResponseUsage = undefined;

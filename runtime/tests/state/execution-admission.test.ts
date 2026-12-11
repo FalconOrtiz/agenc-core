@@ -52,6 +52,67 @@ afterEach(() => {
   rmSync(cwd, { recursive: true, force: true });
 });
 
+it("invalidates captured policy revisions for writes from a repository sharing the connection", () => {
+  const before = admissions.uncappedPolicyRevision;
+  const other = new ExecutionAdmissionRepository(driver);
+  other.bindRunDeadline("root", "2026-10-09T01:00:00Z");
+  expect(admissions.uncappedPolicyRevision).not.toBe(before);
+  const committed = admissions.uncappedPolicyRevision;
+  expect(admissions.uncappedPolicyRevision).toBe(committed);
+  const externalDriver = openStateDatabases({ cwd, agencHome: home });
+  try {
+    new ExecutionAdmissionRepository(externalDriver).bindRunDeadline("root", "2026-10-09T00:00:00Z");
+    expect(admissions.uncappedPolicyRevision).not.toBe(committed);
+  } finally { externalDriver.close(); }
+});
+
+it.each([false, true])("rechecks memoized uncapped policy after a cap changes (external=%s)", external => {
+  const capture = (step: string) => admissions.captureUncappedModel(request("root", step, { scopes: [{ key: "run:root" }] }));
+  expect(capture("one")).toBeDefined();
+  expect(capture("two")).toBeDefined();
+  const writer = external ? openStateDatabases({ cwd, agencHome: home }) : driver;
+  try {
+    new ExecutionAdmissionRepository(writer).bindRunBudgetLimits("root", { key: "run:root", maxTokens: 0 });
+    expect(capture("three")).toBeUndefined();
+  } finally { if (external) writer.close(); }
+});
+
+it("does not reuse a policy captured inside a rolled-back transaction", () => {
+  admissions.bindRunBudgetLimits("root", { key: "run:root", maxTokens: 0 });
+  const capture = (step: string) => admissions.captureUncappedModel(request("root", step, { scopes: [{ key: "run:root" }] }));
+  expect(() => driver.transaction(() => {
+    driver.state.prepare("UPDATE execution_admission_allocations SET max_tokens = NULL WHERE scope_key = 'run:root'").run();
+    expect(capture("uncommitted")).toBeDefined();
+    throw new Error("rollback policy");
+  })).toThrow("rollback policy");
+  expect(capture("after-rollback")).toBeUndefined();
+});
+
+it("keeps existing-step checks live when an uncapped policy can be reused", () => {
+  const input = (step: string) => request("root", step, { scopes: [{ key: "run:root" }] });
+  admissions.enqueue(input("existing"));
+  expect(admissions.captureUncappedModel(input("one"))).toBeDefined();
+  expect(admissions.captureUncappedModel(input("two"))).toBeDefined();
+  expect(admissions.captureUncappedModel(input("existing"))).toBeUndefined();
+});
+
+it("binds uncapped policy reuse to its run, budget identity and UTC day", () => {
+  // These allocations already exist before the memo is populated, so only
+  // changing the request/date can reveal them; no revision invalidation helps.
+  admissions.bindRunBudgetLimits("capped", { key: "run:capped", maxTokens: 0 });
+  admissions.bindRunBudgetLimits("retained", { key: "period:agent:other:day:2026-07-18", maxTokens: 0 });
+  admissions.bindRunBudgetLimits("retained", { key: "period:agent:root:day:2026-07-19", maxTokens: 0 });
+  const input = (step: string) => request("root", step, { scopes: [{ key: "run:root" }] });
+  expect(admissions.captureUncappedModel(input("one"))).toBeDefined();
+  expect(admissions.captureUncappedModel(input("two"))).toBeDefined();
+  expect(admissions.captureUncappedModel(request("capped", "one", { scopes: [{ key: "run:capped" }] }))).toBeUndefined();
+  expect(admissions.captureUncappedModel(input("three"))).toBeDefined();
+  expect(admissions.captureUncappedModel({ ...input("other-budget"), budgetIdentity: "other" })).toBeUndefined();
+  expect(admissions.captureUncappedModel(input("four"))).toBeDefined();
+  now = new Date("2026-07-19T00:00:00Z");
+  expect(admissions.captureUncappedModel(input("next-day"))).toBeUndefined();
+});
+
 function request(
   runId: string,
   stepId: string,
@@ -538,7 +599,7 @@ describe("ExecutionAdmissionRepository", () => {
     expect(claimReservation(admissionRecordKey(child.step)).reservationId).toBeTruthy();
   });
 
-  it("honors a durable parent cap even when the child request omits the limit", () => {
+  it("reconciles a model estimate miss under an inherited parent cap", () => {
     const parent = request("capped-parent", "first", {
       scopes: [{ key: "parent-cap", maxTokens: 1000 }],
     });
@@ -554,7 +615,7 @@ describe("ExecutionAdmissionRepository", () => {
     admissions.markDispatched(lease.reservationId);
     expect(admissions.reconcile(lease.reservationId, {
       kind: "reported", usage: { inputTokens: 7, outputTokens: 4, costUsd: 0.001 },
-    })).toMatchObject({ outcome: "provider_overrun" });
+    })).toMatchObject({ outcome: "reconciled" });
   });
 
   it("makes provider overrun explicit, blocks the allocation, and cancels descendants", () => {
@@ -639,7 +700,7 @@ describe("ExecutionAdmissionRepository", () => {
     });
   });
 
-  it("classifies a known token overrun as provider_overrun even when cost is unknown", () => {
+  it("charges known token actuals while retaining unknown monetary cost", () => {
     const overrun = request("unknown-cost-token-overrun", "turn-1", {
       input: 5,
       output: 5,
@@ -657,16 +718,17 @@ describe("ExecutionAdmissionRepository", () => {
       }),
     ).toMatchObject({
       applied: true,
-      outcome: "provider_overrun",
-      reservedTokens: 10,
-      actualTokens: 11,
-      actualCostUsd: null,
+      outcome: "held_unknown",
     });
     expect(admissions.listAllocations()[0]).toMatchObject({
       usedTokens: 11,
       usedCostUsd: 0.002,
-      blockedByProviderOverrun: true,
+      blockedByProviderOverrun: false,
     });
+    admissions.recover({now:T1});
+    expect(admissions.listAllocations()[0]).toMatchObject({usedTokens:11,usedCostUsd:0.002,blockedByProviderOverrun:false});
+    expect(admissions.reconcile(reservation.reservationId,{kind:"reported",usage:{inputTokens:6,outputTokens:5,costUsd:0.001}})).toMatchObject({outcome:"reconciled"});
+    expect(admissions.listAllocations()[0]).toMatchObject({usedTokens:11,usedCostUsd:0.001,heldTokens:0});
   });
 
   it("holds unknown cost for an unpriced reservation instead of treating it as free", () => {
@@ -752,34 +814,25 @@ describe("ExecutionAdmissionRepository", () => {
     ]);
   });
 
-  it("makes a late authoritative overrun explicit after held-unknown recovery", () => {
+  it("updates late token actuals without losing unknown monetary holds", () => {
     const late = request("late-overrun", "turn-1", {
-      input: 5,
-      output: 5,
-      cost: 0.01,
+      input: 5, output: 5, cost: 0.01,
       scopes: [{ key: "late-overrun-budget", maxTokens: 100, maxCostUsd: 1 }],
     });
     admissions.enqueue(late);
     const reservation = claimReservation(admissionRecordKey(late.step));
     admissions.markDispatched(reservation.reservationId);
     admissions.holdUnknown(reservation.reservationId, "crash_after_dispatch");
-
-    expect(
-      admissions.reconcile(reservation.reservationId, {
-        kind: "reported",
-        usage: { inputTokens: 7, outputTokens: 7, costUsd: null },
-      }),
-    ).toMatchObject({
-      applied: true,
-      outcome: "provider_overrun",
-      actualTokens: 14,
-      actualCostUsd: null,
-    });
-    expect(admissions.listAllocations()[0]).toMatchObject({
-      usedTokens: 14,
-      usedCostUsd: 0.01,
-      blockedByProviderOverrun: true,
-    });
+    const report = (tokens: number) => ({kind:"reported" as const,usage:{inputTokens:tokens-7,outputTokens:7,costUsd:null}});
+    expect(admissions.reconcile(reservation.reservationId,report(14))).toMatchObject({applied:true,outcome:"held_unknown"});
+    expect(admissions.listAllocations()[0]).toMatchObject({usedTokens:14,usedCostUsd:0.01,blockedByProviderOverrun:false});
+    expect(admissions.reconcile(reservation.reservationId,report(14))).toMatchObject({applied:false,outcome:"duplicate"});
+    expect(admissions.reconcile(reservation.reservationId,report(16))).toMatchObject({applied:true,outcome:"held_unknown"});
+    expect(admissions.reconcile(reservation.reservationId,report(12))).toMatchObject({applied:false,outcome:"duplicate"});
+    admissions.recover({now:T1});
+    expect(admissions.listAllocations()[0]).toMatchObject({usedTokens:16,usedCostUsd:0.01,heldTokens:0,blockedByProviderOverrun:false});
+    expect(admissions.reconcile(reservation.reservationId,{kind:"reported",usage:{inputTokens:7,outputTokens:7,costUsd:0.001}})).toMatchObject({outcome:"reconciled"});
+    expect(admissions.listAllocations()[0]).toMatchObject({usedTokens:14,usedCostUsd:0.001,heldTokens:0});
   });
 
   it("rejects historical allocation reparenting instead of omitting prior usage", () => {
@@ -1075,4 +1128,85 @@ describe("sumReconciledUsageByRunId — the child usage rollup read", () => {
       costUsd: 0.5,
     });
   });
+});
+
+
+describe("durable admission limit dimensions", () => {
+  it.each([
+    ["tokens", { maxTokens: 39, maxCostUsd: 1 }],
+    ["cost", { maxTokens: 100, maxCostUsd: 0.003 }],
+  ] as const)("records %s without changing the legacy denial reason", (dimension, limits) => {
+    const queued = admissions.enqueue(request("goal", "next-model", {
+      scopes: [{ key: "goal-budget", ...limits }],
+    }));
+    expect(admissions.claim({ key: queued.record.key })).toMatchObject({
+      kind: "not_claimed", reason: "budget_exceeded",
+    });
+    expect(admissions.getLatestJournalEvent("goal")).toMatchObject({
+      event: "denied", reason: "budget_exceeded", details: {
+        budgetDimension: dimension, allocationKey: "goal-budget",
+        ...(dimension === "tokens" ? { requestedTokens: 40, usedTokens: 0, heldTokens: 0, maxTokens: 39 }
+          : { requestedCostNanos: 4000000, usedCostNanos: 0, heldCostNanos: 0, maxCostNanos: 3000000 }),
+      },
+    });
+    // A fresh repository sees the same committed reason after restart.
+    const reopened = new ExecutionAdmissionRepository(driver);
+    expect(reopened.getLatestJournalEvent("goal")).toEqual(admissions.getLatestJournalEvent("goal"));
+    expect(reopened.getLatestJournalEvent("absent")).toBeUndefined();
+  });
+
+  it("reports an ancestor token limit even when the child's own budget has room", () => {
+    const queued = admissions.enqueue(request("child", "next-model", {
+      scopes: [{ key: "root", maxTokens: 39 }, { key: "child", parentKey: "root", maxTokens: 100 }],
+    }));
+    admissions.claim({ key: queued.record.key });
+    expect(admissions.getLatestJournalEvent("child")).toMatchObject({
+      details: { budgetDimension: "tokens", allocationKey: "root" },
+    });
+  });
+});
+
+
+it.each([1, 300])("charges a %i token estimate miss once and preserves shared capacity across recovery", delta => {
+  const scopes = [{ key: "model-estimate-root", maxTokens: 1000 }];
+  const first = request("estimate-run", "first", { input: 20, output: 20, scopes });
+  admissions.enqueue(first);
+  const lease = claimReservation(admissionRecordKey(first.step));
+  admissions.markDispatched(lease.reservationId);
+  const settlement = { kind: "reported" as const, usage: { inputTokens: 20 + delta, outputTokens: 20, costUsd: 0.005 } };
+  expect(admissions.reconcile(lease.reservationId, settlement)).toMatchObject({ outcome: "reconciled" });
+  expect(admissions.reconcile(lease.reservationId, settlement)).toMatchObject({ outcome: "duplicate" });
+  expect(admissions.listAllocations()[0]).toMatchObject({ usedTokens: 40 + delta, heldTokens: 0, blockedByProviderOverrun: false });
+  admissions.recover({ now: T1 });
+  expect(admissions.listAllocations()[0]).toMatchObject({ usedTokens: 40 + delta, heldTokens: 0, blockedByProviderOverrun: false });
+  const child = request("estimate-child", "next", { parentRunId: "estimate-run", scopes: [{key:"estimate-child",parentKey:"model-estimate-root"}] });
+  admissions.enqueue(child);
+  expect(claimReservation(admissionRecordKey(child.step)).reservationId).toBeTruthy();
+});
+
+it("charges actual tokens above the task cap and denies the next model without cancelling admitted work", () => {
+  const scopes = [{ key: "actual-cap", maxTokens: 100 }];
+  const first = request("cap-run", "first", { input: 20, output: 20, scopes });
+  admissions.enqueue(first);
+  const lease = claimReservation(admissionRecordKey(first.step));
+  admissions.markDispatched(lease.reservationId);
+  expect(admissions.reconcile(lease.reservationId, {kind:"reported",usage:{inputTokens:101,outputTokens:20,costUsd:0.005}})).toMatchObject({outcome:"reconciled"});
+  expect(admissions.listAllocations()[0]).toMatchObject({usedTokens:121,heldTokens:0,blockedByProviderOverrun:false});
+  const next = request("cap-run", "next", {scopes});
+  const queued = admissions.enqueue(next);
+  expect(admissions.claim({key:queued.record.key})).toMatchObject({kind:"not_claimed",reason:"budget_exceeded"});
+});
+
+it.each([null, 0.001])("preserves a sibling hold while settling underestimated tokens at cost %s", costUsd => {
+  const scopes = [{key:"siblings",maxTokens:1000}];
+  const first = request("siblings-run","first",{input:20,output:20,scopes});
+  const second = request("siblings-run","second",{input:100,output:100,scopes});
+  admissions.enqueue(first);const a=claimReservation(admissionRecordKey(first.step));admissions.markDispatched(a.reservationId);
+  admissions.enqueue(second);const b=claimReservation(admissionRecordKey(second.step));admissions.markDispatched(b.reservationId);
+  expect(admissions.reconcile(a.reservationId,{kind:"reported",usage:{inputTokens:320,outputTokens:20,costUsd}})).toMatchObject({outcome:costUsd===null?"held_unknown":"reconciled"});
+  expect(admissions.listAllocations()[0]).toMatchObject({usedTokens:340,heldTokens:200,blockedByProviderOverrun:false});
+  admissions.reconcile(b.reservationId,{kind:"reported",usage:{inputTokens:100,outputTokens:100,costUsd:0.001}});
+  admissions.recover({now:T1});
+  expect(admissions.listAllocations()[0]).toMatchObject({usedTokens:540,heldTokens:0,blockedByProviderOverrun:false});
+  expect(admissions.getTaskBudgetUsage("siblings")).toEqual({tokens:540,calls:2});
 });

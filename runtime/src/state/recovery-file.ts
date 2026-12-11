@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import Database from "better-sqlite3";
+import { openSqliteDatabase } from "./sqlite-engine.js";
 import type BetterSqlite3 from "better-sqlite3";
 
 import { SessionLockedError } from "../session/session-store.js";
@@ -82,6 +82,7 @@ export interface PinnedCanonicalJournalReplay {
   ): PinnedCanonicalJournalProof;
   /** Final synchronous boundary for the surrounding SQLite transaction. */
   assertPinned(): void;
+  syncSource?(): { readonly dev: string; readonly ino: string };
   /** Transfer an append-capable descriptor for exact SessionStore adoption. */
   openAppendDescriptor(): number;
 }
@@ -541,6 +542,7 @@ function prepareReplay(
             {
               ...strictOptions(source, limits, proof.eventCount),
               trustedSourceSha256: proof.sourceSha256,
+              validatedJsonSource: first,
               retainRecords: false,
               identityPolicy: "trusted_replay",
               onRecord,
@@ -555,6 +557,15 @@ function prepareReplay(
         }
       },
       assertPinned: () => reader.assertSnapshot(snapshot),
+      syncSource: () => {
+        reader.assertSnapshot(snapshot);
+        if (reader.sync === undefined || reader.identity === undefined) {
+          throw new Error("canonical source cannot supply a durability identity");
+        }
+        reader.sync();
+        reader.assertSnapshot(snapshot);
+        return reader.identity();
+      },
       openAppendDescriptor: () => {
         reader.assertSnapshot(snapshot);
         return reader.openAppendDescriptor();
@@ -1025,7 +1036,7 @@ export class DiskCanonicalIdentityRegistry implements RecoveryRunIdentityRegistr
     );
     let database: BetterSqlite3.Database | undefined;
     try {
-      database = new Database(join(directory, "identities.sqlite"));
+      database = openSqliteDatabase(join(directory, "identities.sqlite"));
       database.pragma("journal_mode = OFF");
       database.pragma("synchronous = OFF");
       database.pragma(`cache_size = -${RECOVERY_IDENTITY_CACHE_KIB}`);

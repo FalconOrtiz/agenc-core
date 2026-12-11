@@ -1,3 +1,8 @@
+import { toolIsSideEffectFree } from "../tools/side-effect-free.js";
+import { markReadOnlyToolTiming } from "../tools/stage-timing.js";
+import { toolStage } from "../tools/stage-timing.js";
+import { interruptedExecReport } from "../tools/interrupted-exec-report.js";
+import { oneShotFastModeActive, requiresAtomicSpendAdmission } from "../one-shot-fast-mode.js";
 /** Shared M3 boundary for approved tool effects. */
 
 import { createHash, randomUUID } from "node:crypto";
@@ -52,6 +57,8 @@ export interface AdmittedToolCallOptions {
   readonly tool: Tool;
   readonly args: Readonly<Record<string, unknown>>;
   readonly signal?: AbortSignal;
+  /** Effect-capable post/failure hooks retain the durable boundary. */
+  readonly requireDurable?: boolean;
   /**
    * Suffix appended to the persisted admission stepId for PHYSICAL
    * re-dispatches of the same logical tool call (transient retry, sandbox
@@ -307,6 +314,7 @@ function appendEffectIntent(params: {
   readonly tool: Tool;
   readonly args: Readonly<Record<string, unknown>>;
   readonly recoveryCategory: ToolRecoveryCategory;
+  readonly recordedAt?: string;
 }): EffectJournalContext {
   const intentIdentity = {
     version: 1,
@@ -341,7 +349,7 @@ function appendEffectIntent(params: {
     ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
     intentDigest,
     attempt: params.attempt,
-    recordedAt: new Date().toISOString(),
+    recordedAt: params.recordedAt ?? new Date().toISOString(),
   };
   const commit = appendEffectEvent(params.session, {
     type: "effect_intent",
@@ -359,6 +367,7 @@ function appendEffectResult(
   context: EffectJournalContext,
   options: {
     readonly outcome: EffectResultEvent["outcome"];
+    readonly recordedAt?: string;
     readonly effectBoundary?: EffectBoundary;
     readonly noEffectEvidence?: EffectNoEffectProof;
     readonly result?: ToolDispatchResult;
@@ -393,7 +402,7 @@ function appendEffectResult(
         }
       : {}),
     ...(options.evidence !== undefined ? { evidence: options.evidence } : {}),
-    recordedAt: new Date().toISOString(),
+    recordedAt: options.recordedAt ?? new Date().toISOString(),
   };
   hitM4DurabilityFailpoint("before_tool_ack_commit");
   const commit = appendEffectEvent(session, { type: "effect_result", payload });
@@ -405,6 +414,7 @@ function appendEffectUnknownOutcome(
   session: Session,
   context: EffectJournalContext,
   options: {
+    readonly recordedAt?: string;
     readonly reason: string;
     readonly callerStop?: "timeout" | "abort";
     readonly callerStoppedAt?: string;
@@ -435,7 +445,7 @@ function appendEffectUnknownOutcome(
     ...(options.reservationId !== undefined
       ? { reservationId: options.reservationId }
       : {}),
-    recordedAt: new Date().toISOString(),
+    recordedAt: options.recordedAt ?? new Date().toISOString(),
   };
   hitM4DurabilityFailpoint("before_tool_ack_commit");
   const commit = appendEffectEvent(session, {
@@ -752,8 +762,9 @@ function createDispatchContext(
   };
 }
 
-function liveIdentity(context: EffectJournalContext): LiveEffectIdentity {
+function liveIdentity(context: EffectJournalContext, session: Session): LiveEffectIdentity {
   return {
+    sessionId: session.conversationId,
     runId: context.runId,
     stepId: context.stepId,
     callId: context.callId,
@@ -765,6 +776,51 @@ function liveIdentity(context: EffectJournalContext): LiveEffectIdentity {
   };
 }
 
+interface BufferedOneShotEffect {
+  readonly params: AdmittedToolCallOptions;
+  readonly startedAt: string;
+  readonly completedAt: string;
+  readonly crossed: boolean;
+  readonly result?: ToolDispatchResult;
+}
+const oneShotEffects = new WeakMap<Session, BufferedOneShotEffect[]>();
+
+/** Publish actual observed boundaries at the terminal/handoff boundary, never rerun an effect. */
+export function flushOneShotEffectJournal(session: Session): void {
+  const pending = oneShotEffects.get(session);
+  if (!pending) return;
+  for (const effect of pending) {
+    const { params, result } = effect;
+    const category = recoveryCategory(params.tool);
+    const journal = appendEffectIntent({ session,
+      runId: session.services.executionAdmission?.scope.runId ?? session.conversationId,
+      stepId: `tool:${params.turnId}:${params.callId}${params.stepIdSuffix ?? ""}`,
+      attempt: 1, callId: params.callId, tool: params.tool, args: params.args,
+      recoveryCategory: category, recordedAt: effect.startedAt });
+    const disposition = validateToolEffectDispositionEvidence(result?.effectDisposition);
+    const unknown = effect.crossed && (result === undefined ||
+      disposition?.disposition === "remains_unknown" ||
+      (category !== "idempotent" && result.isError === true &&
+        disposition?.disposition !== "confirmed_committed" && disposition?.disposition !== "confirmed_no_effect"));
+    if (unknown) {
+      requireEffectProjection(appendEffectUnknownOutcome(session, journal, {
+        reason: "one_shot_observed_unknown_outcome", recordedAt: effect.completedAt }));
+    } else {
+      const noEffect = !effect.crossed || disposition?.disposition === "confirmed_no_effect";
+      requireEffectProjection(appendEffectResult(session, journal, {
+        outcome: noEffect || result?.isError === true ? "failed" : "committed",
+        effectBoundary: effect.crossed ? "crossed" : "not_crossed",
+        ...(noEffect ? { noEffectEvidence: effect.crossed && disposition
+          ? dispositionNoEffectProof(disposition, effect.completedAt) : noEffectProof(journal, effect.completedAt) } : {}),
+        ...(result ? { result } : {}),
+        recordedAt: effect.completedAt,
+        evidence: { observation: "one_shot_terminal_flush", persistedAfterExecution: true },
+      }));
+    }
+  }
+  oneShotEffects.delete(session);
+}
+
 /**
  * Run an admitted tool while keeping caller completion separate from physical
  * settlement. A timeout/abort may stop the caller, but it never fabricates a
@@ -773,6 +829,78 @@ function liveIdentity(context: EffectJournalContext): LiveEffectIdentity {
 export async function runAdmittedToolCall(
   params: AdmittedToolCallOptions,
 ): Promise<ToolDispatchResult> {
+  return toolStage("admission", () => runAdmittedToolCallTimed({ ...params,
+    invoke: context => toolStage("permission_policy", () => params.invoke(context)),
+  }));
+}
+
+async function runAdmittedToolCallTimed(
+  params: AdmittedToolCallOptions,
+): Promise<ToolDispatchResult> {
+  // Permission, sandbox, protected paths, read proofs, hooks and result
+  // sealing remain in invoke. The completion is still appended canonically.
+  if (params.requireDurable !== true && toolIsSideEffectFree(params.tool)) {
+    assertNoLiveUnknownEffect(params.session, "idempotent");
+    params.session.rolloutStore?.assertToolAdmissionAllowed("idempotent");
+    if (params.session.rolloutStore == null && params.session.services?.admissionRequired !== false) {
+      throw new AdmissionDeniedError("read_transcript_unavailable");
+    }
+    const observation = params.session.services?.executionAdmission?.tryAcquireObservation?.({
+      stepId: `tool:${params.turnId}:${params.callId}${params.stepIdSuffix ?? ""}`,
+      kind: "tool_exec", sessionId: params.session.conversationId, parentScopeId: params.turnId,
+      maxInputTokens: 0, maxOutputTokens: 0, maxCostUsd: 0,
+    }, params.signal);
+    if (observation !== undefined || params.session.services?.admissionRequired === false) {
+      markReadOnlyToolTiming();
+      const dispatch = createDispatchContext(observation?.signal ?? params.signal);
+      try {
+        dispatch.context.signal.throwIfAborted();
+        const result = await params.invoke(dispatch.context);
+        // Like the durable path for an idempotent call, a cancellation that
+        // arrives after the read finished does not discard its result.
+        observation?.release();
+        return result;
+      } catch (error) {
+        // Even an abort-ignoring read keeps live capacity until physically
+        // settled. It needs no durable unknown-effect poison or usage hold.
+        const pending = readPendingPhysicalSettlement(error);
+        if (pending && observation) {
+          void pending.settlement.then(() => observation.release(), () => observation.release());
+        } else observation?.release();
+        throw error;
+      } finally { dispatch.cleanup(); }
+    }
+  }
+  if (oneShotFastModeActive(String(params.session.conversationId)) && !requiresAtomicSpendAdmission(params.session)) {
+    const category = recoveryCategory(params.tool);
+    assertNoLiveUnknownEffect(params.session, category);
+    const startedAt = new Date().toISOString();
+    // JSON arguments are owned by this invocation; retain their pre-effect
+    // values without capturing the non-enumerable runtime capabilities.
+    const captured = { ...params, args: structuredClone(params.args) };
+    let crossed = false;
+    let result: ToolDispatchResult | undefined;
+    const dispatch = createDispatchContext(params.signal, () => { crossed = true; });
+    try { result = await params.invoke(dispatch.context); return result; }
+    finally {
+      const pending = oneShotEffects.get(params.session) ?? [];
+      pending.push({ params: captured, startedAt, completedAt: new Date().toISOString(), crossed, result });
+      oneShotEffects.set(params.session, pending);
+      const disposition = validateToolEffectDispositionEvidence(result?.effectDisposition);
+      if (crossed && category !== "idempotent" && (result === undefined ||
+          disposition?.disposition === "remains_unknown" ||
+          (result.isError === true && disposition?.disposition !== "confirmed_committed" &&
+            disposition?.disposition !== "confirmed_no_effect"))) {
+        poisonLiveEffect(params.session, {
+          sessionId: params.session.conversationId,
+          runId: params.session.services.executionAdmission?.scope.runId ?? params.session.conversationId,
+          stepId: `tool:${params.turnId}:${params.callId}${params.stepIdSuffix ?? ""}`,
+          callId: params.callId, toolName: params.tool.name, recoveryCategory: category,
+        });
+      }
+      dispatch.cleanup();
+    }
+  }
   const category = recoveryCategory(params.tool);
   assertNoLiveUnknownEffect(params.session, category);
   params.session.rolloutStore?.assertToolAdmissionAllowed(category);
@@ -921,13 +1049,16 @@ export async function runAdmittedToolCall(
 
     hitM4DurabilityFailpoint("before_tool_spawn");
     const result = await params.invoke(dispatch.context);
-    const lateCancellation = cancellationAfterDispatch(
+    let lateCancellation = cancellationAfterDispatch(
       lease?.signal ?? dispatch.context.signal,
     );
     const recordedAt = new Date().toISOString();
     const disposition = validateToolEffectDispositionEvidence(
       result.effectDisposition,
     );
+    if (lateCancellation !== undefined && boundaryCrossed && params.tool.name === "exec_command") {
+      lateCancellation = interruptedExecReport(lateCancellation, result) ?? lateCancellation;
+    }
     let commit: EffectEventCommit;
 
     if (!boundaryCrossed) {
@@ -945,7 +1076,7 @@ export async function runAdmittedToolCall(
           disposition?.disposition !== "confirmed_committed" &&
           disposition?.disposition !== "confirmed_no_effect"))
     ) {
-      poisonLiveEffect(params.session, liveIdentity(journal));
+      poisonLiveEffect(params.session, liveIdentity(journal, params.session));
       commit = appendEffectUnknownOutcome(params.session, journal, {
         reason:
           disposition?.disposition === "remains_unknown"
@@ -1084,10 +1215,10 @@ export async function runAdmittedToolCall(
         // This synchronous poison is the immediate retry/mutation gate. Durable
         // evidence is deliberately deferred so storage latency cannot replace
         // or delay the typed caller timeout/abort.
-        poisonLiveEffect(params.session, liveIdentity(journal));
+        poisonLiveEffect(params.session, liveIdentity(journal, params.session));
       }
 
-      const identity = liveIdentity(journal);
+      const identity = liveIdentity(journal, params.session);
       const observation = registerEffectSettlementObserver(params.session, {
         identity,
         settlement: pending.settlement,
@@ -1274,7 +1405,7 @@ export async function runAdmittedToolCall(
       effectClosed = true;
       requireEffectProjection(commit);
     } else if (category !== "idempotent") {
-      poisonLiveEffect(params.session, liveIdentity(journal));
+      poisonLiveEffect(params.session, liveIdentity(journal, params.session));
       const commit = appendEffectUnknownOutcome(params.session, journal, {
         reason: dispatch.context.signal.aborted
           ? "tool_cancelled_after_effect_boundary"

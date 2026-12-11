@@ -1,3 +1,4 @@
+import { publishedModelCatalogEntries } from "../llm/registry/published-model-catalog.js";
 import {
   BUILT_IN_PROVIDER_DEFAULT_MODELS,
   BUILT_IN_PROVIDER_MODEL_CATALOG,
@@ -6,6 +7,7 @@ import {
   resolveBuiltInProviderSlug,
   type BuiltInProviderSlug,
 } from "../llm/registry/provider-info.js";
+import { listRegisteredModelCatalogEntries } from "../llm/registry/model-catalog.js";
 import type { AgenCConfig, ProviderModelPair } from "./schema.js";
 import {
   AmbiguousModelError,
@@ -52,6 +54,9 @@ export function buildProviderModelCatalog(
       [...models],
     ]),
   );
+
+  const openrouter = publishedModelCatalogEntries("openrouter");
+  if (openrouter !== undefined) catalog.openrouter = openrouter.map(entry => entry.model);
 
   if (config?.providers) {
     for (const [provider, providerConfig] of Object.entries(config.providers)) {
@@ -122,6 +127,16 @@ function explicitQualification(model: string):
   });
 }
 
+/**
+ * Split a `provider:model` value when its prefix names a built-in provider.
+ * Undefined for a bare model id, so callers compare like with like.
+ */
+export function providerQualifiedModel(model: string):
+  | { readonly provider: ProviderSlug; readonly model: string }
+  | undefined {
+  return explicitQualification(model);
+}
+
 function requireSelectionValue(
   value: string | undefined,
   field: "provider" | "model",
@@ -171,14 +186,17 @@ function resolveExplicitPair(
   catalog: Readonly<Record<string, readonly string[]>>,
   config: AgenCConfig,
 ): ProviderModelPair {
-  if (model === "agenc") {
-    if (provider !== "agenc") {
-      throw selectionConflict(provider, model, "agenc");
-    }
-    return Object.freeze({ provider: "agenc", model: "agenc" });
-  }
   const providerCatalog = providerCatalogPair(provider, model, catalog);
   if (providerCatalog !== undefined) return providerCatalog;
+  // Some exact runtime routes are intentionally absent from the public model
+  // catalog. An explicit provider may still select its own registered route,
+  // even when another provider advertises the same model ID. This does not
+  // grant access to the route; managed account policy checks that separately.
+  if (listRegisteredModelCatalogEntries(provider).some(
+    (entry) => entry.visibility === "none" && entry.model === model,
+  )) {
+    return Object.freeze({ provider, model });
+  }
   const providerLocalModel = providerLocalModelIdFromCatalog(provider, model);
   if (providerLocalModel !== model) {
     return Object.freeze({ provider, model: providerLocalModel });
@@ -212,6 +230,24 @@ function resolveExplicitPair(
       providerCatalogPair(provider, projectedModel, catalog) ??
       Object.freeze({ provider, model: projectedModel })
     );
+  }
+
+  // A vendor/model spelling is provider-local on NIM and custom/local
+  // compatible servers. Gateway catalogs cannot override an explicit pair,
+  // including when multiple hosted providers list the same model. Explicit
+  // colon qualification has already been validated above.
+  if (projectedModel.includes("/") &&
+      ["nvidia-nim", "ollama", "lmstudio", "openai-compatible"].includes(provider)) {
+    return Object.freeze({ provider, model: projectedModel });
+  }
+
+  // Venice's and Ollama Cloud's discovered catalogs can serve bare IDs also
+  // owned by native providers (kimi-k3, glm-5.3, muse-spark-open). A local
+  // Ollama runs whatever tag its user pulled, and Ollama's library uses the
+  // same tags as Ollama Cloud (gpt-oss:20b, gemma4:31b). The explicit
+  // provider/model pair remains the routing authority.
+  if (provider === "venice" || provider === "ollama-cloud" || provider === "ollama") {
+    return Object.freeze({ provider, model: projectedModel });
   }
 
   try {
@@ -355,43 +391,41 @@ export function resolveProviderModelLayer(
       const defaultModel =
         configuredModel ||
         combined.providers?.[provider]?.default_model?.trim() ||
-        BUILT_IN_PROVIDER_DEFAULT_MODELS[provider];
+        (provider === "openrouter" && !catalog[provider]?.includes(BUILT_IN_PROVIDER_DEFAULT_MODELS[provider])
+          ? catalog[provider]?.[0] ?? BUILT_IN_PROVIDER_DEFAULT_MODELS[provider]
+          : BUILT_IN_PROVIDER_DEFAULT_MODELS[provider]);
       selection = resolveExplicitPair(provider, defaultModel, catalog, combined);
     }
   } else if (hasModel) {
     const modelInput = requireSelectionValue(layer.model, "model");
-    if (modelInput === "agenc") {
-      selection = Object.freeze({ provider: "agenc", model: "agenc" });
+    const catalogQualified = catalogQualifiedModel(modelInput, catalog);
+    if (catalogQualified !== undefined) {
+      selection = catalogQualified;
     } else {
-      const catalogQualified = catalogQualifiedModel(modelInput, catalog);
-      if (catalogQualified !== undefined) {
-        selection = catalogQualified;
-      } else {
-        try {
-          selection = resolveModelDisambiguated(modelInput, catalog);
-        } catch (error) {
-          if (!(error instanceof UnknownModelError)) throw error;
-          const qualification = explicitQualification(modelInput);
-          if (qualification === undefined) {
-            const inheritedProvider =
-              base.model_provider?.trim() ??
-              combined.model_provider?.trim();
-            if (!inheritedProvider) return layer;
-            const provider = resolveProviderSlugOrThrow(inheritedProvider);
-            selection = resolveExplicitPair(
-              provider,
-              modelInput,
-              catalog,
-              combined,
-            );
-          } else {
-            selection = resolveExplicitPair(
-              qualification.provider,
-              modelInput,
-              catalog,
-              combined,
-            );
-          }
+      try {
+        selection = resolveModelDisambiguated(modelInput, catalog);
+      } catch (error) {
+        if (!(error instanceof UnknownModelError)) throw error;
+        const qualification = explicitQualification(modelInput);
+        if (qualification === undefined) {
+          const inheritedProvider =
+            base.model_provider?.trim() ??
+            combined.model_provider?.trim();
+          if (!inheritedProvider) return layer;
+          const provider = resolveProviderSlugOrThrow(inheritedProvider);
+          selection = resolveExplicitPair(
+            provider,
+            modelInput,
+            catalog,
+            combined,
+          );
+        } else {
+          selection = resolveExplicitPair(
+            qualification.provider,
+            modelInput,
+            catalog,
+            combined,
+          );
         }
       }
     }

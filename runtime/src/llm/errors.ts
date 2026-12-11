@@ -6,7 +6,44 @@
 
 import { RuntimeError, RuntimeErrorCodes } from "./_deps/runtime-errors.js";
 import type { LLMFailureClass, LLMPipelineStopReason } from "./policy.js";
-import { isProviderFundsFailure } from "./funds.js";
+import { isProviderFundsFailure, providerFundsMessage } from "./funds.js";
+
+const preGenerationRejections = new WeakMap<Error, string>();
+
+/**
+ * Adapter evidence that this single wire attempt was rejected before generation.
+ * Mark only at the initial HTTP rejection boundary, never from an error's name,
+ * message, missing usage, or an in-stream status. Preserve the mapped error's
+ * identity so recovery still sees its rate-limit/auth/etc. classification.
+ */
+export function markLLMPreGenerationRejection<T extends Error>(
+  error: T,
+  provider: string,
+): T {
+  preGenerationRejections.set(error, provider);
+  return error;
+}
+
+export function isLLMPreGenerationRejection(
+  error: unknown,
+  provider: string,
+): boolean {
+  return error instanceof Error && preGenerationRejections.get(error) === provider;
+}
+
+/** Mark an initial, single-wire HTTP refusal; never use for accepted-body errors. */
+export function markLLMInitialHttpRejection<T extends Error>(
+  error: T,
+  provider: string,
+  status: unknown,
+  singleWireAttempt: boolean | undefined,
+): T {
+  if (singleWireAttempt === true && typeof status === "number" &&
+      [400, 401, 402, 403, 429].includes(status)) {
+    markLLMPreGenerationRejection(error, provider);
+  }
+  return error;
+}
 
 export interface TlsValidationDetails {
   readonly code: string;
@@ -134,6 +171,51 @@ export class LLMProviderError extends RuntimeError {
     this.name = "LLMProviderError";
     this.providerName = providerName;
     this.statusCode = statusCode;
+  }
+}
+
+/** A deterministic request feature rejection by a local adapter capability gate.
+ * This type alone is not proof of zero usage. Admission must observe it before
+ * invoking the provider, never infer a refund from an exception after dispatch.
+ */
+export class LLMCapabilityError extends LLMProviderError {
+  constructor(
+    providerName: string,
+    public readonly capability:
+      | "structured_output"
+      | "structured_output_with_tools"
+      | "reasoning_effort"
+      | "request_features",
+    message: string,
+  ) {
+    super(providerName, message, 400);
+    this.name = "LLMCapabilityError";
+  }
+}
+
+/**
+ * The provider could not load the model at all (not enough memory, a runner
+ * that exits while loading). Asking again gets the same answer, so the turn
+ * fails at once with the provider's own message instead of waiting out an
+ * outage.
+ */
+export class LLMModelLoadError extends LLMProviderError {
+  constructor(providerName: string, message: string, statusCode?: number) {
+    super(providerName, message, statusCode);
+    this.name = "LLMModelLoadError";
+  }
+}
+
+/** An in-stream failure explicitly forbids resampling this attempt. */
+export class LLMStreamRetryDeniedError extends LLMProviderError {
+  constructor(
+    providerName: string,
+    message: string,
+    public readonly reason: "provider_directive" | "partial_output" | "provider_status",
+    statusCode?: number,
+  ) {
+    super(providerName, message, statusCode);
+    this.name = "LLMStreamRetryDeniedError";
   }
 }
 
@@ -499,7 +581,8 @@ export function mapLLMError(
   if (isProviderFundsFailure(providerName, err)) {
     const rawStatus = (err as { status?: unknown; statusCode?: unknown } | null)?.status ??
       (err as { statusCode?: unknown } | null)?.statusCode;
-    return new LLMFundsError(providerName, typeof rawStatus === "number" ? rawStatus : undefined);
+    return new LLMFundsError(providerName, typeof rawStatus === "number" ? rawStatus : undefined,
+      providerFundsMessage(providerName, err));
   }
   if (
     err instanceof LLMMessageValidationError ||

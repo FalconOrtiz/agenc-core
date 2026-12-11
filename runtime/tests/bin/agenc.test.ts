@@ -19,8 +19,8 @@ import * as memoryPrompt from "../../src/memory/memdir.js";
 import { VERSION } from "../../src/version.js";
 import { appendFile, lstat, mkdtemp, readFile, rm, writeFile, mkdir, rename } from "node:fs/promises";
 import { createHash } from "node:crypto";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { canonicalTmpdir } from "../helpers/canonical-temp-dir.js";
 
 import { buildDelegateTool } from "./delegate-tool.js";
 import {
@@ -28,6 +28,8 @@ import {
   __setDaemonCliDepsForTest,
   __setActiveInkUnmountForTest,
   bootTUIEntry,
+  exitOrResumeAfterTui,
+  ResumeTuiOpenError,
   attachAgentTuiEntry,
   detectStartupShortCircuit,
   formatUnavailableCliCwdMessage,
@@ -50,10 +52,12 @@ import {
   validateAgencHome,
   type ConfigReloadLatch,
 } from "./agenc-main.js";
+import { setPendingResumeSessionId, resetPendingResumeSessionIdForTestingOnly } from "../../src/tui/pending-resume.js";
 import { ConfigStore } from "../config/store.js";
 import { defaultConfig } from "../config/schema.js";
 import {
   assembleSystemPrompt,
+  resolveMemoryOnRequest,
   SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
 } from "../prompts/system-prompt.js";
 import {
@@ -135,7 +139,7 @@ function withRunSingleTurnRuntime<T>(operation: () => T): T {
     {},
     {
       pluginStorageRoot: join(
-        tmpdir(),
+        canonicalTmpdir(),
         "agenc-run-single-turn-test-plugins",
       ),
     },
@@ -235,12 +239,16 @@ function installDaemonCliDepsForTest(
     readonly createConnectedTuiClientError?: Error;
     readonly liveAgent?: boolean;
     readonly liveAgentMetadata?: Readonly<Record<string, unknown>>;
+    readonly liveSessionMetadata?: Readonly<Record<string, unknown>>;
     readonly liveAgentPath?: string;
     readonly runtimeOptions?: AgentRuntimeOptions;
     readonly runtimeSettings?: RunRuntimeSettingsSnapshot;
+    readonly model?: string;
     readonly resumePromptAgentError?: Error;
     readonly requestErrors?: Partial<Record<string, Error | readonly Error[]>>;
     readonly mcpManager?: unknown;
+    /** config.toml `light_mode` as the TUI context's loaded config reports it. */
+    readonly lightModeConfig?: boolean;
   } = {},
 ): {
   readonly agentId: string;
@@ -248,7 +256,7 @@ function installDaemonCliDepsForTest(
   readonly runtimeSessionId: string;
   readonly requests: Array<{ method: string; params: unknown }>;
   readonly client: {
-    request: ReturnType<typeof vi.fn>;
+    request: ReturnType<typeof vi.fn<(...args: any[]) => any>>;
     subscribeToSessionEvents: ReturnType<typeof vi.fn>;
     getConnectionState: ReturnType<typeof vi.fn>;
     subscribeToConnectionState: ReturnType<typeof vi.fn>;
@@ -259,7 +267,7 @@ function installDaemonCliDepsForTest(
   readonly stopPromptAgent: ReturnType<typeof vi.fn>;
   readonly createConnectedTuiClient: ReturnType<typeof vi.fn>;
   readonly findAgentBySessionId: ReturnType<typeof vi.fn>;
-  readonly createTuiContext: ReturnType<typeof vi.fn>;
+  readonly createTuiContext: ReturnType<typeof vi.fn<(...args: any[]) => any>>;
   readonly ensureDaemonReady: ReturnType<typeof vi.fn>;
 } {
   const agentId = options.agentId ?? "agent_test";
@@ -278,7 +286,7 @@ function installDaemonCliDepsForTest(
       bypassPermissionsModeAvailable: false,
       bypassPermissionsWorkspace: null,
       bypassPermissionsConsentWorkspace: null,
-      model: "grok-4.3",
+      model: options.model ?? "grok-4.3",
       provider: "grok",
       profile: null,
       reasoningEffort: null,
@@ -365,6 +373,7 @@ function installDaemonCliDepsForTest(
             {
               sessionId,
               agentId,
+              metadata: options.liveSessionMetadata ?? {},
               status: "idle",
               createdAt: "2026-05-06T00:00:00.000Z",
               cwd,
@@ -595,8 +604,11 @@ function installDaemonCliDepsForTest(
         env: params.env ?? {},
         base: {
           ...defaultConfig(),
-          model: "grok-4.3",
+          model: options.model ?? "grok-4.3",
           model_provider: "grok",
+          ...(options.lightModeConfig !== undefined
+            ? { light_mode: options.lightModeConfig }
+            : {}),
         },
       });
       const config = configStore.current();
@@ -610,7 +622,7 @@ function installDaemonCliDepsForTest(
             ...sessionConfigurationFromAgenCConfig({
               config,
               workspaceRoot: params.cwd,
-              model: config.model,
+              model: config.model!,
             }),
             cwd: params.cwd,
             provider: { slug: "xai" },
@@ -633,7 +645,7 @@ function installDaemonCliDepsForTest(
           nextInternalSubId: () => "daemon-test-sub",
           listMcpClients: () => [],
         },
-        model: "grok-4.3",
+        model: options.model ?? "grok-4.3",
         workspaceRoot: params.cwd,
       };
     },
@@ -1162,7 +1174,7 @@ afterEach(async () => {
 
 describe("validateAgencHome", () => {
   it("prefers a non-empty AGENC_HOME and creates the directory", async () => {
-    const base = await mkdtemp(join(tmpdir(), "agenc-home-explicit-"));
+    const base = await mkdtemp(join(canonicalTmpdir(), "agenc-home-explicit-"));
     const explicitHome = join(base, "custom-home");
     try {
       expect(
@@ -1178,7 +1190,7 @@ describe("validateAgencHome", () => {
   });
 
   it("falls back to $HOME/.agenc when AGENC_HOME is unset or empty", async () => {
-    const homeRoot = await mkdtemp(join(tmpdir(), "agenc-home-fallback-"));
+    const homeRoot = await mkdtemp(join(canonicalTmpdir(), "agenc-home-fallback-"));
     const expectedHome = join(homeRoot, ".agenc");
     try {
       expect(validateAgencHome({ HOME: homeRoot } as NodeJS.ProcessEnv)).toBe(
@@ -1433,7 +1445,7 @@ describe("system-prompt assembly: project instructions + memory", () => {
 
 describe("ConfigStore integration shape", () => {
   it("constructs from empty env + defaults and current() is frozen", async () => {
-    const home = await mkdtemp(join(tmpdir(), "agenc-config-empty-"));
+    const home = await mkdtemp(join(canonicalTmpdir(), "agenc-config-empty-"));
     try {
       const store = new ConfigStore({ home, env: {} });
       await store.reload();
@@ -1447,7 +1459,7 @@ describe("ConfigStore integration shape", () => {
   });
 
   it("applyEnvOverrides promotes AGENC_MODEL over TOML", async () => {
-    const home = await mkdtemp(join(tmpdir(), "agenc-config-env-"));
+    const home = await mkdtemp(join(canonicalTmpdir(), "agenc-config-env-"));
     try {
       const store = new ConfigStore({
         home,
@@ -1463,9 +1475,12 @@ describe("ConfigStore integration shape", () => {
 
 describe("prepareTurnRuntimeInputs", () => {
   it("reloads MCP instructions while leaving workspace instructions to Session.runTurn", async () => {
-    const repoRoot = await mkdtemp(join(tmpdir(), "agenc-turn-inputs-"));
+    const repoRoot = await mkdtemp(join(canonicalTmpdir(), "agenc-turn-inputs-"));
     const nested = join(repoRoot, "pkg");
-    const memoryDir = join(repoRoot, ".agenc-memory");
+    const home = join(repoRoot, "session-home");
+    // The session's global memory index, with content: an interactive session
+    // whose memory is empty gets the rules on request instead (next test).
+    const memoryDir = join(home, "memory");
     const memoryMdPath = join(memoryDir, "MEMORY.md");
     await mkdir(nested, { recursive: true });
     await mkdir(memoryDir, { recursive: true });
@@ -1474,7 +1489,6 @@ describe("prepareTurnRuntimeInputs", () => {
     await writeFile(memoryMdPath, "MEMORY-ONE\n", "utf8");
 
     let instructionText = "MCP-ONE";
-    const home = join(repoRoot, "session-home");
     const store = new ConfigStore({ home, cwd: nested, env: { HOME: repoRoot, AGENC_HOME: home } });
     await store.reload();
     const load = vi.spyOn(memoryPrompt, "loadMemoryPrompt");
@@ -1505,12 +1519,18 @@ describe("prepareTurnRuntimeInputs", () => {
       registry: { tools: [{ name: "bash" }] },
     });
     expect(first).not.toHaveProperty("projectInstructions");
-    // Auto memory is on by default: the cacheable instructions and the
-    // per-session directory block both come out of the turn inputs.
+    // Auto memory is on by default and this memory has content: the cacheable
+    // instructions and the per-session directory block both come out of the
+    // turn inputs.
     expect(first.memoryInstructionsText).toContain("# auto memory");
     expect(first.memoryPromptText).toContain("# Memory directories");
     expect(first.memoryPromptText).toContain(join(home, "memory"));
-    expect(load).toHaveBeenLastCalledWith(expect.objectContaining({ cwd: nested, configStore: store }));
+    // Presentation identity is separate from the shell environment for paths.
+    // This fixture has no captured provider environment, so it uses the default.
+    expect(load).toHaveBeenLastCalledWith(
+      expect.objectContaining({ cwd: nested, configStore: store }),
+      undefined,
+    );
     expect(first.mcpServers).toEqual([
       { name: "alpha", instructions: "MCP-ONE" },
     ]);
@@ -1537,13 +1557,57 @@ describe("prepareTurnRuntimeInputs", () => {
 
     await rm(repoRoot, { recursive: true, force: true });
   });
+
+  it("leaves the memory rules to the on-request reminder while an interactive session's memory is empty", async () => {
+    const repoRoot = await mkdtemp(join(canonicalTmpdir(), "agenc-turn-inputs-empty-"));
+    onTestFinished(() => rm(repoRoot, { recursive: true, force: true }));
+    const nested = join(repoRoot, "pkg");
+    const home = join(repoRoot, "session-home");
+    await mkdir(nested, { recursive: true });
+    await writeFile(join(repoRoot, "package.json"), "{}", "utf8");
+    const store = new ConfigStore({ home, cwd: nested, env: { HOME: repoRoot, AGENC_HOME: home } });
+    await store.reload();
+    const sessionWith = (runtimeOptions: Record<string, unknown>) => ({
+      services: {
+        configStore: store,
+        runtimeOptions,
+        mcpManager: { effectiveServers: vi.fn(async () => new Map()) },
+      },
+    } as unknown as Session);
+    const inputsOf = (session: Session) => prepareTurnRuntimeInputs({
+      session,
+      configStore: store,
+      workspaceRoot: nested,
+      memoryDir: join(home, "memory"),
+      memoryMdPath: join(home, "memory", "MEMORY.md"),
+      registry: { tools: [{ name: "bash" }] },
+    });
+
+    // The fixed prefix leaves both halves out; the reminder carries the same
+    // rules and the session's directories with the first message about memory.
+    const interactive = sessionWith({ simpleMode: false, remoteMode: false });
+    const inputs = await inputsOf(interactive);
+    expect(inputs.memoryInstructionsText).toBe("");
+    expect(inputs.memoryPromptText).toBe("");
+    const onRequest = await resolveMemoryOnRequest(interactive, nested);
+    expect(onRequest).toContain("# auto memory");
+    expect(onRequest).toContain("# Memory directories");
+    expect(onRequest).toContain(join(home, "memory"));
+
+    // A run without a human keeps the rules in its prompt.
+    const unattended = await inputsOf(sessionWith({ simpleMode: false, remoteMode: false, nonInteractive: true }));
+    expect(unattended.memoryInstructionsText).toContain("# auto memory");
+    expect(unattended.memoryPromptText).toContain(join(home, "memory"));
+  });
 });
 
 describe("runSingleTurn seam (R1 multi-turn future-proofing)", () => {
   it("invokes maybeReloadConfigBetweenTurns exactly once per call", async () => {
     const reloadConfigFn = vi.fn().mockResolvedValue({ reloaded: false });
     const assembleSystemPromptFn = vi.fn().mockResolvedValue({ text: "SYS" });
-    async function* fakeRunTurn(): AsyncGenerator<unknown, unknown> {
+    async function* fakeRunTurn(
+      ..._args: Parameters<NonNullable<Parameters<typeof runSingleTurn>[0]["runTurnFn"]>>
+    ): AsyncGenerator<unknown, unknown> {
       // empty — terminate immediately
       return { reason: "completed" };
     }
@@ -1584,7 +1648,7 @@ describe("runSingleTurn seam (R1 multi-turn future-proofing)", () => {
     expect(runTurnFn).toHaveBeenCalledTimes(1);
     // runTurn must receive the assembled system prompt through opts.
     const rtCall = runTurnFn.mock.calls[0]!;
-    expect(rtCall[3]!.systemPrompt.length).toBeGreaterThan(0);
+    expect(rtCall[3]!.systemPrompt!.length).toBeGreaterThan(0);
     expect(rtCall[3]!.userStopGenerationToRelease).toBe(7);
   });
 
@@ -1756,8 +1820,8 @@ async function withOneShotTestEnvironment<T>(
     readonly stderr: () => string;
   }) => Promise<T>,
 ): Promise<T> {
-  const tmpHome = await mkdtemp(join(tmpdir(), `${prefix}home-`));
-  const tmpCwd = await mkdtemp(join(tmpdir(), `${prefix}cwd-`));
+  const tmpHome = await mkdtemp(join(canonicalTmpdir(), `${prefix}home-`));
+  const tmpCwd = await mkdtemp(join(canonicalTmpdir(), `${prefix}cwd-`));
   const prevEnv = { ...process.env };
   Object.assign(process.env, {
     AGENC_HOME: tmpHome,
@@ -1926,9 +1990,9 @@ describe("main() smoke", () => {
     ).toBeNull();
   });
 
-  it("oneShotCLI starts a daemon prompt agent for slash-looking input", async () => {
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-slash-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-slash-cwd-"));
+  it("oneShotCLI starts a daemon prompt agent for slash-looking input that is not a local command", async () => {
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-slash-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-slash-cwd-"));
     const prevEnv = { ...process.env };
 
     process.env.AGENC_HOME = tmpHome;
@@ -1971,13 +2035,13 @@ describe("main() smoke", () => {
 
     try {
       trustWorkspaceForTest(tmpHome, tmpCwd);
-      const code = await oneShotCLI("/help\nextra");
+      const code = await oneShotCLI("/release-check\nextra");
       expect(code).toBe(0);
       expect(daemon.requests[0]).toEqual({
         method: "agent.create",
         params: expect.objectContaining({
-          objective: "/help\nextra",
-          instructions: "/help\nextra",
+          objective: "/release-check\nextra",
+          instructions: "/release-check\nextra",
           cwd: tmpCwd,
           runtimeOptions: expect.objectContaining({
             allowUntrustedHooks: true,
@@ -2040,6 +2104,17 @@ describe("main() smoke", () => {
       } else {
         expect(create?.params).not.toHaveProperty("initialContent");
       }
+    });
+  });
+
+  it.each([false, true])("print durability default and explicit full opt-out=%s", async (fullDurability) => {
+    await withOneShotTestEnvironment("agenc-one-shot-durability-", async ({ cwd, run }) => {
+      const daemon = installDaemonCliDepsForTest({ cwd });
+      expect(await run(() => oneShotCLI("work", [], { fullDurability }), 4000)).toBe(0);
+      expect(daemon.requests.find(request => request.method === "agent.create")?.params)
+        .toMatchObject({ runtimeOptions: { nonInteractive: true, relaxedOneShot: !fullDurability } });
+      expect(daemon.requests.find(request => request.method === "agent.attach")?.params)
+        .toMatchObject({ oneShotOutput: true });
     });
   });
 
@@ -2134,7 +2209,7 @@ describe("main() smoke", () => {
         });
         expect(await run(() => oneShotCLI('/goal add clear() --verify "tests=npm test"'), 4000)).toBe(0);
         const create = daemon.requests.find((request) => request.method === "agent.create")?.params as Record<string, unknown>;
-        expect(create).toMatchObject({ deferInitialTurn: true });
+        expect(create).toMatchObject({ deferInitialTurn: true, runtimeOptions: { relaxedOneShot: false } });
         expect(create).not.toHaveProperty("initialContent");
         const methods = daemon.requests.map((request) => request.method);
         expect(methods.indexOf("session.goal")).toBeLessThan(methods.indexOf("message.stream"));
@@ -2345,7 +2420,7 @@ describe("main() smoke", () => {
         expect(stderr()).not.toContain("retry 1/");
         expect(daemon.requests.some((request) => request.method === "message.stream")).toBe(false);
         expect(daemon.requests.find((request) => request.method === "agent.stop")?.params)
-          .toEqual({ agentId: fixture.agentId, reason: "one_shot_complete" });
+          .toEqual({ agentId: fixture.agentId, reason: "one_shot_failed" });
       });
     });
 
@@ -2463,7 +2538,7 @@ describe("main() smoke", () => {
         expect(stderr()).toContain("retryable rather than a task failure");
         expect(daemon.requests.some((request) => request.method === "message.stream")).toBe(false);
         expect(daemon.requests.find((request) => request.method === "agent.stop")?.params)
-          .toEqual({ agentId: fixture.agentId, reason: "one_shot_complete" });
+          .toEqual({ agentId: fixture.agentId, reason: "one_shot_failed" });
       });
     });
 
@@ -2591,8 +2666,8 @@ describe("main() smoke", () => {
     ["turn_complete", "agent_status"],
     ["turn_failed", "agent_status"],
   ])("oneShotCLI ignores diagnostics and settles on %s after stale %s", async (terminalType, staleStartType) => {
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-terminal-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-terminal-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-terminal-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-terminal-cwd-"));
     const previousEnv = { ...process.env };
     Object.assign(process.env, {
       AGENC_HOME: tmpHome, AGENC_WORKSPACE: tmpCwd, AGENC_PROVIDER: "openai",
@@ -2645,7 +2720,7 @@ describe("main() smoke", () => {
     // event.session_event records, and turn_failed is delivered as an
     // event.session_event, never as an agent_status. The client must classify
     // that session event, write the message to stderr, settle with code 1
-    // within a bounded time, and stop the daemon agent with one_shot_complete.
+    // within a bounded time, and stop the daemon agent with one_shot_failed.
     const agentId = "agent_auth_failed";
     const sessionId = "session_auth_failed";
     const turnId = "sub-conv-auth-3";
@@ -2702,7 +2777,7 @@ describe("main() smoke", () => {
     expect(outcome.stderr).toContain(failureMessage);
     expect(outcome.stdout).toBe("");
     const stop = outcome.daemon.requests.find((request) => request.method === "agent.stop");
-    expect(stop?.params).toEqual({ agentId, reason: "one_shot_complete" });
+    expect(stop?.params).toEqual({ agentId, reason: "one_shot_failed" });
     expect(outcome.daemon.stopPromptAgent).not.toHaveBeenCalled();
     expect(outcome.daemon.client.close).toHaveBeenCalled();
   });
@@ -2765,7 +2840,7 @@ describe("main() smoke", () => {
         expect(daemon.requests.find((request) => request.method === "agent.create")).toBeUndefined();
         expect(daemon.startPromptAgent).not.toHaveBeenCalled();
         expect(daemon.resumePromptAgent).toHaveBeenCalledWith(
-          expect.objectContaining({ sessionId, rolloutPath, cwd }),
+          expect.objectContaining({ sessionId, rolloutPath, cwd, runtimeOptions: expect.objectContaining({ relaxedOneShot: false }) }),
         );
         expect(daemon.requests.find((request) => request.method === "agent.attach")?.params).toMatchObject({
           agentId: "agent_continue",
@@ -2943,8 +3018,8 @@ describe("main() smoke", () => {
     // human attached the run used to hang in `running` forever until SIGTERM.
     // The one-shot client must answer with tool.deny (never tool.approve) so
     // the agent continues and produces a terminal status.
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-deny-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-deny-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-deny-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-deny-cwd-"));
     const prevEnv = { ...process.env };
 
     process.env.AGENC_HOME = tmpHome;
@@ -3053,8 +3128,8 @@ describe("main() smoke", () => {
     // produced a real answer, so callers could not tell a giveup from a real
     // answer. A run that auto-denied a permission request and then completed
     // must exit NON-ZERO and emit a clear stderr marker.
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-giveup-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-giveup-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-giveup-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-giveup-cwd-"));
     const prevEnv = { ...process.env };
 
     process.env.AGENC_HOME = tmpHome;
@@ -3143,8 +3218,8 @@ describe("main() smoke", () => {
   it("oneShotCLI still exits 0 when no permission request was denied", async () => {
     // PART B guard: a normal run that never auto-denied a tool must keep its
     // success exit code. Only a denied-then-gave-up run signals failure.
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-nodeny-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-nodeny-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-nodeny-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-nodeny-cwd-"));
     const prevEnv = { ...process.env };
 
     process.env.AGENC_HOME = tmpHome;
@@ -3217,8 +3292,8 @@ describe("main() smoke", () => {
   });
 
   it("oneShotCLI cancels an attached daemon run when no terminal event arrives", async () => {
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-signal-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-signal-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-signal-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-signal-cwd-"));
     const prevEnv = { ...process.env };
 
     process.env.AGENC_HOME = tmpHome;
@@ -3315,8 +3390,8 @@ describe("main() smoke", () => {
   });
 
   it("oneShotCLI cancels an attached daemon run when stdout closes", async () => {
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-epipe-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-epipe-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-epipe-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-epipe-cwd-"));
     const prevEnv = { ...process.env };
 
     process.env.AGENC_HOME = tmpHome;
@@ -3433,8 +3508,8 @@ describe("main() smoke", () => {
   });
 
   it("oneShotCLI writes a single final JSON object for --output-format json", async () => {
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-json-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-json-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-json-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-json-cwd-"));
     const prevEnv = { ...process.env };
     const prevArgv = [...process.argv];
 
@@ -3454,7 +3529,7 @@ describe("main() smoke", () => {
 
     const agentId = "agent_json";
     const sessionId = "session_json";
-    installDaemonCliDepsForTest({
+    const daemon = installDaemonCliDepsForTest({
       agentId,
       sessionId,
       cwd: tmpCwd,
@@ -3488,6 +3563,11 @@ describe("main() smoke", () => {
       trustWorkspaceForTest(tmpHome, tmpCwd);
       const code = await oneShotCLI("just answer this");
       expect(code).toBe(0);
+      expect(daemon.requests).toContainEqual(expect.objectContaining({
+        method: "agent.create", params: expect.objectContaining({
+          runtimeOptions: expect.objectContaining({ exactOutput: true }),
+        }),
+      }));
       const stdoutText = stdoutSpy.mock.calls
         .map(([chunk]) => String(chunk))
         .join("");
@@ -3529,8 +3609,8 @@ describe("main() smoke", () => {
   });
 
   it("oneShotCLI writes daemon events and final result as JSONL for --output-format stream-json", async () => {
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-jsonl-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-jsonl-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-jsonl-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-jsonl-cwd-"));
     const prevEnv = { ...process.env };
     const prevArgv = [...process.argv];
 
@@ -3549,7 +3629,7 @@ describe("main() smoke", () => {
 
     const agentId = "agent_jsonl";
     const sessionId = "session_jsonl";
-    installDaemonCliDepsForTest({
+    const daemon = installDaemonCliDepsForTest({
       agentId,
       sessionId,
       cwd: tmpCwd,
@@ -3592,6 +3672,11 @@ describe("main() smoke", () => {
       trustWorkspaceForTest(tmpHome, tmpCwd);
       const code = await oneShotCLI("just answer this");
       expect(code).toBe(0);
+      expect(daemon.requests).toContainEqual(expect.objectContaining({
+        method: "agent.create", params: expect.objectContaining({
+          runtimeOptions: expect.objectContaining({ exactOutput: true }),
+        }),
+      }));
       const lines = stdoutSpy.mock.calls
         .map(([chunk]) => String(chunk))
         .join("")
@@ -3652,8 +3737,8 @@ describe("main() smoke", () => {
   });
 
   it("oneShotCLI rejects invalid structured I/O format values before daemon startup", async () => {
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-format-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-format-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-format-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-format-cwd-"));
     const prevEnv = { ...process.env };
     const prevArgv = [...process.argv];
 
@@ -3719,8 +3804,8 @@ describe("main() smoke", () => {
     // validated mode must reach agent.create so the daemon honors it (the
     // unattended policy preserves acceptEdits/plan rather than forcing
     // unattended — see applyUnattendedPermissionPolicyToContext).
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-permmode-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-permmode-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-permmode-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-permmode-cwd-"));
     const prevEnv = { ...process.env };
     const prevArgv = [...process.argv];
 
@@ -3780,8 +3865,8 @@ describe("main() smoke", () => {
     // --dangerously-bypass-approvals-and-sandbox must still win: when both --dangerously-bypass-approvals-and-sandbox and --permission-mode acceptEdits
     // are present, the forwarded mode is bypassPermissions (no posture
     // weakening of the existing yolo path).
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-yolo-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-yolo-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-yolo-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-yolo-cwd-"));
     const prevEnv = { ...process.env };
     const prevArgv = [...process.argv];
 
@@ -3838,8 +3923,8 @@ describe("main() smoke", () => {
   });
 
   it("oneShotCLI never forwards a permission bypass token from prompt text", async () => {
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-prompt-yolo-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-prompt-yolo-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-prompt-yolo-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-prompt-yolo-cwd-"));
     const prevEnv = { ...process.env };
     const prevArgv = [...process.argv];
 
@@ -3892,8 +3977,8 @@ describe("main() smoke", () => {
   });
 
   it("bootTUIEntry streams startup prompt and images as one daemon message", async () => {
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-tui-image-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-tui-image-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-tui-image-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-tui-image-cwd-"));
     const prevEnv = { ...process.env };
 
     process.env.AGENC_HOME = tmpHome;
@@ -3962,8 +4047,8 @@ describe("main() smoke", () => {
   it.each(["shutdown append", "rewritten prefix", "replaced file", "late append"])(
     "resumeTUIEntry preserves source authorization across daemon readiness: %s",
     async (change) => {
-      const tmpHome = await mkdtemp(join(tmpdir(), "agenc-resume-ready-home-"));
-      const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-resume-ready-cwd-"));
+      const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-resume-ready-home-"));
+      const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-resume-ready-cwd-"));
       const previousEnv = { ...process.env };
       const conversationId = "conv-readyflush1";
       Object.assign(process.env, { AGENC_HOME: tmpHome, AGENC_WORKSPACE: tmpCwd, AGENC_CLI_ENTRY_DISABLE: "1" });
@@ -4020,8 +4105,8 @@ describe("main() smoke", () => {
   );
 
   it("resumeTUIEntry cold-restores a retained rollout with no live daemon agent", async () => {
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-cold-resume-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-cold-resume-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-cold-resume-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-cold-resume-cwd-"));
     const prevArgv = process.argv;
     const prevEnv = { ...process.env };
     const conversationId = "conv-coldresume1";
@@ -4128,8 +4213,8 @@ describe("main() smoke", () => {
   });
 
   it("resumeTUIEntry attaches an exactly-bound live recovered runtime", async () => {
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-live-resume-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-live-resume-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-live-resume-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-live-resume-cwd-"));
     const prevEnv = { ...process.env };
     const conversationId = "conv-liverecovered1";
     process.env.AGENC_HOME = tmpHome;
@@ -4183,9 +4268,51 @@ describe("main() smoke", () => {
     }
   });
 
+  it("resumeTUIEntry retains text captured while a large transcript is attaching", async () => {
+    const { seedEarlyInput, consumeEarlyInput } = await import("../../src/utils/earlyInput.js");
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-resume-input-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-resume-input-cwd-"));
+    const prevEnv = { ...process.env };
+    const conversationId = "conv-resumeinput1";
+    process.env.AGENC_HOME = tmpHome;
+    process.env.AGENC_WORKSPACE = tmpCwd;
+    process.env.AGENC_CLI_ENTRY_DISABLE = "1";
+    const rolloutPath = await writeResumeRolloutForTest(tmpCwd, conversationId, tmpHome);
+    const identity = await lstat(rolloutPath, { bigint: true });
+    const daemon = installDaemonCliDepsForTest({
+      agentId: conversationId, sessionId: conversationId, cwd: tmpCwd,
+      liveAgent: true, liveAgentPath: "/root",
+      liveAgentMetadata: {
+        agentPath: "/root", canonicalRolloutPath: rolloutPath,
+        canonicalRolloutDev: identity.dev.toString(10), canonicalRolloutIno: identity.ino.toString(10),
+      },
+    });
+    const createContext = daemon.createTuiContext.getMockImplementation()!;
+    daemon.createTuiContext.mockImplementation(async (...args) => {
+      // Input arrives after resume resolution, during the slow attach window.
+      seedEarlyInput("Keep this new resume draft 😅\n");
+      return createContext(...args);
+    });
+    const boot = vi.fn(async () => ({ unmount: vi.fn(), waitUntilExit: vi.fn(async () => undefined) }));
+    vi.doMock("../tui/main.js", () => ({ bootTUI: boot }));
+    try {
+      trustWorkspaceForTest(tmpHome, tmpCwd);
+      await expect(resumeTUIEntry({ resumeId: conversationId })).resolves.toBe(0);
+      expect(boot).toHaveBeenCalledWith(expect.objectContaining({ initialComposerText: "Keep this new resume draft 😅\n" }));
+      expect(consumeEarlyInput()).toBe("");
+    } finally {
+      consumeEarlyInput();
+      vi.doUnmock("../tui/main.js");
+      for (const key of Object.keys(process.env)) if (!(key in prevEnv)) delete process.env[key];
+      Object.assign(process.env, prevEnv);
+      await rm(tmpHome, { recursive: true, force: true });
+      await rm(tmpCwd, { recursive: true, force: true });
+    }
+  });
+
   it("resumeTUIEntry attaches a matching live agent that wins the cold-resume race", async () => {
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-raced-resume-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-raced-resume-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-raced-resume-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-raced-resume-cwd-"));
     const prevEnv = { ...process.env };
     const conversationId = "conv-racedresume1";
     process.env.AGENC_HOME = tmpHome;
@@ -4272,8 +4399,8 @@ describe("main() smoke", () => {
   ])(
     "resumeTUIEntry does not mask $label when a live agent appears",
     async ({ error }) => {
-      const tmpHome = await mkdtemp(join(tmpdir(), "agenc-race-deny-home-"));
-      const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-race-deny-cwd-"));
+      const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-race-deny-home-"));
+      const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-race-deny-cwd-"));
       const prevEnv = { ...process.env };
       const conversationId = "conv-racedenied1";
       process.env.AGENC_HOME = tmpHome;
@@ -4339,8 +4466,8 @@ describe("main() smoke", () => {
   );
 
   it("fails transcript restoration before allocating local TUI resources", async () => {
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-transcript-failure-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-transcript-failure-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-transcript-failure-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-transcript-failure-cwd-"));
     const daemon = installDaemonCliDepsForTest({
       agentId: "agent_transcript_failure",
       sessionId: "session_transcript_failure",
@@ -4367,8 +4494,8 @@ describe("main() smoke", () => {
   });
 
   it("resolves a 400,000-byte answer before the CLI attach validates its snapshot", async () => {
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-artifact-attach-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-artifact-attach-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-artifact-attach-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-artifact-attach-cwd-"));
     const daemon = installDaemonCliDepsForTest({ agentId: "agent_artifact_attach", sessionId: "session_artifact_attach", cwd: tmpCwd });
     const answer = "A".repeat(400_000);
     const id = createHash("sha256").update(answer).digest("hex");
@@ -4406,12 +4533,13 @@ describe("main() smoke", () => {
   });
 
   it("attach binds local TUI work to the daemon session runtime options", async () => {
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-bare-attach-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-bare-attach-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-bare-attach-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-bare-attach-cwd-"));
     const prevEnv = { ...process.env };
     const runtimeOptions = resolveAgentRuntimeOptions({}, { simpleMode: true });
     const daemon = installDaemonCliDepsForTest({
       agentId: "agent_bare_attach",
+      model: "grok-4.6",
       sessionId: "session_bare_attach",
       cwd: tmpCwd,
       runtimeOptions,
@@ -4449,14 +4577,14 @@ describe("main() smoke", () => {
           runtimeOptions,
           runtimeSettings: expect.objectContaining({
             permissionMode: "default",
-            model: "grok-4.3",
+            model: "grok-4.6",
             provider: "grok",
           }),
         }),
       );
       expect(observedBareMode).toEqual([true, true]);
       expect(observedTranscript).toEqual([
-        { id: "snapshot:test_epoch:prior_user", type: "user_message", payload: { message: "Earlier request" } },
+        { id: "snapshot:test_epoch:prior_user", type: "user_message", payload: { message: "Earlier request", canonicalUserMessageId: "prior_user" } },
         { id: "snapshot:test_epoch:prior_assistant", type: "agent_message", payload: { message: "Earlier answer" } },
       ]);
       await expect(
@@ -4487,6 +4615,28 @@ describe("main() smoke", () => {
         "attach-time provider openai disagrees with live daemon provider grok",
       );
       expect(daemon.createTuiContext).toHaveBeenCalledOnce();
+      const attachWithModel = (clientId: string, model: string) =>
+        attachAgentTuiEntry({
+          agentId: "agent_bare_attach",
+          clientId,
+          env: {
+            AGENC_HOME: tmpHome,
+            AGENC_WORKSPACE: tmpCwd,
+            HOME: tmpHome,
+          },
+          startupCliFlags: { model },
+        });
+      await expect(attachWithModel("client_qualified_provider", "openai:gpt-6.1-sol")).rejects.toThrow(
+        "attach-time provider openai disagrees with live daemon provider grok",
+      );
+      await expect(attachWithModel("client_qualified_model", "grok:grok-4.7")).rejects.toThrow(
+        "attach-time model grok-4.7 disagrees with live daemon model grok-4.6",
+      );
+      expect(daemon.createTuiContext).toHaveBeenCalledOnce();
+      // Rerunning the same `--model provider:id` command with --continue
+      // names the live session's model and attaches.
+      await expect(attachWithModel("client_qualified_same", "grok:grok-4.6")).resolves.toBe(0);
+      expect(daemon.createTuiContext).toHaveBeenCalledTimes(2);
     } finally {
       vi.doUnmock("../tui/main.js");
       for (const key of Object.keys(process.env)) {
@@ -4499,9 +4649,9 @@ describe("main() smoke", () => {
   });
 
   it("main --resume trusts only the resolved target workspace", async () => {
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-resume-trust-home-"));
-    const currentCwd = await mkdtemp(join(tmpdir(), "agenc-resume-current-"));
-    const targetCwd = await mkdtemp(join(tmpdir(), "agenc-resume-target-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-resume-trust-home-"));
+    const currentCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-resume-current-"));
+    const targetCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-resume-target-"));
     const prevArgv = process.argv;
     const prevEnv = { ...process.env };
     const prevStdinIsTTY = Object.getOwnPropertyDescriptor(
@@ -4606,8 +4756,8 @@ describe("main() smoke", () => {
   });
 
   it("resumeTUIEntry refuses a same-id live agent bound to another rollout", async () => {
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-live-mismatch-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-live-mismatch-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-live-mismatch-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-live-mismatch-cwd-"));
     const prevEnv = { ...process.env };
     const conversationId = "conv-livemismatch1";
     process.env.AGENC_HOME = tmpHome;
@@ -4659,8 +4809,8 @@ describe("main() smoke", () => {
   });
 
   it("resumeTUIEntry detects a workspace swap after trust before daemon create", async () => {
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-cwd-swap-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-cwd-swap-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-cwd-swap-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-cwd-swap-cwd-"));
     const parkedCwd = `${tmpCwd}.parked`;
     const prevEnv = { ...process.env };
     const conversationId = "conv-cwdswap1";
@@ -4705,8 +4855,8 @@ describe("main() smoke", () => {
   });
 
   it("oneShotCLI treats slash-prefixed filesystem paths as normal prompt input", async () => {
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-slash-path-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-slash-path-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-slash-path-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-slash-path-cwd-"));
     const prevEnv = { ...process.env };
 
     process.env.AGENC_HOME = tmpHome;
@@ -4754,8 +4904,8 @@ describe("main() smoke", () => {
   });
 
   it("oneShotCLI streams startup prompt and images to the daemon session", async () => {
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-image-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-image-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-image-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-image-cwd-"));
     const prevEnv = { ...process.env };
 
     process.env.AGENC_HOME = tmpHome;
@@ -4810,11 +4960,54 @@ describe("main() smoke", () => {
     }
   });
 
+  it.each([0, 1, 130])("preserves mounted resumed TUI exit code %s without reopening", async (code) => {
+    const resumeTui = vi.fn(async () => code);
+    const createTuiContext = vi.fn(async () => { throw new Error("unexpected idle reboot"); });
+    __setDaemonCliDepsForTest({ resumeTui, createTuiContext });
+    setPendingResumeSessionId("conv-resumed-exit");
+    try {
+      await expect(exitOrResumeAfterTui(0, {})).resolves.toBe(code);
+      expect(resumeTui).toHaveBeenCalledWith({ resumeId: "conv-resumed-exit" }, {}, { throwOnOpenFailure: true });
+      expect(createTuiContext).not.toHaveBeenCalled();
+    } finally {
+      resetPendingResumeSessionIdForTestingOnly();
+      __setDaemonCliDepsForTest(null);
+    }
+  });
+
+  it("does not mistake a resumed renderer failure for a resume open failure", async () => {
+    const error = new Error("mounted renderer failed");
+    __setDaemonCliDepsForTest({ resumeTui: async () => { throw error; } });
+    setPendingResumeSessionId("conv-renderer-failure");
+    try {
+      await expect(exitOrResumeAfterTui(0, {})).rejects.toBe(error);
+    } finally {
+      resetPendingResumeSessionIdForTestingOnly();
+      __setDaemonCliDepsForTest(null);
+    }
+  });
+
+  it("reports an unmounted resume resolution failure with its typed open error", async () => {
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-resume-missing-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-resume-missing-cwd-"));
+    const prevEnv = { ...process.env };
+    Object.assign(process.env, { AGENC_HOME: tmpHome, AGENC_WORKSPACE: tmpCwd, AGENC_CLI_ENTRY_DISABLE: "1" });
+    try {
+      await expect(resumeTUIEntry({ resumeId: "conv-missing" }, {}, { throwOnOpenFailure: true })).rejects.toBeInstanceOf(ResumeTuiOpenError);
+      await expect(resumeTUIEntry({ resumeId: "conv-missing" }, {})).resolves.toBe(1);
+    } finally {
+      for (const key of Object.keys(process.env)) if (!(key in prevEnv)) delete process.env[key];
+      Object.assign(process.env, prevEnv);
+      await rm(tmpHome, { recursive: true });
+      await rm(tmpCwd, { recursive: true });
+    }
+  });
+
   it("bootTUIEntry opens an idle daemon-backed TUI without starting a prompt agent", async () => {
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-tui-idle-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-tui-idle-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-tui-idle-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-tui-idle-cwd-"));
     const sessionTempRoot = await mkdtemp(
-      join(tmpdir(), "agenc-tui-idle-session-temp-"),
+      join(canonicalTmpdir(), "agenc-tui-idle-session-temp-"),
     );
     const prevEnv = { ...process.env };
 
@@ -4869,11 +5062,11 @@ describe("main() smoke", () => {
   });
 
   it("attaches a worktree child with separate execution and role workspaces", async () => {
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-tui-role-home-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-tui-role-home-"));
     const authority = await mkdtemp(
-      join(tmpdir(), "agenc-tui-role-authority-"),
+      join(canonicalTmpdir(), "agenc-tui-role-authority-"),
     );
-    const worktree = await mkdtemp(join(tmpdir(), "agenc-tui-role-worktree-"));
+    const worktree = await mkdtemp(join(canonicalTmpdir(), "agenc-tui-role-worktree-"));
     const prevEnv = { ...process.env };
 
     process.env.AGENC_HOME = tmpHome;
@@ -4916,8 +5109,8 @@ describe("main() smoke", () => {
   });
 
   it("bootTUIEntry starts a daemon prompt agent on first ordinary TUI input", async () => {
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-tui-slash-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-tui-slash-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-tui-slash-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-tui-slash-cwd-"));
     const prevArgv = process.argv;
     const prevEnv = { ...process.env };
 
@@ -4939,7 +5132,7 @@ describe("main() smoke", () => {
       cwd: tmpCwd,
     });
 
-    let resolveExit: (() => void) | null = null;
+    let resolveExit: (() => void) | undefined;
     const waitUntilExit = vi.fn(
       () =>
         new Promise<void>((resolve) => {
@@ -4996,9 +5189,229 @@ describe("main() smoke", () => {
     }
   });
 
+  it.each([
+    ["no flag and no light_mode starts Light", [] as string[], undefined, true],
+    ["--standard starts standard", ["--standard"], undefined, false],
+    ["light_mode = false starts standard", [] as string[], false, false],
+    ["--light wins over light_mode = false", ["--light"], false, true],
+  ])("bootTUIEntry settles a new idle TUI session's mode: %s", async (_label, flags, lightModeConfig, expected) => {
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-tui-mode-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-tui-mode-cwd-"));
+    const prevArgv = process.argv;
+    const prevEnv = { ...process.env };
+
+    process.argv = ["node", "agenc", ...flags];
+    process.env.AGENC_HOME = tmpHome;
+    process.env.AGENC_WORKSPACE = tmpCwd;
+    process.env.XAI_API_KEY = "stub-key-for-test";
+    process.env.AGENC_CLI_ENTRY_DISABLE = "1";
+    const daemon = installDaemonCliDepsForTest({
+      agentId: "agent_tui_mode",
+      sessionId: "session_tui_mode",
+      cwd: tmpCwd,
+      ...(lightModeConfig !== undefined ? { lightModeConfig } : {}),
+    });
+
+    let resolveExit: (() => void) | undefined;
+    const waitUntilExit = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveExit = resolve;
+        }),
+    );
+    let capturedSession: {
+      submit?: (message: string) => Promise<void>;
+      services?: { runtimeOptions?: { lightMode?: boolean } };
+    } | null = null;
+    vi.doMock("../tui/main.js", () => ({
+      bootTUI: vi.fn(async (opts: { session: typeof capturedSession }) => {
+        capturedSession = opts.session as typeof capturedSession;
+        return { unmount: vi.fn(), waitUntilExit };
+      }),
+    }));
+
+    try {
+      trustWorkspaceForTest(tmpHome, tmpCwd);
+      const pending = bootTUIEntry({});
+      const session = await waitForValue(
+        "deferred TUI session",
+        () => capturedSession,
+      );
+      // The footer reads this before the first prompt creates the session.
+      expect(session.services?.runtimeOptions?.lightMode).toBe(expected);
+      await session.submit?.("hello daemon");
+      resolveExit?.();
+      await expect(pending).resolves.toBe(0);
+      expect(daemon.startPromptAgent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          runtimeOptions: expect.objectContaining({ lightMode: expected }),
+        }),
+      );
+    } finally {
+      vi.doUnmock("../tui/main.js");
+      for (const key of Object.keys(process.env)) {
+        if (!(key in prevEnv)) delete process.env[key];
+      }
+      process.argv = prevArgv;
+      Object.assign(process.env, prevEnv);
+      await rm(tmpHome, { recursive: true, force: true });
+      await rm(tmpCwd, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["no light_mode starts Light", undefined, [] as string[], true],
+    ["light_mode = false starts standard", false, [] as string[], false],
+    ["--light wins over light_mode = false", false, ["--light"], true],
+  ])("bootTUIEntry settles a new TUI session started with a prompt: %s", async (_label, configured, flags, expected) => {
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-tui-mode-prompt-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-tui-mode-prompt-cwd-"));
+    const prevArgv = process.argv;
+    const prevEnv = { ...process.env };
+
+    process.argv = ["node", "agenc", ...flags, "inspect"];
+    process.env.AGENC_HOME = tmpHome;
+    process.env.AGENC_WORKSPACE = tmpCwd;
+    process.env.XAI_API_KEY = "stub-key-for-test";
+    process.env.AGENC_CLI_ENTRY_DISABLE = "1";
+    if (configured !== undefined) {
+      await writeFile(join(tmpHome, "config.toml"), `config_version = 2\nlight_mode = ${configured}\n`);
+    }
+    const daemon = installDaemonCliDepsForTest({
+      agentId: "agent_tui_mode_prompt",
+      sessionId: "session_tui_mode_prompt",
+      cwd: tmpCwd,
+    });
+    vi.doMock("../tui/main.js", () => ({
+      bootTUI: vi.fn(async () => ({
+        unmount: vi.fn(),
+        waitUntilExit: vi.fn().mockResolvedValue(undefined),
+      })),
+    }));
+
+    try {
+      trustWorkspaceForTest(tmpHome, tmpCwd);
+      await expect(bootTUIEntry({ initialPrompt: "inspect" })).resolves.toBe(0);
+      expect(daemon.startPromptAgent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          runtimeOptions: expect.objectContaining({ lightMode: expected }),
+        }),
+      );
+    } finally {
+      vi.doUnmock("../tui/main.js");
+      for (const key of Object.keys(process.env)) {
+        if (!(key in prevEnv)) delete process.env[key];
+      }
+      process.argv = prevArgv;
+      Object.assign(process.env, prevEnv);
+      await rm(tmpHome, { recursive: true, force: true });
+      await rm(tmpCwd, { recursive: true, force: true });
+    }
+  });
+
+  it("bootTUIEntry provisions the daemon session while an interactive user types", async () => {
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-tui-prewarm-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-tui-prewarm-cwd-"));
+    const prevArgv = process.argv;
+    const prevEnv = { ...process.env };
+    const ttyDescriptor = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+
+    process.argv = [
+      "node",
+      "agenc",
+      "--provider",
+      "grok",
+      "--model",
+      "grok-4.3",
+    ];
+    process.env.AGENC_HOME = tmpHome;
+    process.env.AGENC_WORKSPACE = tmpCwd;
+    process.env.XAI_API_KEY = "stub-key-for-test";
+    process.env.AGENC_CLI_ENTRY_DISABLE = "1";
+    process.env.AGENC_ONBOARDING = "0";
+    Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+    const daemon = installDaemonCliDepsForTest({
+      agentId: "agent_tui_prewarm",
+      sessionId: "session_tui_prewarm",
+      cwd: tmpCwd,
+    });
+
+    let resolveExit: (() => void) | undefined;
+    const waitUntilExit = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveExit = resolve;
+        }),
+    );
+    const unmount = vi.fn();
+    let capturedSession: {
+      submit?: (message: string) => Promise<void>;
+    } | null = null;
+    vi.doMock("../tui/main.js", () => ({
+      bootTUI: vi.fn(async (opts: { session: typeof capturedSession }) => {
+        capturedSession = opts.session as typeof capturedSession;
+        return { unmount, waitUntilExit };
+      }),
+    }));
+
+    try {
+      trustWorkspaceForTest(tmpHome, tmpCwd);
+      const pending = bootTUIEntry({});
+      const session = await waitForValue(
+        "deferred TUI session",
+        () => capturedSession,
+      );
+      // Before any input, the session the first prompt needs is provisioned.
+      await waitForValue("prewarmed attach", () =>
+        daemon.requests.some((request) => request.method === "agent.attach")
+          ? true
+          : null,
+      );
+      expect(daemon.startPromptAgent).toHaveBeenCalledOnce();
+      expect(daemon.startPromptAgent).toHaveBeenCalledWith(
+        expect.objectContaining({
+          prompt: "Interactive session",
+          cwd: tmpCwd,
+          provider: "grok",
+          model: "grok-4.3",
+          deferInitialTurn: true,
+        }),
+      );
+
+      await session.submit?.("hello daemon");
+
+      resolveExit?.();
+      const code = await pending;
+      expect(code).toBe(0);
+      // The first prompt starts its turn on that session: no second create.
+      expect(daemon.startPromptAgent).toHaveBeenCalledOnce();
+      const stream = daemon.requests.find(
+        (request) => request.method === "message.stream",
+      );
+      expect(stream?.params).toMatchObject({
+        sessionId: "session_tui_prewarm",
+        content: "hello daemon",
+      });
+    } finally {
+      vi.doUnmock("../tui/main.js");
+      if (ttyDescriptor === undefined) {
+        Reflect.deleteProperty(process.stdin, "isTTY");
+      } else {
+        Object.defineProperty(process.stdin, "isTTY", ttyDescriptor);
+      }
+      for (const key of Object.keys(process.env)) {
+        if (!(key in prevEnv)) delete process.env[key];
+      }
+      process.argv = prevArgv;
+      Object.assign(process.env, prevEnv);
+      await rm(tmpHome, { recursive: true, force: true });
+      await rm(tmpCwd, { recursive: true, force: true });
+    }
+  });
+
   it("bootTUIEntry forwards deferred session cancel to the live daemon session", async () => {
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-tui-cancel-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-tui-cancel-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-tui-cancel-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-tui-cancel-cwd-"));
     const prevArgv = process.argv;
     const prevEnv = { ...process.env };
 
@@ -5027,7 +5440,7 @@ describe("main() smoke", () => {
       }],
     });
 
-    let resolveExit: (() => void) | null = null;
+    let resolveExit: (() => void) | undefined;
     const waitUntilExit = vi.fn(
       () =>
         new Promise<void>((resolve) => {
@@ -5083,8 +5496,8 @@ describe("main() smoke", () => {
   });
 
   it("bootTUIEntry reopens deferred TUI sessions after daemon session loss", async () => {
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-tui-stale-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-tui-stale-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-tui-stale-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-tui-stale-cwd-"));
     const prevArgv = process.argv;
     const prevEnv = { ...process.env };
 
@@ -5113,7 +5526,7 @@ describe("main() smoke", () => {
       },
     });
 
-    let resolveExit: (() => void) | null = null;
+    let resolveExit: (() => void) | undefined;
     const waitUntilExit = vi.fn(
       () =>
         new Promise<void>((resolve) => {
@@ -5180,8 +5593,8 @@ describe("main() smoke", () => {
   });
 
   it("bootTUIEntry never serializes MCP configuration into daemon env", async () => {
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-tui-mcp-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-tui-mcp-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-tui-mcp-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-tui-mcp-cwd-"));
     const prevArgv = process.argv;
     const prevEnv = { ...process.env };
 
@@ -5213,7 +5626,7 @@ describe("main() smoke", () => {
       },
     });
 
-    let resolveExit: (() => void) | null = null;
+    let resolveExit: (() => void) | undefined;
     const waitUntilExit = vi.fn(
       () =>
         new Promise<void>((resolve) => {
@@ -5260,8 +5673,8 @@ describe("main() smoke", () => {
   });
 
   it("bootTUIEntry publishes deferred local transcript events before daemon startup", async () => {
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-tui-local-emit-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-tui-local-emit-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-tui-local-emit-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-tui-local-emit-cwd-"));
     const prevArgv = process.argv;
     const prevEnv = { ...process.env };
 
@@ -5283,7 +5696,7 @@ describe("main() smoke", () => {
       cwd: tmpCwd,
     });
 
-    let resolveExit: (() => void) | null = null;
+    let resolveExit: (() => void) | undefined;
     const waitUntilExit = vi.fn(
       () =>
         new Promise<void>((resolve) => {
@@ -5347,9 +5760,9 @@ describe("main() smoke", () => {
   it.each(["/help", "/permissions"])(
     "bootTUIEntry does not send first %s input as a daemon prompt",
     async (slashInput) => {
-      const tmpHome = await mkdtemp(join(tmpdir(), "agenc-tui-permissions-"));
+      const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-tui-permissions-"));
       const tmpCwd = await mkdtemp(
-        join(tmpdir(), "agenc-tui-permissions-cwd-"),
+        join(canonicalTmpdir(), "agenc-tui-permissions-cwd-"),
       );
       const prevArgv = process.argv;
       const prevEnv = { ...process.env };
@@ -5365,7 +5778,7 @@ describe("main() smoke", () => {
         cwd: tmpCwd,
       });
 
-      let resolveExit: (() => void) | null = null;
+      let resolveExit: (() => void) | undefined;
       const waitUntilExit = vi.fn(
         () =>
           new Promise<void>((resolve) => {
@@ -5431,8 +5844,8 @@ describe("main() smoke", () => {
   );
 
   it("stops the daemon agent when deferred TUI client connection fails", async () => {
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-tui-connect-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-tui-connect-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-tui-connect-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-tui-connect-cwd-"));
     const prevEnv = { ...process.env };
 
     process.env.AGENC_HOME = tmpHome;
@@ -5446,7 +5859,7 @@ describe("main() smoke", () => {
       createConnectedTuiClientError: new Error("connect failed"),
     });
 
-    let resolveExit: (() => void) | null = null;
+    let resolveExit: (() => void) | undefined;
     const waitUntilExit = vi.fn(
       () =>
         new Promise<void>((resolve) => {
@@ -5479,6 +5892,8 @@ describe("main() smoke", () => {
         agentId: "agent_connect_failure",
         reason: "tui_startup_failed",
         env: process.env,
+        signal: expect.any(AbortSignal),
+        timeoutMs: expect.any(Number),
       });
     } finally {
       vi.doUnmock("../tui/main.js");
@@ -5492,8 +5907,8 @@ describe("main() smoke", () => {
   });
 
   it("stops the daemon agent when eager TUI attach fails", async () => {
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-tui-attach-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-tui-attach-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-tui-attach-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-tui-attach-cwd-"));
     const prevEnv = { ...process.env };
 
     process.env.AGENC_HOME = tmpHome;
@@ -5516,6 +5931,8 @@ describe("main() smoke", () => {
         agentId: "agent_attach_failure",
         reason: "tui_startup_failed",
         env: process.env,
+        signal: expect.any(AbortSignal),
+        timeoutMs: expect.any(Number),
       });
     } finally {
       for (const key of Object.keys(process.env)) {
@@ -5528,8 +5945,8 @@ describe("main() smoke", () => {
   });
 
   it("stops the daemon agent when eager TUI boot fails after attach", async () => {
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-tui-boot-home-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-tui-boot-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-tui-boot-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-tui-boot-cwd-"));
     const prevEnv = { ...process.env };
 
     process.env.AGENC_HOME = tmpHome;
@@ -5556,6 +5973,8 @@ describe("main() smoke", () => {
         agentId: "agent_boot_failure",
         reason: "tui_startup_failed",
         env: process.env,
+        signal: expect.any(AbortSignal),
+        timeoutMs: expect.any(Number),
       });
     } finally {
       vi.doUnmock("../tui/main.js");
@@ -5569,8 +5988,8 @@ describe("main() smoke", () => {
   });
 
   it("runs the full main() path through daemon-backed one-shot and exits 0", async () => {
-    const tmpHome = await mkdtemp(join(tmpdir(), "agenc-main-"));
-    const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-cwd-"));
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-main-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-cwd-"));
 
     const prevArgv = process.argv;
     const prevEnv = { ...process.env };
@@ -5691,8 +6110,8 @@ describe("main() smoke", () => {
   ])(
     "main keeps startup-looking tokens literal $label",
     async ({ argv, expectedPrompt }) => {
-      const tmpHome = await mkdtemp(join(tmpdir(), "agenc-boundary-main-"));
-      const tmpCwd = await mkdtemp(join(tmpdir(), "agenc-boundary-cwd-"));
+      const tmpHome = await mkdtemp(join(canonicalTmpdir(), "agenc-boundary-main-"));
+      const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "agenc-boundary-cwd-"));
       const prevArgv = process.argv;
       const prevEnv = { ...process.env };
       const prevStdinIsTTY = Object.getOwnPropertyDescriptor(
@@ -5760,4 +6179,22 @@ describe("main() smoke", () => {
       }
     },
   );
+  it.each(["taskTokenBudget", "taskMaxCalls"] as const)("attaches a live session with retained disabled %s", async (key) => {
+    const tmpHome = await mkdtemp(join(canonicalTmpdir(), "budget-attach-home-"));
+    const tmpCwd = await mkdtemp(join(canonicalTmpdir(), "budget-attach-cwd-"));
+    const daemon = installDaemonCliDepsForTest({ cwd: tmpCwd, liveSessionMetadata: { [key]: 0 } });
+    vi.doMock("../tui/main.js", () => ({ bootTUI: vi.fn(async () => ({ unmount: vi.fn(), waitUntilExit: async () => undefined })) }));
+    try {
+      trustWorkspaceForTest(tmpHome, tmpCwd);
+      await expect(attachAgentTuiEntry({ agentId: daemon.agentId, clientId: "budget-zero", env: {
+        AGENC_HOME: tmpHome, AGENC_WORKSPACE: tmpCwd, HOME: tmpHome,
+      } })).resolves.toBe(0);
+    } finally {
+      vi.doUnmock("../tui/main.js");
+      await rm(tmpHome, { recursive: true, force: true });
+      await rm(tmpCwd, { recursive: true, force: true });
+    }
+  });
+
+
 });

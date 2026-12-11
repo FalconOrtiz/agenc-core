@@ -18,6 +18,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -52,6 +53,7 @@ import {
   type ManagedFeatures,
   type ModelInfo,
   type NetworkProxy,
+  type ReasoningEffort,
   type SessionConfiguration,
   type SessionForTurn,
 } from "./turn-context.js";
@@ -76,7 +78,6 @@ import {
   readProviderIdentity,
 } from "../llm/provider.js";
 import { createGeminiEndpointPlan } from "../llm/providers/gemini/endpoint-plan.js";
-import type { AuthBackend } from "../auth/backend.js";
 import { clearSession } from "../commands/clear.js";
 import {
   createCsvAgentInvocationEnvelope,
@@ -97,6 +98,8 @@ import {
   runWithAgentRuntimeOptions,
 } from "./runtime-options.js";
 import { runWithCurrentRuntimeSession } from "./current-session.js";
+import { resolveMainLoopReasoningEffort } from "./session-reasoning-effort.js";
+import { withSessionReasoningEffort } from "./reasoning-effort-for-model.js";
 import {
   clearSessionReadState,
   recordSessionRead,
@@ -107,7 +110,6 @@ import { ConfigStore } from "../config/store.js";
 import { runWithCanonicalSettingsAuthority } from "../utils/settings/canonicalAuthority.js";
 import { SessionProviderService } from "./provider-service.js";
 import { resolveProviderRuntimeRequest } from "../llm/provider-request.js";
-import { isFreeSubscriptionManagedModel } from "../commands/subscription-managed-models.js";
 import { SYSTEM_PROMPT_DYNAMIC_BOUNDARY } from "../prompts/system-prompt-boundary.js";
 
 (globalThis as Record<string, unknown>).MACRO ??= {
@@ -244,6 +246,7 @@ function buildSession(
     config?: Config;
     modelInfo?: ModelInfo;
     mcpManagerOwnership?: SessionOpts["mcpManagerOwnership"];
+    unifiedExecOwnership?: SessionOpts["unifiedExecOwnership"];
     readSavedApiKey?: (provider: string) => Promise<string | undefined>;
   } = {},
 ): Session {
@@ -318,13 +321,7 @@ function buildSession(
       ...(overrides.readSavedApiKey !== undefined
         ? { readSavedApiKey: overrides.readSavedApiKey }
         : {}),
-      ...(services.authBackend !== undefined
-        ? { authBackend: services.authBackend }
-        : {}),
       sessionId: "conv-test",
-      ...(services.authSubscriptionTier !== undefined
-        ? { subscriptionTier: services.authSubscriptionTier }
-        : {}),
       resolvePreparationRequest: (selection) => {
         const currentConfig = configStore.current();
         const runtimeRequest = resolveProviderRuntimeRequest({
@@ -339,19 +336,7 @@ function buildSession(
         });
         return {
           requested: runtimeRequest.requested,
-          runtime: {
-            managedKeysEnabled:
-              currentConfig.auth?.managedKeys?.enabled === true,
-            freeManagedCredential:
-              services.authSubscriptionTier === "free" &&
-              isFreeSubscriptionManagedModel(
-                selection.provider,
-                selection.model,
-              ),
-            applyManagedDefaultOutputCap:
-              selection.provider === "openrouter" &&
-              runtimeRequest.settings?.maxOutputTokens === undefined,
-          },
+
         };
       },
     });
@@ -361,6 +346,9 @@ function buildSession(
   };
   const opts: SessionOpts = {
     conversationId: "conv-test",
+    ...(overrides.unifiedExecOwnership === undefined
+      ? {}
+      : { unifiedExecOwnership: overrides.unifiedExecOwnership }),
     initialState: {
       sessionConfiguration: initialSessionConfiguration,
       history: [],
@@ -951,6 +939,160 @@ describe("Session rollout persistence suspension", () => {
   });
 });
 
+/** A Gemini session on gemini-3.5-flash at `reasoningEffort`. */
+function geminiSession(reasoningEffort: ReasoningEffort): Session {
+  return buildSession({
+    services: {
+      provider: createProvider("gemini", {
+        model: "gemini-3.5-flash",
+        extra: {
+          gemini: {
+            credentialPlan: {
+              kind: "api-key",
+              credential: "saved-key",
+              source: "saved-byok",
+            },
+            endpointPlan: createGeminiEndpointPlan(),
+          },
+        },
+      }),
+      configStore: { current: () => ({}) } as unknown as ConfigStore,
+    },
+    sessionConfiguration: {
+      ...mkSessionConfiguration("gemini-3.5-flash"),
+      provider: { slug: "gemini" },
+      collaborationMode: { model: "gemini-3.5-flash", reasoningEffort },
+    } as unknown as SessionConfiguration,
+    readSavedApiKey: async (provider) =>
+      provider === "gemini" ? "saved-key" : undefined,
+  });
+}
+
+describe("reasoning effort when a model switch takes effect", () => {
+  function switchWarnings(emit: ReturnType<typeof vi.spyOn>): string[] {
+    return emit.mock.calls.flatMap(([event]: unknown[]) => {
+      const msg = (event as { msg?: { type?: string; payload?: { cause?: string; message?: string } } }).msg;
+      return msg?.type === "warning" && msg.payload?.cause === "provider_switched"
+        ? [msg.payload.message ?? ""]
+        : [];
+    });
+  }
+
+  it("drops a level the new model rejects, so the next request sends none", async () => {
+    // What /effort default pinned on gemini-3.5-flash; Gemma has only
+    // minimal and high, and Gemini refused every request at medium.
+    const session = geminiSession("medium");
+    const emit = vi.spyOn(session, "emit");
+    session.setPendingProviderSwitch({ provider: "gemini", model: "gemma-4-31b-it" });
+
+    await expect(consumePendingProviderSwitch(session)).resolves.toMatchObject({
+      applied: true,
+      model: "gemma-4-31b-it",
+    });
+
+    expect(session.sessionConfiguration.collaborationMode).toEqual({
+      model: "gemma-4-31b-it",
+    });
+    // Cleared on purpose, so the configured reasoning_effort cannot refill it.
+    expect(session.sessionConfiguration.reasoningEffortCleared).toBe(true);
+    const turn = session.newDefaultTurn();
+    expect(turn.reasoningEffort).toBeUndefined();
+    expect(resolveMainLoopReasoningEffort(session, turn)).toBeUndefined();
+    expect(switchWarnings(emit)).toEqual([
+      expect.stringContaining(
+        "gemma-4-31b-it does not support medium reasoning effort, so the session now uses its default effort.",
+      ),
+    ]);
+  });
+
+  it("keeps a level the new model accepts for the next request", async () => {
+    const session = geminiSession("high");
+    const emit = vi.spyOn(session, "emit");
+    session.setPendingProviderSwitch({ provider: "gemini", model: "gemma-4-31b-it" });
+
+    await consumePendingProviderSwitch(session);
+
+    const turn = session.newDefaultTurn();
+    expect(turn.reasoningEffort).toBe("high");
+    expect(resolveMainLoopReasoningEffort(session, turn)).toBe("high");
+    expect(switchWarnings(emit)).toEqual([
+      expect.not.stringContaining("reasoning effort"),
+    ]);
+  });
+});
+
+describe("reasoning effort of a session that cleared its level", () => {
+  function grokSession(config: Record<string, unknown>) {
+    return buildSession({
+      services: {
+        provider: createProvider("grok", { apiKey: "test-key", model: "grok-4.6" }),
+        configStore: { current: () => config } as unknown as ConfigStore,
+      },
+      sessionConfiguration: {
+        ...mkSessionConfiguration("grok-4.6"),
+        provider: { slug: "grok" },
+      } as unknown as SessionConfiguration,
+    });
+  }
+
+  it("is not refilled from the configured reasoning_effort", async () => {
+    // A saved /effort high stays in the daemon's config snapshot until a
+    // reload, and the built-in default is medium.
+    const session = grokSession({ reasoning_effort: "high" });
+    const nextRequestEffort = () =>
+      runWithCanonicalSettingsAuthority(session.services.configStore!, () =>
+        resolveMainLoopReasoningEffort(session, session.newDefaultTurn()),
+      );
+    // A session without a level of its own still takes the configured one.
+    expect(nextRequestEffort()).toBe("high");
+
+    await session.state.with((state) => {
+      state.sessionConfiguration = withSessionReasoningEffort(
+        state.sessionConfiguration,
+        null,
+      );
+    });
+
+    // grok-4.6 now runs at its own default.
+    expect(nextRequestEffort()).toBeUndefined();
+  });
+});
+
+describe("reasoning effort when a switch does not apply cleanly", () => {
+  it("keeps the level when the staged switch fails to publish", async () => {
+    const session = geminiSession("medium");
+    session.setPendingProviderSwitch({ provider: "gemini", model: "gemma-4-31b-it" });
+    vi.spyOn(session.providerService, "commit").mockImplementation(() => {
+      throw new Error("failpoint before provider commit");
+    });
+
+    await expect(
+      consumePendingProviderSwitchTransaction(session),
+    ).resolves.toMatchObject({ status: "clean-rejection" });
+
+    // The old model keeps running at the user's level.
+    expect(session.sessionConfiguration.collaborationMode).toEqual({
+      model: "gemini-3.5-flash",
+      reasoningEffort: "medium",
+    });
+    expect(session.sessionConfiguration.reasoningEffortCleared).toBeUndefined();
+  });
+
+  it("gives a turn the re-judged level when a model fallback switches its model mid-turn", async () => {
+    const session = geminiSession("medium");
+    // The turn's effort is frozen for gemini-3.5-flash when it starts.
+    const turn = session.newDefaultTurn();
+    session.setPendingProviderSwitch({ provider: "gemini", model: "gemma-4-31b-it" });
+
+    // What run-turn does on a model_fallback transition.
+    await consumePendingProviderSwitch(session);
+
+    expect(turn.reasoningEffort).toBe("medium");
+    // Main sent the frozen medium to Gemma, which Gemini refuses.
+    expect(resolveMainLoopReasoningEffort(session, turn)).toBeUndefined();
+  });
+});
+
 describe("Session.consumePendingProviderSwitch", () => {
   it("clears a staged switch without publishing when provider commit rejects", async () => {
     const session = buildProviderSwitchTestSession();
@@ -1241,10 +1383,55 @@ describe("Session.consumePendingProviderSwitch", () => {
       model: "gpt-5-mini",
     });
 
+    const releaseSpy = vi.spyOn(ProviderHttpClient.prototype, "releaseTransports");
+    const retired = (session.provider as unknown as { client: ProviderHttpClient }).client;
+
     await consumePendingProviderSwitch(session);
 
     expect(resetSpy).toHaveBeenCalled();
     expect(bindSpy).toHaveBeenCalledWith("conv-test");
+    // The provider that was switched away from closes what it kept open.
+    expect(releaseSpy.mock.contexts).toEqual([retired]);
+
+    // And the session's shutdown does the same for the provider it ends with.
+    const current = (session.provider as unknown as { client: ProviderHttpClient }).client;
+    expect(current).not.toBe(retired);
+    releaseSpy.mockClear();
+    await session.shutdown();
+    expect(releaseSpy.mock.contexts).toEqual([current]);
+  });
+
+  it("plans a switched session with its bound provider's model info, not a slug-only lookup", async () => {
+    // The managed AgenC route and public OpenRouter list the same DeepSeek
+    // id. A slug-only lookup took OpenRouter's 943,718-token output limit, so
+    // the managed gateway refused every request above its reviewed 384,000.
+    const slugOnly: string[] = [];
+    const byProvider: Array<readonly [string, string]> = [];
+    const session = buildSession({
+      services: {
+        provider: createProvider("grok", {
+          apiKey: "test-key",
+          model: "grok-4",
+        }),
+        modelsManager: {
+          getModelInfo: async (model: string) => {
+            slugOnly.push(model);
+            return { ...mkModelInfo(), slug: model, maxOutputTokens: 524_288 };
+          },
+          getModelInfoForProvider: async (provider: string, model: string) => {
+            byProvider.push([provider, model]);
+            return { ...mkModelInfo(), slug: model, maxOutputTokens: 64_000 };
+          },
+        },
+      },
+    });
+    session.setPendingProviderSwitch({ provider: "grok", model: "grok-4.3" });
+
+    await consumePendingProviderSwitch(session);
+
+    expect(byProvider).toEqual([["grok", "grok-4.3"]]);
+    expect(slugOnly).toEqual([]);
+    expect(session.modelInfo.maxOutputTokens).toBe(64_000);
   });
 
   it("applies provider slug, live provider, config model, and modelInfo together", async () => {
@@ -1396,21 +1583,6 @@ describe("Session.consumePendingProviderSwitch", () => {
         OPENAI_API_KEY: undefined,
       },
       async () => {
-        const vendKey = vi.fn(() => {
-          throw new Error("managed key vending should not run for BYOK");
-        });
-        const authBackend: AuthBackend = {
-          kind: "remote",
-          login: () => ({ authenticated: true, provider: "remote" }),
-          logout: () => ({ authenticated: false }),
-          whoami: () => ({ authenticated: true, provider: "remote" }),
-          vendKey,
-          inferAgencModel: () => ({
-            provider: "openai",
-            model: "gpt-5",
-          }),
-          getSubscriptionTier: () => "free",
-        };
         const session = buildSession({
           services: {
             provider: createProvider("grok", {
@@ -1420,8 +1592,6 @@ describe("Session.consumePendingProviderSwitch", () => {
             providerEnvironment: {
               OPENAI_API_KEY: "openai-target",
             },
-            authBackend,
-            authSubscriptionTier: "free",
             configStore: {
               current: () => ({
                 providers: {
@@ -1465,7 +1635,6 @@ describe("Session.consumePendingProviderSwitch", () => {
             },
           },
         });
-        expect(vendKey).not.toHaveBeenCalled();
       },
     );
   });
@@ -1540,210 +1709,21 @@ describe("Session.consumePendingProviderSwitch", () => {
     ).toBeUndefined();
   });
 
-  it("caps managed OpenRouter switches to the hosted output-token default", async () => {
-    await withEnv(
-      {
-        OPENROUTER_API_KEY: undefined,
-      },
-      async () => {
-        const calls: string[] = [];
-        const authBackend: AuthBackend = {
-          kind: "remote",
-          login: () => ({ authenticated: true, provider: "remote" }),
-          logout: () => ({ authenticated: false }),
-          whoami: () => ({ authenticated: true, provider: "remote" }),
-          vendKey: (provider, sessionId) => {
-            calls.push(`vendKey:${provider}:${sessionId}`);
-            return {
-              kind: "api-key",
-              provider,
-              sessionId,
-              apiKey: "managed-openrouter-key",
-              baseUrl: "https://llm.agenc.tech",
-            };
-          },
-          inferAgencModel: () => ({
-            provider: "openrouter",
-            model: "openai/gpt-5-nano",
-          }),
-          getSubscriptionTier: () => "team",
-        };
-        const session = buildSession({
-          services: {
-            provider: createProvider("openai", {
-              apiKey: "test-key",
-              model: "gpt-5",
-            }),
-            authBackend,
-            authSubscriptionTier: "team",
-            configStore: {
-              current: () => ({
-                auth: { managedKeys: { enabled: true } },
-              }),
-            },
-            modelsManager: {
-              getModelInfo: async (model: string) => ({
-                ...mkModelInfo(),
-                slug: model,
-                contextWindow: 128_000,
-                maxOutputTokens: 128_000,
-                maxOutputTokensUpperLimit: 128_000,
-              }),
-            },
-          },
-        });
-        session.setPendingProviderSwitch({
-          provider: "openrouter",
-          model: "openai/gpt-5-nano",
-        });
-
-        const applied = await consumePendingProviderSwitch(session);
-
-        expect(applied).toEqual({
-          applied: true,
-          provider: "openrouter",
-          model: "openai/gpt-5-nano",
-        });
-        expect(calls).toEqual([]);
-        expect(
-          readProviderFactoryOptions(session.services.provider),
-        ).toMatchObject({
-          model: "openai/gpt-5-nano",
-          extra: {
-            managedCredential: true,
-            maxTokens: 2048,
-          },
-        });
-        expect(
-          readProviderFactoryOptions(session.services.provider),
-        ).not.toHaveProperty("apiKey");
-        expect(
-          readProviderFactoryOptions(session.services.provider),
-        ).not.toHaveProperty("baseURL");
-        expect(session.modelInfo.maxOutputTokens).toBe(2048);
-        expect(session.modelInfo.maxOutputTokensUpperLimit).toBe(2048);
-        expect(session.modelInfo.maxOutputTokensCappedDefault).toBe(true);
-      },
-    );
-  });
-
-  it("caps direct managed OpenRouter key switches to the hosted output-token default", async () => {
-    await withEnv(
-      {
-        OPENROUTER_API_KEY: undefined,
-      },
-      async () => {
-        const calls: string[] = [];
-        const authBackend: AuthBackend = {
-          kind: "remote",
-          login: () => ({ authenticated: true, provider: "remote" }),
-          logout: () => ({ authenticated: false }),
-          whoami: () => ({ authenticated: true, provider: "remote" }),
-          vendKey: (provider, sessionId) => {
-            calls.push(`vendKey:${provider}:${sessionId}`);
-            return {
-              kind: "api-key",
-              provider,
-              sessionId,
-              apiKey: "managed-openrouter-key",
-            };
-          },
-          inferAgencModel: () => ({
-            provider: "openrouter",
-            model: "openai/gpt-5-nano",
-          }),
-          getSubscriptionTier: () => "team",
-        };
-        const session = buildSession({
-          services: {
-            provider: createProvider("openai", {
-              apiKey: "test-key",
-              model: "gpt-5",
-            }),
-            authBackend,
-            authSubscriptionTier: "team",
-            configStore: {
-              current: () => ({
-                auth: { managedKeys: { enabled: true } },
-              }),
-            },
-            modelsManager: {
-              getModelInfo: async (model: string) => ({
-                ...mkModelInfo(),
-                slug: model,
-                contextWindow: 128_000,
-                maxOutputTokens: 128_000,
-                maxOutputTokensUpperLimit: 128_000,
-              }),
-            },
-          },
-        });
-        session.setPendingProviderSwitch({
-          provider: "openrouter",
-          model: "openai/gpt-5-nano",
-        });
-
-        const applied = await consumePendingProviderSwitch(session);
-
-        expect(applied).toEqual({
-          applied: true,
-          provider: "openrouter",
-          model: "openai/gpt-5-nano",
-        });
-        expect(calls).toEqual([]);
-        expect(
-          readProviderFactoryOptions(session.services.provider),
-        ).toMatchObject({
-          model: "openai/gpt-5-nano",
-          extra: {
-            managedCredential: true,
-            maxTokens: 2048,
-          },
-        });
-        expect(
-          readProviderFactoryOptions(session.services.provider),
-        ).not.toHaveProperty("apiKey");
-        expect(session.modelInfo.maxOutputTokens).toBe(2048);
-        expect(session.modelInfo.maxOutputTokensUpperLimit).toBe(2048);
-        expect(session.modelInfo.maxOutputTokensCappedDefault).toBe(true);
-      },
-    );
-  });
-
-  it("does not vend managed keys for local LM Studio switches", async () => {
+  it("switches to local LM Studio without a key", async () => {
     await withEnv(
       {
         LMSTUDIO_API_KEY: undefined,
         OPENAI_API_KEY: undefined,
       },
       async () => {
-        const vendKey = vi.fn(() => {
-          throw new Error("vendKey should not run for local providers");
-        });
-        const authBackend: AuthBackend = {
-          kind: "remote",
-          login: () => ({ authenticated: true, provider: "remote" }),
-          logout: () => ({ authenticated: false }),
-          whoami: () => ({ authenticated: true, provider: "remote" }),
-          vendKey,
-          inferAgencModel: () => ({
-            provider: "grok",
-            model: "grok-4.3",
-          }),
-          getSubscriptionTier: () => "team",
-        };
         const session = buildSession({
           services: {
             provider: createProvider("grok", {
               apiKey: "test-key",
               model: "grok-4.3",
             }),
-            authBackend,
-            authSubscriptionTier: "team",
             configStore: {
-              current: () => ({
-                auth: { managedKeys: { enabled: true } },
-              }),
+              current: () => ({}),
             },
           },
         });
@@ -1759,7 +1739,6 @@ describe("Session.consumePendingProviderSwitch", () => {
           provider: "lmstudio",
           model: "gpt-4o-mini",
         });
-        expect(vendKey).not.toHaveBeenCalled();
         expect(
           readProviderFactoryOptions(session.services.provider),
         ).toMatchObject({
@@ -1772,30 +1751,12 @@ describe("Session.consumePendingProviderSwitch", () => {
     );
   });
 
-  it("rejects free remote managed-key switches before vending", async () => {
+  it("rejects an OpenRouter switch without credentials", async () => {
     await withEnv(
       {
         OPENROUTER_API_KEY: undefined,
       },
       async () => {
-        const vendKey = vi.fn(() => ({
-          kind: "api-key" as const,
-          provider: "openrouter",
-          sessionId: "conv-test",
-          apiKey: "managed-openrouter-key",
-        }));
-        const authBackend: AuthBackend = {
-          kind: "remote",
-          login: () => ({ authenticated: true, provider: "remote" }),
-          logout: () => ({ authenticated: false }),
-          whoami: () => ({ authenticated: true, provider: "remote" }),
-          vendKey,
-          inferAgencModel: () => ({
-            provider: "openrouter",
-            model: "openai/gpt-5-nano",
-          }),
-          getSubscriptionTier: () => "free",
-        };
         const startingProvider = createProvider("openai", {
           apiKey: "test-key",
           model: "gpt-5",
@@ -1803,12 +1764,8 @@ describe("Session.consumePendingProviderSwitch", () => {
         const session = buildSession({
           services: {
             provider: startingProvider,
-            authBackend,
-            authSubscriptionTier: "free",
             configStore: {
-              current: () => ({
-                auth: { managedKeys: { enabled: true } },
-              }),
+              current: () => ({}),
             },
           },
         });
@@ -1820,33 +1777,14 @@ describe("Session.consumePendingProviderSwitch", () => {
         const applied = await consumePendingProviderSwitch(session);
 
         expect(applied.applied).toBe(false);
-        expect(applied.reason).toMatch(/Managed provider keys require/);
-        expect(vendKey).not.toHaveBeenCalled();
+        expect(applied.reason).toMatch(/openrouter provider requires credentials/);
         expect(session.services.provider).toBe(startingProvider);
         expect(session.pendingProviderSwitch).toBeNull();
       },
     );
   });
 
-  it("rejects free remote hosted AgenC model routing during provider switches", async () => {
-    const vendKey = vi.fn(() => ({
-      kind: "api-key" as const,
-      provider: "grok",
-      sessionId: "conv-test",
-      apiKey: "managed-grok-key",
-    }));
-    const authBackend: AuthBackend = {
-      kind: "remote",
-      login: () => ({ authenticated: true, provider: "remote" }),
-      logout: () => ({ authenticated: false }),
-      whoami: () => ({ authenticated: true, provider: "remote" }),
-      vendKey,
-      inferAgencModel: () => ({
-        provider: "grok",
-        model: "grok-4.3",
-      }),
-      getSubscriptionTier: () => "free",
-    };
+  it("rejects a switch to the retired AgenC account provider", async () => {
     const startingProvider = createProvider("grok", {
       apiKey: "test-key",
       model: "grok-4",
@@ -1854,8 +1792,6 @@ describe("Session.consumePendingProviderSwitch", () => {
     const session = buildSession({
       services: {
         provider: startingProvider,
-        authBackend,
-        authSubscriptionTier: "free",
       },
     });
     session.setPendingProviderSwitch({
@@ -1866,8 +1802,7 @@ describe("Session.consumePendingProviderSwitch", () => {
     const applied = await consumePendingProviderSwitch(session);
 
     expect(applied.applied).toBe(false);
-    expect(applied.reason).toMatch(/Hosted AgenC model routing/);
-    expect(vendKey).not.toHaveBeenCalled();
+    expect(applied.reason).toMatch(/unknown provider 'agenc'/);
     expect(session.services.provider).toBe(startingProvider);
   });
 
@@ -2185,6 +2120,80 @@ describe("Session turn-driver hooks", () => {
 
     expect(closeCount).toBe(1);
     await expect(session.conversation.runningState()).resolves.toBeUndefined();
+  });
+
+  it.each([false, true])("requires concrete exec cleanup proof before durable finalization (failure=%s)", async failure => {
+    const order: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const manager = {
+      prepareForDurableClose: async () => {
+        order.push("cleanup");
+        await gate;
+        if (failure) throw new Error("unproven process cleanup");
+      },
+    } as unknown as SessionServices["unifiedExecManager"];
+    const session = buildSession({ services: { unifiedExecManager: manager } });
+    session.onBeforeDurableClose(() => { order.push("terminal"); });
+    const stopping = session.shutdown();
+    void stopping.catch(() => {});
+    await vi.waitFor(() => expect(order).toEqual(["cleanup"]));
+    release();
+    if (failure) {
+      await expect(stopping).rejects.toThrow("unproven process cleanup");
+      expect(order).toEqual(["cleanup"]);
+    } else {
+      await stopping;
+      expect(order).toEqual(["cleanup", "terminal"]);
+    }
+  });
+
+  it.each([false, true])("requires borrowed cleanup proof without closing the shared manager (failure=%s)", async failure => {
+    const order: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const globalClose = vi.fn(async () => {});
+    const binding = {
+      ownerId: "conv-test",
+      assertCurrent: () => {},
+      release: vi.fn(),
+      prepareForDurableClose: async () => {
+        order.push("child_cleanup");
+        await gate;
+        if (failure) throw new Error("unproven child cleanup");
+      },
+    } as unknown as NonNullable<SessionOpts["unifiedExecOwnership"]>["binding"];
+    const session = buildSession({
+      unifiedExecOwnership: { kind: "borrowed", binding },
+      services: { unifiedExecManager: { prepareForDurableClose: globalClose } as unknown as SessionServices["unifiedExecManager"] },
+    });
+    session.onBeforeDurableClose(() => { order.push("terminal"); });
+    const stopping = session.shutdown();
+    void stopping.catch(() => {});
+    await vi.waitFor(() => expect(order).toEqual(["child_cleanup"]));
+    expect(globalClose).not.toHaveBeenCalled();
+    release();
+    if (failure) {
+      await expect(stopping).rejects.toThrow("unproven child cleanup");
+      expect(order).toEqual(["child_cleanup"]);
+    } else {
+      await stopping;
+      expect(order).toEqual(["child_cleanup", "terminal"]);
+    }
+    expect(globalClose).not.toHaveBeenCalled();
+  });
+
+  it("refuses a borrowed terminal without scoped cleanup authority", async () => {
+    const globalClose = vi.fn(async () => {});
+    const finalizer = vi.fn();
+    const session = buildSession({
+      unifiedExecOwnership: { kind: "borrowed" },
+      services: { unifiedExecManager: { prepareForDurableClose: globalClose } as unknown as SessionServices["unifiedExecManager"] },
+    });
+    session.onBeforeDurableClose(finalizer);
+    await expect(session.shutdown()).rejects.toThrow("no scoped cleanup authority");
+    expect(finalizer).not.toHaveBeenCalled();
+    expect(globalClose).not.toHaveBeenCalled();
   });
 
   it("drains durable continuations before finalizing and sealing the journal", async () => {
@@ -2625,6 +2634,26 @@ describe("Session.partialCompactFromMessage", () => {
 });
 
 describe("Session.rewindConversationToMessage", () => {
+  it("keeps the first Write when selecting the second after hidden goal feedback", async () => {
+    const session = buildSession();
+    const retained = [
+      { role: "user" as const, content: "goal prompt", runtimeOnly: { userMessageId: "goal-prompt", responseItemId: "goal-prompt" } },
+      { role: "user" as const, content: '<goal_gate round="1" of="1">\nContinue.\n</goal_gate>' },
+      { role: "user" as const, content: "Write ONE", runtimeOnly: { userMessageId: "one-prompt", responseItemId: "one-prompt" } },
+      { role: "assistant" as const, content: "Created ONE" },
+    ];
+    session.rolloutStore = { isDegraded: false, appendRollout: vi.fn() } as unknown as Session["rolloutStore"];
+    await session.state.with((state) => {
+      state.history = [...retained,
+        { role: "user", content: "Write TWO", runtimeOnly: { userMessageId: "two-prompt", responseItemId: "two-prompt" } },
+        { role: "assistant", content: "Wrote TWO" },
+      ];
+    });
+    const result = await session.rewindConversationToMessage({ messageOrdinal: 2 });
+    expect(result.ok).toBe(true);
+    expect(session.snapshotHistoryMessages()).toEqual(retained);
+  });
+
   it("commits a durable replacement history before the selected active message", async () => {
     const appendRollout = vi.fn();
     const session = buildSession();
@@ -3005,20 +3034,25 @@ describe("Session file rewind (previewFileRewind / rewindFilesToMessage)", () =>
     }
   });
 
-  async function buildFileRewindFixture(): Promise<{
+  async function buildFileRewindFixture(otherFiles = 0): Promise<{
     session: Session;
     file: string;
+    others: string[];
   }> {
     const { FileHistory } = await import("./file-history.js");
     project = mkdtempSync(join(tmpdir(), "agenc-session-rewind-"));
     const file = join(project, "tracked.txt");
+    const others = Array.from({ length: otherFiles }, (_, index) =>
+      join(project, `other-${index}.txt`));
     writeFileSync(file, "original", "utf8");
+    for (const other of others) writeFileSync(other, "original", "utf8");
     const hist = new FileHistory({ projectDir: project });
     // Barrier snapshot the sidecar would take when the user message
     // with id "user-msg-1" arrived, followed by an edit.
-    await hist.trackEdit(file, "user-msg-1");
+    await hist.trackEdits([file, ...others], "user-msg-1");
     await hist.makeSnapshot("user-msg-1");
     writeFileSync(file, "modified-by-turn", "utf8");
+    for (const other of others) writeFileSync(other, "modified-by-turn", "utf8");
     await hist.makeSnapshot("post-edit");
 
     const session = buildSession();
@@ -3033,8 +3067,69 @@ describe("Session file rewind (previewFileRewind / rewindFilesToMessage)", () =>
         { role: "assistant", content: "edited your file" },
       ];
     });
-    return { session, file };
+    return { session, file, others };
   }
+
+  it.each([
+    [0, "No file was restored."],
+    [1, "Restored 1 file."],
+    [2, "Restored 2 files."],
+  ])("rewindFilesToMessage fails when a file cannot be put back, with %i other files restored", async (otherFiles, restored) => {
+    const { session, file, others } = await buildFileRewindFixture(otherFiles);
+    const created = join(project, "created-by-turn.txt");
+    // A directory took the tracked file's name, and the turn created a file.
+    rmSync(file);
+    mkdirSync(file);
+    await session["attachedFileHistory"]!.trackEdit(created, "post-edit-call");
+    writeFileSync(created, "new", "utf8");
+
+    const result = await session.rewindFilesToMessage({ messageOrdinal: 0 });
+
+    // Not `ok`: the TUI shows a message only for a failed restore.
+    expect(result).toEqual({
+      ok: false,
+      sessionId: session.conversationId,
+      code: "RESTORE_INCOMPLETE",
+      message:
+        `${restored} Could not restore ${file} (the path is not a regular file any more). ` +
+        `Nothing was removed, so that no content is lost: ${created} is still there. ` +
+        "Fix the cause and restore again.",
+    });
+    for (const other of others) expect(readFileSync(other, "utf8")).toBe("original");
+    expect(readFileSync(created, "utf8")).toBe("new");
+  });
+
+  it("previews and restores a durable checkpoint after its prompt leaves compacted history", async () => {
+    const { session, file } = await buildFileRewindFixture();
+    session.rolloutStore = { readAll: () => [{ type: "event_msg", payload: {
+      id: "user-msg-1", msg: { type: "user_message", payload: { message: "rewind target" } },
+    } }] } as unknown as Session["rolloutStore"];
+    await session.state.with(state => { state.history = [{ role: "user", content: "new prompt" }]; });
+    const preview = await session.previewFileRewind({ messageOrdinal: 0, userMessageId: "user-msg-1" });
+    expect(preview).toMatchObject({ ok: true, canRestoreFiles: true, filesChanged: [file] });
+    expect(readFileSync(file, "utf8")).toBe("modified-by-turn");
+    const restored = await session.rewindFilesToMessage({ messageOrdinal: 0, userMessageId: "user-msg-1" });
+    expect(restored.ok).toBe(true);
+    expect(readFileSync(file, "utf8")).toBe("original");
+  });
+
+  it("does not resurrect a checkpoint retired by an explicit transcript reset", async () => {
+    const { session } = await buildFileRewindFixture();
+    await session.state.with(state => { state.history = []; });
+    session.rolloutStore = { readAll: () => [
+      { type: "event_msg", payload: { id: "user-msg-1", msg: { type: "user_message", payload: { message: "old" } } } },
+      { type: "event_msg", payload: { id: "reset", msg: { type: "history_cleared", payload: {} } } },
+    ] } as unknown as Session["rolloutStore"];
+    expect(await session.previewFileRewind({ messageOrdinal: 0, userMessageId: "user-msg-1" }))
+      .toMatchObject({ ok: false, code: "MESSAGE_NOT_FOUND" });
+  });
+
+  it("never falls back to an ordinal when a durable checkpoint id is unknown", async () => {
+    const { session, file } = await buildFileRewindFixture();
+    const preview = await session.previewFileRewind({ messageOrdinal: 0, userMessageId: "missing-id" });
+    expect(preview).toMatchObject({ ok: false, code: "MESSAGE_NOT_FOUND" });
+    expect(readFileSync(file, "utf8")).toBe("modified-by-turn");
+  });
 
   it("previewFileRewind reports restorable files without touching disk", async () => {
     const { session, file } = await buildFileRewindFixture();
@@ -3081,5 +3176,93 @@ describe("Session file rewind (previewFileRewind / rewindFilesToMessage)", () =>
     expect(preview.ok).toBe(true);
     if (!preview.ok) throw new Error(preview.message);
     expect(preview.canRestoreFiles).toBe(false);
+  });
+});
+
+describe("Session file-state capture before a tool call (#3436)", () => {
+  let project = "";
+
+  afterEach(() => {
+    if (project) {
+      rmSync(project, { recursive: true, force: true });
+      project = "";
+    }
+  });
+
+  async function buildCaptureFixture() {
+    const { FileHistory, FileHistorySidecar } = await import("./file-history.js");
+    project = mkdtempSync(join(tmpdir(), "agenc-session-capture-"));
+    const fileHistory = new FileHistory({ projectDir: project, sessionId: "capture" });
+    const sidecar = new FileHistorySidecar({ fileHistory, workspaceRoot: project });
+    return { fileHistory, sidecar, file: join(project, "edited.txt") };
+  }
+
+  it("returns undefined while no file history is attached", () => {
+    const session = buildSession();
+    expect(
+      session.captureFileStateBeforeToolCall("Write", { file_path: "a.txt", content: "a" }),
+    ).toBeUndefined();
+  });
+
+  it("returns undefined on a session that was built without the constructor", () => {
+    const session = Object.create(Session.prototype) as Session;
+    expect(
+      session.captureFileStateBeforeToolCall("Write", { file_path: "a.txt", content: "a" }),
+    ).toBeUndefined();
+  });
+
+  it("returns undefined when only the engine is attached", async () => {
+    const { fileHistory, file } = await buildCaptureFixture();
+    const session = buildSession();
+    try {
+      session.attachFileHistory(fileHistory);
+      expect(
+        session.captureFileStateBeforeToolCall("Write", { file_path: file, content: "a" }),
+      ).toBeUndefined();
+      await fileHistory.flush();
+      expect(fileHistory.getState().trackedFiles.size).toBe(0);
+    } finally {
+      fileHistory.stop();
+    }
+  });
+
+  it("asks the attached sidecar, which backs the file up before the promise resolves", async () => {
+    const { fileHistory, sidecar, file } = await buildCaptureFixture();
+    writeFileSync(file, "before the tool\n", "utf8");
+    const session = buildSession();
+    const capture = vi.spyOn(sidecar, "captureBeforeToolCall");
+    try {
+      session.attachFileHistory(fileHistory, sidecar);
+      const signal = new AbortController().signal;
+      const args = { file_path: file, content: "after the tool\n" };
+
+      const pending = session.captureFileStateBeforeToolCall("Write", args, signal);
+
+      expect(capture).toHaveBeenCalledExactlyOnceWith("Write", args, signal);
+      expect(pending).toBeInstanceOf(Promise);
+      await expect(pending).resolves.toBeUndefined();
+      const origin = fileHistory.getState().snapshots[0]!.trackedFileBackups[file]!;
+      expect(readFileSync(origin.backupFileName!, "utf8")).toBe("before the tool\n");
+      // The sidecar's answer is passed on as it is, "nothing to wait for" included.
+      expect(session.captureFileStateBeforeToolCall("FileRead", { file_path: file })).toBeUndefined();
+      // The rewind surface still works off the same engine.
+      expect(fileHistory.hasSnapshotFor(fileHistory.getState().snapshots[0]!.messageId)).toBe(true);
+    } finally {
+      fileHistory.stop();
+    }
+  });
+
+  it("drops the sidecar again when the engine is re-attached without one", async () => {
+    const { fileHistory, sidecar, file } = await buildCaptureFixture();
+    const session = buildSession();
+    try {
+      session.attachFileHistory(fileHistory, sidecar);
+      session.attachFileHistory(fileHistory);
+      expect(
+        session.captureFileStateBeforeToolCall("Write", { file_path: file, content: "a" }),
+      ).toBeUndefined();
+    } finally {
+      fileHistory.stop();
+    }
   });
 });

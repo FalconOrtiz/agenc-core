@@ -2,35 +2,26 @@ import "../bootstrap/node-env.js";
 import React, { useCallback } from "react";
 
 import { TrustDialog } from "../permissions/trust/TrustDialog.js";
+import { WindowsSandboxDialog } from "../permissions/WindowsSandboxDialog.js";
 import { render as renderInk } from "../tui/ink.js";
+import type { ProjectTrustPromptOptions } from "./project-trust-preflight.js";
+import type { WindowsSandboxPromptOptions } from "./windows-sandbox-choice.js";
 import { CURSOR_HOME, ERASE_SCREEN } from "../tui/ink/termio/csi.js";
 
-export interface RenderProjectTrustPromptOptions {
-  readonly workspaceRoot: string;
-  readonly riskSources?: readonly string[];
-  readonly bypassPermissionsRequested?: boolean;
-  readonly stdin?: NodeJS.ReadStream;
-  readonly stdout?: NodeJS.WriteStream;
-  readonly stderr?: NodeJS.WriteStream;
-}
+export type RenderProjectTrustPromptOptions = ProjectTrustPromptOptions;
 
-function ProjectTrustPromptApp(props: {
-  readonly workspaceRoot: string;
-  readonly riskSources?: readonly string[];
-  readonly bypassPermissionsRequested?: boolean;
+type ProjectTrustDialogProps = Omit<
+  ProjectTrustPromptOptions,
+  "stdin" | "stdout" | "stderr"
+>;
+
+function ProjectTrustPromptApp(props: ProjectTrustDialogProps & {
   readonly finish: (accepted: boolean) => void;
 }): React.ReactElement {
-  const accept = useCallback(() => props.finish(true), [props]);
-  const reject = useCallback(() => props.finish(false), [props]);
-  return (
-    <TrustDialog
-      workspaceRoot={props.workspaceRoot}
-      riskSources={props.riskSources}
-      bypassPermissionsRequested={props.bypassPermissionsRequested}
-      onAccept={accept}
-      onReject={reject}
-    />
-  );
+  const { finish, ...dialog } = props;
+  const accept = useCallback(() => finish(true), [finish]);
+  const reject = useCallback(() => finish(false), [finish]);
+  return <TrustDialog {...dialog} onAccept={accept} onReject={reject} />;
 }
 
 export async function renderProjectTrustPrompt(
@@ -40,19 +31,18 @@ export async function renderProjectTrustPrompt(
   const accepted = new Promise<boolean>((resolve) => {
     settle = resolve;
   });
+  const { stdin, stdout, stderr, ...dialog } = options;
   const instance = await renderInk(
     <ProjectTrustPromptApp
-      workspaceRoot={options.workspaceRoot}
-      riskSources={options.riskSources}
-      bypassPermissionsRequested={options.bypassPermissionsRequested}
+      {...dialog}
       finish={(value) => {
         settle?.(value);
       }}
     />,
     {
-      stdin: options.stdin ?? process.stdin,
-      stdout: options.stdout ?? process.stdout,
-      stderr: options.stderr ?? process.stderr,
+      stdin: stdin ?? process.stdin,
+      stdout: stdout ?? process.stdout,
+      stderr: stderr ?? process.stderr,
       patchConsole: true,
       exitOnCtrlC: true,
     },
@@ -68,6 +58,53 @@ export async function renderProjectTrustPrompt(
     instance.unmount();
     if (result && (options.stdout ?? process.stdout).isTTY) {
       (options.stdout ?? process.stdout).write(ERASE_SCREEN + CURSOR_HOME);
+    }
+  }
+}
+
+function WindowsSandboxPromptApp(props: {
+  readonly finish: (accepted: boolean) => void;
+}): React.ReactElement {
+  const { finish } = props;
+  const accept = useCallback(() => finish(true), [finish]);
+  const reject = useCallback(() => finish(false), [finish]);
+  return <WindowsSandboxDialog onContinue={accept} onQuit={reject} />;
+}
+
+/** The Windows no-sandbox card; true when the user chose to continue. */
+export async function renderWindowsSandboxPrompt(
+  options: WindowsSandboxPromptOptions,
+): Promise<boolean> {
+  let settle: ((accepted: boolean) => void) | null = null;
+  const accepted = new Promise<boolean>((resolve) => {
+    settle = resolve;
+  });
+  const stdout = options.stdout ?? process.stdout;
+  const instance = await renderInk(
+    <WindowsSandboxPromptApp
+      finish={(value) => {
+        settle?.(value);
+      }}
+    />,
+    {
+      stdin: options.stdin ?? process.stdin,
+      stdout,
+      stderr: options.stderr ?? process.stderr,
+      patchConsole: true,
+      exitOnCtrlC: true,
+    },
+  );
+  let result = false;
+  try {
+    result = await Promise.race([
+      accepted,
+      instance.waitUntilExit().then(() => false),
+    ]);
+    return result;
+  } finally {
+    instance.unmount();
+    if (result && stdout.isTTY) {
+      stdout.write(ERASE_SCREEN + CURSOR_HOME);
     }
   }
 }

@@ -42,6 +42,33 @@ function commandContext(usage?: AdmissionUsageSummary): SlashCommandContext {
 }
 
 describe("session usage projection", () => {
+  it("labels estimated session, model and agent costs while preserving priced rows", () => {
+    const usage: AdmissionUsageSummary = {
+      ...summary(10, 0.045), costEstimated: true,
+      models: [
+        { ...totals(0.045), model: "unpriced", costEstimated: true },
+        { ...totals(0), model: "free" },
+      ],
+      agents: [
+        { ...totals(0.045), runId: "worker", costEstimated: true },
+        { ...totals(0), runId: "free-worker" },
+      ],
+    };
+    const transcript = adaptTranscriptEvents([usageEvent(usage)]);
+    const report = buildCostReport(commandContext(transcript.sessionUsage!));
+    expect(report.totalIsEstimated).toBe(true);
+    expect(report.models[0]?.costEstimated).toBe(true);
+    expect(report.agents[0]?.costEstimated).toBe(true);
+    const output = formatCostReport(report);
+    expect(output).toContain("Session cost: $0.045 est.");
+    expect(output).toContain("unpriced: 1 calls · 20 in · cache unknown · 10 out · $0.045 billed est.");
+    expect(output).toContain("completed Worker · runner: 30 tokens · $0.045 est.");
+    expect(output).toContain("free: 1 calls · 20 in · cache unknown · 10 out · $0.00 billed (peak est.)");
+    expect(output).toContain("recorded free-worker: 30 tokens · $0.00");
+    expect(output).not.toContain("some pricing unknown");
+    expect(output).not.toContain("from agent tokens");
+  });
+
   it("uses the same exact aggregate for transcript and cost report without adding worker rows again", () => {
     const usage = summary();
     const transcript = adaptTranscriptEvents([
@@ -60,7 +87,7 @@ describe("session usage projection", () => {
   });
 
   it("restores a snapshot even when no parent token_count events remain", () => {
-    const usage = summary();
+    const usage = { ...summary(), billedEstimateUsd: 0.75, hasOffPeakDiscount: true };
     const transcript = adaptTranscriptEvents([usageEvent(usage)]);
     expect(transcript.sessionCostUsd).toBe(usage.costUsd);
     expect(transcript.sessionUsage).toEqual(usage);
@@ -95,6 +122,8 @@ describe("session usage projection", () => {
 
   it.each([
     { costUsd: Number.NaN }, { costUsd: -1 }, { heldCostUsd: Number.POSITIVE_INFINITY },
+    { billedEstimateUsd: Number.NaN }, { billedEstimateUsd: -1 }, { billedEstimateUsd: "0.5" },
+    { hasOffPeakDiscount: "true" }, { hasMissingDispatchTime: 1 },
     { sequence: -1 }, { totalTokens: 1.5 }, { hasUnknownCost: "false" },
     { models: [{}] }, { agents: [{ ...totals(1), runId: "" }] },
   ])("ignores malformed usage fields %j", (invalid) => {
@@ -109,7 +138,10 @@ describe("session usage projection", () => {
     const report = buildCostReport(commandContext(usage));
     expect(report.totalCostUsd).toBe(0.4);
     expect(report.hasUnknownCost).toBe(true);
-    expect(formatCostReport(report)).toContain("some pricing unknown");
+    const output = formatCostReport(report);
+    expect(output).toContain("Session cost: ≥$0.400");
+    expect(output).toContain("Calls without reported usage (their cost is not in the totals):");
+    expect(output).not.toContain("Session cost: ≥$2.00");
   });
 
   it("preserves actual ledger rows after the worker disappears from the UI task list", () => {
@@ -152,4 +184,12 @@ describe("transcript cost for fast mode", () => {
     expect(adaptTranscriptEvents([tokenCount()]).sessionCostUsd).toBeCloseTo(4, 6);
     expect(adaptTranscriptEvents([tokenCount("fast")]).sessionCostUsd).toBeCloseTo(8, 6);
   });
+});
+
+it("prices Haiku 5.5 transcript cache writes at both TTLs and the total prompt tier", () => {
+  const transcript = adaptTranscriptEvents([{ type: "token_count", payload: {
+    provider: "anthropic", model: "claude-haiku-5-5", promptTokens: 60_001, completionTokens: 1000,
+    cachedInputTokens: 20_000, cacheCreationInputTokens: 20_000, cacheCreation1hInputTokens: 10_000,
+  } }]);
+  expect(transcript.sessionCostUsd).toBeCloseTo((60_001 * 0.5 + 1000 * 2.5 + 20_000 * 0.05 + 10_000 * 0.625 + 10_000) / 1e6, 10);
 });

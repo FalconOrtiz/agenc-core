@@ -17,15 +17,20 @@ import type {
 import { validationErrorToolResult } from "../results.js";
 import {
   UnifiedExecError,
+  UnifiedExecUnavailableError,
   type UnifiedExecProcessManagerLike,
 } from "../../unified-exec/types.js";
-import { processOwnerIdFromToolArgs } from "../../unified-exec/process-ownership.js";
+import { processOwnerIdFromToolArgs, execOwnerBindingFromToolArgs } from "../../unified-exec/process-ownership.js";
 import { SandboxExecutionError } from "../../sandbox/execution-broker.js";
 import { nonEmptyString as asNonEmptyString } from "../../utils/stringUtils.js";
 import {
   confirmedNoEffectDisposition,
   runtimeSandboxForExec,
 } from "./exec-command.js";
+import {
+  execUnavailableToolResult,
+  withAdmissionResumedNotice,
+} from "./exec-unavailable.js";
 
 const MONITOR_INITIAL_YIELD_MS = 30_000;
 
@@ -118,6 +123,7 @@ export function createMonitorTool(config: MonitorToolConfig): Tool {
           ...(args.__onProgress !== undefined
             ? { __onProgress: args.__onProgress }
             : {}),
+          ownerBinding: execOwnerBindingFromToolArgs(rawArgs as Record<string, unknown>),
           ...(ownerId !== undefined ? { ownerId } : {}),
           ...(runtimeSandbox !== undefined ? { runtimeSandbox } : {}),
         });
@@ -131,12 +137,15 @@ export function createMonitorTool(config: MonitorToolConfig): Tool {
         // inventing an unused filesystem path.
         const outputFile = `agenc://exec/${taskId}/output`;
 
-        const content =
+        const content = withAdmissionResumedNotice(
           `Monitor task started with ID: ${taskId}. ` +
           `Output is being streamed to: ${outputFile}. ` +
           `You will receive notifications as new output lines appear (~1s polling). ` +
           `When the command exits or you want to stop monitoring, the task ends automatically; ` +
-          `to interrupt sooner, abort the turn.`;
+          `to interrupt sooner, abort the turn.`,
+          config.unifiedExecManager.takeAdmissionResumedNotice?.(),
+          rawArgs,
+        );
 
         return {
           content,
@@ -156,6 +165,9 @@ export function createMonitorTool(config: MonitorToolConfig): Tool {
           },
         };
       } catch (err) {
+        if (err instanceof UnifiedExecUnavailableError) {
+          return execUnavailableToolResult(err, "tool:system.monitor:exec-unavailable");
+        }
         const message = err instanceof Error ? err.message : String(err);
         return {
           content: `Monitor failed to start: ${message}`,

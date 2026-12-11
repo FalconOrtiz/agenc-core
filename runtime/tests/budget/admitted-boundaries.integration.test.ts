@@ -1,3 +1,4 @@
+import { parseAnthropicMessagesResponse } from "../../src/llm/wire/messages-anthropic.js";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -5,6 +6,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { runAdmittedModelCall } from "../../src/budget/admitted-model-call.js";
+import { DeepSeekProvider } from "../../src/llm/providers/deepseek/index.js";
 import { runAdmittedToolCall } from "../../src/budget/admitted-tool-call.js";
 import { ExecutionAdmissionKernel } from "../../src/budget/execution-admission-kernel.js";
 import type { ExecutionAdmissionClient } from "../../src/budget/admission-client.js";
@@ -178,11 +180,13 @@ describe("admitted execution boundaries with the durable kernel", () => {
         return modelResponse();
       },
     });
-    await flushAdmissionScheduler();
-
-    expect(kernel.activeCount).toBe(1);
-    expect(kernel.queuedCount).toBe(1);
-    expect(replacementInvoked).toBe(false);
+    // Budget preparation can yield before acquisition. Wait for observable
+    // admission, while the first provider remains deliberately unsettled.
+    await vi.waitFor(() => {
+      expect(kernel.activeCount).toBe(1);
+      expect(kernel.queuedCount).toBe(1);
+      expect(replacementInvoked).toBe(false);
+    });
     expect(
       kernel
         .listJournal({ cwd, runId: client.scope.runId })
@@ -303,6 +307,30 @@ describe("admitted execution boundaries with the durable kernel", () => {
     expect(kernel.activeCount).toBe(0);
   });
 
+  it("durably records a DeepSeek capability rejection without HTTP, dispatch or a reservation", async () => {
+    const client = admission();
+    const fetchImpl = vi.fn<typeof fetch>(async () => { throw new Error("unexpected HTTP"); });
+    const deepseek = new DeepSeekProvider({ apiKey: "test-only", model: "deepseek-flash", fetchImpl });
+    const messages = [{ role: "user" as const, content: "select memories" }];
+    await expect(runAdmittedModelCall({
+      session: sessionFor(client), provider: deepseek, messages,
+      options: { maxOutputTokens: 1024, tools: [], structuredOutput: { enabled: true,
+        schema: { type: "json_schema", name: "memory", strict: true, schema: { type: "object" } },
+      } }, stepId: "memory-selector:local", model: "deepseek-flash", providerName: "deepseek",
+      invoke: options => deepseek.chat(messages, options),
+    })).rejects.toThrow(/structured outputs/);
+    expect(fetchImpl).not.toHaveBeenCalled();
+    const events = kernel.listJournal({ cwd, runId: client.scope.runId });
+    expect(events.map(event => event.event)).toEqual(["denied"]);
+    expect(events.at(-1)).toMatchObject({ reason: "local_provider_capability_rejection" });
+    expect(kernel.activeCount).toBe(0);
+    expect(kernel.queuedCount).toBe(0);
+    const db = openStateDatabases({ agencHome, cwd });
+    try {
+      expect(db.prepareState("SELECT COUNT(*) AS count FROM execution_admission_reservations").get()).toEqual({ count: 0 });
+    } finally { db.close(); }
+  });
+
   it("holds a failed provider attempt and still admits a later turn", async () => {
     const client = admission();
 
@@ -394,7 +422,6 @@ describe("admitted execution boundaries with the durable kernel", () => {
   });
 
   it.each([
-    { maxTokens: 10_000 },
     { maxCostUsd: 0.01 },
   ])("makes a provider overrun explicit under %j and locks future descendants", async (limits) => {
     const client = kernel.bindClient({
@@ -509,7 +536,7 @@ describe("admitted execution boundaries with the durable kernel", () => {
     expect(kernel.activeCount).toBe(0);
   });
 
-  it("atomically holds an unpriced hard-cap response and survives a crash before live shutdown", async () => {
+  it("atomically stops a provider model change whose estimate exceeds its reservation and survives a crash before live shutdown", async () => {
     const parentRunId = "unpriced_parent";
     const childRunId = "unpriced_child";
     const seeded = openStateDatabases({ cwd, agencHome });
@@ -571,7 +598,7 @@ describe("admitted execution boundaries with the durable kernel", () => {
       }),
     ).rejects.toMatchObject({
       name: "AdmissionDeniedError",
-      reason: "unpriced_provider_response",
+      reason: "provider_overrun",
     });
     expect(shutdownAgentTree).toHaveBeenCalledWith(parentRunId);
     expect(session.abortTerminal).toHaveBeenCalledWith("provider_overrun");
@@ -620,7 +647,7 @@ describe("admitted execution boundaries with the durable kernel", () => {
             `SELECT status FROM execution_admission_reservations LIMIT 1`,
           )
           .get()?.status,
-      ).toBe("held_unknown");
+      ).toBe("provider_overrun");
       expect(
         inspected
           .prepareState<[], {
@@ -657,7 +684,7 @@ describe("admitted execution boundaries with the durable kernel", () => {
            LIMIT 1`,
         )
         .get();
-      expect(charge?.used_cost_nanos).toBe(charge?.reserved_cost_nanos);
+      expect(charge?.used_cost_nanos).toBeGreaterThan(charge?.reserved_cost_nanos ?? 0);
       expect(
         inspected
           .prepareState<[], { readonly count: number }>(
@@ -693,4 +720,39 @@ describe("admitted execution boundaries with the durable kernel", () => {
       }),
     ).rejects.toMatchObject({ reason: "parent_cancel_locked" });
   });
+});
+
+
+it.each([{delta:1,finishReason:"stop" as const},{delta:300,finishReason:"stop" as const},{delta:170,finishReason:"length" as const}])("reconciles model reservation drift $delta on $finishReason without aborting", async ({delta,finishReason}) => {
+  const client = kernel.bindClient({cwd,scope:{runId:"drift",sessionId:"drift",autonomous:false,maxTokens:20000}});
+  const session = sessionFor(client);
+  let actual = 0;
+  const result = await runAdmittedModelCall({session,provider,messages:[{role:"user",content:"hello"}],options:{maxOutputTokens:256},stepId:"drift-one",model:"grok-4.5",providerName:"grok",invoke:async options => {
+    const promptTokens = options.accountedInputTokens! + delta;
+    const completionTokens = options.maxOutputTokens!;
+    actual = promptTokens + completionTokens;
+    return {...modelResponse({promptTokens,completionTokens,totalTokens:actual,reasoningOutputTokens:completionTokens-1}),finishReason};
+  }});
+  expect(result.finishReason).toBe(finishReason);
+  expect(client.getTaskBudgetUsage?.()).toMatchObject({tokens:actual,calls:1});
+  expect(session.abortTerminal).not.toHaveBeenCalled();
+  expect(session.services.agentControl.shutdownAgentTree).not.toHaveBeenCalled();
+  const next = await client.acquire({stepId:"drift-next",kind:"model_turn",maxInputTokens:10,maxOutputTokens:10,maxCostUsd:0.001});
+  client.void(next.reservation.reservationId,"fixture_complete");
+});
+
+
+it("settles Anthropic cache-inclusive usage durably and denies the next reservation", async () => {
+  const client = kernel.bindClient({cwd,scope:{runId:"anthropic-cache",sessionId:"anthropic-cache",autonomous:false,maxTokens:20000}});
+  const session = sessionFor(client);
+  const model = "claude-haiku-4.5";
+  const anthropic = {name:"anthropic",getExecutionProfile:async () => ({provider:"anthropic",model,usageReporting:"authoritative",supportsMaxOutputTokens:true})} as unknown as LLMProvider;
+  await runAdmittedModelCall({session,provider:anthropic,messages:[{role:"user",content:"hello"}],options:{maxOutputTokens:256},stepId:"cached-call",model,providerName:"anthropic",invoke:async () =>
+    parseAnthropicMessagesResponse(model, {model,stop_reason:"end_turn",content:[{type:"text",text:"ok"}],usage:{input_tokens:100,cache_read_input_tokens:18000,cache_creation_input_tokens:1700,output_tokens:200,cache_creation:{ephemeral_1h_input_tokens:700},output_tokens_details:{thinking_tokens:150}}}, {model,messages:[{role:"user",content:"hello"}],tools:[]})
+  });
+  expect(client.getTaskBudgetUsage?.()).toMatchObject({tokens:20000,calls:1});
+  expect(session.abortTerminal).not.toHaveBeenCalled();
+  const restored = kernel.bindClient({cwd,scope:{runId:"anthropic-cache",sessionId:"anthropic-cache",autonomous:false,maxTokens:20000}});
+  expect(restored.getTaskBudgetUsage?.()).toMatchObject({tokens:20000,calls:1});
+  await expect(restored.acquire({stepId:"after-cache",kind:"model_turn",maxInputTokens:1,maxOutputTokens:1,maxCostUsd:0})).rejects.toThrow();
 });

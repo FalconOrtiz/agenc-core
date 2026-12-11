@@ -8,7 +8,7 @@ import { resolveBuiltInProviderInfo, resolveBuiltInProviderSlug } from "../llm/r
 import { assertSupportedCrossProviderAuth, type ChildAuthProfile, type ChildBillingSource } from "../llm/cross-provider-auth.js";
 import { resolveRegisteredModelCatalogEntry } from "../llm/registry/model-catalog.js";
 import type { ModelInfo, ReasoningEffort } from "../session/turn-context.js";
-import { DEFAULT_MODEL_COSTS, resolveModelCostEntry } from "../session/cost.js";
+import { DEFAULT_MODEL_COSTS, resolveModelCostEntry, selectCallRates } from "../session/cost.js";
 
 export interface CrossProviderConsentGrant {
   readonly kind: "once" | "session";
@@ -57,6 +57,12 @@ export interface CrossProviderConsentService {
   readonly ownerSessionId: string;
   readonly sessionEpoch: string;
   /**
+   * Whether a spawn on this provider would be granted now without asking
+   * anyone: settings consent applies and no child in this conversation has
+   * stopped for funds. A grant for one exact scope does not count here.
+   */
+  grantsWithoutAsking?(provider: string): boolean;
+  /**
    * `routeProvider` is the provider of the plan's route. It differs from the
    * disclosed destination only for a managed child, which routes via agenc.
    */
@@ -75,7 +81,7 @@ export interface ChildExecutionPlan {
   };
   readonly modelInfo: ModelInfo;
   readonly catalogRevision: string;
-  readonly requiredCapabilities: { readonly clientTools: boolean };
+  readonly requiredCapabilities: { readonly clientTools: boolean; readonly vision?: boolean; readonly contextTokens?: number };
   readonly parent: { readonly sessionId: string; readonly agentPath: string };
   readonly task: { readonly id: string; readonly name: string; readonly text: string; readonly attachments: readonly string[]; readonly parentTurnId?: string };
   readonly scope: { readonly tools: "parent_filtered" | readonly string[]; readonly data: "task_only" | "forked_history"; readonly cwd: string;
@@ -83,7 +89,14 @@ export interface ChildExecutionPlan {
     readonly fileReadDenylist?: readonly string[]; readonly networkEnabled?: boolean };
   readonly policyRevision: string;
   readonly consentGrant: CrossProviderConsentGrant | null;
-  readonly budgetAllocation: { readonly maxModelCalls: number } | null;
+  /** A cross-provider plan always bounds its model calls. Others carry only a dollar cap their spawn set. */
+  readonly budgetAllocation: { readonly maxModelCalls?: number; readonly maxCostUsd?: number } | null;
+  readonly routing?: {
+    readonly taskKind: import("./provider-selector-types.js").ChildTaskKind;
+    readonly complexity: import("./provider-selector-types.js").ChildTaskComplexity;
+    readonly reason: string;
+    readonly estimatedCostUsd?: number;
+  };
   readonly reasoningEffort?: ReasoningEffort;
   readonly serviceTier?: string;
   readonly crossProvider: boolean;
@@ -116,8 +129,26 @@ function endpointIdentity(value: string): string {
 
 function policyRevision(session: Session): string {
   const policy = childProviderPolicy(session);
+  // Limits and automatic selection are authority too. A plan can await
+  // consent while either is lowered by a settings reload. Normalize the
+  // default limits so spelling out minimal/standard does not revoke a plan.
+  const limits = Object.fromEntries(Object.entries(policy.subagent_limits ?? {})
+    .sort(([left], [right]) => left.localeCompare(right))
+    .flatMap(([provider, limit]) => {
+      const effective = {
+        ...(limit.effort !== undefined && limit.effort !== "minimal" ? { effort: limit.effort } : {}),
+        ...(limit.speed === "fast" ? { speed: limit.speed } : {}),
+      };
+      return Object.keys(effective).length === 0 ? [] : [[provider, effective]];
+    }));
   return `agents-v1:${fingerprint({ enabled: policy.cross_provider_enabled === true, allowed: policy.allowed_providers ?? [],
-    ...(policy.cross_provider_ask_each_spawn === true ? { askEachSpawn: true } : {}) })}`;
+    ...(policy.cross_provider_ask_each_spawn === true ? { askEachSpawn: true } : {}),
+    ...(policy.cross_provider_auto === true ? { auto: true } : {}),
+    ...(Object.keys(limits).length > 0 ? { limits } : {}) })}`;
+}
+
+export function isChildExecutionPolicyCurrent(session: Session, plan: ChildExecutionPlan): boolean {
+  return plan.policyRevision === policyRevision(session);
 }
 
 function catalogRevision(session: Session): string {
@@ -138,61 +169,47 @@ export async function createChildExecutionPlan(params: {
   readonly reasoningEffort?: ReasoningEffort;
   readonly serviceTier?: string;
   readonly toolAllowlist?: readonly string[];
+  readonly maxCostUsd?: number;
+  readonly routing?: ChildExecutionPlan["routing"];
+  readonly requiresVision?: boolean;
+  readonly contextTokens?: number;
+  readonly maxModelCalls?: number;
   /** Destination provenance inherited through a same-provider child. */
   readonly inheritedConsentPlan?: ChildExecutionPlan;
-  /**
-   * For a managed AgenC route: called once the concrete destination is
-   * resolved, after the route's preliminary consent. It may refuse the
-   * destination by throwing, and it gives the effort and service tier the
-   * child runs at there, in place of `reasoningEffort` and `serviceTier`,
-   * which were chosen for the route's model.
-   */
-  readonly managedDestinationSettings?: (destination: ProviderSelection, modelInfo: ModelInfo) => {
-    readonly reasoningEffort?: ReasoningEffort;
-    readonly serviceTier?: string;
-  };
-}, preliminaryManaged = false): Promise<ChildExecutionPlan> {
+}): Promise<ChildExecutionPlan> {
   const { session, selection } = params;
+  if (selection.provider === "agenc") {
+    throw new Error("AgenC accounts no longer provide models.");
+  }
+  // Automatic selection may keep the parent's own provider, which needs no
+  // allowed_providers entry. Another provider is checked below.
+  if (params.routing !== undefined) assertAutomaticSelectionEnabled(session);
+  const plannedPolicyRevision = policyRevision(session);
   const crossProvider = selection.provider !== currentChildProvider(session).provider ||
     params.inheritedConsentPlan?.crossProvider === true;
   if (crossProvider) assertCrossProviderAllowed(session, selection.provider);
-  if (crossProvider && selection.provider === "agenc" && !preliminaryManaged) {
-    // Concrete managed routing may contact the authenticated AgenC backend.
-    // First disclose the locally known managed route, then request separate
-    // consent for the concrete provider/model after routing is resolved.
-    const preliminary = await createChildExecutionPlan(params, true);
-    const consent = await authorizeChildExecutionPlan(session, preliminary);
-    if (consent.kind !== "granted") throw new Error(`${consent.kind}: ${consent.reason}`);
+  const destination = selection;
+  const destinationModelInfo = params.modelInfo;
+  if (params.requiresVision && resolveRegisteredModelCatalogEntry(destination)?.inputModalities.includes("image") !== true) {
+    throw new Error(`Model ${destination.provider}/${destination.model} does not support image input.`);
   }
-  const destination = selection.provider === "agenc"
-    ? preliminaryManaged ? selection
-      : await session.providerService.resolveManagedChildDestination(selection.model)
-    : selection;
-  if (crossProvider && selection.provider === "agenc") assertCrossProviderAllowed(session, destination.provider);
-  if (selection.provider === "agenc" &&
-      !(buildProviderModelCatalog(childCatalogConfig(session), { includeConfiguredSelection: true })[destination.provider] ?? [])
-        .includes(destination.model)) {
-    throw new Error(`Managed AgenC child resolved unknown destination ${destination.provider}/${destination.model}`);
+  if (params.contextTokens !== undefined && (destinationModelInfo.contextWindow === undefined ||
+      params.contextTokens > destinationModelInfo.contextWindow * 0.95)) {
+    throw new Error(`Model ${destination.provider}/${destination.model} cannot fit the required context.`);
   }
-  const destinationModelInfo = selection.provider === "agenc"
-    ? await childModelInfo(session, destination) : params.modelInfo;
-  const managed = selection.provider === "agenc" && !preliminaryManaged
-    ? params.managedDestinationSettings?.(destination, destinationModelInfo) : undefined;
-  const reasoningEffort = managed !== undefined ? managed.reasoningEffort : params.reasoningEffort;
-  const serviceTier = managed !== undefined ? managed.serviceTier : params.serviceTier;
+  const reasoningEffort = params.reasoningEffort;
+  const serviceTier = params.serviceTier;
   if (!params.toolFree && (destinationModelInfo.supportsToolUse === false ||
       resolveRegisteredModelCatalogEntry({ provider: destination.provider, model: destination.model })?.supportsToolUse === false)) {
     throw new Error(`Model ${destination.provider}/${destination.model} does not support client-side tool calling. Set tool_free = true for an explicitly tool-free task.`);
   }
   let endpoint = resolveBuiltInProviderInfo(destination.provider)?.baseURL ?? "";
   let authProfile: ChildAuthProfile = destination.provider === "ollama" || destination.provider === "lmstudio"
-    ? "local" : selection.provider === "agenc" ? "managed" :
-      destination.provider === "amazon-bedrock" ? "aws_sigv4" : "api_key";
-  let billingSource: ChildBillingSource = authProfile === "local" ? "local" : authProfile === "managed" ? "managed" : "byok";
+    ? "local" : destination.provider === "amazon-bedrock" ? "aws_sigv4" : "api_key";
+  let billingSource: ChildBillingSource = authProfile === "local" ? "local" : "byok";
   if (crossProvider && typeof session.providerService?.previewChildDestination === "function") {
     // Disclose from local configuration; authenticated discovery follows consent.
-    const preview = await session.providerService.previewChildDestination(selection,
-      selection.provider === "agenc" ? destination : undefined);
+    const preview = await session.providerService.previewChildDestination(selection);
     endpoint = preview.endpoint;
     authProfile = preview.authProfile;
     billingSource = preview.billingSource;
@@ -200,13 +217,19 @@ export async function createChildExecutionPlan(params: {
     endpoint = session.providerService?.current().factoryOptions?.baseURL ?? endpoint;
   }
   if (crossProvider) assertSupportedCrossProviderAuth(destination.provider, authProfile);
+  if (plannedPolicyRevision !== policyRevision(session)) {
+    throw new Error("child execution plan policy changed");
+  }
   return Object.freeze({
     version: 1 as const,
     route: Object.freeze({ ...selection }),
     destination: Object.freeze({ ...destination, endpoint: endpointIdentity(endpoint), authProfile, billingSource }),
     modelInfo: freezeValue({ ...structuredClone(destinationModelInfo) }),
     catalogRevision: catalogRevision(session),
-    requiredCapabilities: Object.freeze({ clientTools: !params.toolFree }),
+    requiredCapabilities: Object.freeze({ clientTools: !params.toolFree,
+      ...(params.requiresVision ? { vision: true } : {}),
+      ...(params.contextTokens !== undefined ? { contextTokens: params.contextTokens } : {}),
+    }),
     parent: Object.freeze({ sessionId: session.conversationId, agentPath: params.parentPath }),
     task: Object.freeze({ id: params.taskId, name: params.taskName, text: params.taskText,
       attachments: Object.freeze([...(params.attachments ?? [])]),
@@ -224,11 +247,17 @@ export async function createChildExecutionPlan(params: {
       fileReadAllowlist: Object.freeze([...(session.sessionConfiguration.fileSystemSandboxPolicy?.allowRead ?? [])]),
       fileReadDenylist: Object.freeze([...(session.sessionConfiguration.fileSystemSandboxPolicy?.denyRead ?? [])]),
       networkEnabled: session.sessionConfiguration.networkSandboxPolicy?.enabled !== false }),
-    policyRevision: policyRevision(session),
+    policyRevision: plannedPolicyRevision,
     consentGrant: null,
+    // Consent to another provider covers a bounded number of model calls. A
+    // child on the parent's provider, routed or not, runs as an inherited
+    // child would: no call cap and no forced wrap-up, only a dollar cap that
+    // its spawn set.
     budgetAllocation: crossProvider ? Object.freeze({
-      maxModelCalls: Math.min(32, Math.max(1, session.config?.maxTurns ?? 32)),
-    }) : null,
+      maxModelCalls: Math.min(32, Math.max(1, session.config?.maxTurns ?? 32), params.maxModelCalls ?? 32),
+      ...(params.maxCostUsd !== undefined ? { maxCostUsd: params.maxCostUsd } : {}),
+    }) : params.maxCostUsd !== undefined ? Object.freeze({ maxCostUsd: params.maxCostUsd }) : null,
+    ...(params.routing !== undefined ? { routing: Object.freeze({ ...params.routing }) } : {}),
     ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
     ...(serviceTier !== undefined ? { serviceTier } : {}),
     crossProvider,
@@ -249,11 +278,19 @@ export function buildCrossProviderDisclosure(
   const scopeKey = fingerprint({ destination: plan.destination, data: plan.scope.data,
     cwd: plan.scope.cwd, tools, network, search, sandboxMode: plan.scope.sandboxMode,
     fileReadAllowlist: plan.scope.fileReadAllowlist, fileReadDenylist: plan.scope.fileReadDenylist,
-    attachments, budget: plan.budgetAllocation });
+    attachments, budget: plan.budgetAllocation,
+    reasoningEffort: plan.reasoningEffort ?? null, serviceTier: plan.serviceTier ?? null });
   const payloadKey = fingerprint({ scopeKey, taskId: plan.task.id, taskText, attachments });
   const parentTurnId = sessionTurnIdForPlan(plan);
   const denialKey = crossProviderDenialKey({ scopeKey, taskText, attachments }, parentTurnId);
   const cost = resolveModelCostEntry({ provider: plan.destination.provider, model: plan.destination.model }, DEFAULT_MODEL_COSTS);
+  // A disclosure cannot know future tool-result context. Quote the highest
+  // documented context tier at the chosen speed, never a cheaper standard
+  // price for a priority child. Undocumented/estimated prices stay unknown.
+  const quote = cost === null ? undefined : selectCallRates(cost.entry, {
+    singleCallInputTokens: plan.modelInfo.contextWindow,
+    ...(plan.serviceTier === "priority" || plan.serviceTier === "fast" ? { speed: "fast" } : {}),
+  });
   return Object.freeze({
     kind: "cross_provider_spawn" as const,
     provider: plan.destination.provider, model: plan.destination.model,
@@ -264,8 +301,9 @@ export function buildCrossProviderDisclosure(
     fileReadDenylist: plan.scope.fileReadDenylist ?? [],
     dataScope: plan.scope.data, tools,
     network, search,
-    price: plan.destination.billingSource === "sign_in" || cost === null ? "price unknown" as const : {
-      inputUsdPer1K: cost.entry.inputUsdPer1K, outputUsdPer1K: cost.entry.outputUsdPer1K,
+    price: plan.destination.billingSource === "sign_in" || quote === undefined ||
+      quote.documented === false || cost?.entry.costEstimated === true || quote.rates.costEstimated === true ? "price unknown" as const : {
+      inputUsdPer1K: quote.rates.inputUsdPer1K, outputUsdPer1K: quote.rates.outputUsdPer1K,
     },
     ...(plan.destination.billingSource === "sign_in" ? {
       subscriptionUsageNote: "Usage counts against your subscription limits.",
@@ -315,12 +353,25 @@ export async function authorizeChildExecutionPlan(session: Session, plan: ChildE
   { readonly kind: "granted"; readonly plan: ChildExecutionPlan } |
   { readonly kind: "consent_denied" | "consent_unavailable"; readonly reason: string }
 > {
+  if (plan.route.provider === "agenc" || plan.destination.provider === "agenc" ||
+      plan.destination.authProfile === "managed" || plan.destination.billingSource === "managed") {
+    return { kind: "consent_unavailable", reason: "AgenC accounts no longer provide models." };
+  }
   if (!plan.crossProvider) return { kind: "granted", plan };
   const service = (session.services as { readonly crossProviderConsent?: CrossProviderConsentService }).crossProviderConsent;
   if (service === undefined) return { kind: "consent_unavailable", reason: "No attached client can answer cross-provider consent. Continue this task yourself." };
+  const requestingPolicyRevision = policyRevision(session);
   const outcome = await service.request(session, buildCrossProviderDisclosure(plan),
     { ...options, routeProvider: plan.route.provider });
   if (outcome.kind !== "granted") return outcome;
+  // Message and assignment callers do not prepare another provider binding.
+  // Their approval must therefore revalidate authority here too.
+  if (requestingPolicyRevision !== policyRevision(session)) {
+    return { kind: "consent_unavailable", reason: "Child execution policy changed while consent was pending. Request a new child plan." };
+  }
+  if (session.services.crossProviderConsent !== service) {
+    return { kind: "consent_unavailable", reason: "The consent owner is no longer active. Request consent again." };
+  }
   const granted = withChildConsentGrant(plan, outcome.grant);
   if (!consentGrantCoversPlan(granted, service.ownerSessionId, plan.task.text,
       plan.task.attachments, service.sessionEpoch)) {
@@ -330,9 +381,21 @@ export async function authorizeChildExecutionPlan(session: Session, plan: ChildE
 }
 
 export async function assertChildExecutionPlan(session: Session, plan: ChildExecutionPlan): Promise<void> {
+  if (plan.route.provider === "agenc" || plan.destination.provider === "agenc" ||
+      plan.destination.authProfile === "managed" || plan.destination.billingSource === "managed") {
+    throw new Error("AgenC accounts no longer provide models.");
+  }
+  if (plan.routing !== undefined) {
+    assertAutomaticSelectionEnabled(session);
+    if (plan.route.provider !== currentChildProvider(session).provider) assertCrossProviderAllowed(session, plan.route.provider);
+  }
+  const taskCap = plan.budgetAllocation?.maxCostUsd;
+  if (taskCap !== undefined && (!Number.isFinite(taskCap) || taskCap < 0)) {
+    throw new Error("resume_blocked: child task has an invalid dollar allocation");
+  }
   if (plan.crossProvider) {
-    if (plan.budgetAllocation === null || !Number.isSafeInteger(plan.budgetAllocation.maxModelCalls) ||
-        plan.budgetAllocation.maxModelCalls < 1 || plan.budgetAllocation.maxModelCalls > 32) {
+    const maxModelCalls = plan.budgetAllocation?.maxModelCalls;
+    if (maxModelCalls === undefined || !Number.isSafeInteger(maxModelCalls) || maxModelCalls < 1 || maxModelCalls > 32) {
       throw new Error("resume_blocked: cross-provider plan has no bounded model-call allocation");
     }
     const service = (session.services as { readonly crossProviderConsent?: CrossProviderConsentService }).crossProviderConsent;
@@ -354,17 +417,7 @@ export async function assertChildExecutionPlan(session: Session, plan: ChildExec
   if (selected.provider !== plan.route.provider || selected.model !== plan.route.model) {
     throw new Error("child execution plan route changed");
   }
-  if (plan.route.provider === "agenc") {
-    if (plan.crossProvider) assertCrossProviderAllowed(session, plan.destination.provider);
-    if (!(buildProviderModelCatalog(childCatalogConfig(session), { includeConfiguredSelection: true })[plan.destination.provider] ?? [])
-        .includes(plan.destination.model)) {
-      throw new Error("managed child destination is no longer in the catalog");
-    }
-    const destination = await session.providerService.resolveManagedChildDestination(plan.route.model);
-    if (destination.provider !== plan.destination.provider || destination.model !== plan.destination.model) {
-      throw new Error("managed child destination changed from execution plan");
-    }
-  } else if (plan.destination.provider !== plan.route.provider || plan.destination.model !== plan.route.model) {
+  if (plan.destination.provider !== plan.route.provider || plan.destination.model !== plan.route.model) {
     throw new Error("child execution plan destination changed");
   }
   if (plan.modelInfo.slug !== plan.destination.model ||
@@ -378,6 +431,13 @@ export async function assertChildExecutionPlan(session: Session, plan: ChildExec
   const catalogEntry = resolveRegisteredModelCatalogEntry({
     provider: plan.destination.provider, model: plan.destination.model,
   });
+  if (plan.requiredCapabilities.vision && catalogEntry?.inputModalities.includes("image") !== true) {
+    throw new Error("resume_blocked: child model no longer supports image input");
+  }
+  if (plan.requiredCapabilities.contextTokens !== undefined &&
+      (catalogEntry?.contextWindow === undefined || plan.requiredCapabilities.contextTokens > catalogEntry.contextWindow * 0.95)) {
+    throw new Error("resume_blocked: child model cannot fit the required context");
+  }
   if (plan.requiredCapabilities.clientTools && plan.modelInfo.supportsToolUse === false) {
     throw new Error(`Model ${plan.destination.provider}/${plan.destination.model} cannot call client-side tools`);
   }
@@ -462,6 +522,13 @@ export function currentChildProvider(session: Session): ProviderSelection {
   };
 }
 
+function assertAutomaticSelectionEnabled(session: Session): void {
+  const policy = childProviderPolicy(session);
+  if (policy.cross_provider_enabled !== true || policy.cross_provider_auto !== true) {
+    throw new Error("Automatic child selection was disabled.");
+  }
+}
+
 export function assertCrossProviderAllowed(session: Session, provider: string): void {
   const policy = childProviderPolicy(session);
   if (policy.cross_provider_enabled !== true) {
@@ -523,6 +590,7 @@ export async function resolveChildSelection(
     }
   }
   provider ??= active.provider;
+  if (provider === "agenc") throw new Error("AgenC accounts no longer provide models.");
   model ??= session.sessionConfiguration.collaborationMode.model ?? active.model;
   if (!model) throw new Error("spawn_agent requires a model for the selected provider.");
   if (provider !== active.provider) {

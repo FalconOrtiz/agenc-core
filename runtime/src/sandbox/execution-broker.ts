@@ -1,3 +1,4 @@
+import { toolStage } from "../tools/stage-timing.js";
 import type { BoundReadOnlyCwdCapability } from "./bound-readonly-cwd.js";
 /**
  * Final process-execution boundary for commands that do not naturally pass
@@ -65,8 +66,16 @@ import {
   type SandboxPreparedSpawn,
 } from "./execution-prepared-spawn.js";
 import { resolveSessionTempRoot } from "../session/runtime-options.js";
+import { protectRemoteControlAuthority, remoteControlAuthorityPaths } from "./remote-control-protection.js";
 import { cronLockAuthorityRoots, protectCronAuthority } from "./cron-authority-protection.js";
-import { desktopAuthorityRoot, protectDesktopAuthority } from "./desktop-authority-protection.js";
+import { canonicalAuthorityPath, desktopAuthorityRoot, protectDesktopAuthority } from "./desktop-authority-protection.js";
+import { protectAgencHomeUnderWritableRoot, sandboxAgencHome } from "./agenc-home-protection.js";
+import { protectDaemonSocket } from "./daemon-socket-protection.js";
+import {
+  confineProfileToWorktree,
+  type SandboxForkOptions,
+  type WorktreeWriteConfinement,
+} from "./worktree-confinement.js";
 
 export {
   SandboxExecutionLeaseCleanupError,
@@ -131,6 +140,8 @@ export interface SandboxExecutionStatus {
     readonly reason: string;
     readonly remediation: string;
   };
+  /** The workspace policy cannot be enforced by the active fallback. */
+  readonly landlockPolicyRefusal?: string;
 }
 
 export interface SandboxSpawnCommand {
@@ -178,12 +189,14 @@ export interface SandboxExecutionBrokerLike {
   readonly sessionTempRoot: string;
   /** Zero for a root session; increments for each isolated child authority. */
   readonly forkDepth?: number;
+  /** Set for a worktree child: its commands write inside the worktree only. */
+  readonly worktreeConfinement?: WorktreeWriteConfinement;
   /** Captured operator-owned policy; reading it grants no spawn admission. */
   executionAuthority?(): SandboxExecutionBrokerAuthority;
   /** Permanent authority poison set after a lifecycle rollback cannot recover. */
   isClosedAfterLifecycleAuthorityFailure?(): boolean;
   /** Fork an independent boundary for a child session or worktree. */
-  forkForCwd(cwd: string): SandboxExecutionBrokerLike;
+  forkForCwd(cwd: string, options?: SandboxForkOptions): SandboxExecutionBrokerLike;
   forkForReadOnlyInspection?(cwd: string, deniedReadPatterns?: readonly string[]): SandboxExecutionBrokerLike;
   status(): SandboxExecutionStatus;
   assertReady(surface: SandboxExecutionSurface): SandboxExecutionStatus;
@@ -247,9 +260,11 @@ export function requiredSandboxExecutionError(
   status: SandboxExecutionStatus,
 ): SandboxExecutionError {
   return new SandboxExecutionError({
-    code: status.reason?.startsWith("probe:")
-      ? "sandbox_probe_failed"
-      : "sandbox_required_unavailable",
+    code: status.landlockPolicyRefusal !== undefined
+      ? "sandbox_policy_unexpressible"
+      : status.reason?.startsWith("probe:")
+        ? "sandbox_probe_failed"
+        : "sandbox_required_unavailable",
     surface,
     status,
   });
@@ -264,7 +279,11 @@ export interface SandboxExecutionBrokerOptions {
   readonly windowsSandboxLevel?: UnifiedExecRuntimeSandbox["windowsSandboxLevel"];
   readonly windowsSandboxPrivateDesktop?: boolean;
   readonly allowGpu?: boolean;
+  readonly allowLocalBinding?: boolean;
+  readonly persistentSession?: boolean;
   readonly permissionProfile?: PermissionProfile;
+  /** Trusted session resolver, evaluated at the broker cwd (including worktree forks). */
+  readonly sessionMemoryRoots?: (cwd: string) => readonly string[];
   readonly platform?: NodeJS.Platform;
   readonly sandboxManager?: SandboxExecutionManager;
   /** Internal lineage marker propagated by forkForCwd. */
@@ -288,9 +307,15 @@ export interface SandboxExecutionBrokerOptions {
    * browser, providers) keep the session profile.
    */
   readonly routineChildTempRoot?: string;
+  /**
+   * Set for a worktree child: its command surfaces write only inside the
+   * worktree and the temp root (see confineProfileToWorktree). Service
+   * surfaces keep the session profile, as they do for a routine run.
+   */
+  readonly worktreeConfinement?: WorktreeWriteConfinement;
 }
 
-/** Surfaces that run services, not a model's commands; a routine run leaves them as configured. */
+/** Surfaces that run services, not a model's commands; a routine run and a worktree child leave them as configured. */
 const ROUTINE_SERVICE_SURFACES: ReadonlySet<SandboxExecutionSurface> = new Set([
   "startup", "hook", "mcp_stdio", "lsp", "browser", "provider", "powershell_parser",
 ]);
@@ -300,6 +325,8 @@ export interface SandboxExecutionBrokerAuthority {
   readonly permissionProfile?: PermissionProfile;
   readonly windowsSandboxLevel: WindowsSandboxLevel;
   readonly allowGpu: boolean;
+  readonly allowLocalBinding?: boolean;
+  readonly persistentSession?: boolean;
 }
 
 const defaultSandboxManager = new SandboxManager();
@@ -546,10 +573,15 @@ export class SandboxExecutionBroker implements SandboxExecutionBrokerLike {
   >;
   readonly #windowsSandboxPrivateDesktop: boolean;
   readonly #desktopAuthorityRoot: string;
+  readonly #agencHome: string;
+  readonly #sessionMemoryRoots: SandboxExecutionBrokerOptions["sessionMemoryRoots"];
   readonly #cronAuthorityRoots: readonly string[];
   #allowGpu: boolean;
+  #allowLocalBinding: boolean;
+  #persistentSession: boolean;
   #permissionProfile: PermissionProfile | undefined;
   readonly #routineChildTempRoot: string | undefined;
+  readonly #worktreeConfinement: WorktreeWriteConfinement | undefined;
   readonly #probe: NonNullable<SandboxExecutionBrokerOptions["probe"]>;
   readonly #planLandlockPolicy: typeof planLandlockConfinement;
   #status: SandboxExecutionStatus | undefined;
@@ -571,6 +603,8 @@ export class SandboxExecutionBroker implements SandboxExecutionBrokerLike {
     this.#cwd = path.resolve(options.cwd);
     this.#env = { ...(options.env ?? process.env) };
     this.#desktopAuthorityRoot = desktopAuthorityRoot(undefined, this.#env);
+    this.#agencHome = sandboxAgencHome(undefined, this.#env);
+    this.#sessionMemoryRoots = options.sessionMemoryRoots;
     this.#cronAuthorityRoots = cronLockAuthorityRoots();
     this.#platform = options.platform ?? process.platform;
     this.#sandboxManager = options.sandboxManager ?? defaultSandboxManager;
@@ -584,6 +618,8 @@ export class SandboxExecutionBroker implements SandboxExecutionBrokerLike {
     this.#windowsSandboxPrivateDesktop =
       options.windowsSandboxPrivateDesktop ?? false;
     this.#allowGpu = options.allowGpu ?? false;
+    this.#allowLocalBinding = options.allowLocalBinding === true;
+    this.#persistentSession = options.persistentSession !== false;
     this.#permissionProfile = immutablePermissionProfile(
       options.permissionProfile,
     );
@@ -596,6 +632,12 @@ export class SandboxExecutionBroker implements SandboxExecutionBrokerLike {
     this.#routineChildTempRoot = options.routineChildTempRoot === undefined
       ? undefined
       : path.normalize(options.routineChildTempRoot);
+    this.#worktreeConfinement = options.worktreeConfinement === undefined
+      ? undefined
+      : Object.freeze({
+          worktree: path.resolve(options.worktreeConfinement.worktree),
+          checkout: path.resolve(options.worktreeConfinement.checkout),
+        });
     this.#probe = options.probe ?? probeSandboxExecutionStatus;
     this.#planLandlockPolicy =
       options.planLandlockPolicy ?? planLandlockConfinement;
@@ -623,6 +665,11 @@ export class SandboxExecutionBroker implements SandboxExecutionBrokerLike {
   /** Whether this broker belongs to a scheduled routine run. */
   get routineRun(): boolean {
     return this.#routineChildTempRoot !== undefined;
+  }
+
+  /** The worktree a child's commands write in, when this broker belongs to a worktree child. */
+  get worktreeConfinement(): WorktreeWriteConfinement | undefined {
+    return this.#worktreeConfinement;
   }
 
   get mode(): SandboxMode {
@@ -905,6 +952,8 @@ export class SandboxExecutionBroker implements SandboxExecutionBrokerLike {
         : {}),
       windowsSandboxLevel: this.#windowsSandboxLevel,
       allowGpu: this.#allowGpu,
+      ...(this.#allowLocalBinding ? { allowLocalBinding: true } : {}),
+      ...(this.#persistentSession ? {} : { persistentSession: false }),
     });
   }
 
@@ -924,6 +973,8 @@ export class SandboxExecutionBroker implements SandboxExecutionBrokerLike {
     );
     this.#windowsSandboxLevel = authority.windowsSandboxLevel;
     this.#allowGpu = authority.allowGpu;
+    this.#allowLocalBinding = authority.allowLocalBinding === true;
+    this.#persistentSession = authority.persistentSession !== false;
     this.#status = undefined;
   }
 
@@ -947,13 +998,19 @@ export class SandboxExecutionBroker implements SandboxExecutionBrokerLike {
     this.#status = undefined;
   }
 
-  forkForCwd(cwd: string): SandboxExecutionBroker {
+  forkForCwd(cwd: string, options: SandboxForkOptions = {}): SandboxExecutionBroker {
     this.#assertLifecycleAuthorityOpen("child_agent");
     const resolvedCwd = path.resolve(cwd);
+    // A descendant of a worktree child stays in that worktree unless it is
+    // given one of its own.
+    const worktreeConfinement = options.worktreeConfinement === undefined
+      ? this.#worktreeConfinement
+      : options.worktreeConfinement ?? undefined;
     return new SandboxExecutionBroker({
       mode: this.mode,
       cwd: resolvedCwd,
       env: this.#env,
+      ...(this.#sessionMemoryRoots === undefined ? {} : { sessionMemoryRoots: this.#sessionMemoryRoots }),
       sessionTempRoot: this.#sessionTempRoot,
       ...(this.#explicitLinuxHelper !== undefined
         ? { agencLinuxSandboxExe: this.#explicitLinuxHelper }
@@ -961,6 +1018,8 @@ export class SandboxExecutionBroker implements SandboxExecutionBrokerLike {
       windowsSandboxLevel: this.#windowsSandboxLevel,
       windowsSandboxPrivateDesktop: this.#windowsSandboxPrivateDesktop,
       allowGpu: this.#allowGpu,
+      ...(this.#allowLocalBinding ? { allowLocalBinding: true } : {}),
+      ...(this.#persistentSession ? {} : { persistentSession: false }),
       ...(this.#permissionProfile !== undefined
         ? {
             permissionProfile: rebasePermissionProfile(
@@ -979,6 +1038,7 @@ export class SandboxExecutionBroker implements SandboxExecutionBrokerLike {
       ...(this.#routineChildTempRoot !== undefined
         ? { routineChildTempRoot: this.#routineChildTempRoot }
         : {}),
+      ...(worktreeConfinement !== undefined ? { worktreeConfinement } : {}),
     });
   }
 
@@ -1013,19 +1073,38 @@ export class SandboxExecutionBroker implements SandboxExecutionBrokerLike {
       const target = pattern.endsWith("/**") ? pattern.slice(0, -3) : pattern;
       return { path: /[*?]/u.test(target) ? { kind: "glob" as const, pattern: target } : { kind: "path" as const, path: target }, access: "none" as const };
     });
+    // A platform probe depends on cwd, environment, platform and helper, not
+    // on the narrowed policy or mode beyond its label. A fork for this
+    // broker's own cwd reuses this broker's successful probe, which every
+    // authority change resets, instead of running bubblewrap synchronously
+    // again for each read-only inspection. Any other fork probes as before.
+    const parentStatus = this.#status;
+    const parentCwd = this.#cwd;
+    const parentEnv = this.#env;
+    const probe: NonNullable<SandboxExecutionBrokerOptions["probe"]> =
+      parentStatus?.kind === "ready" && path.resolve(cwd) === parentCwd
+        ? (options) => options.mode === "read_only" && options.cwd === parentCwd &&
+            options.platform === this.#platform &&
+            options.agencLinuxSandboxExe === this.#explicitLinuxHelper &&
+            sameEnvironment(options.env, parentEnv)
+          ? { ...parentStatus, mode: options.mode }
+          : this.#probe(options)
+        : this.#probe;
     return new SandboxExecutionBroker({
       mode: "read_only",
       cwd,
       env: this.#env,
+      ...(this.#sessionMemoryRoots === undefined ? {} : { sessionMemoryRoots: this.#sessionMemoryRoots }),
       sessionTempRoot: this.#sessionTempRoot,
       ...(this.#explicitLinuxHelper !== undefined ? { agencLinuxSandboxExe: this.#explicitLinuxHelper } : {}),
       windowsSandboxLevel: this.#windowsSandboxLevel,
       windowsSandboxPrivateDesktop: this.#windowsSandboxPrivateDesktop,
       allowGpu: false,
+      ...(this.#persistentSession ? {} : { persistentSession: false }),
       permissionProfile: { ...permissionProfile, fileSystem: { ...permissionProfile.fileSystem, entries: [...permissionProfile.fileSystem.entries, ...deniedEntries] } },
       platform: this.#platform,
       sandboxManager: this.#sandboxManager,
-      probe: this.#probe,
+      probe,
       planLandlockPolicy: this.#planLandlockPolicy,
       forkDepth: this.forkDepth + 1,
       lifecycleLeaseDrainTimeoutMs: this.#lifecycleLeaseDrainTimeoutMs,
@@ -1045,7 +1124,30 @@ export class SandboxExecutionBroker implements SandboxExecutionBrokerLike {
         ? { agencLinuxSandboxExe: this.#explicitLinuxHelper }
         : {}),
     });
-    return this.#status;
+    const host = this.#status;
+    if (
+      this.#platform !== "linux" || this.mode !== "workspace_write" ||
+      host.kind !== "ready" || host.landlockFallback === undefined
+    ) return host;
+    const profile = this.#protectedProfile();
+    const plan = this.#planLandlockPolicy({
+      fileSystem: this.#confineToWorktree("tool", profile, this.#sessionTempRoot).fileSystem,
+      sandboxPolicyCwd: this.#cwd,
+      sessionTempRoot: this.#sessionTempRoot,
+      allowNetworkForProxy: false,
+      inheritedCwd: false,
+    });
+    if (plan.kind === "ok") return host;
+    return {
+      ...host,
+      kind: "unavailable",
+      landlockPolicyRefusal: plan.reason,
+      reason: `the Landlock fallback cannot express the workspace-write policy: ${plan.reason}`,
+      remediation:
+        "Install bubblewrap and allow unprivileged user namespaces. " +
+        "In Docker, use seccomp/AppArmor settings that permit bubblewrap, or run outside the container. " +
+        host.landlockFallback.remediation,
+    };
   }
 
   assertReady(surface: SandboxExecutionSurface): SandboxExecutionStatus {
@@ -1055,9 +1157,13 @@ export class SandboxExecutionBroker implements SandboxExecutionBrokerLike {
 
   #assertReadyAfterLifecycleAdmission(
     surface: SandboxExecutionSurface,
+    allowPolicyRefusal = false,
   ): SandboxExecutionStatus {
     const status = this.status();
-    if (!this.required || status.kind === "ready") return status;
+    if (
+      !this.required || status.kind === "ready" ||
+      (allowPolicyRefusal && status.landlockPolicyRefusal !== undefined)
+    ) return status;
     throw requiredSandboxExecutionError(surface, status);
   }
 
@@ -1073,23 +1179,56 @@ export class SandboxExecutionBroker implements SandboxExecutionBrokerLike {
       !ROUTINE_SERVICE_SURFACES.has(surface);
   }
 
+  #protectedProfile(): PermissionProfile {
+    return this.#protectProfile(this.#permissionProfile ?? permissionProfileForSandboxMode(this.mode, {
+      cwd: this.#cwd,
+    }));
+  }
+
+  #protectProfile(profile: PermissionProfile): PermissionProfile {
+    // File tools write in-process. Shells must not inherit a workspace or temp
+    // grant over memory, including trusted custom/remote roots outside home.
+    for (const root of this.#sessionMemoryRoots?.(this.#cwd) ?? []) {
+      profile = protectDesktopAuthority(profile, canonicalAuthorityPath(root));
+    }
+    return protectAgencHomeUnderWritableRoot(
+      protectRemoteControlAuthority(protectDaemonSocket(protectCronAuthority(protectDesktopAuthority(
+        profile, this.#desktopAuthorityRoot,
+      ), this.#cronAuthorityRoots)), remoteControlAuthorityPaths(this.#agencHome, undefined, this.#env)),
+      this.#agencHome, this.#cwd, this.#sessionTempRoot,
+    );
+  }
+
+  /** A worktree child's command surface: its profile writes inside the worktree only. */
+  #confineToWorktree(
+    surface: SandboxExecutionSurface,
+    profile: PermissionProfile,
+    tempRoot: string,
+  ): PermissionProfile {
+    if (this.#worktreeConfinement === undefined || ROUTINE_SERVICE_SURFACES.has(surface)) {
+      return profile;
+    }
+    return confineProfileToWorktree(profile, this.#worktreeConfinement, this.#cwd, tempRoot);
+  }
+
   #runtimeSandboxAfterLifecycleAdmission(
     surface: SandboxExecutionSurface,
   ): UnifiedExecRuntimeSandbox | undefined {
     if (!this.required) return undefined;
-    const status = this.#assertReadyAfterLifecycleAdmission(surface);
-    const profile = protectCronAuthority(protectDesktopAuthority(
-      this.#permissionProfile ??
-      permissionProfileForSandboxMode(this.mode, {
-        cwd: this.#cwd,
-      }),
-      this.#desktopAuthorityRoot,
-    ), this.#cronAuthorityRoots);
+    // A spawn may tighten the session profile; its exact policy is checked
+    // immediately before launch by #preflightLandlockPlan.
+    const status = this.#assertReadyAfterLifecycleAdmission(surface, true);
+    const profile = this.#protectedProfile();
     const confined = this.#routineConfines(surface);
+    const tempRoot = confined ? this.#routineChildTempRoot! : this.#sessionTempRoot;
     return {
-      permissionProfile: confined ? confineRoutineProfile(profile) : profile,
+      permissionProfile: this.#confineToWorktree(
+        surface,
+        confined ? confineRoutineProfile(profile) : profile,
+        tempRoot,
+      ),
       sandboxPolicyCwd: this.#cwd,
-      sessionTempRoot: confined ? this.#routineChildTempRoot! : this.#sessionTempRoot,
+      sessionTempRoot: tempRoot,
       preference: "require",
       ...(status.helperPath !== undefined
         ? { agencLinuxSandboxExe: status.helperPath }
@@ -1097,6 +1236,8 @@ export class SandboxExecutionBroker implements SandboxExecutionBrokerLike {
       windowsSandboxLevel: this.#windowsSandboxLevel,
       windowsSandboxPrivateDesktop: this.#windowsSandboxPrivateDesktop,
       ...(this.#allowGpu ? { allowGpu: true } : {}),
+      ...(this.#allowLocalBinding ? { network: { allowLocalBinding: true } } : {}),
+      ...(this.#persistentSession ? {} : { persistentSession: false }),
     };
   }
 
@@ -1104,6 +1245,14 @@ export class SandboxExecutionBroker implements SandboxExecutionBrokerLike {
     surface: SandboxExecutionSurface,
     requestedCommand: SandboxSpawnCommand,
     options: SandboxPrepareSpawnOptions = {},
+  ): SandboxPreparedSpawn {
+    return toolStage("sandbox_broker", () => this.prepareSpawnTimed(surface, requestedCommand, options));
+  }
+
+  private prepareSpawnTimed(
+    surface: SandboxExecutionSurface,
+    requestedCommand: SandboxSpawnCommand,
+    options: SandboxPrepareSpawnOptions,
   ): SandboxPreparedSpawn {
     // A routine run's commands get their scratch folder inside the workspace
     // as TMPDIR: the session temp root is not writable for them.
@@ -1135,15 +1284,33 @@ export class SandboxExecutionBroker implements SandboxExecutionBrokerLike {
       // A surface may TIGHTEN its own boundary (plugin MCP servers confined
       // to their data dir) — never widen a stricter global mode, so the
       // override applies only under workspace_write.
-      const runtimeSandbox =
+      let runtimeSandbox =
         modeSandbox !== undefined &&
         command.permissionProfileOverride !== undefined &&
         this.mode === "workspace_write"
           ? {
               ...modeSandbox,
-              permissionProfile: protectCronAuthority(protectDesktopAuthority(command.permissionProfileOverride, this.#desktopAuthorityRoot), this.#cronAuthorityRoots),
+              permissionProfile: this.#confineToWorktree(
+                surface,
+                this.#protectProfile(command.permissionProfileOverride),
+                modeSandbox.sessionTempRoot,
+              ),
             }
           : modeSandbox;
+      if (runtimeSandbox !== undefined && command.additionalPermissions !== undefined &&
+          !this.#routineConfines(surface)) {
+        // A per-command grant can introduce a containing root after the base
+        // profile was protected. Inspect the final grants, but add only the
+        // reservation here; the existing transform still owns their merge.
+        runtimeSandbox = {
+          ...runtimeSandbox,
+          permissionProfile: protectAgencHomeUnderWritableRoot(
+            runtimeSandbox.permissionProfile, this.#agencHome, this.#cwd,
+            runtimeSandbox.sessionTempRoot,
+            effectivePermissionProfile(runtimeSandbox.permissionProfile, command.additionalPermissions),
+          ),
+        };
+      }
       const resolvedProgram = resolveSpawnExecutable({
         program: command.program,
         cwd: command.cwd,
@@ -1368,6 +1535,7 @@ export class SandboxExecutionBroker implements SandboxExecutionBrokerLike {
       sandboxPolicyCwd: this.#cwd,
       sessionTempRoot: runtimeSandbox.sessionTempRoot,
       allowNetworkForProxy: false,
+      allowLocalBinding: runtimeSandbox.network?.allowLocalBinding === true && effectiveProfile.network !== "enabled",
       inheritedCwd: false,
     });
     if (plan.kind === "refused") {
@@ -1603,6 +1771,12 @@ function isSpawnExecutable(candidate: string, platform: NodeJS.Platform): boolea
   }
 }
 
+function sameEnvironment(left: NodeJS.ProcessEnv, right: NodeJS.ProcessEnv): boolean {
+  const keys = Object.keys(left);
+  return keys.length === Object.keys(right).length &&
+    keys.every((key) => Object.prototype.hasOwnProperty.call(right, key) && left[key] === right[key]);
+}
+
 export function probeSandboxExecutionStatus(options: {
   readonly mode: SandboxMode;
   readonly cwd: string;
@@ -1663,7 +1837,7 @@ function probeLinuxSandbox(options: {
   readonly agencLinuxSandboxExe?: string;
 }): SandboxExecutionStatus {
   const helper = resolveTrustedLinuxSandboxExecutable(
-    options.agencLinuxSandboxExe ?? resolveDefaultLinuxSandboxExecutable(),
+    options.agencLinuxSandboxExe ?? resolveDefaultLinuxSandboxExecutable(undefined, options.env),
     options.cwd,
   );
   if (helper.error !== undefined) {
@@ -1886,12 +2060,13 @@ function executableFile(
 
 export function resolveDefaultLinuxSandboxExecutable(
   moduleUrl = import.meta.url,
+  env: NodeJS.ProcessEnv = process.env,
 ): string {
   // Dev checkouts live inside the writable workspace, which trips the
   // "helper must be outside the workspace" trust invariant enforced by
   // resolveTrustedLinuxSandboxExecutable. AGENC_LINUX_SANDBOX_EXE points at a
   // helper installed outside the workspace; packaged installs never need it.
-  const override = process.env.AGENC_LINUX_SANDBOX_EXE;
+  const override = env.AGENC_LINUX_SANDBOX_EXE;
   if (override !== undefined && override.trim() !== "") {
     return override;
   }
@@ -1947,10 +2122,20 @@ export function transformSandboxedCommand(params: SandboxSpawnCommand & {
         "sandbox isolation was required but no platform sandbox is available",
       );
     }
+    // Chromium's own sandbox cannot start inside AgenC's: macOS refuses to
+    // initialize a second sandbox (forbidden-sandbox-reinit), and the Linux
+    // sandbox has neither the setuid helper nor nested user namespaces. A
+    // browser launched inside AgenC's sandbox runs with --no-sandbox, and
+    // AgenC's sandbox is the one that confines it.
+    const sandboxedBrowser = params.browserCdp === true &&
+      (sandbox === "macos_seatbelt" || sandbox === "linux_seccomp");
+    const commandArgs = sandboxedBrowser && !params.args.includes("--no-sandbox")
+      ? ["--no-sandbox", ...params.args]
+      : params.args;
     const transformed = sandboxManager.transform({
       command: {
         program: params.program,
-        args: params.args,
+        args: commandArgs,
         cwd: params.cwd,
         env: params.env,
         ...(params.cwdCapability !== undefined ? { cwdCapability: params.cwdCapability } : {}),
@@ -1983,6 +2168,7 @@ export function transformSandboxedCommand(params: SandboxSpawnCommand & {
       windowsSandboxPrivateDesktop:
         params.runtimeSandbox.windowsSandboxPrivateDesktop ?? false,
       ...(params.runtimeSandbox.allowGpu === true ? { allowGpu: true } : {}),
+      ...(params.browserCdp === true ? { chromiumBrowser: true } : {}),
     });
     const [program, ...args] = transformed.command;
     const browserCdpOverStdio = params.browserCdp === true && sandbox === "linux_seccomp";

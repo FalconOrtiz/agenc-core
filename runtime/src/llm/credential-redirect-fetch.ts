@@ -1,4 +1,5 @@
 /** Keep provider credentials on the origin to which the request was addressed. */
+import { observeStreamTransportActivity } from "./stream-transport-activity.js";
 
 const CREDENTIAL_NAME = /(?:authorization|api[-_]?key|access[-_]?key|(?:access|auth|session|security)[-_]?token|(?:^|[-_])auth(?:$|[-_])|password|secret|signature|credential)/iu;
 const MAX_SAME_ORIGIN_REDIRECTS = 10;
@@ -30,9 +31,20 @@ export async function fetchProviderRequest(
   if (allowedOrigins !== undefined && !allowedOrigins.has(url.origin)) {
     throw new Error("Provider request to another origin was refused");
   }
-  const headers = new Headers(input instanceof Request ? input.headers : undefined);
-  new Headers(init.headers).forEach((value, name) => headers.set(name, value));
-  if (allowedOrigins === undefined && !carriesCredential(url, headers)) return fetchImpl(input, init);
+  // ProviderHttpSession already supplies normalized Headers. A known auth
+  // header proves we need the guarded path without copying and scanning them
+  // twice. Call the native method so an overridden instance method cannot
+  // hide credentials. All other inputs retain the complete merged scan.
+  const knownCredential = init.headers instanceof Headers &&
+    (Headers.prototype.has.call(init.headers, "authorization") ||
+      Headers.prototype.has.call(init.headers, "x-api-key"));
+  if (!knownCredential) {
+    const headers = new Headers(input instanceof Request ? input.headers : undefined);
+    new Headers(init.headers).forEach((value, name) => headers.set(name, value));
+    if (allowedOrigins === undefined && !carriesCredential(url, headers)) {
+      return observeStreamTransportActivity(await fetchImpl(input, init));
+    }
+  }
 
   let request: RequestInit = {
     ...(input instanceof Request ? {
@@ -52,7 +64,7 @@ export async function fetchProviderRequest(
   };
   for (let redirects = 0; ; redirects += 1) {
     const response = await fetchImpl(url, request);
-    if (response.status < 300 || response.status >= 400) return response;
+    if (response.status < 300 || response.status >= 400) return observeStreamTransportActivity(response);
     const location = response.headers.get("location");
     if (location === null) return response;
     let next: URL;

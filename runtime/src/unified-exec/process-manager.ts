@@ -1,3 +1,11 @@
+import { resolveHomeContext } from "../config/home.js";
+import { FullOutputLog, MAX_FULL_OUTPUT_LOG_BYTES, MAX_RETAINED_OUTPUT_LOGS, logOutputEnabled, reduceLogsTogether } from "./log-output.js";
+import { OneShotProcessServer, OneShotProcessServerCleanupError } from "./one-shot-process-server.js";
+import { oneShotFastModeActive } from "../one-shot-fast-mode.js";
+import { SessionSandbox, SessionSandboxCleanupError, type SessionSandboxAvailability } from "../sandbox/linux-launcher/session-sandbox.js";
+import { prepareDirectBwrapV3Plan } from "../sandbox/linux-launcher/direct-bwrap.js";
+import { protectedCreateExitCode, stopAttachedProtectedCreateMonitor, takeAttachedProtectedCreateNotice } from "../sandbox/linux-launcher/protected-create-monitor.js";
+import { prepareLinuxSandboxProbeHint } from "../sandbox/linux-launcher/probe-cache.js";
 import {
   spawn,
   type ChildProcess,
@@ -5,17 +13,23 @@ import {
 } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { closeSync, mkdirSync, openSync, readSync, statSync } from "node:fs";
-import { assertReadOnlyInspectionInvocation } from "../permissions/readonly-inspection.js";
+import {
+  assertReadOnlyInspectionInvocation,
+  assertReadOnlyShellInvocation,
+  readOnlyShellRefusal,
+  withSessionPresentationEnvironment,
+} from "../permissions/readonly-inspection.js";
 import { basename, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
-import { SandboxManager, type SandboxType } from "../sandbox/engine/index.js";
+import { networkConfigRoutesTraffic, SandboxManager, type SandboxType } from "../sandbox/engine/index.js";
 import {
   approximateTokenCount,
   maxCharsForTokens,
-  truncateHeadTail,
+  truncateHeadTailTogether,
 } from "./head-tail-buffer.js";
 import {
+  type BusyWaitWake,
   type DetachedProcessRequest,
   type ExecCommandRequest,
   type ExecCommandToolOutput,
@@ -25,6 +39,8 @@ import {
   type TerminateOwnedProcessesRequest,
   type TerminateProcessRequest,
   type UnifiedExecManagerOptions,
+  type UnifiedExecOwnerBinding,
+  type UnifiedExecOwnerLifetime,
   type UnifiedExecProcessManagerLike,
   type UnifiedExecBackgroundProcess,
   type UnifiedExecRuntimeSandbox,
@@ -33,12 +49,19 @@ import {
   type UnifiedExecStream,
   type WriteStdinRequest,
   UnifiedExecError,
+  UnifiedExecUnavailableError,
 } from "./types.js";
 import {
   assertProcessOwnerAccess,
   isProcessOwnedBy,
 } from "./process-ownership.js";
 import { buildScrubbedSpawnEnv } from "./scrub-env.js";
+import {
+  exitedSessionMessage,
+  finalOutputTail,
+  MAX_EXITED_SESSIONS,
+  type ExitedSession,
+} from "./exited-sessions.js";
 import {
   loadPty as loadRequiredPty,
   type IPty,
@@ -50,16 +73,33 @@ import {
   retainCurrentWorkspaceOperation,
 } from "../workspace/tool-operation-lifetime.js";
 import {
+  discardPreparedContainedProcessLaunch,
+  liveProcessTreeDescendants,
+  prepareContainedProcessLaunch,
+  processTreeCleanupRecheckable,
   signalProcessTree,
   spawnContainedProcess,
   terminateProcessTreeAndReport,
+  waitForContainedProcessSettlement,
 } from "../utils/supervisedProcess.js";
 import {
   commandShellArgs,
   wrapCommandForShell,
 } from "../utils/shell/commandExecution.js";
 import { withChildTempAuthority } from "../utils/subprocessEnv.js";
+import { withWritableGoBuildCache } from "./go-build-cache.js";
+import { withNetworkRetryDefaults } from "./network-retry-defaults.js";
+import { withNpmUpdateCheckWhereRecordable } from "./npm-update-check.js";
 import { resolveSessionTempRoot } from "../session/runtime-options.js";
+import type { SessionEndNotice, TakeSessionEndNoticesRequest } from "./types.js";
+import {
+  checkSessionProcesses,
+  formatSessionProcessReport,
+  type SessionProcessCheck,
+} from "./process-state.js";
+import { readOomKillCount } from "../utils/resource-limits.js";
+import { logForDiagnosticsNoPII } from "../utils/diagLogs.js";
+import { constants as osConstants } from "node:os";
 
 const DEFAULT_EXEC_YIELD_TIME_MS = 10_000;
 /**
@@ -79,7 +119,28 @@ const DEFAULT_MAX_PROCESSES = 64;
 const DEFAULT_OUTPUT_BUFFER_CHARS = 1024 * 1024;
 const TASK_OUTPUT_TAIL_CHARS = 8192;
 const MAX_COMPLETED_BACKGROUND_PROCESSES = 64;
-const SANDBOX_AUTHORITY_QUIESCE_TIMEOUT_MS = 5_000;
+/**
+ * How long a stopped command's settlement waits after SIGKILL for the last
+ * processes of its tree to exit. A process blocked in uninterruptible disk
+ * I/O accepts SIGKILL but dies only when that I/O returns. An external
+ * spinning disk that is waking up, or a slow APFS metadata read over USB,
+ * takes seconds. The old 1 s backstop closed the shell for the rest of the
+ * session in exactly that case (a `find /` killed while it read a USB hard
+ * disk). Ten seconds covers a spin-up. A process stuck for longer, such as one
+ * waiting on a macOS permission prompt, is checked again before the next
+ * command instead of holding the settlement open.
+ */
+const UNIFIED_EXEC_KILL_SETTLE_MS = 10_000;
+/**
+ * A strict close waits for a settlement that may take the kill wait plus its
+ * 500 ms TERM grace, so its own deadline sits above that.
+ */
+const MIN_SANDBOX_AUTHORITY_QUIESCE_TIMEOUT_MS = 5_000;
+const SANDBOX_AUTHORITY_QUIESCE_MARGIN_MS = 2_000;
+/** A refused command checks unproven cleanup again at most this often. */
+const CLEANUP_RECHECK_MIN_INTERVAL_MS = 1_000;
+/** How much of a command its pause notice quotes. */
+const CLEANUP_COMMAND_PREVIEW_CHARS = 60;
 const PTY_ARGV0_EXECVE_SCRIPT =
   "const [program, argv0, ...args] = process.argv.slice(1);" +
   "const execve = process.execve;" +
@@ -88,6 +149,83 @@ const PTY_ARGV0_EXECVE_SCRIPT =
   "process.exit(126);" +
   "}" +
   "execve(program, [argv0, ...args], process.env);";
+
+/**
+ * A poll of a session that has printed nothing for this long reports what
+ * its processes are doing (state, CPU time, members that exited).
+ */
+const QUIET_PROCESS_STATE_AFTER_MS = 60_000;
+/**
+ * A wait that may continue while its command is busy (`waitWhileBusy`)
+ * checks the command's processes this often after the yield passes. A
+ * command that exits ends the wait at once, so the step only bounds how late
+ * a command that stopped working is noticed.
+ */
+const BUSY_WAIT_CHECK_MS = 5_000;
+/**
+ * CPU share, in cores, that counts as still working since the previous check.
+ * Headless Chromium captures, builds and test runs used one to two cores in
+ * the recorded MPV and Superyat runs; a server waiting for requests, a
+ * `sleep` or a command waiting on the network uses close to none.
+ */
+const BUSY_WAIT_MIN_CPU_SHARE = 0.25;
+/**
+ * How long after the call started a wait that continues while its command is
+ * busy ends at the latest, leaving the command running as a session. Four
+ * minutes covered all but a few of the recorded captures and builds (most
+ * ran 30-190 s), and it keeps a provider's five-minute prompt cache warm for
+ * the next request unless the model took over a minute to produce this call;
+ * DeepSeek's disk cache is not affected either way.
+ */
+const BUSY_WAIT_MAX_MS = 240_000;
+/**
+ * Live background sessions one owner may hold. Past it a timeout stops the
+ * command again and a background start is refused: on a one-CPU container
+ * every extra job slows the agent's own commands. Ordinary yields count
+ * toward it but are never refused or stopped by it; `maxProcesses` bounds
+ * them, as before.
+ */
+const DEFAULT_MAX_BACKGROUND_SESSIONS = 8;
+/** End notices no result has carried yet, across owners; the oldest go first. */
+const MAX_PENDING_END_NOTICES = 32;
+
+/** onTimeout "background": the limit, when it passed, and whether a result said so. */
+interface TimeLimitState {
+  readonly ms: number;
+  reachedAt?: number;
+  reported: boolean;
+  readonly reached: Promise<"limit">;
+  readonly markReached: () => void;
+}
+
+function createTimeLimit(ms: number): TimeLimitState {
+  let markReached: () => void = () => {};
+  const reached = new Promise<"limit">((resolveReached) => {
+    markReached = () => resolveReached("limit");
+  });
+  const state: TimeLimitState = {
+    ms,
+    reported: false,
+    reached,
+    markReached: () => {
+      state.reachedAt ??= Date.now();
+      markReached();
+    },
+  };
+  return state;
+}
+
+/** The signal behind an exit: the exit's own, or a shell's 128+N status. */
+function exitSignalName(state: { readonly exitCode: number | null; readonly signal?: string | number | null }): string | undefined {
+  const fromNumber = (value: number): string | undefined =>
+    Object.entries(osConstants.signals).find(([, number]) => number === value)?.[0];
+  if (typeof state.signal === "string" && state.signal.length > 0) return state.signal;
+  if (typeof state.signal === "number" && state.signal > 0) return fromNumber(state.signal);
+  if (state.exitCode !== null && state.exitCode > 128 && state.exitCode < 160) {
+    return fromNumber(state.exitCode - 128);
+  }
+  return undefined;
+}
 
 type ExitState = {
   readonly exitCode: number | null;
@@ -122,11 +260,17 @@ export class ProcessOutputBuffer {
    * assert the O(pending) work is amortized rather than run on every append.
    */
   collapseCountForTest = 0;
+  /** When the process last wrote anything (creation time until it does). */
+  lastOutputAt = Date.now();
 
-  constructor(private readonly maxChars = DEFAULT_OUTPUT_BUFFER_CHARS) {}
+  /** True when the live buffer has lost pending bytes, even if a later result fits. */
+  truncated = false;
+  constructor(private readonly maxChars = DEFAULT_OUTPUT_BUFFER_CHARS, readonly fullLog?: FullOutputLog) {}
 
   append(stream: UnifiedExecStream, chunk: string): void {
     if (chunk.length === 0) return;
+    this.fullLog?.append(chunk);
+    this.lastOutputAt = Date.now();
     this.outputBytes += Buffer.byteLength(chunk);
     this.outputTail = chunk.length >= TASK_OUTPUT_TAIL_CHARS
       ? chunk.slice(-TASK_OUTPUT_TAIL_CHARS)
@@ -182,6 +326,7 @@ export class ProcessOutputBuffer {
   private collapsePending(): void {
     if (this.totalChars <= this.maxChars) return;
     this.collapseCountForTest += 1;
+    this.truncated = true;
 
     // The cap is still exceeded by pending (undrained) output. Rather than
     // dropping the most-recent unconsumed bytes wholesale (which previously
@@ -205,57 +350,27 @@ export class ProcessOutputBuffer {
       .map((chunk) => chunk.chunk)
       .join("");
 
-    // Preserve original stream order (stdout before stderr) for deterministic
-    // output; only non-empty streams participate.
-    const segments: OutputChunk[] = [];
-    if (stdoutText.length > 0) {
-      segments.push({ stream: "stdout", chunk: stdoutText });
-    }
-    if (stderrText.length > 0) {
-      segments.push({ stream: "stderr", chunk: stderrText });
-    }
-    if (segments.length === 0) return;
-    const totalLen = stdoutText.length + stderrText.length;
-
-    // Allocate the cap across streams with max-min fairness: smallest stream
-    // first, each taking an equal share of the remaining budget, with any unused
-    // share rolling forward to the larger stream(s). A proportional split would
-    // starve a tiny stderr exit-summary when stdout floods past the cap; this
-    // keeps the small stream intact (its budget == its length) and gives the
-    // overflow budget to whichever stream actually needs truncating.
-    const budgetByStream = new Map<UnifiedExecStream, number>();
-    const ordered = [...segments].sort(
-      (a, b) => a.chunk.length - b.chunk.length,
+    // The streams share the cap with max-min fairness, so a tiny stderr
+    // exit-summary survives a stdout flood. Each truncated text embeds its own
+    // `[... omitted N chars ...]` marker between the preserved head and tail,
+    // so it replaces the pending chunks directly, stdout before stderr for
+    // deterministic output; an empty stream contributes no chunk.
+    const [stdout, stderr] = (this.fullLog?.path === undefined ? truncateHeadTailTogether : reduceLogsTogether)(
+      [stdoutText, stderrText],
+      this.maxChars,
     );
-    let remainingCap = this.maxChars;
-    let remaining = ordered.length;
-    for (const segment of ordered) {
-      const share = Math.floor(remainingCap / remaining);
-      const budget = Math.min(segment.chunk.length, share);
-      budgetByStream.set(segment.stream, budget);
-      remainingCap -= budget;
-      remaining -= 1;
-    }
-
-    // truncateHeadTail embeds its own `[... omitted N chars ...]` marker inline
-    // between the preserved head and tail, so we replace the pending chunks with
-    // the per-stream truncated text directly. Clamp each budget to truncateHeadTail's
-    // own 64-char floor: passing a smaller budget would make it report a negative
-    // omitted count for a sub-64 stream (it never truncates below 64 chars anyway).
-    const replacement: OutputChunk[] = [];
-    for (const segment of segments) {
-      const budget = budgetByStream.get(segment.stream) ?? segment.chunk.length;
-      const truncated = truncateHeadTail(segment.chunk, Math.max(64, budget));
-      replacement.push({ stream: segment.stream, chunk: truncated.text });
-    }
+    const replacement: OutputChunk[] = [
+      { stream: "stdout", chunk: stdout.text },
+      { stream: "stderr", chunk: stderr.text },
+    ];
 
     this.chunks.length = this.consumedIndex;
-    this.chunks.push(...replacement);
-    const replacementChars = replacement.reduce(
-      (sum, chunk) => sum + chunk.chunk.length,
-      0,
-    );
-    this.totalChars = this.totalChars - totalLen + replacementChars;
+    this.chunks.push(...replacement.filter((chunk) => chunk.chunk.length > 0));
+    this.totalChars +=
+      stdout.text.length +
+      stderr.text.length -
+      stdoutText.length -
+      stderrText.length;
   }
 }
 
@@ -337,6 +452,7 @@ interface ProcessEntry {
   readonly runtimeSandbox?: UnifiedExecRuntimeSandbox;
   /** Conversation/agent that started this process (TOOL-01 isolation). */
   readonly ownerId?: string;
+  readonly ownerLifetime?: OwnerLifetimeState;
   readonly startedAt: number;
   readonly output: ProcessOutputBuffer;
   readonly stored: StoredProcess;
@@ -350,6 +466,8 @@ interface ProcessEntry {
   endedAt?: number;
   stopPromise?: Promise<void>;
   cleanupFailure?: Error;
+  /** Members the failed cleanup proof last saw alive, for the pause notice. */
+  cleanupSurvivors?: readonly number[];
   hardTimeout?: NodeJS.Timeout;
   hardTimeoutExpired?: boolean;
   /**
@@ -358,9 +476,79 @@ interface ProcessEntry {
    * server &` that vanished is explained and pointed at `detach: true`.
    */
   residualProcessesTerminated?: boolean;
+  residualProcessesObserved?: boolean;
+  commandOutcome?: "aborted" | "unavailable";
   // gaphunt3 #44: removes the upstream-abort listener attached to the (long-lived,
   // session-scoped) source signal so it is cleaned up on normal exit, not only on abort.
   detachUpstreamAbort?: () => void;
+  /** onTimeout "background": the time limit that leaves the command running. */
+  timeLimit?: TimeLimitState;
+  /**
+   * The timeout passed with the owner at its background-session limit, so
+   * the command was stopped as a hard timeout; the limit it met.
+   */
+  timeoutStoppedAtSessionLimit?: number;
+  /** A model-facing result showed this session's exit: no end notice is due. */
+  endReported?: boolean;
+  /** The cgroup OOM-kill count when the session went to the background (Linux). */
+  oomKillsWhenBackgrounded?: number;
+  /** The last quiet-poll process check, for CPU deltas and exited members. */
+  processCheck?: SessionProcessCheck;
+  /** The slot this background start holds until it is a live session. */
+  backgroundReservation?: BackgroundStartReservation;
+  /**
+   * Started with `startInBackground` (exec_command `background: true`): the
+   * model asked for control back while it runs, so its polls keep their
+   * yield instead of waiting while it is busy.
+   */
+  startedInBackground?: boolean;
+}
+
+/** A background start's slot, held from admission until it is a live session or has failed. */
+interface BackgroundStartReservation {
+  readonly ownerId: string | undefined;
+}
+
+/**
+ * Where a wait that may continue while its command is busy measures CPU from:
+ * the command's processes and their CPU time when the wait started (none for
+ * a command it just spawned), and when that was (performance.now()).
+ */
+interface BusyWaitStart {
+  readonly kind: "exec" | "poll";
+  readonly baseline: SessionProcessCheck;
+  readonly baselineAt: number;
+  /** Ends the wait early with the command still running (`busyWaitWake`). */
+  readonly wake?: () => BusyWaitWake;
+}
+
+/** How one busy wait went, for its diagnostics line. */
+interface BusyWaitTrace {
+  reason?: "exit" | "idle" | "cap" | "limit" | "stopped" | "woken" | "no_reader" | "root_gone" | "no_command";
+  wokenBy?: string;
+  /** CPU share in cores at each check, rounded to 0.01. */
+  readonly shares: number[];
+}
+
+/** An ended background session whose notice no result has carried yet. */
+interface PendingEndNotice {
+  readonly entry: ProcessEntry;
+  readonly notice: SessionEndNotice;
+}
+
+interface OwnerLifetimeState {
+  readonly ownerId: string;
+  readonly children: Set<OwnerLifetimeState>;
+  activeBinding?: OwnerBindingState;
+  closing: boolean;
+  closed: boolean;
+  closeTask?: Promise<void>;
+}
+
+interface OwnerBindingState {
+  readonly lifetime: OwnerLifetimeState;
+  active: boolean;
+  closeTask?: Promise<void>;
 }
 
 declare const unifiedExecSandboxAuthorityQuiesceBrand: unique symbol;
@@ -403,6 +591,30 @@ function normalizeOwnerId(ownerId: string | undefined): string | undefined {
   const trimmed = ownerId?.trim() ?? "";
   return trimmed.length > 0 ? trimmed : undefined;
 }
+
+/**
+ * A verified read-only inspection keeps its own persistent namespace. Its
+ * no-write, no-network launch policy is part of the namespace key, so sharing
+ * the shell's slot would rebuild a namespace on every switch between the two.
+ * A read-only command line runs with the session environment rather than an
+ * inspection's fixed one, so it has a third slot for the same reason.
+ */
+type SessionSandboxSlot = "shell" | "inspection" | "inspection-shell";
+function sessionSandboxKey(ownerId: string | undefined, slot: SessionSandboxSlot, index = 0): string {
+  const base = slot === "shell" ? ownerId ?? "" : `${ownerId ?? ""}\u0000${slot}`;
+  return index === 0 ? base : `${base}\u0000#${index}`;
+}
+/** Every session sandbox key of one owner: its shell, read-only slots and their pool members. */
+function isOwnerSessionSandboxKey(key: string, ownerId: string | undefined): boolean {
+  const owner = ownerId ?? "";
+  return key === owner || key.startsWith(`${owner}\u0000`);
+}
+/**
+ * Warm namespaces per read-only slot. Read-only calls from one response run
+ * side by side; each takes an idle warm namespace instead of a cold
+ * per-command launch. Workspace-write commands run one at a time and keep one.
+ */
+const READ_ONLY_SESSION_SANDBOX_POOL = 3;
 
 function makeDeferredExit(): {
   readonly promise: Promise<ExitState>;
@@ -467,17 +679,36 @@ function createResult(params: {
   readonly timedOut: boolean;
   readonly maxOutputTokens?: number;
   readonly residualProcessesTerminated?: boolean;
+  readonly residualProcessesObserved?: boolean;
+  readonly commandOutcome?: "aborted" | "unavailable";
   readonly detached?: {
     readonly pid?: number;
     readonly logPath: string;
   };
+  readonly timeoutBackgroundedMs?: number;
+  readonly timeoutStoppedAtSessionLimit?: number;
+  readonly processState?: string;
+  readonly logMode?: boolean;
+  readonly fullLogPath?: string;
+  readonly fullLogTruncated?: boolean;
+  readonly bufferTruncated?: boolean;
 }): ExecCommandToolOutput {
-  const maxChars = maxCharsForTokens(params.maxOutputTokens);
-  const stdout = truncateHeadTail(params.stdout, maxChars);
-  const stderr = truncateHeadTail(params.stderr, maxChars);
+  // max_output_tokens bounds the whole result, so stdout and stderr share it.
+  const budget = params.logMode === true && params.exitCode === 0
+    ? Math.min(maxCharsForTokens(params.maxOutputTokens), 8_000)
+    : maxCharsForTokens(params.maxOutputTokens);
+  const savedNote = params.logMode === true
+    ? params.fullLogPath === undefined ? "\n[full output log unavailable]" : params.fullLogTruncated ? `\n[output log (first ${MAX_FULL_OUTPUT_LOG_BYTES} bytes): ${params.fullLogPath}]` : `\n[full output: ${params.fullLogPath}]`
+    : "";
+  const reducer = params.logMode === true && params.fullLogPath !== undefined ? reduceLogsTogether : truncateHeadTailTogether;
+  const [stdout, stderr] = reducer(
+    [params.stdout, params.stderr],
+    params.logMode === true ? Math.max(128, budget - savedNote.length) : budget,
+  );
+  const reduced = stdout.truncated || stderr.truncated || (params.logMode === true && params.bufferTruncated === true);
   const output = [stdout.text, stderr.text]
     .filter((part) => part.length > 0)
-    .join("");
+    .join("") + (reduced ? savedNote : "");
   const originalText = `${params.stdout}${params.stderr}`;
   return {
     output,
@@ -491,11 +722,17 @@ function createResult(params: {
     durationMs: params.durationMs,
     wall_time_seconds: params.durationMs / 1000,
     timedOut: params.timedOut,
-    truncated: stdout.truncated || stderr.truncated,
+    truncated: reduced,
     original_token_count: approximateTokenCount(originalText),
     ...(params.residualProcessesTerminated === true
       ? { residual_processes_terminated: true }
       : {}),
+    ...(params.residualProcessesObserved === true ? { residual_processes_observed: true } : {}),
+    ...(params.commandOutcome === undefined ? {} : { command_outcome: params.commandOutcome }),
+    ...(params.timeoutBackgroundedMs === undefined ? {} : { timeout_backgrounded_ms: params.timeoutBackgroundedMs }),
+    ...(params.timeoutStoppedAtSessionLimit === undefined
+      ? {} : { timeout_stopped_at_session_limit: params.timeoutStoppedAtSessionLimit }),
+    ...(params.processState === undefined ? {} : { process_state: params.processState }),
     ...(params.detached !== undefined
       ? {
           detached: true,
@@ -524,29 +761,219 @@ function readFileHead(path: string, limitBytes: number): string {
   }
 }
 
+/** The first line of an error message, bounded, for a pause notice. */
+function firstLine(error: Error | undefined): string {
+  const line = (error?.message ?? "").split(/\r?\n/u, 1)[0]!.trim();
+  return line.length > 200 ? `${line.slice(0, 197)}...` : line;
+}
+
+/** "the command `ls` (session 6)", for the commands whose cleanup is unproven. */
+function describeUnprovenCommands(entries: readonly { readonly processId: number; readonly command: string }[]): string {
+  if (entries.length === 0) return "an earlier command";
+  const described = entries.slice(0, 2).map((entry) => {
+    const command = entry.command.replace(/\s+/gu, " ").trim();
+    const preview = command.length > CLEANUP_COMMAND_PREVIEW_CHARS
+      ? `${command.slice(0, CLEANUP_COMMAND_PREVIEW_CHARS - 3)}...`
+      : command;
+    return `the command \`${preview}\` (session ${entry.processId})`;
+  });
+  const more = entries.length > 2 ? ` and ${entries.length - 2} more` : "";
+  return `${described.join(" and ")}${more}`;
+}
+
 export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike {
   readonly maxTimeoutMs: number;
   private readonly cwd: string;
   private readonly env?: Record<string, string>;
   private readonly baseEnv: Readonly<Record<string, string | undefined>>;
   private readonly sessionTempRoot: string;
-  private readonly shellPath: string;
+  private readonly outputLogs = new Map<FullOutputLog, string | undefined>();
+
+  private createOutputLog(ownerId: string | undefined): FullOutputLog | undefined {
+    try {
+      // The broker protects AgenC home even when a workspace or TMPDIR grant
+      // contains it. Child command environment overrides never choose this root.
+      const log = new FullOutputLog(resolveHomeContext(this.baseEnv).path);
+      this.outputLogs.set(log, ownerId);
+      return log;
+    } catch { return undefined; }
+  }
+
+  private disposeOutputLogs(ownerId?: string): void {
+    for (const [log, owner] of this.outputLogs) {
+      if (ownerId !== undefined && owner !== ownerId) continue;
+      log.dispose();
+      this.outputLogs.delete(log);
+    }
+  }
+
+  private pruneOutputLogs(): void {
+    const retained = [...this.outputLogs.keys()].filter(log => log.isClosed && log.wasReferenced);
+    for (const log of retained.slice(0, Math.max(0, retained.length - MAX_RETAINED_OUTPUT_LOGS))) {
+      log.dispose();
+      this.outputLogs.delete(log);
+    }
+  }
+  /** Shell used when a request names none. */
+  readonly shellPath: string;
+
+  /**
+   * Whether commands inherit shell startup hooks: BASH_ENV/ENV files, exported functions
+   * (BASH_FUNC_*) or SHELLOPTS/BASHOPTS. With any of them a command name no longer proves which
+   * program or function runs.
+   */
+  shellStartupHooksPresent(): boolean {
+    // The same merged environment commands spawn with (base plus configured overrides).
+    const env = buildEnv(this.baseEnv, this.env);
+    return Object.keys(env).some(name =>
+      name === "BASH_ENV" || name === "ENV" || name === "SHELLOPTS" || name === "BASHOPTS" || name.startsWith("BASH_FUNC_"));
+  }
+
+  /**
+   * Why a read-only command line cannot run through this manager's shell, or
+   * undefined when it can: the shell must be a system-owned POSIX sh-family
+   * executable, and startup hooks must not redefine the commands the
+   * classification saw.
+   */
+  private readOnlyShellRefusal(): string | undefined {
+    if (this.shellStartupHooksPresent()) return "shell startup hooks can redefine commands";
+    return readOnlyShellRefusal(this.shellPath);
+  }
+
+  readOnlyShellAvailable(): boolean {
+    return this.readOnlyShellRefusal() === undefined;
+  }
   private readonly commandWrapperArgv: readonly string[];
   private readonly maxProcesses: number;
   private readonly sandboxManager: UnifiedExecSandboxManager;
   private readonly sandboxAuthorityQuiesceTimeoutMs: number;
+  private readonly processTreeKillWaitMs: number;
+  private readonly prepareContainedLaunches: boolean;
+  private readonly oneShotServers = new Map<string, OneShotProcessServer>();
+  private oneShotServerFor(ownerId?: string): OneShotProcessServer {
+    const key = ownerId ?? "";
+    let server = this.oneShotServers.get(key);
+    if (!server) { server = new OneShotProcessServer(); this.oneShotServers.set(key, server); }
+    return server;
+  }
+  /** Start only the empty containment boundary; command admission still happens in execCommand. */
+  async prepareOneShotCommandBoundary(ownerId: string | undefined, ownerBinding: UnifiedExecOwnerBinding | undefined, signal?: AbortSignal): Promise<void> {
+    if (ownerId === undefined || !oneShotFastModeActive(ownerId) || process.platform !== "linux") return;
+    const generation = this.sandboxAuthorityGeneration;
+    const validate = (): void => {
+      this.assertSandboxAuthorityAdmission(generation);
+      this.assertOwnerAdmission(ownerId, ownerBinding);
+      signal?.throwIfAborted();
+    };
+    validate();
+    await this.oneShotServerFor(ownerId).prepare(this.cwd, validate, signal);
+    validate();
+  }
+
+  private readonly sessionSandboxes = new Map<string, SessionSandbox>();
+  // Retain failed startup admission across policy drains, Stop and opt-out.
+  // Only closing the owner lifetime (or disposing this manager) resets it.
+  private readonly sessionSandboxAvailability = new Map<string, SessionSandboxAvailability>();
+  private sessionSandboxFor(ownerId: string | undefined, slot: SessionSandboxSlot, index = 0): SessionSandbox {
+    const key = sessionSandboxKey(ownerId, slot, index);
+    let sandbox = this.sessionSandboxes.get(key);
+    if (!sandbox) {
+      // Pool members share their slot's startup availability.
+      const availabilityKey = sessionSandboxKey(ownerId, slot);
+      let availability = this.sessionSandboxAvailability.get(availabilityKey);
+      if (!availability) { availability = { startupFailed: false }; this.sessionSandboxAvailability.set(availabilityKey, availability); }
+      sandbox = new SessionSandbox(availability); this.sessionSandboxes.set(key, sandbox);
+    }
+    return sandbox;
+  }
+  /** Namespaces a launch is starting in; a concurrent launch takes another one. */
+  private readonly sessionSandboxesInUse = new Set<SessionSandbox>();
+  private readonly maxBackgroundSessions: number;
+  private readonly quietProcessStateAfterMs: number;
+  private readonly busyWaitCheckMs: number;
+  private readonly busyWaitMaxMs: number;
+  /** Background starts admitted and not yet live sessions (see execCommand). */
+  private readonly backgroundStartReservations = new Set<BackgroundStartReservation>();
+  private pendingEndNotices: PendingEndNotice[] = [];
+  /**
+   * Run in an idle warm namespace of the slot: the first pool member that is
+   * neither running a command nor taken by a concurrent launch. A member that
+   * declines (policy or startup) sends the command to the per-command
+   * launcher, as does a pool with every member busy.
+   */
+  private async spawnInSessionSandbox(
+    ownerId: string | undefined,
+    slot: SessionSandboxSlot,
+    input: { readonly program: string; readonly args: readonly string[]; readonly cwd: string; readonly env: Record<string, string> },
+    validateAdmission: () => void,
+    signal: AbortSignal | undefined,
+  ): Promise<ChildProcessWithoutNullStreams | undefined> {
+    const members = slot === "shell" ? 1 : READ_ONLY_SESSION_SANDBOX_POOL;
+    for (let index = 0; index < members; index += 1) {
+      const sandbox = this.sessionSandboxFor(ownerId, slot, index);
+      if (sandbox.busy || this.sessionSandboxesInUse.has(sandbox)) continue;
+      this.sessionSandboxesInUse.add(sandbox);
+      try {
+        return await sandbox.spawn(input, validateAdmission, signal);
+      } finally {
+        this.sessionSandboxesInUse.delete(sandbox);
+      }
+    }
+    return undefined;
+  }
+  private async closeSessionSandboxes(): Promise<void> {
+    const outcomes = await Promise.allSettled([this.sessionSandboxes, this.oneShotServers].flatMap(map =>
+      [...map.entries()].map(async ([key, server]) => {
+        await server.close();
+        if (map.get(key) === server) map.delete(key);
+      })));
+    const failures = outcomes.flatMap(outcome => outcome.status === "rejected" ? [outcome.reason] : []);
+    if (failures.length) throw new AggregateError(failures, "session sandbox cleanup is unproven");
+  }
   private nextProcessId = 1;
   private readonly processes = new Map<number, ProcessEntry>();
   private readonly completedBackgroundProcesses = new Map<string, UnifiedExecBackgroundProcess>();
+  /**
+   * How each session this manager released after its exit ended, by session
+   * id (ids are never reused). A later poll or write gets the exit status and
+   * the final output in plain words instead of `Unknown process id`: in tb4h
+   * music-harmony (2026-11-06) a model polled an exited session three times,
+   * got that error each time, and a repeat refusal of the same poll later
+   * ended its turn.
+   */
+  private readonly exitedSessions = new Map<number, ExitedSession>();
   private sandboxAuthorityGeneration = 0;
   private sandboxAuthorityQuiesced = false;
+  /** The first cleanup failure since admission last opened; set means closed. */
   private sandboxAuthorityCleanupFailure: Error | undefined;
+  /**
+   * Commands whose process-tree cleanup was not proven: their settlement
+   * proof failed, or a strict close stopped waiting for it. While any is left,
+   * admission stays closed. `recheckCleanupAdmission` runs the same proof again
+   * and removes each one it proves.
+   */
+  private readonly unprovenCleanupEntries = new Set<ProcessEntry>();
+  /** A failure no later proof can clear (a sandbox teardown, a lost snapshot). */
+  private permanentCleanupFailure: Error | undefined;
+  private cleanupRecheck: Promise<void> | undefined;
+  private lastCleanupRecheckAt = Number.NEGATIVE_INFINITY;
+  private admissionResumedNotice: string | undefined;
+  private durableCloseTask: Promise<void> | undefined;
+  private durableCloseStarted = false;
+  private readonly ownerLifetimes = new Map<string, OwnerLifetimeState>();
+  private readonly ownerBindings = new WeakMap<UnifiedExecOwnerBinding, OwnerBindingState>();
   private activeSandboxAuthorityQuiesce:
     | UnifiedExecSandboxAuthorityQuiesceToken
     | undefined;
 
   constructor(options: UnifiedExecManagerOptions = {}) {
     this.cwd = options.cwd ?? process.cwd();
+    this.maxBackgroundSessions = Math.max(0, Math.floor(
+      options.maxBackgroundSessions ?? DEFAULT_MAX_BACKGROUND_SESSIONS,
+    ));
+    this.quietProcessStateAfterMs = options.quietProcessStateAfterMs ?? QUIET_PROCESS_STATE_AFTER_MS;
+    this.busyWaitCheckMs = Math.max(1, options.busyWaitCheckMs ?? BUSY_WAIT_CHECK_MS);
+    this.busyWaitMaxMs = options.busyWaitMaxMs ?? BUSY_WAIT_MAX_MS;
     this.env = options.env === undefined
       ? undefined
       : Object.freeze({ ...options.env });
@@ -560,9 +987,23 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
     this.maxTimeoutMs = options.maxTimeoutMs ?? Number.POSITIVE_INFINITY;
     this.maxProcesses = options.maxProcesses ?? DEFAULT_MAX_PROCESSES;
     this.sandboxManager = options.sandboxManager ?? new SandboxManager();
+    this.processTreeKillWaitMs =
+      options.processTreeKillWaitMs ?? UNIFIED_EXEC_KILL_SETTLE_MS;
+    if (
+      !Number.isFinite(this.processTreeKillWaitMs) ||
+      this.processTreeKillWaitMs <= 0
+    ) {
+      throw new Error(
+        "unified exec process-tree kill wait must be finite and positive",
+      );
+    }
     this.sandboxAuthorityQuiesceTimeoutMs =
       options.sandboxAuthorityQuiesceTimeoutMs ??
-      SANDBOX_AUTHORITY_QUIESCE_TIMEOUT_MS;
+      Math.max(
+        MIN_SANDBOX_AUTHORITY_QUIESCE_TIMEOUT_MS,
+        this.processTreeKillWaitMs + SANDBOX_AUTHORITY_QUIESCE_MARGIN_MS,
+      );
+    this.prepareContainedLaunches = options.prepareContainedLaunches === true;
     if (
       !Number.isFinite(this.sandboxAuthorityQuiesceTimeoutMs) ||
       this.sandboxAuthorityQuiesceTimeoutMs <= 0
@@ -613,6 +1054,7 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
         errors.push(result.reason);
       }
     }
+    try { await this.closeSessionSandboxes(); } catch (error) { errors.push(error); }
     if (errors.length === 0) return;
     const primary = errors[0];
     const failure = new AggregateError(
@@ -644,7 +1086,10 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
   async execCommand(
     request: ExecCommandRequest,
   ): Promise<ExecCommandToolOutput> {
+    // Only while paused: an open manager admits synchronously, before any await.
+    if (this.sandboxAuthorityCleanupFailure !== undefined) await this.recheckUnprovenCleanup(false);
     const sandboxAuthorityGeneration = this.assertSandboxAuthorityAdmission();
+    this.assertOwnerAdmission(request.ownerId, request.ownerBinding);
     if (request.cmd.trim().length === 0) {
       throw new UnifiedExecError(
         "missing_command",
@@ -658,6 +1103,40 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
         `too many live unified exec processes (${this.processes.size}/${this.maxProcesses})`,
       );
     }
+    let reservation: BackgroundStartReservation | undefined;
+    if (request.startInBackground === true) {
+      const ownerId = normalizeOwnerId(request.ownerId);
+      const live = this.liveBackgroundSessionCount(ownerId);
+      if (live >= this.maxBackgroundSessions) {
+        throw new UnifiedExecError(
+          "process_limit",
+          `This command has not started: ${live} background sessions of this conversation are still running, ` +
+            "the limit. Stop one with kill_process (list_processes shows them) or wait for one to end.",
+        );
+      }
+      // Admission is synchronous, but a start becomes a session only after it
+      // has spawned and waited: its slot is held from here, so a concurrent
+      // start cannot take the same last slot.
+      reservation = { ownerId };
+      this.backgroundStartReservations.add(reservation);
+    }
+    try {
+      return await this.launchCommand(request, sandboxAuthorityGeneration, reservation);
+    } finally {
+      if (reservation !== undefined) this.backgroundStartReservations.delete(reservation);
+    }
+  }
+
+  /**
+   * execCommand after admission: spawn, wait up to the yield, and return the
+   * result or a live session. A held background-start slot passes to the
+   * session when the command is still running at the end of the wait.
+   */
+  private async launchCommand(
+    request: ExecCommandRequest,
+    sandboxAuthorityGeneration: number,
+    reservation: BackgroundStartReservation | undefined,
+  ): Promise<ExecCommandToolOutput> {
     const tty = request.tty === true;
     if (tty && hasCurrentWorkspaceOperationLifetime()) {
       throw new UnifiedExecError(
@@ -666,8 +1145,24 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
       );
     }
 
+    const direct = request.directInvocation;
+    if (direct !== undefined && (request.tty === true || request.login === true || request.shell !== undefined || request.runtimeSandbox !== direct.runtimeSandbox)) {
+      throw new UnifiedExecError("create_process", "Read-only direct execution cannot use shell options or a different sandbox");
+    }
+    const readOnlyShell = request.readOnlyShell;
+    if (readOnlyShell !== undefined) {
+      if (direct !== undefined || request.tty === true || request.login === true || request.shell !== undefined ||
+          request.runtimeSandbox !== readOnlyShell.runtimeSandbox || request.cmd !== readOnlyShell.command ||
+          (request.workdir !== undefined && resolve(request.workdir) !== resolve(readOnlyShell.cwd))) {
+        throw new UnifiedExecError("create_process", "A read-only command line cannot change its command, cwd, shell options or sandbox");
+      }
+      assertReadOnlyShellInvocation(readOnlyShell);
+      const refusal = this.readOnlyShellRefusal();
+      if (refusal !== undefined) throw new UnifiedExecError("create_process", `A read-only command line cannot run here: ${refusal}`);
+    }
+
     const processId = this.allocateProcessId();
-    const cwd = resolve(request.workdir ?? this.cwd);
+    const cwd = resolve(readOnlyShell?.cwd ?? request.workdir ?? this.cwd);
     const shell = resolveShell(request.shell, this.shellPath);
     const command = wrapCommandForShell(
       shell,
@@ -675,26 +1170,28 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
       request.cmd,
     );
     const args = commandShellArgs(shell, command, request.login === true);
-    const direct = request.directInvocation;
-    if (direct !== undefined && (request.tty === true || request.login === true || request.shell !== undefined || request.runtimeSandbox !== direct.runtimeSandbox)) {
-      throw new UnifiedExecError("create_process", "Read-only direct execution cannot use shell options or a different sandbox");
-    }
+    const sessionEnv = buildEnv(this.baseEnv, this.env);
     const spawnCommand = this.buildSpawnCommand({
       program: direct?.program ?? shell,
       args: direct?.args ?? args,
       cwd: direct?.cwd ?? cwd,
-      env: direct?.env ?? buildEnv(this.baseEnv, this.env),
+      // An inspection keeps its fixed environment apart from the session's
+      // locale and display settings; a read-only command line runs with the
+      // session environment, as the ordinary path would.
+      env: direct === undefined ? sessionEnv : withSessionPresentationEnvironment(direct.env, sessionEnv),
       ...(request.runtimeSandbox !== undefined
         ? { runtimeSandbox: request.runtimeSandbox }
         : {}),
     });
     const startedAt = Date.now();
+    const spawnedAtMonotonic = performance.now();
     const callId = request.callId ?? `exec-${processId}`;
     const ownerId =
       typeof request.ownerId === "string" && request.ownerId.trim().length > 0
         ? request.ownerId.trim()
         : undefined;
     if (direct !== undefined) assertReadOnlyInspectionInvocation(direct);
+    if (readOnlyShell !== undefined) assertReadOnlyShellInvocation(readOnlyShell);
     const entry = await this.spawnProcess({
       processId,
       callId,
@@ -710,11 +1207,21 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
         ? { argv0: spawnCommand.argv0 }
         : {}),
       ...(ownerId !== undefined ? { ownerId } : {}),
+      ...(request.ownerBinding !== undefined ? { ownerBinding: request.ownerBinding } : {}),
       tty,
+      // A verified native read-only invocation launches like a shell command:
+      // direct bubblewrap under native containment, or a warm namespace of
+      // its own. The planner still declines unsupported profiles and changed
+      // executable, mount or lifecycle identities; the namespace key carries
+      // the invocation's no-write, no-network policy.
+      allowDirectBwrap: this.commandWrapperArgv.length === 0,
+      sessionSlot: direct !== undefined ? "inspection" : readOnlyShell !== undefined ? "inspection-shell" : "shell",
       startedAt,
       signal: request.__abortSignal,
       sandboxAuthorityGeneration,
     });
+    if (reservation !== undefined) entry.backgroundReservation = reservation;
+    if (request.startInBackground === true) entry.startedInBackground = true;
     const releaseWorkspaceOperation = retainCurrentWorkspaceOperation();
     void entry.exitPromise.then(
       releaseWorkspaceOperation,
@@ -736,8 +1243,22 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
         ? Math.min(request.timeoutMs, this.maxTimeoutMs)
         : null;
     if (explicitTimeoutMs !== null) {
+      // onTimeout "background": the limit ends the wait, not the command.
+      // The command stays in its containment as a tracked session; only the
+      // owner's background-session limit turns the limit back into a kill.
+      if (request.onTimeout === "background") entry.timeLimit = createTimeLimit(explicitTimeoutMs);
       entry.hardTimeout = setTimeout(() => {
         if (entry.exitState !== null) return;
+        if (entry.timeLimit !== undefined) {
+          // A stop already asked for (kill_process, an abort) proceeds as is.
+          if (entry.stopRequested) return;
+          const live = this.liveBackgroundSessionCount(entry.ownerId, entry);
+          if (live < this.maxBackgroundSessions) {
+            entry.timeLimit.markReached();
+            return;
+          }
+          entry.timeoutStoppedAtSessionLimit = live;
+        }
         entry.hardTimeoutExpired = true;
         this.forceTerminate(entry);
       }, explicitTimeoutMs);
@@ -749,6 +1270,18 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
       signal: request.__abortSignal,
       maxOutputTokens: request.max_output_tokens,
       onProgress: request.__onProgress,
+      // Every process of a new command started after the spawn: the CPU it
+      // used up to the yield all counts.
+      ...(request.waitWhileBusy === true && !tty && request.startInBackground !== true
+        ? {
+            busyWait: {
+              kind: "exec" as const,
+              baseline: { cpuSeconds: 0, members: new Map() },
+              baselineAt: spawnedAtMonotonic,
+              ...(request.busyWaitWake !== undefined ? { wake: request.busyWaitWake } : {}),
+            },
+          }
+        : {}),
     });
     request.observer?.onEnd?.({
       callId,
@@ -771,6 +1304,10 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
       return collected;
     }
     entry.backgrounded = true;
+    // A live session now, counted as one: its held start slot is released.
+    if (reservation !== undefined) this.backgroundStartReservations.delete(reservation);
+    // The baseline for the end notice's out-of-memory flag (Linux cgroups).
+    entry.oomKillsWhenBackgrounded = readOomKillCount();
     return {
       ...collected,
       process_id: processId,
@@ -791,7 +1328,10 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
   async startDetachedProcess(
     request: DetachedProcessRequest,
   ): Promise<ExecCommandToolOutput> {
+    // Only while paused: an open manager admits synchronously, before any await.
+    if (this.sandboxAuthorityCleanupFailure !== undefined) await this.recheckUnprovenCleanup(false);
     this.assertSandboxAuthorityAdmission();
+    this.assertOwnerAdmission(request.ownerId, request.ownerBinding);
     if (request.cmd.trim().length === 0) {
       throw new UnifiedExecError(
         "missing_command",
@@ -923,18 +1463,47 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
   }
 
   async writeStdin(request: WriteStdinRequest): Promise<ExecCommandToolOutput> {
+    // Only while paused: an open manager admits synchronously, before any await.
+    if (this.sandboxAuthorityCleanupFailure !== undefined) await this.recheckUnprovenCleanup(false);
     this.assertSandboxAuthorityAdmission();
     const entry = this.processes.get(request.session_id);
+    const input = request.chars ?? "";
+    const bindingState = request.ownerBinding === undefined
+      ? undefined : this.ownerBindings.get(request.ownerBinding);
+    const collectingClosedOutput = input.length === 0 && entry?.exitState != null &&
+      bindingState?.closeTask !== undefined && bindingState.lifetime.closed &&
+      bindingState.lifetime === entry.ownerLifetime;
+    if (!collectingClosedOutput) this.assertOwnerAdmission(request.ownerId, request.ownerBinding);
     if (!entry) {
+      const exited = this.exitedSessions.get(request.session_id);
+      if (
+        exited !== undefined &&
+        isProcessOwnedBy({ entryOwnerId: exited.ownerId, requestOwnerId: request.ownerId })
+      ) {
+        throw new UnifiedExecError(
+          "session_exited",
+          exitedSessionMessage(request.session_id, exited, input.length > 0 ? "write" : "poll"),
+        );
+      }
       throw new UnifiedExecError(
         "unknown_process",
         `Unknown process id ${request.session_id}`,
       );
     }
     enforceOwnerAccess(entry, request.ownerId);
-    const input = request.chars ?? "";
+    if (entry.ownerLifetime !== undefined &&
+        bindingState?.lifetime !== entry.ownerLifetime &&
+        (entry.exitState === null || input.length > 0)) {
+      throw new UnifiedExecError("owner_denied", "process belongs to a different exec lifetime");
+    }
+    // A current same-owner binding may collect settled output from a prior
+    // generation. It cannot write stdin or control a prior live process.
+    // Output polling observes an already-approved process after owner/lifetime
+    // checks above; it neither launches a command nor writes to its stdin.
+    // Requiring the launch profile here forced another escalation just to read
+    // a local server's output. Input still needs the compatible profile.
     if (
-      request.runtimeSandbox !== undefined &&
+      input.length > 0 && request.runtimeSandbox !== undefined &&
       !runtimeSandboxesCompatible(entry.runtimeSandbox, request.runtimeSandbox)
     ) {
       throw new UnifiedExecError(
@@ -945,28 +1514,35 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
       );
     }
     if (input.length > 0) {
+      if (entry.exitState !== null) {
+        // The input cannot reach an exited process. Its unread output is still
+        // buffered: hand it over with the exit status instead of dropping it.
+        const remaining = await this.collect(entry, {
+          yieldMs: MIN_YIELD_TIME_MS,
+          signal: request.__abortSignal,
+          maxOutputTokens: request.max_output_tokens,
+        });
+        const exited = this.rememberExitedSession(entry, remaining.output);
+        this.releaseProcessId(entry.processId);
+        throw new UnifiedExecError(
+          "session_exited",
+          exitedSessionMessage(request.session_id, exited, "write", remaining.output),
+        );
+      }
       if (!entry.tty) {
         throw new UnifiedExecError(
           "stdin_closed",
-          "stdin is closed for this session; rerun exec_command with tty=true to keep stdin open",
-        );
-      }
-      if (entry.exitState !== null) {
-        this.releaseProcessId(entry.processId);
-        throw new UnifiedExecError(
-          "unknown_process",
-          `Unknown process id ${request.session_id}`,
+          "This session cannot receive input. Stop it with kill_process and this session_id, poll output with write_stdin and empty chars, or rerun with tty=true if the command needs input.",
         );
       }
       try {
         if (entry.stored.kind !== "pty") {
           throw new UnifiedExecError(
             "stdin_closed",
-            "stdin is closed for this session; rerun exec_command with tty=true to keep stdin open",
+            "This session cannot receive input. Stop it with kill_process and this session_id, poll output with write_stdin and empty chars, or rerun with tty=true if the command needs input.",
           );
         }
         entry.stored.process.write(input);
-        await delay(100, undefined, { signal: request.__abortSignal });
       } catch (error) {
         if (isAbortError(error)) {
           this.forceTerminate(entry);
@@ -977,13 +1553,25 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
       }
     }
 
-    const collected = await this.collect(entry, {
-      yieldMs: clampWriteYield(request.yield_time_ms, input),
-      signal: request.__abortSignal,
-      maxOutputTokens: request.max_output_tokens,
-      onProgress: request.__onProgress,
-    });
+    // An empty poll that may continue while the command is busy measures the
+    // command's CPU from here. Input writes, tty sessions and sessions started
+    // in the background keep their yield.
+    const busyWait = request.waitWhileBusy === true && input.length === 0 && !entry.tty &&
+      entry.startedInBackground !== true && entry.exitState === null && !entry.stopRequested
+      ? await this.busyWaitBaseline(entry, request.busyWaitWake)
+      : undefined;
+    const collected = {
+      ...await this.collect(entry, {
+        yieldMs: clampWriteYield(request.yield_time_ms, input),
+        signal: request.__abortSignal,
+        maxOutputTokens: request.max_output_tokens,
+        onProgress: request.__onProgress,
+        ...(busyWait !== undefined ? { busyWait } : {}),
+      }),
+      sandboxApplied: entry.runtimeSandbox !== undefined,
+    };
     if (entry.exitState !== null) {
+      this.rememberExitedSession(entry, collected.output);
       this.releaseProcessId(entry.processId);
       return collected;
     }
@@ -1150,31 +1738,389 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
   }
 
   async closeAll(_reason = "session_shutdown"): Promise<void> {
+    this.sandboxAuthorityGeneration += 1;
+    if (this.prepareContainedLaunches) discardPreparedContainedProcessLaunch();
+    const sandboxCleanup = this.closeSessionSandboxes();
     const entries = [...this.processes.values()];
     for (const entry of entries) {
       this.forceTerminate(entry);
     }
-    await Promise.allSettled(
-      entries.map((entry) => Promise.race([entry.exitPromise, delay(2_000)])),
-    );
-    this.processes.clear();
+    const [sandboxOutcome] = await Promise.allSettled([
+      sandboxCleanup, ...entries.map((entry) => Promise.race([entry.exitPromise, delay(2_000)])),
+    ]);
+    // A best-effort timeout is not cleanup proof. Retain unsettled owners so
+    // strict disposal and the durable-close boundary can still drain them.
+    for (const entry of entries) {
+      if (entry.exitState !== null) this.releaseProcessId(entry.processId);
+    }
+    this.disposeOutputLogs();
+    if (sandboxOutcome!.status === "rejected") {
+      this.poisonSandboxAuthority(sandboxOutcome.reason);
+      throw sandboxOutcome.reason;
+    }
+  }
+
+  /** Create authority once per durable child, or once per logical compat task. */
+  createOwnerLifetime(
+    ownerId: string,
+    parentBinding?: UnifiedExecOwnerBinding,
+  ): UnifiedExecOwnerLifetime {
+    this.assertSandboxAuthorityAdmission();
+    const normalized = normalizeOwnerId(ownerId);
+    if (normalized === undefined) throw new Error("exec owner id must be nonempty");
+    const parent = parentBinding === undefined ? undefined : this.ownerBindings.get(parentBinding);
+    if (parentBinding !== undefined) {
+      this.assertOwnerAdmission(parentBinding.ownerId, parentBinding);
+      if (parent!.lifetime.ownerId === normalized) throw new Error("exec child cannot alias its parent owner");
+    }
+    const previous = this.ownerLifetimes.get(normalized);
+    if (previous !== undefined && !previous.closed) {
+      throw new Error("exec owner lifetime is already open or cleanup is unproven");
+    }
+    const state: OwnerLifetimeState = {
+      ownerId: normalized, children: new Set(), closing: false, closed: false,
+    };
+    const lifetime = Object.freeze({
+      ownerId: normalized,
+      get closed() { return state.closed; },
+      bind: () => this.bindOwnerLifetime(state),
+      prepareForDurableClose: () => this.closeOwnerLifetime(state),
+    }) as UnifiedExecOwnerLifetime;
+    this.ownerLifetimes.set(normalized, state);
+    parent?.lifetime.children.add(state);
+    return lifetime;
+  }
+
+  private bindOwnerLifetime(lifetime: OwnerLifetimeState): UnifiedExecOwnerBinding {
+    this.assertSandboxAuthorityAdmission();
+    if (lifetime.closing || this.ownerLifetimes.get(lifetime.ownerId) !== lifetime) {
+      throw new Error("exec owner lifetime is closed");
+    }
+    if (lifetime.activeBinding !== undefined) {
+      throw new Error("exec owner already has an active projection");
+    }
+    const state: OwnerBindingState = { lifetime, active: true };
+    const binding = Object.freeze({
+      ownerId: lifetime.ownerId,
+      assertCurrent: () => {
+        if (state.closeTask === undefined &&
+            (!state.active || this.ownerLifetimes.get(lifetime.ownerId) !== lifetime)) {
+          throw new Error("exec owner projection was released");
+        }
+      },
+      release: () => {
+        state.active = false;
+        if (lifetime.activeBinding === state) lifetime.activeBinding = undefined;
+      },
+      prepareForDurableClose: () => {
+        if (state.closeTask !== undefined) return state.closeTask;
+        if (!state.active) return Promise.reject(new Error("exec owner projection was released"));
+        state.closeTask = this.closeOwnerLifetime(lifetime);
+        return state.closeTask;
+      },
+    }) as UnifiedExecOwnerBinding;
+    lifetime.activeBinding = state;
+    this.ownerBindings.set(binding, state);
+    return binding;
+  }
+
+  /** Validate the captured capability, never upgrade an old closure by id. */
+  assertOwnerAdmission(ownerId: string | undefined, binding?: UnifiedExecOwnerBinding): void {
+    this.assertSandboxAuthorityAdmission();
+    const normalized = normalizeOwnerId(ownerId);
+    const state = binding === undefined ? undefined : this.ownerBindings.get(binding);
+    if (binding === undefined && (normalized === undefined || !this.ownerLifetimes.has(normalized))) return;
+    if (state === undefined || !state.active || state.lifetime.closing ||
+        state.lifetime.ownerId !== normalized || this.ownerLifetimes.get(normalized!) !== state.lifetime) {
+      throw new UnifiedExecError("owner_denied", "exec owner lifetime is closed or its binding is invalid");
+    }
+  }
+
+  private closeOwnerLifetime(lifetime: OwnerLifetimeState): Promise<void> {
+    if (lifetime.closeTask !== undefined) return lifetime.closeTask;
+    // Invalidates pending PTY loads and native handoffs before taking a snapshot.
+    lifetime.closing = true;
+    const children = [...lifetime.children].map(child => this.closeOwnerLifetime(child));
+    lifetime.closeTask = Promise.resolve().then(async () => {
+      // A command stopped earlier may have exited since its proof failed.
+      if (this.sandboxAuthorityCleanupFailure !== undefined) await this.recheckUnprovenCleanup(true);
+      const entries = [...this.processes.values()].filter(entry => entry.ownerLifetime === lifetime);
+      const [sandboxOutcome, ...outcomes] = await Promise.allSettled([
+        Promise.resolve().then(async () => {
+          await this.oneShotServers.get(lifetime.ownerId)?.close();
+          this.oneShotServers.delete(lifetime.ownerId);
+          for (const key of [...this.sessionSandboxes.keys()]) {
+            if (!isOwnerSessionSandboxKey(key, lifetime.ownerId)) continue;
+            await this.sessionSandboxes.get(key)?.close();
+            this.sessionSandboxes.delete(key);
+          }
+        }),
+        ...children, ...entries.map(entry => this.closeProcessStrict(entry)),
+      ]);
+      // The strict closes may have proven commands the pause was waiting on.
+      if (this.sandboxAuthorityCleanupFailure !== undefined) await this.recheckUnprovenCleanup(true);
+      const failures: unknown[] = [];
+      if (sandboxOutcome!.status === "rejected") failures.push(sandboxOutcome.reason);
+      // Children record their own causes when their close fails.
+      for (const outcome of outcomes.slice(0, children.length)) {
+        if (outcome.status === "rejected") failures.push(outcome.reason);
+      }
+      const unprovenEntries: ProcessEntry[] = [];
+      for (const [index, outcome] of outcomes.slice(children.length).entries()) {
+        const entry = entries[index]!;
+        if (outcome.status === "rejected" && !this.entryCleanupProven(entry)) {
+          failures.push(outcome.reason);
+          unprovenEntries.push(entry);
+        }
+      }
+      if (this.sandboxAuthorityCleanupFailure !== undefined) failures.push(this.sandboxAuthorityCleanupFailure);
+      if (failures.length > 0) {
+        const error = new AggregateError(failures, "unified exec owner cleanup is unproven at durable close");
+        // Only what this close found itself closes shared admission. A child's
+        // close (cached, possibly from before a recovery) and a pause already in
+        // place recorded their own causes; reporting them again must not close
+        // the shell, let alone disable a shell that has recovered since.
+        if (unprovenEntries.length > 0 || sandboxOutcome!.status === "rejected") {
+          this.poisonSandboxAuthority(error, {
+            unprovenEntries,
+            permanent: sandboxOutcome!.status === "rejected",
+          });
+        }
+        throw error;
+      }
+      // Keep settled yielded entries for status/output collection and pruning.
+      this.disposeOutputLogs(lifetime.ownerId);
+      lifetime.closed = true;
+      for (const key of [...this.sessionSandboxAvailability.keys()]) {
+        if (isOwnerSessionSandboxKey(key, lifetime.ownerId)) this.sessionSandboxAvailability.delete(key);
+      }
+    });
+    return lifetime.closeTask;
+  }
+
+  /** Freeze admission and prove containment before a durable terminal tail. */
+  prepareForDurableClose(): Promise<void> {
+    if (this.durableCloseTask !== undefined) return this.durableCloseTask;
+    this.durableCloseStarted = true;
+    const task = Promise.resolve().then(async () => {
+      // A command stopped earlier may have exited since its proof failed.
+      if (this.sandboxAuthorityCleanupFailure !== undefined) await this.recheckUnprovenCleanup(true);
+      const entries = [...this.processes.values()];
+      const [sandboxOutcome, ...outcomes] = await Promise.allSettled([
+        this.closeSessionSandboxes(), ...entries.map(entry => this.closeProcessStrict(entry)),
+      ]);
+      // The strict closes may have proven commands the pause was waiting on.
+      if (this.sandboxAuthorityCleanupFailure !== undefined) await this.recheckUnprovenCleanup(true);
+      const failures: unknown[] = [];
+      const unprovenEntries: ProcessEntry[] = [];
+      if (sandboxOutcome!.status === "rejected") failures.push(sandboxOutcome.reason);
+      for (const [index, outcome] of outcomes.entries()) {
+        const entry = entries[index]!;
+        if (outcome.status === "rejected" && !this.entryCleanupProven(entry)) {
+          failures.push(outcome.reason);
+          unprovenEntries.push(entry);
+        } else this.releaseProcessId(entry.processId);
+      }
+      if (this.sandboxAuthorityCleanupFailure !== undefined) {
+        failures.push(this.sandboxAuthorityCleanupFailure);
+      }
+      this.disposeOutputLogs();
+      if (failures.length > 0) {
+        const error = new AggregateError(failures,
+          "unified exec cleanup is unproven at durable close");
+        // As for an owner close: a pause already in place is not a new cause.
+        if (unprovenEntries.length > 0 || sandboxOutcome!.status === "rejected") {
+          this.poisonSandboxAuthority(error, {
+            unprovenEntries,
+            permanent: sandboxOutcome!.status === "rejected",
+          });
+        }
+        throw error;
+      }
+    });
+    this.durableCloseTask = task;
+    return task;
   }
 
   private assertSandboxAuthorityAdmission(expectedGeneration?: number): number {
+    if (this.durableCloseStarted) {
+      throw new UnifiedExecError(
+        "create_process",
+        "unified exec is closed for durable session finalization",
+      );
+    }
+    if (this.sandboxAuthorityCleanupFailure !== undefined) {
+      throw new UnifiedExecUnavailableError(
+        this.cleanupPauseMessage(),
+        this.permanentCleanupFailure === undefined,
+      );
+    }
     if (
-      this.sandboxAuthorityCleanupFailure !== undefined ||
       this.sandboxAuthorityQuiesced ||
       (expectedGeneration !== undefined &&
         expectedGeneration !== this.sandboxAuthorityGeneration)
     ) {
       throw new UnifiedExecError(
         "create_process",
-        this.sandboxAuthorityCleanupFailure === undefined
-          ? "unified exec is quiesced while sandbox runtime authority changes"
-          : "unified exec is permanently closed because process-tree cleanup could not be proven",
+        "unified exec is quiesced while sandbox runtime authority changes",
       );
     }
     return this.sandboxAuthorityGeneration;
+  }
+
+  /**
+   * Why every command is refused, in plain words for the user and the model:
+   * which command's cleanup is unproven, whether AgenC checks it again on its
+   * own, and what the user can do.
+   */
+  private cleanupPauseMessage(): string {
+    const failure = this.sandboxAuthorityCleanupFailure;
+    if (this.permanentCleanupFailure !== undefined || failure === undefined) {
+      const reason = firstLine(this.permanentCleanupFailure ?? failure);
+      return (
+        "Shell commands are disabled for the rest of this session. AgenC could not confirm " +
+        "that every process of an earlier command exited" +
+        (reason.length > 0 ? ` (${reason})` : "") +
+        ", and it cannot check that again. Start a new session to run shell commands."
+      );
+    }
+    const entries = [...this.unprovenCleanupEntries];
+    const survivors = [...new Set(entries.flatMap(entry => entry.cleanupSurvivors ?? []))];
+    const listed = survivors.slice(0, 8).join(", ");
+    return (
+      "Shell commands are paused in this session. AgenC could not confirm that every " +
+      `process of ${describeUnprovenCommands(entries)} exited` +
+      (survivors.length === 0
+        ? "."
+        : survivors.length === 1
+          ? `: process ${listed} was still running after AgenC stopped it.`
+          : `: processes ${listed} were still running after AgenC stopped it.`) +
+      " This happens when a process is stuck on a slow disk or a permission prompt." +
+      " No new shell command runs while one of them may still be running." +
+      " AgenC checks again before the next shell command and resumes on its own once they have exited," +
+      " so send a new message to continue." +
+      (survivors.length === 0
+        ? " If shell commands stay paused, start a new session."
+        : survivors.length === 1
+          ? ` If shell commands stay paused, end process ${listed} or start a new session.`
+          : ` If shell commands stay paused, end those processes or start a new session.`)
+    );
+  }
+
+  /**
+   * Check the cleanup of every unproven command again and reopen admission
+   * once all of them are proven. See `recheckUnprovenCleanup`. Without
+   * `force` it shares the once-a-second limit of refused admissions, so a
+   * script calling a refused tool in a loop cannot turn into a `ps` loop.
+   */
+  async recheckCleanupAdmission(options: { readonly force?: boolean } = {}): Promise<void> {
+    await this.recheckUnprovenCleanup(options.force === true);
+  }
+
+  /** The note that commands resumed after a proven re-check, said once. */
+  takeAdmissionResumedNotice(): string | undefined {
+    const notice = this.admissionResumedNotice;
+    this.admissionResumedNotice = undefined;
+    return notice;
+  }
+
+  /**
+   * Run the cleanup proof again for each command whose cleanup was unproven
+   * and reopen admission when every one of them is proven. It never reopens
+   * while any recorded process may still be alive, and a failure no proof can
+   * clear (or a proof that cannot run, such as a lost process-table snapshot)
+   * keeps admission closed. Concurrent callers share one check. Unforced
+   * checks run at most once per CLEANUP_RECHECK_MIN_INTERVAL_MS, so a model
+   * retrying a refused command cannot turn into a `ps` loop.
+   */
+  private recheckUnprovenCleanup(force: boolean): Promise<void> {
+    if (
+      this.sandboxAuthorityCleanupFailure === undefined ||
+      this.permanentCleanupFailure !== undefined
+    ) {
+      return Promise.resolve();
+    }
+    if (this.cleanupRecheck !== undefined) return this.cleanupRecheck;
+    if (!force) {
+      // Only refused admissions count toward the limit; a forced check from a
+      // close or an operator does not delay the next command's check.
+      const now = Date.now();
+      if (now - this.lastCleanupRecheckAt < CLEANUP_RECHECK_MIN_INTERVAL_MS) return Promise.resolve();
+      this.lastCleanupRecheckAt = now;
+    }
+    const recheck = Promise.resolve().then(async () => {
+      const entries = [...this.unprovenCleanupEntries];
+      const subject = describeUnprovenCommands(entries);
+      for (const entry of entries) {
+        if (await this.reproveEntryCleanup(entry)) {
+          this.unprovenCleanupEntries.delete(entry);
+        }
+      }
+      if (
+        this.unprovenCleanupEntries.size === 0 &&
+        this.permanentCleanupFailure === undefined &&
+        this.sandboxAuthorityCleanupFailure !== undefined
+      ) {
+        this.sandboxAuthorityCleanupFailure = undefined;
+        // A lifecycle drain that began before the failure keeps its own hold.
+        this.sandboxAuthorityQuiesced = this.activeSandboxAuthorityQuiesce !== undefined;
+        this.sandboxAuthorityGeneration += 1;
+        this.admissionResumedNotice =
+          `Shell commands were paused because AgenC could not confirm that every process of ${subject} ` +
+          "had exited. They have exited now, so shell commands run again.";
+      }
+    }).finally(() => {
+      this.cleanupRecheck = undefined;
+    });
+    this.cleanupRecheck = recheck;
+    return recheck;
+  }
+
+  /**
+   * Settled with its tree proven gone, now: a strict close that failed for it
+   * earlier no longer counts once the re-check has proven it.
+   */
+  private entryCleanupProven(entry: ProcessEntry): boolean {
+    return entry.exitState !== null && entry.cleanupFailure === undefined &&
+      !this.unprovenCleanupEntries.has(entry);
+  }
+
+  /**
+   * One command's cleanup, proven again with the proof that failed: the same
+   * process-tree boundary, signalled again (it was killed already) and
+   * checked once without a grace period. A strict close that stopped waiting
+   * counts once the command's own settlement has finished cleanly.
+   */
+  private async reproveEntryCleanup(entry: ProcessEntry): Promise<boolean> {
+    const failure = entry.cleanupFailure;
+    if (failure !== undefined) {
+      if (
+        entry.stored.kind !== "pipe" ||
+        !processTreeCleanupRecheckable(entry.stored.process)
+      ) {
+        return false;
+      }
+      try {
+        await terminateProcessTreeAndReport(entry.stored.process, {
+          label: `exec_command process ${entry.processId}`,
+          terminateGraceMs: 0,
+          killGraceMs: 0,
+        });
+      } catch {
+        return false;
+      }
+      if (entry.cleanupFailure === failure) {
+        entry.cleanupFailure = undefined;
+        entry.cleanupSurvivors = undefined;
+      }
+    }
+    if (entry.exitState === null) {
+      // Not settled yet: it was signalled when the strict close gave up and is
+      // signalled again here.
+      this.forceTerminate(entry);
+      return false;
+    }
+    return entry.cleanupFailure === undefined;
   }
 
   private assertActiveSandboxAuthorityQuiesce(
@@ -1189,7 +2135,33 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
     }
   }
 
-  private poisonSandboxAuthority(error: Error): void {
+  /**
+   * Close admission after a cleanup failure. `unprovenEntries` are commands a
+   * later proof may clear; `permanent` marks a failure no proof can clear. A
+   * failure that only reports one already recorded adds nothing; one that
+   * names no cause while admission is open counts as permanent.
+   */
+  private poisonSandboxAuthority(
+    error: Error,
+    cause: {
+      readonly unprovenEntries?: readonly ProcessEntry[];
+      readonly permanent?: boolean;
+    } = { permanent: true },
+  ): void {
+    const unprovenEntries = cause.unprovenEntries ?? [];
+    if (
+      cause.permanent === true ||
+      (unprovenEntries.length === 0 && this.sandboxAuthorityCleanupFailure === undefined)
+    ) {
+      this.permanentCleanupFailure ??= error;
+    }
+    for (const entry of unprovenEntries) this.unprovenCleanupEntries.add(entry);
+    // Every command still running or stopping is stopped below and must be
+    // proven gone too, not only the one whose proof failed: if that one exited
+    // first, admission would otherwise reopen while another was still exiting.
+    for (const entry of this.processes.values()) {
+      if (entry.exitState === null) this.unprovenCleanupEntries.add(entry);
+    }
     this.sandboxAuthorityCleanupFailure ??= error;
     this.sandboxAuthorityQuiesced = true;
     this.sandboxAuthorityGeneration += 1;
@@ -1250,6 +2222,24 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
     return this.nextProcessId++;
   }
 
+  /** Record how an exited session ended, for a later poll or write (see `exitedSessions`). */
+  private rememberExitedSession(entry: ProcessEntry, finalOutput: string | undefined): ExitedSession {
+    const signal = entry.exitState?.signal;
+    const exited: ExitedSession = {
+      exitCode: entry.exitState?.exitCode ?? null,
+      ...(signal !== undefined && signal !== null ? { signal } : {}),
+      ...(entry.ownerId !== undefined ? { ownerId: entry.ownerId } : {}),
+      ...(finalOutput !== undefined ? { finalOutput: finalOutputTail(finalOutput) } : {}),
+    };
+    this.exitedSessions.set(entry.processId, exited);
+    while (this.exitedSessions.size > MAX_EXITED_SESSIONS) {
+      const oldest = this.exitedSessions.keys().next().value;
+      if (oldest === undefined) break;
+      this.exitedSessions.delete(oldest);
+    }
+    return exited;
+  }
+
   private releaseProcessId(processId: number): void {
     const entry = this.processes.get(processId);
     if (entry?.backgrounded && entry.exitState !== null) {
@@ -1264,6 +2254,10 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
     // released, even if the entry never reached complete() (idempotent).
     entry?.detachUpstreamAbort?.();
     if (entry) entry.detachUpstreamAbort = undefined;
+    if (entry?.output.fullLog !== undefined && !entry.output.fullLog.wasReferenced) {
+      entry.output.fullLog.dispose();
+      this.outputLogs.delete(entry.output.fullLog);
+    }
     this.processes.delete(processId);
   }
 
@@ -1280,8 +2274,10 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
     const exitedOldestFirst = [...this.processes.entries()]
       .filter(([, entry]) => entry.exitState !== null)
       .sort((a, b) => a[1].startedAt - b[1].startedAt);
-    for (const [processId] of exitedOldestFirst) {
+    for (const [processId, entry] of exitedOldestFirst) {
       if (this.processes.size < this.maxProcesses) break;
+      // Its output was never read; a later poll still learns how it ended.
+      this.rememberExitedSession(entry, undefined);
       this.releaseProcessId(processId);
     }
   }
@@ -1307,14 +2303,19 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
     readonly env: Record<string, string>;
     readonly runtimeSandbox?: UnifiedExecRuntimeSandbox;
     readonly ownerId?: string;
+    readonly ownerBinding?: UnifiedExecOwnerBinding;
     readonly argv0?: string;
     readonly tty: boolean;
+    readonly allowDirectBwrap: boolean;
+    readonly sessionSlot: SessionSandboxSlot;
     readonly startedAt: number;
     readonly signal?: AbortSignal;
     readonly sandboxAuthorityGeneration: number;
   }): Promise<ProcessEntry> {
     this.assertSandboxAuthorityAdmission(params.sandboxAuthorityGeneration);
-    const output = new ProcessOutputBuffer();
+    this.assertOwnerAdmission(params.ownerId, params.ownerBinding);
+    const output = new ProcessOutputBuffer(DEFAULT_OUTPUT_BUFFER_CHARS,
+      logOutputEnabled({ ...this.baseEnv, ...this.env }) ? this.createOutputLog(params.ownerId) : undefined);
     const abortController = new AbortController();
     const exit = makeDeferredExit();
     const notifyData = (stream: UnifiedExecStream, chunk: string): void => {
@@ -1332,6 +2333,9 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
         ? { runtimeSandbox: params.runtimeSandbox }
         : {}),
       ...(params.ownerId !== undefined ? { ownerId: params.ownerId } : {}),
+      ...(params.ownerBinding !== undefined
+        ? { ownerLifetime: this.ownerBindings.get(params.ownerBinding)!.lifetime }
+        : {}),
       startedAt: params.startedAt,
       output,
       callId: params.callId,
@@ -1344,11 +2348,13 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
       if (entry.exitState !== null) return;
       entry.exitState = state;
       entry.endedAt = Date.now();
+      entry.output.fullLog?.close();
       // gaphunt3 #44: the process settled — drop the upstream-abort listener so
       // it does not survive (the normal-exit path the `{ once: true }` never covered).
       entry.detachUpstreamAbort?.();
       entry.detachUpstreamAbort = undefined;
       entry.resolveExit(state);
+      this.queueSessionEndNotice(entry);
     };
 
     // gaphunt3 #44: capture the upstream-abort listener and a disposer so it can
@@ -1371,6 +2377,20 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
       }
     }
 
+    if (this.sessionSandboxes.size > 0 &&
+        (params.runtimeSandbox === undefined || params.runtimeSandbox.persistentSession === false)) {
+      for (const key of [...this.sessionSandboxes.keys()]) {
+        if (!isOwnerSessionSandboxKey(key, params.ownerId)) continue;
+        const previousSandbox = this.sessionSandboxes.get(key);
+        if (previousSandbox) {
+          await previousSandbox.close();
+          this.sessionSandboxes.delete(key);
+          this.assertSandboxAuthorityAdmission(params.sandboxAuthorityGeneration);
+          this.assertOwnerAdmission(params.ownerId, params.ownerBinding);
+        }
+      }
+    }
+
     if (params.tty) {
       let processHandle: IPty;
       try {
@@ -1383,6 +2403,7 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
         this.assertSandboxAuthorityAdmission(
           params.sandboxAuthorityGeneration,
         );
+        this.assertOwnerAdmission(params.ownerId, params.ownerBinding);
         processHandle = pty.spawn(ptyCommand.program, [...ptyCommand.args], {
           name: "xterm-256color",
           cols: 80,
@@ -1418,14 +2439,62 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
     }
 
     this.assertSandboxAuthorityAdmission(params.sandboxAuthorityGeneration);
+    this.assertOwnerAdmission(params.ownerId, params.ownerBinding);
+    let probeHint: ReturnType<typeof prepareLinuxSandboxProbeHint>;
     let child: ChildProcessWithoutNullStreams;
+    let containedLaunch = false;
     try {
-      child = spawnContainedProcess(params.program, params.args, {
+      const validateAdmission = (): void => {
+        this.assertSandboxAuthorityAdmission(params.sandboxAuthorityGeneration);
+        this.assertOwnerAdmission(params.ownerId, params.ownerBinding);
+        abortController.signal.throwIfAborted();
+      };
+      const fastMode = params.ownerId !== undefined && oneShotFastModeActive(params.ownerId);
+      const oneShot = fastMode && params.runtimeSandbox === undefined
+        ? await this.oneShotServerFor(params.ownerId).spawn({ program: params.program,
+            args: params.args, cwd: params.cwd, env: params.env,
+            argv0: params.argv0 ?? basename(params.program) }, validateAdmission, params.signal)
+        : undefined;
+      const persistent = oneShot ?? (params.allowDirectBwrap && params.runtimeSandbox !== undefined &&
+        params.runtimeSandbox.persistentSession !== false
+        ? await this.spawnInSessionSandbox(params.ownerId, params.sessionSlot, { program: params.program, args: params.args,
+            cwd: params.cwd, env: params.env }, () => {
+            this.assertSandboxAuthorityAdmission(params.sandboxAuthorityGeneration);
+            this.assertOwnerAdmission(params.ownerId, params.ownerBinding);
+            abortController.signal.throwIfAborted();
+          }, params.signal) : undefined);
+      if (persistent === undefined && params.runtimeSandbox !== undefined)
+        probeHint = prepareLinuxSandboxProbeHint(params.args, params.cwd, params.env);
+      // A declined server startup may have awaited cleanup while authority changed.
+      if (persistent === undefined && fastMode) validateAdmission();
+      child = persistent ?? spawnContainedProcess(params.program, probeHint?.args ?? params.args, {
+        // The native subreaper remains a complete containment boundary. Avoid
+        // probing cgroup delegation for every command in this short run.
+        ...(fastMode ? { linuxContainment: "subreaper" as const } : {}),
+        ...(this.prepareContainedLaunches ? { usePreparedLaunch: true } : {}),
         cwd: params.cwd,
         env: params.env,
         argv0: params.argv0 ?? basename(params.program),
+        ...(params.allowDirectBwrap && params.runtimeSandbox !== undefined ? {
+          directBwrap: {
+            protocol: "v3",
+            // settleContainedProcess runs the created-path monitor's final
+            // check for a plan that leaves protected paths unmounted.
+            prepare: () => prepareDirectBwrapV3Plan({ program: params.program,
+              args: probeHint?.args ?? params.args, cwd: params.cwd, env: params.env,
+              monitorProtectedCreates: true }),
+            validateAdmission: () => {
+              this.assertSandboxAuthorityAdmission(params.sandboxAuthorityGeneration);
+              this.assertOwnerAdmission(params.ownerId, params.ownerBinding);
+            },
+            signal: abortController.signal,
+          },
+        } : {}),
       });
+      containedLaunch = persistent === undefined;
     } catch (error) {
+      if ((error instanceof SessionSandboxCleanupError || error instanceof OneShotProcessServerCleanupError)) this.poisonSandboxAuthority(error);
+      probeHint?.invalidate();
       // spawnContainedProcess throws only before the command can run: the
       // working directory is gone (the session root was deleted, or a workdir
       // was removed after its check), the gate or broker did not start, or
@@ -1453,6 +2522,12 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
     child.stderr.on("data", (data: Buffer) =>
       notifyData("stderr", data.toString("utf8")),
     );
+    if (containedLaunch && this.prepareContainedLaunches && process.platform === "darwin") {
+      // Prepare the next command's launch while this one runs: this event
+      // loop is waiting on the command anyway.
+      const cwd = params.cwd;
+      setImmediate(() => prepareContainedProcessLaunch(cwd));
+    }
     const entry: ProcessEntry = {
       ...entryBase,
       stored: { kind: "pipe", process: child },
@@ -1466,14 +2541,39 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
     ): void => {
       if (settlementStarted) return;
       settlementStarted = true;
-      setTimeout(() => {
+      if (state.exitCode !== 0 || spawnError !== undefined) probeHint?.invalidate();
+      void waitForContainedProcessSettlement(child).then(() => {
         void terminateProcessTreeAndReport(child, {
           label: `exec_command process ${params.processId}`,
+          killGraceMs: this.processTreeKillWaitMs,
         }).then(
           (outcome) => {
             // Optional chaining: test doubles of the supervisor resolve void.
             if (outcome?.residualProcessesTerminated === true) {
               entry.residualProcessesTerminated = true;
+            }
+            if (outcome?.residualProcessesObserved === true) entry.residualProcessesObserved = true;
+            const command = outcome?.commandOutcome;
+            if (command?.kind === "reported") {
+              state = { exitCode: command.result.kind === "exit" ? command.result.code : 128 + command.result.signal };
+            } else if (command !== undefined) {
+              entry.commandOutcome = command.kind;
+              probeHint?.invalidate();
+              state = { exitCode: null };
+              if (command.kind === "unavailable") notifyData("stderr",
+                "Command outcome unavailable after dispatch; cleanup is complete. Do not replay automatically.");
+            }
+            // A direct per-command launch's whole process tree is gone: the
+            // created-path monitor's final check cannot miss anything it
+            // created. A protected path it created is removed and a clean exit
+            // fails, exactly as in the per-command launcher. (The session
+            // sandbox runs its own check when the executor reports.)
+            const protectedCreateViolation = stopAttachedProtectedCreateMonitor(child);
+            // Say where a nested repository created during the command went.
+            const protectedCreateNotice = takeAttachedProtectedCreateNotice(child);
+            if (protectedCreateNotice !== undefined) notifyData("stderr", `${protectedCreateNotice}\n`);
+            if (state.exitCode !== null && state.exitCode !== undefined) {
+              state = { ...state, exitCode: protectedCreateExitCode(state.exitCode, protectedCreateViolation) };
             }
             if (spawnError !== undefined) {
               notifyData("stderr", spawnError.message);
@@ -1483,8 +2583,18 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
           (error) => {
             const cleanupFailure =
               error instanceof Error ? error : new Error(String(error));
+            stopAttachedProtectedCreateMonitor(child);
+            probeHint?.invalidate();
             entry.cleanupFailure = cleanupFailure;
-            this.poisonSandboxAuthority(cleanupFailure);
+            entry.cleanupSurvivors = liveProcessTreeDescendants(child);
+            // The tree may still exit (a process blocked in disk I/O dies
+            // when the I/O returns); a later admission runs the proof again.
+            this.poisonSandboxAuthority(
+              cleanupFailure,
+              processTreeCleanupRecheckable(child)
+                ? { unprovenEntries: [entry] }
+                : { permanent: true },
+            );
             notifyData(
               "stderr",
               `AgenC could not verify descendant process cleanup: ${
@@ -1497,7 +2607,7 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
             });
           },
         );
-      }, 20).unref?.();
+      });
     };
     child.on("exit", (code, signal) => {
       settleContainedProcess({ exitCode: code, signal });
@@ -1570,7 +2680,26 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
           program: params.program,
           args: params.args,
           cwd: params.cwd,
-          env: params.env,
+          env: withWritableGoBuildCache(
+            sandbox === "none" ? params.env : withNpmUpdateCheckWhereRecordable(
+              withNetworkRetryDefaults(
+                params.env,
+                permissions,
+                params.runtimeSandbox.additionalPermissions,
+                // Local binding alone carries no traffic: the command stays offline.
+                networkConfigRoutesTraffic(params.runtimeSandbox.network) ||
+                  params.runtimeSandbox.enforceManagedNetwork === true,
+              ),
+              permissions,
+              params.runtimeSandbox.additionalPermissions,
+              params.runtimeSandbox.sandboxPolicyCwd,
+              sessionTempRoot,
+            ),
+            permissions,
+            params.runtimeSandbox.additionalPermissions,
+            params.runtimeSandbox.sandboxPolicyCwd,
+            sessionTempRoot,
+          ),
           ...(params.runtimeSandbox.additionalPermissions !== undefined
             ? {
                 additionalPermissions:
@@ -1634,17 +2763,35 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
       readonly signal?: AbortSignal;
       readonly maxOutputTokens?: number;
       readonly onProgress?: (event: UnifiedExecProgressEvent) => void;
+      /** Keep waiting past the yield while the command is busy (`waitWhileBusy`). */
+      readonly busyWait?: BusyWaitStart;
     },
   ): Promise<ExecCommandToolOutput> {
     let timedOut = true;
+    const deadline = new AbortController();
+    const waitStartedAt = performance.now();
     try {
-      const timeout = delay(options.yieldMs, "timeout" as const, {
-        signal: options.signal,
-      });
-      const outcome = await Promise.race([
+      const waitSignal = options.signal === undefined
+        ? deadline.signal
+        : AbortSignal.any([options.signal, deadline.signal]);
+      const timeout = delay(options.yieldMs, "timeout" as const, { signal: waitSignal });
+      // A background time limit that passes during this wait ends it now,
+      // the way the old kill did, but the command keeps running.
+      const timeLimit = entry.timeLimit?.reachedAt === undefined
+        ? entry.timeLimit?.reached
+        : undefined;
+      let outcome = await Promise.race([
         timeout,
         entry.exitPromise.then(() => "exit" as const),
+        ...(timeLimit === undefined ? [] : [timeLimit]),
       ]);
+      if (outcome === "timeout" && options.busyWait !== undefined) {
+        outcome = await this.waitWhileBusy(entry, options.busyWait, {
+          startedAt: waitStartedAt,
+          signal: waitSignal,
+          timeLimit,
+        });
+      }
       if (
         outcome === "timeout" &&
         entry.hardTimeoutExpired === true &&
@@ -1656,7 +2803,7 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
         // the exit, bounded like the abort path below.
         await Promise.race([entry.exitPromise, delay(1_000)]);
       }
-      timedOut = outcome === "timeout" && entry.exitState === null;
+      timedOut = outcome !== "exit" && entry.exitState === null;
     } catch (error) {
       if (isAbortError(error)) {
         this.forceTerminate(entry);
@@ -1665,8 +2812,21 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
       } else {
         throw error;
       }
+    } finally {
+      // A quick exit must not retain a live 30-second Light yield timer.
+      // Promise.race already observes the losing timer's cancellation.
+      deadline.abort();
     }
 
+    // A quiet session's process sample can take a moment (macOS runs ps), so
+    // it is taken before the output is drained and the state is read: output
+    // or an exit that arrives during the sample belongs to this result, and
+    // nothing below awaits.
+    const sample = entry.exitState === null && entry.hardTimeoutExpired !== true && !entry.stopRequested
+      ? await this.sampleQuietProcessState(entry)
+      : undefined;
+    // An exit during the sample ended the wait as an exit, not at the yield.
+    if (entry.exitState !== null) timedOut = false;
     const chunks = entry.output.drain();
     for (const chunk of chunks) {
       options.onProgress?.({
@@ -1683,19 +2843,276 @@ export class UnifiedExecProcessManager implements UnifiedExecProcessManagerLike 
       .filter((chunk) => chunk.stream === "stderr")
       .map((chunk) => chunk.chunk)
       .join("");
-    return createResult({
+    // This result shows the exit, so no separate end notice is due.
+    if (entry.exitState !== null) entry.endReported = true;
+    const running = entry.exitState === null && entry.hardTimeoutExpired !== true;
+    const timeLimit = entry.timeLimit;
+    const reportTimeLimit = running && !entry.stopRequested &&
+      timeLimit?.reachedAt !== undefined && !timeLimit.reported;
+    if (reportTimeLimit) timeLimit!.reported = true;
+    // The sample describes a session that is still running and still quiet;
+    // only then does it become the baseline of the next check.
+    let processState: string | undefined;
+    if (sample !== undefined && running && !entry.stopRequested && chunks.length === 0) {
+      entry.processCheck = sample.check;
+      processState = sample.line;
+    }
+    const result = createResult({
+      logMode: entry.output.fullLog !== undefined,
+      fullLogPath: entry.output.fullLog?.path,
+      fullLogTruncated: entry.output.fullLog?.truncated,
+      bufferTruncated: entry.output.truncated,
       stdout,
       stderr,
       exitCode: entry.exitState?.exitCode ?? null,
-      processId: entry.exitState === null && entry.hardTimeoutExpired !== true
-        ? entry.processId : undefined,
+      processId: running ? entry.processId : undefined,
       durationMs: (entry.endedAt ?? Date.now()) - entry.startedAt,
       timedOut: entry.hardTimeoutExpired === true || timedOut,
       maxOutputTokens: options.maxOutputTokens,
+      ...(entry.residualProcessesObserved === true ? { residualProcessesObserved: true } : {}),
+      ...(entry.commandOutcome === undefined ? {} : { commandOutcome: entry.commandOutcome }),
       ...(entry.residualProcessesTerminated === true
         ? { residualProcessesTerminated: true }
         : {}),
+      ...(reportTimeLimit ? { timeoutBackgroundedMs: timeLimit!.ms } : {}),
+      ...(entry.hardTimeoutExpired === true && entry.timeoutStoppedAtSessionLimit !== undefined
+        ? { timeoutStoppedAtSessionLimit: entry.timeoutStoppedAtSessionLimit }
+        : {}),
+      ...(processState !== undefined ? { processState } : {}),
     });
+    const log = entry.output.fullLog;
+    if (result.truncated && log?.path !== undefined) log.markReferenced();
+    if (!running && log !== undefined && !log.wasReferenced) {
+      log.dispose();
+      this.outputLogs.delete(log);
+    }
+    this.pruneOutputLogs();
+    return result;
+  }
+
+  /**
+   * One line on what a running session that has printed nothing for
+   * {@link QUIET_PROCESS_STATE_AFTER_MS} is doing, with the check it came
+   * from, or undefined (not quiet long enough, no process reader on this
+   * platform, or the root is gone). The caller keeps the check as the next
+   * baseline only when it uses the line. Observation only: nothing here
+   * signals, adopts or proves anything.
+   */
+  private async sampleQuietProcessState(
+    entry: ProcessEntry,
+  ): Promise<{ readonly line: string; readonly check: SessionProcessCheck } | undefined> {
+    const quietMs = Date.now() - entry.output.lastOutputAt;
+    if (quietMs < this.quietProcessStateAfterMs) return undefined;
+    try {
+      const report = await checkSessionProcesses(entry.stored.process.pid, entry.processCheck);
+      if (report === undefined) return undefined;
+      return { line: formatSessionProcessReport(report, quietMs), check: report.check };
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * The start of an empty poll that may continue while its command is busy:
+   * the session's processes and CPU now. Undefined where this platform has no
+   * process reader or the session's root is gone; the poll then keeps its
+   * yield.
+   */
+  private async busyWaitBaseline(
+    entry: ProcessEntry,
+    wake: (() => BusyWaitWake) | undefined,
+  ): Promise<BusyWaitStart | undefined> {
+    try {
+      const report = await checkSessionProcesses(entry.stored.process.pid, undefined);
+      return report === undefined
+        ? undefined
+        : {
+            kind: "poll",
+            baseline: report.check,
+            baselineAt: performance.now(),
+            ...(wake !== undefined ? { wake } : {}),
+          };
+    } catch {
+      return undefined;
+    }
+  }
+
+  /**
+   * The yield of a `waitWhileBusy` call passed with the command still
+   * running. A model that gets a session_id back almost always spends its next
+   * call, with the whole conversation resent, polling it (238 of 256
+   * still-running results in nine recorded MPV and Superyat runs; one was
+   * stopped, the rest left running while the model worked on). So while the
+   * command's processes keep using CPU (at least {@link BUSY_WAIT_MIN_CPU_SHARE}
+   * of a core since the previous check: a build, a test run, a headless
+   * browser capture), keep waiting, one check every `busyWaitCheckMs`, until
+   * it exits, stops using CPU (a server waiting for requests, a `sleep`, a
+   * stalled script), its time limit passes, a stop is requested, or
+   * `busyWaitMaxMs` has passed since the call started. The caller's abort
+   * signal ends the wait as it ends the yield. Returns how the wait ended, as
+   * the yield's race does: "timeout" leaves the command running as a session.
+   * Observation only: nothing here signals or adopts a process.
+   */
+  private async waitWhileBusy(
+    entry: ProcessEntry,
+    start: BusyWaitStart,
+    options: {
+      readonly startedAt: number;
+      readonly signal: AbortSignal;
+      readonly timeLimit: Promise<"limit"> | undefined;
+    },
+  ): Promise<"timeout" | "exit" | "limit"> {
+    const busyStartedAt = performance.now();
+    const trace: BusyWaitTrace = { shares: [] };
+    const wake = start.wake?.();
+    try {
+      return await this.waitWhileBusyChecks(entry, start, options, wake?.signal, trace);
+    } finally {
+      wake?.dispose();
+      // One line per wait that went past its yield (AGENC_DIAGNOSTICS_FILE
+      // only): how it ended, how long it held the call, the CPU it measured.
+      if (trace.reason === "woken" && typeof wake?.signal.reason === "string") trace.wokenBy = wake.signal.reason;
+      const now = performance.now();
+      logForDiagnosticsNoPII("info", "exec_busy_wait", {
+        kind: start.kind,
+        end: trace.reason ?? "aborted",
+        ...(trace.wokenBy !== undefined ? { woken_by: trace.wokenBy } : {}),
+        busy_ms: Math.round(now - busyStartedAt),
+        wait_ms: Math.round(now - options.startedAt),
+        checks: trace.shares.length,
+        cpu_shares: trace.shares.slice(-64),
+      });
+    }
+  }
+
+  private async waitWhileBusyChecks(
+    entry: ProcessEntry,
+    start: BusyWaitStart,
+    options: {
+      readonly startedAt: number;
+      readonly signal: AbortSignal;
+      readonly timeLimit: Promise<"limit"> | undefined;
+    },
+    wake: AbortSignal | undefined,
+    trace: BusyWaitTrace,
+  ): Promise<"timeout" | "exit" | "limit"> {
+    let baseline = start.baseline;
+    let baselineAt = start.baselineAt;
+    const end = (
+      outcome: "timeout" | "exit" | "limit",
+      reason: NonNullable<BusyWaitTrace["reason"]>,
+    ): "timeout" | "exit" | "limit" => {
+      trace.reason = reason;
+      return outcome;
+    };
+    // Linux reads /proc and Darwin runs ps; elsewhere nothing measures CPU.
+    if (process.platform !== "linux" && process.platform !== "darwin") return end("timeout", "no_reader");
+    // Queued input ends the wait as a yield does: the command keeps running.
+    const woken = wake === undefined ? undefined : new Promise<"timeout">((resolveWoken) => {
+      if (wake.aborted) resolveWoken("timeout");
+      else wake.addEventListener("abort", () => resolveWoken("timeout"), { once: true });
+    });
+    for (;;) {
+      if (entry.exitState !== null) return end("exit", "exit");
+      if (wake?.aborted === true) return end("timeout", "woken");
+      if (entry.stopRequested || entry.hardTimeoutExpired === true) return end("timeout", "stopped");
+      if (performance.now() - options.startedAt >= this.busyWaitMaxMs) return end("timeout", "cap");
+      let report: Awaited<ReturnType<typeof checkSessionProcesses>>;
+      try {
+        report = await checkSessionProcesses(entry.stored.process.pid, baseline);
+      } catch {
+        report = undefined;
+      }
+      // An exit during the sample ends the wait as an exit; an abort during it
+      // ends the wait the way it ends a yield (the timer rejects at once).
+      if (entry.exitState !== null) return end("exit", "exit");
+      if (options.signal.aborted) await delay(0, undefined, { signal: options.signal });
+      if (report === undefined || report.memberCount === 0) {
+        // The command has exited and its exit event may be a moment behind.
+        // A command with its own launcher takes its root with it; in the
+        // persistent sandbox and the reusable command server the root is the
+        // long-lived executor, which stays, so no process of the command is
+        // left. Wait for the exit briefly so the result is the exit, not a
+        // session that no longer runs.
+        const exited = await Promise.race([
+          entry.exitPromise.then(() => true),
+          delay(1_000, false, { signal: options.signal }),
+        ]);
+        return exited ? end("exit", "exit") : end("timeout", report === undefined ? "root_gone" : "no_command");
+      }
+      const now = performance.now();
+      const seconds = Math.max(0.001, (now - baselineAt) / 1_000);
+      const share = (report.cpuDeltaSeconds ?? 0) / seconds;
+      trace.shares.push(Math.round(share * 100) / 100);
+      if (report.cpuDeltaSeconds === undefined || share < BUSY_WAIT_MIN_CPU_SHARE) return end("timeout", "idle");
+      baseline = report.check;
+      baselineAt = now;
+      const remaining = this.busyWaitMaxMs - (now - options.startedAt);
+      if (remaining <= 0) return end("timeout", "cap");
+      const outcome = await Promise.race([
+        delay(Math.min(this.busyWaitCheckMs, remaining), "timeout" as const, { signal: options.signal }),
+        entry.exitPromise.then(() => "exit" as const),
+        ...(options.timeLimit === undefined ? [] : [options.timeLimit]),
+        ...(woken === undefined ? [] : [woken]),
+      ]);
+      if (outcome === "exit") return end("exit", "exit");
+      if (outcome === "limit") return end("limit", "limit");
+    }
+  }
+
+  /**
+   * Live background sessions of `ownerId`, other than `except`, including
+   * background starts admitted but not yet running as sessions.
+   */
+  private liveBackgroundSessionCount(ownerId: string | undefined, except?: ProcessEntry): number {
+    let live = 0;
+    for (const entry of this.processes.values()) {
+      if (entry === except || !entry.backgrounded || entry.exitState !== null || entry.stopRequested) continue;
+      if (isProcessOwnedBy({ entryOwnerId: entry.ownerId, requestOwnerId: ownerId })) live += 1;
+    }
+    for (const reservation of this.backgroundStartReservations) {
+      if (reservation === except?.backgroundReservation) continue;
+      if (isProcessOwnedBy({ entryOwnerId: reservation.ownerId, requestOwnerId: ownerId })) live += 1;
+    }
+    return live;
+  }
+
+  /**
+   * Queue the end notice of a background session nobody stopped. A session
+   * the model, the user, an abort or session end stopped gets none: the stop
+   * was asked for. A result that shows the exit cancels it (`endReported`).
+   */
+  private queueSessionEndNotice(entry: ProcessEntry): void {
+    if (!entry.backgrounded || entry.stopRequested || entry.exitState === null) return;
+    const signal = exitSignalName(entry.exitState);
+    const killed = signal === "SIGKILL";
+    const oomNow = killed && entry.oomKillsWhenBackgrounded !== undefined ? readOomKillCount() : undefined;
+    const notice: SessionEndNotice = {
+      sessionId: entry.processId,
+      command: entry.command,
+      exitCode: entry.exitState.exitCode,
+      ...(signal !== undefined ? { signal } : {}),
+      ...(oomNow !== undefined && oomNow > entry.oomKillsWhenBackgrounded! ? { outOfMemory: true } : {}),
+      durationMs: (entry.endedAt ?? Date.now()) - entry.startedAt,
+    };
+    this.pendingEndNotices.push({ entry, notice });
+    if (this.pendingEndNotices.length > MAX_PENDING_END_NOTICES) this.pendingEndNotices.shift();
+  }
+
+  /**
+   * Drain the requester's pending end notices. Another owner's stay queued;
+   * one whose exit a result already showed is dropped.
+   */
+  takeSessionEndNotices(request: TakeSessionEndNoticesRequest = {}): SessionEndNotice[] {
+    const ownerId = normalizeOwnerId(request.ownerId);
+    const taken: SessionEndNotice[] = [];
+    const kept: PendingEndNotice[] = [];
+    for (const pending of this.pendingEndNotices) {
+      if (!isProcessOwnedBy({ entryOwnerId: pending.entry.ownerId, requestOwnerId: ownerId })) kept.push(pending);
+      else if (pending.entry.endReported !== true) taken.push(pending.notice);
+    }
+    this.pendingEndNotices = kept;
+    return taken;
   }
 
   private forceTerminate(entry: ProcessEntry): void {

@@ -1,3 +1,4 @@
+import { pluginIntentForPath } from "../config/plugin-transaction-ledger.js";
 /**
  * `agenc config` show/get/set/unset/validate/edit/path.
  */
@@ -499,7 +500,7 @@ async function runConfigValidate(
   }
   if (warnings.length > 0) {
     io.stderr.write(
-      `agenc: config validation produced ${warnings.length} warning(s) — see above. Treating as failure.\n`,
+      `agenc: config validation produced ${warnings.length} warning(s). See above. Treating as failure.\n`,
     );
     return 1;
   }
@@ -535,12 +536,15 @@ async function runConfigSet(
 ): Promise<number> {
   const segments = parseEditablePath(key);
   assertEditableConfigPath(segments);
+  if (RETIRED_SIGN_IN_CONFIG_TABLES.has(segments[0]!)) {
+    throw new Error(`${segments[0]} was retired with the AgenC account sign-in and has no effect`);
+  }
   const value = parseConfigSetValue(rawValue);
   assertConfigPatchAuthority("user", { [segments[0]!]: value });
   const path = getConfigFilePath(agencHome);
   mutateCanonicalUserConfigSync(path, (raw) => {
     setNestedValue(raw, segments, value);
-  });
+  }, pluginIntentForPath(segments));
   io.stdout.write(`Set ${key} in ${path}\n`);
   return 0;
 }
@@ -556,7 +560,7 @@ async function runConfigUnset(
   let removed = false;
   mutateCanonicalUserConfigSync(path, (raw) => {
     removed = deleteNestedValue(raw, segments);
-  });
+  }, pluginIntentForPath(segments));
   if (!removed) {
     io.stdout.write(`not set: ${key}\n`);
     return 0;
@@ -601,6 +605,12 @@ function parseEditablePath(key: string): readonly string[] {
   }
   return segments.map((segment) => segment.trim());
 }
+
+/** Retired with the AgenC account sign-in: they can be unset, not set. */
+const RETIRED_SIGN_IN_CONFIG_TABLES: ReadonlySet<string> = new Set([
+  "auth",
+  "remote_control",
+]);
 
 function assertEditableConfigPath(segments: readonly string[]): void {
   if (

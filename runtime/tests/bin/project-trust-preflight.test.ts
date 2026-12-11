@@ -9,14 +9,37 @@ import {
   main,
   oneShotCLI,
   resolveAttachTargetTrustRoot,
-  runProjectTrustPreflightForTui,
 } from "./agenc-main.js";
+import { runProjectTrustPreflightForTui } from "./project-trust-preflight.js";
 import {
   getSessionTrustAccepted,
   setSessionTrustAccepted,
 } from "../bootstrap/state.js";
-import { YOLO_TRUST_COPY } from "../permissions/trust/TrustDialog.js";
-import { trustProjectSync } from "../permissions/trust/project-trust.js";
+import {
+  resolveProjectTrustKindSync,
+  trustProjectSync,
+  trustedProjectsPath,
+} from "../permissions/trust/project-trust.js";
+
+/**
+ * Give a workspace a repository hook, so trusting it turns something on and
+ * the preflight must ask (or refuse when it cannot ask).
+ */
+async function shipRepoHook(workspace: string): Promise<void> {
+  await mkdir(join(workspace, ".agenc"), { recursive: true });
+  await writeFile(
+    join(workspace, ".agenc", "config.toml"),
+    'config_version = 2\n[[hooks.Stop]]\nhooks = [{ type = "command", command = "./notify.sh" }]\n',
+    "utf8",
+  );
+}
+
+function refusalWithHooks(workspace: string): string {
+  return (
+    `agenc: project is not trusted: ${workspace}\n` +
+    "agenc: trusting it turns on hooks; run agenc there in a terminal to review them\n"
+  );
+}
 
 function makeEnv(home: string, workspace: string): NodeJS.ProcessEnv {
   return {
@@ -158,6 +181,7 @@ describe("project trust preflight", () => {
     const stdio = makeNonTtyStdio();
 
     try {
+      await shipRepoHook(workspace);
       const result = await runProjectTrustPreflightForTui({
         env: makeEnv(home, workspace),
         argv: ["node", "agenc"],
@@ -172,9 +196,7 @@ describe("project trust preflight", () => {
         projectRoot: workspace,
         prompted: false,
       });
-      expect(stdio.stderrText()).toBe(
-        `agenc: project is not trusted: ${workspace}\n`,
-      );
+      expect(stdio.stderrText()).toBe(refusalWithHooks(workspace));
     } finally {
       await rm(home, { recursive: true, force: true });
       await rm(workspace, { recursive: true, force: true });
@@ -266,6 +288,7 @@ describe("project trust preflight", () => {
 
     try {
       trustProjectSync({ agencHome: home, projectRoot: envWorkspace, env });
+      await shipRepoHook(attachWorkspace);
 
       const result = await runProjectTrustPreflightForTui({
         env,
@@ -282,9 +305,7 @@ describe("project trust preflight", () => {
         projectRoot: attachWorkspace,
         prompted: false,
       });
-      expect(stdio.stderrText()).toBe(
-        `agenc: project is not trusted: ${attachWorkspace}\n`,
-      );
+      expect(stdio.stderrText()).toBe(refusalWithHooks(attachWorkspace));
     } finally {
       await rm(home, { recursive: true, force: true });
       await rm(envWorkspace, { recursive: true, force: true });
@@ -348,6 +369,7 @@ describe("project trust preflight", () => {
     const markSessionTrusted = vi.fn(async () => undefined);
 
     try {
+      await shipRepoHook(workspace);
       await expect(
         runProjectTrustPreflightForTui({
           env,
@@ -365,7 +387,13 @@ describe("project trust preflight", () => {
         prompted: true,
       });
       expect(renderPrompt).toHaveBeenCalledWith(
-        expect.objectContaining({ workspaceRoot: workspace }),
+        expect.objectContaining({
+          workspaceRoot: workspace,
+          review: {
+            repoItems: [{ label: "Hooks", values: ["./notify.sh when a turn ends"] }],
+            userItems: [],
+          },
+        }),
       );
       expect(markSessionTrusted).toHaveBeenCalledTimes(1);
       expect(stdio.stderrText()).toBe("");
@@ -420,6 +448,7 @@ describe("project trust preflight", () => {
         expect.objectContaining({
           workspaceRoot: workspace,
           bypassPermissionsRequested: true,
+          sandboxOff: true,
         }),
       );
     } finally {
@@ -428,10 +457,178 @@ describe("project trust preflight", () => {
     }
   });
 
-  it("explains both approval bypass and sandbox bypass in --dangerously-bypass-approvals-and-sandbox trust copy", () => {
-    expect(YOLO_TRUST_COPY).toContain("skips tool approval prompts");
-    expect(YOLO_TRUST_COPY).toContain("danger-full-access sandbox mode");
-    expect(YOLO_TRUST_COPY).toContain("project trust still requires confirmation");
+  it.each(["--bypass-approvals", "--dangerously-bypass-approvals-and-sandbox"])(
+    "explains how to recover from a clean headless trust refusal with %s", async flag => {
+      const home = await mkdtemp(join(tmpdir(), "agenc-trust-home-"));
+      const workspace = await mkdtemp(join(tmpdir(), "agenc-trust-ws-"));
+      await mkdir(join(workspace, ".git"));
+      const env = makeEnv(home, workspace);
+      const stdio = makeNonTtyStdio();
+      const renderPrompt = vi.fn(async () => true);
+      try {
+        await expect(runProjectTrustPreflightForTui({
+          env, argv: ["node", "agenc", flag, "-p", "hello"], cwd: workspace,
+          stdin: stdio.stdin, stdout: stdio.stdout, stderr: stdio.stderr, renderPrompt,
+        })).resolves.toEqual({ accepted: false, projectRoot: workspace, prompted: false });
+        expect(stdio.stderrText()).toBe(
+          `agenc: project is not trusted: ${workspace}\n` +
+          "agenc: run agenc here in a terminal with the same bypass flags to confirm trust, or rerun without bypass flags\n",
+        );
+        expect(renderPrompt).not.toHaveBeenCalled();
+        expect(resolveProjectTrustKindSync({ agencHome: home, env, projectRoot: workspace })).toBe("none");
+      } finally {
+        await rm(home, { recursive: true, force: true });
+        await rm(workspace, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it("asks even for an automatically trusted folder when approvals are bypassed", async () => {
+    const home = await mkdtemp(join(tmpdir(), "agenc-trust-home-"));
+    const workspace = await mkdtemp(join(tmpdir(), "agenc-trust-ws-"));
+    const env = makeEnv(home, workspace);
+    const stdio = makeTtyStdio();
+    const renderPrompt = vi.fn(async () => true);
+
+    try {
+      await expect(
+        runProjectTrustPreflightForTui({
+          env,
+          argv: ["node", "agenc"],
+          cwd: workspace,
+          stdin: stdio.stdin,
+          stdout: stdio.stdout,
+          stderr: stdio.stderr,
+          renderPrompt,
+        }),
+      ).resolves.toMatchObject({ accepted: true, prompted: false, automatic: true });
+      expect(renderPrompt).not.toHaveBeenCalled();
+
+      await expect(
+        runProjectTrustPreflightForTui({
+          env,
+          argv: ["node", "agenc", "--bypass-approvals"],
+          cwd: workspace,
+          stdin: stdio.stdin,
+          stdout: stdio.stdout,
+          stderr: stdio.stderr,
+          renderPrompt,
+          platform: "linux",
+          sandboxProbe: () => ({ kind: "ready", mode: "workspace_write", platform: "linux" }),
+        }),
+      ).resolves.toEqual({ accepted: true, projectRoot: workspace, prompted: true });
+      expect(renderPrompt).toHaveBeenCalledWith(
+        expect.objectContaining({
+          bypassPermissionsRequested: true,
+          sandboxOff: false,
+        }),
+      );
+      // Confirming under a bypass flag records an explicit grant.
+      expect(
+        resolveProjectTrustKindSync({ agencHome: home, env, projectRoot: workspace }),
+      ).toBe("explicit");
+    } finally {
+      await rm(home, { recursive: true, force: true });
+      await rm(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it("says the sandbox is off when --bypass-approvals runs on a host without one", async () => {
+    const home = await mkdtemp(join(tmpdir(), "agenc-trust-home-"));
+    const workspace = await mkdtemp(join(tmpdir(), "agenc-trust-ws-"));
+    const env = makeEnv(home, workspace);
+    const stdio = makeTtyStdio();
+    const renderPrompt = vi.fn(async () => true);
+    const sandboxProbe = vi.fn(() => ({
+      kind: "unavailable" as const,
+      mode: "workspace_write" as const,
+      platform: "win32" as const,
+      reason: "Windows restricted-token sandbox is not implemented",
+    }));
+    try {
+      await expect(
+        runProjectTrustPreflightForTui({
+          env,
+          argv: ["node", "agenc", "--bypass-approvals"],
+          cwd: workspace,
+          stdin: stdio.stdin,
+          stdout: stdio.stdout,
+          stderr: stdio.stderr,
+          renderPrompt,
+          platform: "win32",
+          sandboxProbe,
+        }),
+      ).resolves.toMatchObject({ accepted: true, prompted: true });
+      expect(sandboxProbe).toHaveBeenCalledOnce();
+      expect(renderPrompt).toHaveBeenCalledWith(
+        expect.objectContaining({ bypassPermissionsRequested: true, sandboxOff: true }),
+      );
+    } finally {
+      await rm(home, { recursive: true, force: true });
+      await rm(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it("reuses the startup's own --bypass-approvals resolution instead of probing again", async () => {
+    const home = await mkdtemp(join(tmpdir(), "agenc-trust-home-"));
+    const workspace = await mkdtemp(join(tmpdir(), "agenc-trust-ws-"));
+    const env = makeEnv(home, workspace);
+    const stdio = makeTtyStdio();
+    const renderPrompt = vi.fn(async () => true);
+    const sandboxProbe = vi.fn();
+    try {
+      await runProjectTrustPreflightForTui({
+        env,
+        argv: ["node", "agenc", "--bypass-approvals"],
+        cwd: workspace,
+        stdin: stdio.stdin,
+        stdout: stdio.stdout,
+        stderr: stdio.stderr,
+        renderPrompt,
+        sandboxBypass: { dangerouslyBypassApprovalsAndSandbox: true, notice: "dropped" },
+        sandboxProbe,
+      });
+      expect(sandboxProbe).not.toHaveBeenCalled();
+      expect(renderPrompt).toHaveBeenCalledWith(
+        expect.objectContaining({ sandboxOff: true }),
+      );
+    } finally {
+      await rm(home, { recursive: true, force: true });
+      await rm(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it("says the sandbox is off when the config selects danger-full-access", async () => {
+    const home = await mkdtemp(join(tmpdir(), "agenc-trust-home-"));
+    const workspace = await mkdtemp(join(tmpdir(), "agenc-trust-ws-"));
+    await writeFile(
+      join(home, "config.toml"),
+      'config_version = 2\nsandbox_mode = "danger-full-access"\n',
+      "utf8",
+    );
+    await shipRepoHook(workspace);
+    const env = makeEnv(home, workspace);
+    const stdio = makeTtyStdio();
+    const renderPrompt = vi.fn(async () => true);
+    try {
+      await expect(
+        runProjectTrustPreflightForTui({
+          env,
+          argv: ["node", "agenc"],
+          cwd: workspace,
+          stdin: stdio.stdin,
+          stdout: stdio.stdout,
+          stderr: stdio.stderr,
+          renderPrompt,
+        }),
+      ).resolves.toMatchObject({ accepted: true, prompted: true });
+      expect(renderPrompt).toHaveBeenCalledWith(
+        expect.objectContaining({ bypassPermissionsRequested: false, sandboxOff: true }),
+      );
+    } finally {
+      await rm(home, { recursive: true, force: true });
+      await rm(workspace, { recursive: true, force: true });
+    }
   });
 
   it("prompts for interactive agent start trust before daemon readiness", async () => {
@@ -442,6 +639,7 @@ describe("project trust preflight", () => {
     const renderPrompt = vi.fn(async () => false);
 
     try {
+      await shipRepoHook(workspace);
       await expect(
         runProjectTrustPreflightForTui({
           env,
@@ -477,6 +675,7 @@ describe("project trust preflight", () => {
     const previousTrust = getSessionTrustAccepted();
 
     try {
+      await shipRepoHook(workspace);
       setSessionTrustAccepted(false);
       expect(getSessionTrustAccepted()).toBe(false);
 
@@ -501,6 +700,243 @@ describe("project trust preflight", () => {
       setSessionTrustAccepted(previousTrust);
       await rm(home, { recursive: true, force: true });
       await rm(workspace, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("automatic project trust in the preflight", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  async function withFolders(
+    run: (ctx: { readonly home: string; readonly workspace: string }) => Promise<void>,
+  ): Promise<void> {
+    const home = await mkdtemp(join(tmpdir(), "agenc-auto-trust-home-"));
+    const workspace = await mkdtemp(join(tmpdir(), "agenc-auto-trust-ws-"));
+    try {
+      await run({ home, workspace });
+    } finally {
+      await rm(home, { recursive: true, force: true });
+      await rm(workspace, { recursive: true, force: true });
+    }
+  }
+
+  it("starts without a card when trust has nothing to turn on, and records it as automatic", async () => {
+    await withFolders(async ({ home, workspace }) => {
+      const env = makeEnv(home, workspace);
+      const stdio = makeTtyStdio();
+      const renderPrompt = vi.fn(async () => true);
+      const markSessionTrusted = vi.fn(async () => undefined);
+      const run = () =>
+        runProjectTrustPreflightForTui({
+          env,
+          argv: ["node", "agenc"],
+          cwd: workspace,
+          stdin: stdio.stdin,
+          stdout: stdio.stdout,
+          stderr: stdio.stderr,
+          renderPrompt,
+          markSessionTrusted,
+        });
+
+      await expect(run()).resolves.toEqual({
+        accepted: true,
+        projectRoot: workspace,
+        prompted: false,
+        automatic: true,
+      });
+      expect(renderPrompt).not.toHaveBeenCalled();
+      expect(markSessionTrusted).toHaveBeenCalledTimes(1);
+      expect(
+        resolveProjectTrustKindSync({ agencHome: home, env, projectRoot: workspace }),
+      ).toBe("automatic");
+      const ledger = JSON.parse(
+        await readFile(trustedProjectsPath({ agencHome: home }), "utf8"),
+      );
+      expect(ledger.trustedProjects).toEqual([]);
+
+      // The next launch finds the automatic grant still valid.
+      await expect(run()).resolves.toEqual({
+        accepted: true,
+        projectRoot: workspace,
+        prompted: false,
+      });
+      expect(renderPrompt).not.toHaveBeenCalled();
+      expect(stdio.stderrText()).toBe("");
+    });
+  });
+
+  it("lets a headless run start in a folder with nothing to review", async () => {
+    await withFolders(async ({ home, workspace }) => {
+      const stdio = makeNonTtyStdio();
+      await expect(
+        runProjectTrustPreflightForTui({
+          env: makeEnv(home, workspace),
+          argv: ["node", "agenc", "-p", "hello"],
+          cwd: workspace,
+          stdin: stdio.stdin,
+          stdout: stdio.stdout,
+          stderr: stdio.stderr,
+          allowPrompt: false,
+        }),
+      ).resolves.toMatchObject({ accepted: true, prompted: false, automatic: true });
+      expect(stdio.stderrText()).toBe("");
+    });
+  });
+
+  it("asks again once a repo that was trusted automatically adds a hook", async () => {
+    await withFolders(async ({ home, workspace }) => {
+      const env = makeEnv(home, workspace);
+      const tty = makeTtyStdio();
+      const renderPrompt = vi.fn(async () => false);
+      const options = {
+        env,
+        argv: ["node", "agenc"],
+        cwd: workspace,
+        stdin: tty.stdin,
+        stdout: tty.stdout,
+        stderr: tty.stderr,
+        renderPrompt,
+      };
+      await expect(runProjectTrustPreflightForTui(options)).resolves.toMatchObject({
+        automatic: true,
+      });
+
+      await shipRepoHook(workspace);
+      expect(
+        resolveProjectTrustKindSync({ agencHome: home, env, projectRoot: workspace }),
+      ).toBe("none");
+      await expect(runProjectTrustPreflightForTui(options)).resolves.toEqual({
+        accepted: false,
+        projectRoot: workspace,
+        prompted: true,
+      });
+      expect(renderPrompt).toHaveBeenCalledWith(
+        expect.objectContaining({
+          review: {
+            repoItems: [{ label: "Hooks", values: ["./notify.sh when a turn ends"] }],
+            userItems: [],
+          },
+        }),
+      );
+
+      const headless = makeNonTtyStdio();
+      await expect(
+        runProjectTrustPreflightForTui({
+          ...options,
+          stdin: headless.stdin,
+          stdout: headless.stdout,
+          stderr: headless.stderr,
+        }),
+      ).resolves.toMatchObject({ accepted: false, prompted: false });
+      expect(headless.stderrText()).toBe(refusalWithHooks(workspace));
+    });
+  });
+
+  it("asks when the user's own hooks would start running in the folder", async () => {
+    await withFolders(async ({ home, workspace }) => {
+      await writeFile(
+        join(home, "config.toml"),
+        'config_version = 2\n[statusLine]\ntype = "command"\ncommand = "~/bin/status.sh"\n',
+        "utf8",
+      );
+      const stdio = makeTtyStdio();
+      const renderPrompt = vi.fn(async () => true);
+      await expect(
+        runProjectTrustPreflightForTui({
+          env: makeEnv(home, workspace),
+          argv: ["node", "agenc"],
+          cwd: workspace,
+          stdin: stdio.stdin,
+          stdout: stdio.stdout,
+          stderr: stdio.stderr,
+          renderPrompt,
+        }),
+      ).resolves.toEqual({ accepted: true, projectRoot: workspace, prompted: true });
+      expect(renderPrompt).toHaveBeenCalledWith(
+        expect.objectContaining({
+          review: {
+            repoItems: [],
+            userItems: [{ label: "Status line", values: ["~/bin/status.sh"] }],
+          },
+        }),
+      );
+    });
+  });
+
+  it("never trusts the home folder automatically", async () => {
+    await withFolders(async ({ home, workspace }) => {
+      const env = { ...makeEnv(home, workspace), HOME: workspace };
+      const tty = makeTtyStdio();
+      const renderPrompt = vi.fn(async () => false);
+      await expect(
+        runProjectTrustPreflightForTui({
+          env,
+          argv: ["node", "agenc"],
+          cwd: workspace,
+          stdin: tty.stdin,
+          stdout: tty.stdout,
+          stderr: tty.stderr,
+          renderPrompt,
+        }),
+      ).resolves.toMatchObject({ accepted: false, prompted: true });
+      expect(renderPrompt).toHaveBeenCalledWith(
+        expect.objectContaining({ location: "home" }),
+      );
+
+      const headless = makeNonTtyStdio();
+      await expect(
+        runProjectTrustPreflightForTui({
+          env,
+          argv: ["node", "agenc"],
+          cwd: workspace,
+          stdin: headless.stdin,
+          stdout: headless.stdout,
+          stderr: headless.stderr,
+        }),
+      ).resolves.toMatchObject({ accepted: false, prompted: false });
+      expect(headless.stderrText()).toBe(
+        `agenc: project is not trusted: ${workspace}\n` +
+          "agenc: it is your home folder; run agenc there in a terminal to confirm\n",
+      );
+    });
+  });
+
+  it("does not show the user's own config as repository settings in the home folder", async () => {
+    // A real install: HOME is the workspace and the AgenC home is HOME/.agenc.
+    const userHome = await mkdtemp(join(tmpdir(), "agenc-trust-user-home-"));
+    const agencHome = join(userHome, ".agenc");
+    await mkdir(agencHome);
+    await writeFile(
+      join(agencHome, "config.toml"),
+      'config_version = 2\nmodel = "grok-4.6"\nreasoning_effort = "high"\n',
+      "utf8",
+    );
+    const env = { ...makeEnv(agencHome, userHome), HOME: userHome };
+    const tty = makeTtyStdio();
+    const renderPrompt = vi.fn(async () => true);
+    try {
+      await expect(
+        runProjectTrustPreflightForTui({
+          env,
+          argv: ["node", "agenc"],
+          cwd: userHome,
+          stdin: tty.stdin,
+          stdout: tty.stdout,
+          stderr: tty.stderr,
+          renderPrompt,
+          markSessionTrusted: async () => undefined,
+        }),
+      ).resolves.toMatchObject({ accepted: true, prompted: true });
+      expect(renderPrompt).toHaveBeenCalledWith(
+        expect.objectContaining({
+          location: "home",
+          review: { repoItems: [], userItems: [] },
+        }),
+      );
+    } finally {
+      await rm(userHome, { recursive: true, force: true });
     }
   });
 });
@@ -552,6 +988,7 @@ describe("resolveAttachTargetTrustRoot", () => {
     const workspace = await mkdtemp(join(tmpdir(), "agenc-attach-flags-ws-"));
     const configPath = join(workspace, "operator.toml");
     await writeFile(configPath, "config_version = 2\n", "utf8");
+    await shipRepoHook(workspace);
     const request = vi.fn(async (method: string) => {
       if (method === "agent.list") {
         return { agents: [{ agentId: "agent-1", cwd: workspace }] };
@@ -588,9 +1025,7 @@ describe("resolveAttachTargetTrustRoot", () => {
       expect(request).toHaveBeenCalledTimes(1);
       expect(request).toHaveBeenCalledWith("agent.list", { limit: 100 });
       expect(close).toHaveBeenCalledTimes(1);
-      expect(stderr.text()).toBe(
-        `agenc: project is not trusted: ${workspace}\n`,
-      );
+      expect(stderr.text()).toBe(refusalWithHooks(workspace));
     } finally {
       stderr.restore();
       for (const restore of restoreFns.reverse()) restore();
@@ -610,6 +1045,7 @@ describe("main project trust routing", () => {
       ["node", "agenc", "--no-tui", "run", "tools"],
       { stdinTTY: false, stdoutTTY: false },
       async ({ workspace }) => {
+        await shipRepoHook(workspace);
         const providerMod = await import("../llm/provider.js");
         const createProviderSpy = vi.spyOn(providerMod, "createProvider");
         const startMcpSpy = vi.spyOn(
@@ -621,9 +1057,7 @@ describe("main project trust routing", () => {
           await expect(oneShotCLI("run tools")).resolves.toBe(1);
           expect(createProviderSpy).not.toHaveBeenCalled();
           expect(startMcpSpy).not.toHaveBeenCalled();
-          expect(stderr.text()).toBe(
-            `agenc: project is not trusted: ${workspace}\n`,
-          );
+          expect(stderr.text()).toBe(refusalWithHooks(workspace));
         } finally {
           stderr.restore();
           createProviderSpy.mockRestore();
@@ -642,7 +1076,8 @@ describe("main project trust routing", () => {
         try {
           await expect(main()).resolves.toBe(1);
           expect(stderr.text()).toBe(
-            `agenc: project is not trusted: ${workspace}\n`,
+            `agenc: project is not trusted: ${workspace}\n` +
+            "agenc: run agenc here in a terminal with the same bypass flags to confirm trust, or rerun without bypass flags\n",
           );
         } finally {
           stderr.restore();
@@ -656,12 +1091,11 @@ describe("main project trust routing", () => {
       ["node", "agenc", "run", "tools"],
       { stdinTTY: false, stdoutTTY: false },
       async ({ workspace }) => {
+        await shipRepoHook(workspace);
         const stderr = captureStderr();
         try {
           await expect(main()).resolves.toBe(1);
-          expect(stderr.text()).toBe(
-            `agenc: project is not trusted: ${workspace}\n`,
-          );
+          expect(stderr.text()).toBe(refusalWithHooks(workspace));
         } finally {
           stderr.restore();
         }
@@ -674,6 +1108,7 @@ describe("main project trust routing", () => {
       ["node", "agenc", "agent", "start", "do", "work"],
       { stdinTTY: false, stdoutTTY: false },
       async ({ workspace }) => {
+        await shipRepoHook(workspace);
         const stderr = captureStderr();
         try {
           await expect(main()).resolves.toBe(1);
@@ -710,6 +1145,7 @@ describe("main project trust routing", () => {
         projectRoot: envWorkspace,
         env: process.env,
       });
+      await shipRepoHook(agentCwd);
       process.chdir(agentCwd);
 
       await expect(main()).resolves.toBe(1);

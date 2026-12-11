@@ -1,3 +1,4 @@
+import { qualifyReasoningCapRecovery } from "../session/reasoning-cap-policy.js";
 /**
  * Max-output-tokens recovery (escalate + continuation).
  *
@@ -12,7 +13,9 @@
  *   2. **Continuation** (1257-1291) — escalate already fired (or
  *      caller opted out). Inject "Resume directly — do not apologize"
  *      meta message, bump `maxOutputTokensRecoveryCount`, re-enter
- *      Phase 1. Capped at `MAX_OUTPUT_TOKENS_RECOVERY_LIMIT = 3`.
+ *      Phase 1. Capped at `MAX_OUTPUT_TOKENS_RECOVERY_LIMIT = 3`. Native
+ *      reasoning-only retries count separately and reset after a productive
+ *      thinking-off sample; other cap retries retain their cumulative spending.
  *
  * After both exhaust, the turn surfaces the error.
  *
@@ -28,6 +31,7 @@
 import type { LLMMessage, LLMToolCall } from "../llm/types.js";
 import { emitWarning } from "../session/event-log.js";
 import type { Session } from "../session/session.js";
+import { supportsThinkingOffRecovery } from "../session/session-reasoning-effort.js";
 import type { TurnState } from "../session/turn-state.js";
 import { isAttachmentMessage } from "../session/attachment-retention.js";
 import type { StreamingToolExecutor } from "./_deps/streaming-executor.js";
@@ -44,8 +48,21 @@ import {
 export const MAX_OUTPUT_TOKENS_ESCALATED = ESCALATED_MAX_OUTPUT_TOKENS;
 export const MAX_OUTPUT_TOKENS_RECOVERY_LIMIT = 3;
 
-const RESUME_META_CONTENT =
+export const RETRY_TRUNCATED_TOOL_CONTENT =
+  "The output limit truncated tool-call arguments. The incomplete calls were not executed. " +
+  "Retry with complete valid JSON, not a continuation of the partial string. " +
+  "Keep arguments short and within the configured output budget. Do not claim that a child spawned without a successful spawn result.";
+
+export const RETRY_REFERENCED_HANDOFF_CONTENT =
+  " For spawn_agent use message_ref to copy the current user message or a delimited excerpt without regenerating it.";
+
+export const RESUME_META_CONTENT =
   "Continue generating directly from where you left off. Do not apologize, do not restart, do not add preamble. Pick up at the next token.";
+
+export const RETRY_REASONING_ONLY_CONTENT =
+  "The previous response exhausted its output budget on reasoning without returning an answer or a tool call. " +
+  "Choose the next concrete step now: make one short, complete call to an available tool, or give a concise final answer if the task is complete. " +
+  "Do not restart the analysis. Stay within the task's scope and current tool permissions.";
 
 export type MaxOutputTokensOutcome =
   | { readonly kind: "escalate" }
@@ -59,6 +76,8 @@ export interface RunMaxOutputTokensOpts {
   /** Whether this call should retry the same request at the escalated ceiling. */
   readonly escalateAllowed?: boolean;
   readonly escalatedMaxOutputTokens?: number;
+  /** Output ceiling on the paid sample, including request-level caps. */
+  readonly currentMaxOutputTokens?: number;
 }
 
 /**
@@ -197,6 +216,7 @@ function modelFacingToolResultContent(
     toolName,
     content,
     classifyUntrustedToolResult(toolName, registeredTool),
+    session.services?.runtimeOptions?.lightMode === true,
   );
 }
 
@@ -422,34 +442,76 @@ export function runMaxOutputTokensRecovery(
 ): MaxOutputTokensOutcome {
   const { session, state } = opts;
   const overrideUnset = state.maxOutputTokensOverride === undefined;
-  const escalateAllowed = opts.escalateAllowed !== false;
+  const truncatedTools = (state.truncatedToolCallNames?.length ?? 0) > 0;
+  // There is no visible answer to continue in a reasoning-only response.
+  // Repeating the generic continuation can spend each retry reasoning again.
+  const reasoningOnly = !truncatedTools &&
+    (state.lastResponseUsage?.reasoningOutputTokens ?? 0) > 0 &&
+    state.assistantMessages.length > 0 &&
+    state.assistantMessages.every((message) =>
+      message.apiError === "max_output_tokens" &&
+      !message.text?.trim() && message.toolCalls.length === 0);
+  // Only the calling session's active human input can back message_ref.
+  // Child sessions and autonomous turns still need inline-message recovery.
+  const canReferenceMessage = (session.currentRootHumanTurn?.()?.text?.trim().length ?? 0) > 0;
+  const referencedHandoffsOnly = truncatedTools &&
+    canReferenceMessage && state.truncatedToolCallNames!.every(name => name === "spawn_agent");
+  const escalateAllowed = opts.escalateAllowed !== false && !referencedHandoffsOnly;
 
-  // Step 1: escalate path — first attempt, override unset.
-  if (overrideUnset && escalateAllowed) {
-    state.maxOutputTokensOverride =
-      opts.escalatedMaxOutputTokens ?? ESCALATED_MAX_OUTPUT_TOKENS;
+  const escalatedLimit = opts.escalatedMaxOutputTokens ?? ESCALATED_MAX_OUTPUT_TOKENS;
+  // Keep the paid partial output when retrying cannot raise its ceiling.
+  const raisesLimit = opts.currentMaxOutputTokens === undefined ||
+    escalatedLimit > opts.currentMaxOutputTokens;
+  if (overrideUnset && escalateAllowed && raisesLimit) {
+    qualifyReasoningCapRecovery(state, reasoningOnly && supportsThinkingOffRecovery(
+      session.services?.provider?.name ?? "", session.config?.model ?? "",
+    ));
+    state.reasoningOnlyRecoveryPending = reasoningOnly ? true : undefined;
+    state.maxOutputTokensOverride = escalatedLimit;
     state.transition = { reason: "max_output_tokens_escalate" };
     discardExecutorForMaxOutputTokens(session, state);
     removeTruncatedAssistantForRetry(state);
+    if (reasoningOnly) {
+      state.messages.push({ role: "user", content: RETRY_REASONING_ONLY_CONTENT });
+    }
     return { kind: "escalate" };
   }
 
-  // Step 2: continuation path — bump counter if under the cap.
-  if (state.maxOutputTokensRecoveryCount < MAX_OUTPUT_TOKENS_RECOVERY_LIMIT) {
+  // Visible-output and truncated-tool retries retain their cumulative budget.
+  // Only native thinking-off recovery spending can be forgiven after a
+  // completed productive recovery sample. Mixed unproductive retries still
+  // share the same three-retry ceiling.
+  const reasoningRecovery = reasoningOnly && supportsThinkingOffRecovery(
+    session.services?.provider?.name ?? "", session.config?.model ?? "",
+  );
+  const spent = state.maxOutputTokensRecoveryCount + (state.reasoningOnlyRecoveryCount ?? 0);
+  if (spent < MAX_OUTPUT_TOKENS_RECOVERY_LIMIT) {
+    qualifyReasoningCapRecovery(state, reasoningOnly && supportsThinkingOffRecovery(
+      session.services?.provider?.name ?? "", session.config?.model ?? "",
+    ));
+    state.reasoningOnlyRecoveryPending = reasoningOnly ? true : undefined;
     discardExecutorForMaxOutputTokens(session, state, {
       appendCompletedHistory: true,
     });
     const metaMessage: LLMMessage = {
       role: "user",
-      content: RESUME_META_CONTENT,
+      content: truncatedTools
+        ? RETRY_TRUNCATED_TOOL_CONTENT + (canReferenceMessage && state.truncatedToolCallNames!.includes("spawn_agent")
+          ? RETRY_REFERENCED_HANDOFF_CONTENT : "")
+        : reasoningOnly ? RETRY_REASONING_ONLY_CONTENT : RESUME_META_CONTENT,
     };
     state.messages.push(metaMessage);
-    state.maxOutputTokensRecoveryCount += 1;
+    if (reasoningRecovery) {
+      state.reasoningOnlyRecoveryCount = (state.reasoningOnlyRecoveryCount ?? 0) + 1;
+    } else {
+      state.maxOutputTokensRecoveryCount += 1;
+    }
     state.transition = { reason: "max_output_tokens_recovery" };
     return { kind: "continuation" };
   }
 
   // Step 3: cap exhausted. Surface the error.
+  state.reasoningCapPolicy = undefined;
   return {
     kind: "exhausted",
     reason: `max_output_tokens_recovery_limit (${MAX_OUTPUT_TOKENS_RECOVERY_LIMIT})`,

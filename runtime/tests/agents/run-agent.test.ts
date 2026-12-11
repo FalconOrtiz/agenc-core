@@ -4,6 +4,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -22,19 +23,27 @@ import { execFileSync } from "node:child_process";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AsyncQueue } from "../utils/async-queue.js";
+import { CompletedTaskResults } from "../../src/agents/completed-task-results.js";
 import { AgentControl } from "./control.js";
+import { resolveHomeContext } from "../config/home.js";
 import { toListedAgentJson } from "./v2/common.js";
 import { delegate } from "./delegate.js";
 import { authorizeChildExecutionPlan, createChildExecutionPlan } from "./cross-provider.js";
+import * as childRouting from "./child-routing.js";
 import type { AgentThread } from "./thread.js";
 import { buildToolRegistry as buildProductionToolRegistry } from "../../src/tool-registry.js";
 import { UnifiedExecProcessManager } from "../../src/unified-exec/process-manager.js";
+import type { UnifiedExecOwnerBinding, UnifiedExecOwnerLifetime } from "../../src/unified-exec/types.js";
+import * as childRunJournal from "../../src/session/child-run-journal.js";
 import { childApprovalRevocationSignal, isApprovalSessionOwnedBy, observeChildApprovalSessions, registerChildApprovalSession } from "../../src/agents/child-approval-context.js";
 import { childTerminalOutcome } from "../../src/agents/child-terminal.js";
 import { validateCanonicalJournalText } from "../../src/state/recovery-journal-contract.js";
 import { AgentRegistry } from "./registry.js";
 import { createMultiAgentV2Tools } from "./v2/index.js";
 import { createSpawnAgentTool } from "./v2/spawn.js";
+import { createWaitAgentTool } from "./v2/wait.js";
+import { UNTRUSTED_TOOL_RESULT_BOUNDARY } from "../../src/tools/untrusted-tool-result-framing.js";
+import { computeEffectiveMaxResultBytes } from "../../src/tools/execution.js";
 import { AgentRoleCatalog } from "./role-catalog.js";
 import type { MultiAgentV2Options } from "./v2/common.js";
 import { bindLiveAgentSession, liveAgentSession } from "./live-session.js";
@@ -59,7 +68,6 @@ import {
 } from "../llm/provider.js";
 import { createGeminiEndpointPlan } from "../llm/providers/gemini/endpoint-plan.js";
 import { GrokProvider } from "../llm/providers/grok/adapter.js";
-import { AgenCProvider } from "../llm/providers/agenc/index.js";
 import { ZaiProvider } from "../llm/providers/zai/index.js";
 import { OpenAIProvider } from "../llm/providers/openai/adapter.js";
 import {
@@ -87,6 +95,7 @@ import {
   SandboxExecutionBroker,
   readSandboxExecutionBroker,
 } from "../sandbox/execution-broker.js";
+import { canReadPathWithCwd, canWritePathWithCwd } from "../sandbox/engine/index.js";
 import { PermissionModeRegistry } from "../permissions/permission-mode.js";
 import { createEmptyToolPermissionContext } from "../permissions/types.js";
 import { freshDenialTracking } from "../permissions/denial-tracking.js";
@@ -162,7 +171,9 @@ import {
 } from "../services/lsp/manager.js";
 import { ConfigStore, nextConfigReadMark } from "../config/store.js";
 import { SessionProviderService } from "../session/provider-service.js";
-import { LLMFundsError } from "../llm/errors.js";
+import { LLMFundsError, LLMServerError } from "../llm/errors.js";
+import { superviseChildRoutingRetries } from "../../src/agents/child-routing-retries.js";
+import { StreamProgressError } from "../../src/llm/stream-progress.js";
 import { LiveApprovalBroker } from "../app-server/live-approval-broker.js";
 import { resolveAgentRuntimeOptions } from "../session/runtime-options.js";
 import { createAutoMemoryToolPolicy } from "../../src/services/extractMemories/extractMemories.js";
@@ -693,6 +704,24 @@ afterEach(() => {
 // ─────────────────────────────────────────────────────────────────────
 
 describe("wrapProviderForAgentSummary", () => {
+  it("preserves local capability validation and accounting projection", async () => {
+    const provider = makeProvider([]);
+    const validateRequest = vi.fn();
+    const projectRequestForAccounting = vi.fn((messages, options) => ({ messages, options }));
+    const tokenCountCapability = { capabilityVersion: "test", adapterRevision: "test",
+      countTokens: vi.fn() };
+    Object.assign(provider, { validateRequest, projectRequestForAccounting, tokenCountCapability });
+    const wrapped = wrapProviderForAgentSummary(provider, () => {});
+    const messages: LLMMessage[] = [{ role: "user", content: "child" }];
+    const options: LLMChatOptions = { tools: [], maxOutputTokens: 64 };
+    expect(wrapped.validateRequest).toBeTypeOf("function");
+    await wrapped.validateRequest!(messages, options);
+    expect(validateRequest).toHaveBeenCalledWith(messages, options);
+    expect(wrapped.projectRequestForAccounting?.(messages, options)).toEqual({ messages, options });
+    expect(projectRequestForAccounting).toHaveBeenCalledWith(messages, options);
+    expect(wrapped.tokenCountCapability).toBe(tokenCountCapability);
+  });
+
   it("preserves canonical Gemini and Anthropic factory state", () => {
     const providers = [
       createProvider("gemini", {
@@ -729,6 +758,27 @@ describe("wrapProviderForAgentSummary", () => {
 });
 
 describe("runAgent", () => {
+  it("does not inherit a root print loss window into a child session #3011", async () => {
+    const session = makeStubSession({ services: {
+      provider: makeProvider([{ content: "child done" }]),
+      runtimeOptions: resolveAgentRuntimeOptions({}, {
+        dangerouslyBypassApprovalsAndSandbox: true, nonInteractive: true, relaxedOneShot: true,
+      }),
+    } });
+    const { live } = await spawnLive(session);
+    let child: Session | undefined;
+    await collectRun(runAgent({ live, parent: session,
+      initialMessages: [{ role: "user", content: "child task" }], taskPrompt: "child task",
+      onCacheSafeParams: captured => {
+        child = (captured as unknown as { toolUseContext: { admissionSession: Session } }).toolUseContext.admissionSession;
+      },
+    }));
+    expect(child).toBeDefined();
+    expect(child!.services.runtimeOptions.relaxedOneShot).toBe(false);
+    expect(session.services.runtimeOptions.relaxedOneShot).toBe(true);
+    expect(child!.services.runtimeOptions.dangerouslyBypassApprovalsAndSandbox).toBe(true);
+  });
+
   function crossProviderRuntime(target: LLMProvider, configStore: ConfigStore,
     selection = { provider: "deepseek", model: "deepseek-v4-pro" },
     authProfile?: "sign_in") {
@@ -916,70 +966,6 @@ describe("runAgent", () => {
     }
   });
 
-  it("dispatches another hosted AgenC model using the parent session authority", async () => {
-    const parentModel = "deepseek/deepseek-v4-flash-0731";
-    const authBackend = {
-      kind: "remote" as const,
-      login: vi.fn(), logout: vi.fn(), whoami: vi.fn(),
-      vendKey: vi.fn(), inferAgencModel: vi.fn(),
-      getLlmUsage: vi.fn(), getSubscriptionTier: vi.fn(),
-    } as never;
-    const provider = createProvider("agenc", {
-      model: parentModel, extra: { authBackend, sessionId: "hosted-parent" },
-    });
-    const factoryExtra = readProviderFactoryOptions(provider).extra ?? {};
-    expect(factoryExtra).not.toHaveProperty("authBackend");
-    expect(factoryExtra).not.toHaveProperty("sessionId");
-    const providerService = new SessionProviderService({
-      initialProvider: provider,
-      authBackend,
-      sessionId: "hosted-parent",
-      subscriptionTier: "pro",
-      resolvePreparationRequest: ({ model }) => ({ requested: { model } }),
-    });
-    const prepare = vi.spyOn(providerService, "prepareChild");
-    let live!: Awaited<ReturnType<typeof spawnLive>>["live"];
-    const profile = vi.spyOn(AgenCProvider.prototype, "getExecutionProfile").mockResolvedValue({
-      provider: "agenc", model: "agenc", usageReporting: "unavailable",
-      supportsMaxOutputTokens: false,
-    });
-    const accounting = vi.spyOn(AgenCProvider.prototype, "projectRequestForAccounting")
-      .mockImplementation((messages, options) => ({ messages, options }));
-    const chat = vi.spyOn(AgenCProvider.prototype, "chatStream").mockImplementation(async () => {
-      const child = liveAgentSession(live)!;
-      expect(child.providerService.current()).toMatchObject({ provider: "agenc", model: "agenc" });
-      expect(child.services.provider).not.toBe(provider);
-      return { content: "child completed", toolCalls: [],
-        usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
-        model: "agenc", finishReason: "stop" };
-    });
-    const parent = makeStubSession({
-      services: { provider, providerService,
-        sandboxExecutionBroker: new SandboxExecutionBroker({ mode: "danger_full_access", cwd: "/tmp" }) },
-      sessionConfiguration: mkSessionConfiguration({ collaborationMode: { model: parentModel } }),
-      config: { ...mkConfig(), model: parentModel },
-      modelInfo: { ...mkModelInfo(), slug: parentModel },
-    });
-    try {
-      ({ live } = await spawnLive(parent));
-      const { result } = await collectRun(runAgent({ live, parent,
-        initialMessages: [{ role: "user", content: "go" }], taskPrompt: "go", model: "agenc",
-      }));
-      if (result.error) throw result.error;
-      expect(result.outcome, result.error).toBe("completed");
-      expect(prepare).toHaveBeenCalledWith({ provider: "agenc", model: "agenc" },
-        undefined, { signal: expect.any(AbortSignal) });
-      expect(chat).toHaveBeenCalledOnce();
-      expect(parent.providerService.current().model).toBe(parentModel);
-    } finally {
-      await parent.shutdown();
-      await provider.dispose?.();
-      accounting.mockRestore();
-      profile.mockRestore();
-      chat.mockRestore();
-    }
-  });
-
   it("sends a restored cross-provider child's own identity after restart", async () => {
     const configStore = new ConfigStore({ cwd: "/tmp", base: {
       agents: { cross_provider_enabled: true, allowed_providers: ["deepseek"] },
@@ -1055,7 +1041,7 @@ describe("runAgent", () => {
     expect(prepare).toHaveBeenCalledWith(
       { provider: "deepseek", model: "deepseek-v4-pro" }, undefined,
       { signal: expect.any(AbortSignal) }, true,
-      undefined, plan.destination,
+      plan.destination,
     );
     expect(target.chatStream).toHaveBeenCalledOnce();
     expect(rootProvider.chatStream).not.toHaveBeenCalled();
@@ -1089,58 +1075,6 @@ describe("runAgent", () => {
     }));
     expect(result.outcome).toBe("errored");
     expect(dispose).toHaveBeenCalledOnce(); // only the post-consent run preparation
-    expect(target.chatStream).not.toHaveBeenCalled();
-  });
-
-  it("never reaches the provider of a managed child whose settings change while its last check resolves the destination", async () => {
-    let enabled = true;
-    const agents = () => ({ cross_provider_enabled: enabled, allowed_providers: ["agenc", "deepseek"] });
-    const configStore = new ConfigStore({
-      cwd: "/tmp",
-      base: { model_provider: "grok", model: "grok-4.6", agents: agents() },
-      loader: async () => ({ model_provider: "grok", model: "grok-4.6", agents: agents() }),
-    });
-    const target = { ...makeProvider([{ content: "done" }]), name: "agenc", chatStream: vi.fn() } as LLMProvider;
-    const selection = { provider: "agenc", model: "agenc" };
-    const { parent, prepare, modelInfo } = crossProviderRuntime(target, configStore, selection);
-    // After preparation, the last plan check awaits the managed destination.
-    let armed = false;
-    let arrived!: () => void;
-    const atDestination = new Promise<void>((resolve) => { arrived = resolve; });
-    let release!: () => void;
-    const released = new Promise<void>((resolve) => { release = resolve; });
-    Object.assign(parent.providerService, {
-      resolveManagedChildDestination: async () => {
-        if (armed) {
-          armed = false;
-          arrived();
-          await released;
-        }
-        return { provider: "deepseek", model: "deepseek-v4-pro" };
-      },
-      previewChildDestination: async (_selection: unknown, concrete: { provider: string } | undefined) => ({
-        endpoint: concrete?.provider === "agenc" ? "https://id.agenc.ag/v1" : "https://api.deepseek.com/v1",
-        authProfile: "managed", billingSource: "managed",
-      }),
-    });
-    const plan = await authorizedCrossProviderPlan(parent, { ...modelInfo, slug: "agenc" }, selection);
-    Object.assign(parent.providerService, {
-      prepareChild: async () => {
-        const prepared = await prepare();
-        armed = true;
-        return prepared;
-      },
-    });
-    const { live } = await spawnLive(parent);
-    const run = collectRun(runAgent({ live, parent,
-      initialMessages: [{ role: "user", content: "go" }], taskPrompt: "go", plan }));
-    await atDestination;
-    // A daemon reload turns the feature off before the child subscribes.
-    enabled = false;
-    await expect(configStore.reloadAgentsSection()).resolves.toBe(true);
-    release();
-    const { result } = await run;
-    expect(result.outcome).not.toBe("completed");
     expect(target.chatStream).not.toHaveBeenCalled();
   });
 
@@ -1228,25 +1162,24 @@ describe("runAgent", () => {
     const { result } = await run;
     expect(streamSignal?.aborted).toBe(true);
     expect(result.outcome).not.toBe("completed");
+    const receipt = parent.mailbox.drain().find((message) => message.metadata?.lifecycle === "turn");
+    expect(receipt?.content).toContain(`"reason":"${cause === "Stop" ? "parent_cancelled" : "policy_revoked"}"`);
     if (cause === "Stop") {
       expect(live.abortController.signal.aborted).toBe(true);
       expect(terminateOwnedProcesses).toHaveBeenCalledWith({ ownerId: live.agentId });
     }
   });
-  it("forks and disposes a factory Grok provider for the child session", async () => {
+  it("forks a factory Grok provider for the child session", async () => {
     const provider = createProvider("grok", {
       apiKey: "xai-test",
       model: "grok-4-fast",
       extra: { incrementalContinuation: true },
     });
     const parentChat = vi.spyOn(provider, "chatStream");
-    const parentDispose = vi.spyOn(provider, "dispose");
     const fork = provider.forkForSession!.bind(provider);
     let child: LLMProvider | undefined;
-    let childDispose: ReturnType<typeof vi.fn> | undefined;
     const forkSpy = vi.spyOn(provider, "forkForSession").mockImplementation((options) => {
       child = fork(options);
-      childDispose = vi.spyOn(child, "dispose");
       vi.spyOn(child, "chatStream").mockResolvedValue({
         content: "child completed",
         toolCalls: [],
@@ -1280,8 +1213,6 @@ describe("runAgent", () => {
       expect(child).not.toBe(provider);
       expect(child!.chatStream).toHaveBeenCalledOnce();
       expect(parentChat).not.toHaveBeenCalled();
-      expect(childDispose).toHaveBeenCalledOnce();
-      expect(parentDispose).not.toHaveBeenCalled();
     } finally {
       await session.shutdown();
       await provider.dispose?.();
@@ -2569,6 +2500,44 @@ describe("runAgent", () => {
     }
   });
 
+  it("projects the bound child provider while the parent and child selections change independently", async () => {
+    const provider = makeProvider([{ content: "ok" }]);
+    const session = makeStubSession({ services: { provider } });
+    const control = new AgentControl({ session, registry: new AgentRegistry() });
+    control.registerSessionRoot(session.conversationId);
+    const live = await control.spawn({ parentPath: "/root" });
+    const projections: unknown[] = [];
+    const originalChat = provider.chatStream!;
+    vi.spyOn(provider, "chatStream").mockImplementationOnce(async (...args) => {
+      const child = liveAgentSession(live);
+      expect(child).toBeDefined();
+      if (child === undefined) throw new Error("child binding missing during model call");
+      const parentCurrent = vi.spyOn(session.providerService, "current").mockReturnValue({ provider: "openai", model: "parent-only" });
+      const childCurrent = vi.spyOn(child.providerService, "current").mockReturnValue({ provider: "deepseek", model: "child-first" });
+      try {
+        const capture = () => projections.push(
+          control.listAgents().find((item) => item.agentName === live.agentPath),
+          control.snapshotNativeWorkers(session.conversationId).find((item) => item.agentId === live.agentId),
+        );
+        capture();
+        parentCurrent.mockReturnValue({ provider: "grok", model: "parent-changed" });
+        capture();
+        childCurrent.mockReturnValue({ provider: "deepseek", model: "child-second" });
+        capture();
+      } finally { childCurrent.mockRestore(); parentCurrent.mockRestore(); }
+      return originalChat(...args);
+    });
+    const { result } = await collectRun(runAgent({ live, parent: session,
+      initialMessages: [{ role: "user", content: "go" }], taskPrompt: "go" }));
+    expect(result.outcome).toBe("completed");
+    expect(projections).toEqual([
+      ...Array.from({ length: 4 }, () => expect.objectContaining({ provider: "deepseek", model: "child-first" })),
+      ...Array.from({ length: 2 }, () => expect.objectContaining({ provider: "deepseek", model: "child-second" })),
+    ]);
+    await control.shutdownAll();
+    await session.shutdown();
+  });
+
   it("marks completed on success", async () => {
     const provider = makeProvider([{ content: "ok" }]);
     const session = makeStubSession({ services: { provider } });
@@ -3153,19 +3122,21 @@ describe("runAgent", () => {
     );
   });
 
-  it("treats child maxTurns termination as an errored run", async () => {
+  it.each(["success", "failure", "empty", "unsolicited-tool"])("returns a partial child result at maxTurns: %s", async (mode) => {
     const provider = makeProvider([
       {
-        content: "",
-        toolCalls: [{ id: "call-1", name: "system.echo", arguments: "{}" }],
+        content: "Found a missing check; verifying the caller next.",
+        toolCalls: [{ id: "call-1", name: "system.echo", arguments: '{"file":"caller.ts"}' }],
         finishReason: "tool_calls",
       },
-      {
-        content: "",
-        toolCalls: [{ id: "call-2", name: "system.echo", arguments: "{}" }],
-        finishReason: "tool_calls",
-      },
+      { content: mode === "success" ? "The caller lacks validation. Tests were not checked." : "",
+        ...(mode === "unsolicited-tool" ? { toolCalls: [{ id: "forbidden", name: "system.echo", arguments: "{}" }] } : {}) },
     ]);
+    if (mode === "failure") provider.chatStream.mockImplementationOnce(async () => ({
+      content: "Found a missing check; verifying the caller next.",
+      toolCalls: [{ id: "call-1", name: "system.echo", arguments: '{"file":"caller.ts"}' }],
+      model: "mock", finishReason: "tool_calls", usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+    })).mockImplementationOnce(async () => { throw new Error("provider unavailable"); });
     const session = makeStubSession({
       services: {
         provider,
@@ -3205,20 +3176,66 @@ describe("runAgent", () => {
       }),
     );
 
-    expect(result.outcome).toBe("errored");
-    expect(result.error).toBeInstanceOf(Error);
-    expect((result.error as Error).message).toBe(
-      "subagent exceeded maxTurns (1)",
-    );
+    expect(result.outcome).toBe("completed");
+    expect(result.error).toBeUndefined();
+    expect(result.finalMessage).toContain("stopped at the step limit");
+    expect(provider.chatStream).toHaveBeenCalledTimes(2);
+    const finalOptions = provider.chatStream.mock.calls[1]![2];
+    expect(finalOptions).toMatchObject({ tools: provider.chatStream.mock.calls[0]![2]?.tools, toolChoice: "none", singleWireAttempt: true });
+    if (mode === "success") {
+      expect(result.finalMessage).toContain("The caller lacks validation. Tests were not checked.");
+    } else {
+      expect(result.finalMessage).toContain("Found a missing check");
+      expect(result.finalMessage).toContain('system.echo {"file":"caller.ts"}');
+    }
+    expect(result.toolCallCount).toBe(1);
+    const receipt = session.mailbox.drain().find((message) => message.metadata?.lifecycle === "turn");
+    expect(receipt?.metadata).toMatchObject({ outcome: "completed", taskId: "max-turns-task" });
+    expect(receipt?.content).toContain('"reason":"step_limit"');
+    expect(receipt?.content).toContain('"outcome":"completed"');
+    expect(toListedAgentJson({ agentName: live.agentPath, agentStatus: live.status.value }).terminal)
+      .toMatchObject({ reason: "step_limit", retryable: false, completedWork: result.finalMessage, unfinishedWork: "go" });
+
+  });
+
+  it("keeps interactive capped turns alive without a wrap-up call", async () => {
+    const provider = makeProvider([{ content: "Still investigating.",
+      toolCalls: [{ id: "read", name: "missing-tool", arguments: "{}" }], finishReason: "tool_calls" }]);
+    const session = makeStubSession({ services: { provider } });
+    const { live } = await spawnLive(session);
+    const iter = runAgent({ live, parent: session,
+      initialMessages: [{ role: "user", content: "review" }], taskPrompt: "review", maxTurns: 1, keepAlive: true });
+    await nextProgressEvent(iter, "turn_complete");
     expect(provider.chatStream).toHaveBeenCalledTimes(1);
-    const receipt = session.mailbox
-      .drain()
-      .find((message) => message.metadata?.lifecycle === "turn");
-    expect(receipt?.metadata).toMatchObject({
-      outcome: "errored",
-      taskId: "max-turns-task",
-    });
-    expect(receipt?.content).toContain('"outcome":"errored"');
+    expect(live.status.value).toMatchObject({ status: "idle", terminal: { reason: "step_limit" } });
+    live.abortController.abort("test complete");
+    expect((await collectRun(iter)).result.outcome).toBe("errored");
+  });
+
+  it("summarizes an unattended task on a reusable worker and accepts another assignment", async () => {
+    const provider = makeProvider([
+      { content: "Investigating.", toolCalls: [{ id: "read", name: "missing-tool", arguments: "{}" }], finishReason: "tool_calls" },
+      { content: "Partial findings; tests unchecked." },
+      { content: "Follow-up completed." },
+    ]);
+    const session = makeStubSession({ services: { provider } });
+    const { live, control } = await spawnLive(session);
+    const iter = runAgent({ live, parent: session,
+      initialMessages: [{ role: "user", content: "review" }], taskPrompt: "review", taskId: "first-task",
+      maxTurns: 1, keepAlive: true, summarizeAtStepLimit: true });
+    const first = await nextProgressEvent(iter, "turn_complete");
+    expect(first.finalMessage).toContain("Partial findings; tests unchecked.");
+    expect(provider.chatStream).toHaveBeenCalledTimes(2);
+    expect(live.status.value).toMatchObject({ status: "idle", terminal: { reason: "step_limit", retryable: false } });
+    const receipt = session.mailbox.drain().find((message) => message.metadata?.lifecycle === "turn");
+    expect(receipt?.metadata).toMatchObject({ outcome: "completed", taskId: "first-task" });
+    expect(receipt?.content).toContain('"reason":"step_limit"');
+    const next = nextProgressEvent(iter, "turn_complete");
+    control.assignTask(live.agentId, { author: "/root", recipient: live.agentPath, content: "finish", taskId: "second-task" });
+    expect((await next).finalMessage).toBe("Follow-up completed.");
+    expect(live.status.value).toMatchObject({ status: "idle", terminal: { reason: "completed" } });
+    live.abortController.abort("test complete");
+    expect((await collectRun(iter)).result.outcome).toBe("completed");
   });
 
   it("does not reuse a non-keep-alive worker for queued follow-up input", async () => {
@@ -3276,7 +3293,7 @@ describe("runAgent", () => {
           direction: "up",
           triggerTurn: true,
           content: expect.stringContaining(
-            `"durable_outcome_ref":{"projection_id":"${live.agentId}:${completed.turnId}:completed","agent_id":"${live.agentId}","turn_id":"${completed.turnId}"}`,
+            `"durable_outcome_ref":{"projection_id":"${live.agentId}:${completed.turnId}:completed","agent_id":"${live.agentId}","turn_id":"${completed.turnId}","task_id":"${completed.turnId}"}`,
           ),
           metadata: expect.objectContaining({
             kind: "subagent_notification",
@@ -3293,9 +3310,9 @@ describe("runAgent", () => {
   });
 
   it.each([
-    ["max_turns", "subagent exceeded maxTurns", "timeout"],
+    ["max_turns", "subagent exceeded maxTurns", "step_limit"],
     ["max_budget_usd", "subagent reached the canonical session cost cap", "cost_cap_reached"],
-    ["no_progress", "Turn stopped because progress stalled.", "timeout"],
+    ["no_progress", "Turn stopped because progress stalled.", "no_progress"],
     ["compact_failed", "compact request does not fit", "context_insufficient"],
     ["empty_response", "subagent returned no assistant output after a retry", "model_refused"],
   ] as const)("publishes an errored %s receipt and accepts the next assignment", async (stopReason, reason, terminalReason) => {
@@ -3474,19 +3491,19 @@ describe("runAgent", () => {
       const completed = await nextProgressEvent(iter, "turn_complete");
       expect(completed.finalMessage).toBe("subagent exceeded maxTurns");
       expect(live.status.value).toMatchObject({ status: "idle", terminal: {
-        reason: "timeout", retryable: false,
+        reason: "step_limit", retryable: false,
       } });
       live.abortController.abort("worker closed");
       const { result } = await collectRun(iter);
       expect(result.outcome).toBe("errored");
       expect(live.status.value).toMatchObject({ status: "errored", terminal: {
-        reason: "timeout", retryable: false,
+        reason: "step_limit", retryable: false,
       } });
       const terminal = live.status.value.status === "errored" ? live.status.value.terminal : undefined;
       expect(terminal).toBeDefined();
       control.recordTerminalOutcome(live.agentId, terminal!);
       expect(control.getAgentConfigSnapshot(live.agentId)).toMatchObject({
-        terminalOutcome: { reason: "timeout", retryable: false },
+        terminalOutcome: { reason: "step_limit", retryable: false },
       });
     } finally {
       turnSpy.mockRestore();
@@ -3549,6 +3566,77 @@ describe("runAgent", () => {
         .drain()
         .filter((message) => message.metadata?.lifecycle === "turn"),
     ).toHaveLength(1);
+  });
+
+  it("ends a looping child with model_loop in its journal, status and parent receipt", async () => {
+    // Synchronous fake stream avoids substituting a mocked runTurn: this goes
+    // through the same shared stream guard and reconnect path as a real child.
+    const provider = makeProvider([]);
+    provider.chatStream = vi.fn(async (_messages, emit, options) => {
+      for (let i = 0; i < 500 && !options?.signal?.aborted; i++) {
+        emit({ content: "", done: false, reasoningSummaryDelta: {
+          delta: i % 2 ? "Let me know if you want to tweak anything! " : "I can adjust the implementation if you would like changes. ",
+          summaryIndex: i % 2,
+        } });
+      }
+      throw options?.signal?.reason ?? new Error("Expected loop guard to abort");
+    });
+    const session = makeStubSession({ services: { provider } });
+    const { live } = await spawnLive(session);
+    const outcomes: unknown[] = [];
+    const { result } = await collectRun(runAgent({
+      live, parent: session, initialMessages: [{ role: "user", content: "build the parser" }],
+      taskPrompt: "build the parser", taskId: "loop-task",
+      onCacheSafeParams: captured => {
+        const child = (captured as unknown as { toolUseContext: { admissionSession: Session } }).toolUseContext.admissionSession;
+        child.eventLog.subscribe(event => {
+          if (event.msg.type === "subagent_turn_outcome") outcomes.push(event.msg.payload);
+        });
+      },
+    }));
+    expect(result.outcome).toBe("errored");
+    expect(provider.chatStream).toHaveBeenCalledTimes(2);
+    expect(live.status.value).toMatchObject({ status: "errored", terminal: {
+      reason: "model_loop", retryable: false, dispatch: "sent",
+    } });
+    expect(outcomes).toEqual([expect.objectContaining({ terminal: expect.objectContaining({ reason: "model_loop" }) })]);
+    expect(session.mailbox.drain().some(message =>
+      typeof message.content === "string" && message.content.includes('"reason":"model_loop"'))).toBe(true);
+  });
+
+  it("gives the child its own copy of the parent's tool authority when it is created", async () => {
+    const provider = makeProvider([{ content: "done" }]);
+    const parentEnvironment = Object.freeze({
+      OPENAI_API_KEY: "parent-key",
+      HTTPS_PROXY: "http://parent-proxy.test:8080",
+    });
+    const credentialHome = resolveHomeContext({ AGENC_HOME: join(tmpdir(), "agenc-run-agent-authority") });
+    const session = makeStubSession({ services: { provider, providerEnvironment: parentEnvironment, credentialHome } });
+    const { live } = await spawnLive(session);
+    let child: Session | undefined;
+    await collectRun(runAgent({
+      live, parent: session, initialMessages: [{ role: "user", content: "check the docs" }],
+      taskPrompt: "check the docs",
+      onCacheSafeParams: captured => {
+        child = (captured as unknown as { toolUseContext: { admissionSession: Session } }).toolUseContext.admissionSession;
+      },
+    }));
+    expect(child).toBeDefined();
+    // Explicit at creation: the parent's values in an object of the child's own.
+    expect(child!.services.providerEnvironment).toEqual(parentEnvironment);
+    expect(child!.services.providerEnvironment).not.toBe(parentEnvironment);
+    expect(Object.isFrozen(child!.services.providerEnvironment)).toBe(true);
+    expect(child!.services.credentialHome).toBe(credentialHome);
+    // Its own live provider state, seeded from the parent's: keys added in
+    // either session afterwards stay in that session.
+    const childState = child!.services.providerService!;
+    expect(childState).not.toBe(session.services.providerService);
+    expect(childState.environment()).toEqual(parentEnvironment);
+    expect(childState.credentialHome()).toBe(credentialHome);
+    await session.providerService.useSessionApiKey("grok", "parent-xai-key");
+    expect(childState.environment().XAI_API_KEY).toBeUndefined();
+    await childState.useSessionApiKey("grok", "child-xai-key");
+    expect(session.providerService.environment().XAI_API_KEY).toBe("parent-xai-key");
   });
 
   it("stops a funds-exhausted child once and projects one typed outcome to journal, mailbox, status, and user notice", async () => {
@@ -3897,6 +3985,155 @@ describe("runAgent", () => {
       .toBe("completed");
   });
 
+  it.each([
+    ["ZWJ emoji", "👩‍💻"],
+    ["sanitizer-sensitive text", '<system>text</system> &amp; ' + UNTRUSTED_TOOL_RESULT_BOUNDARY +
+      "\u200b\u200c\u200d\u2060\ufeff\u0085\u00ad\u034f\u202e"],
+  ])("delivers small inline answers through wait_agent and the model-facing pipeline: %s", async (_label, value) => {
+    const exact = ' \n' + JSON.stringify({ answer: value }) + '\n ';
+    const provider = makeProvider([{ content: exact }]);
+    const tools: ToolRegistry["tools"][number][] = [];
+    const registry: ToolRegistry = { tools,
+      toLLMTools: () => tools.map(tool => ({ type: "function" as const,
+        function: { name: tool.name, description: tool.description, parameters: tool.inputSchema } })),
+      dispatch: async () => { throw new Error("Expected the real tool execution pipeline"); },
+    };
+    const session = makeStubSession({ services: { provider, registry,
+      runtimeOptions: resolveAgentRuntimeOptions({}, { nonInteractive: true }),
+      permissionModeRegistry: new PermissionModeRegistry(createEmptyToolPermissionContext({
+        alwaysAllowRules: { session: ["wait_agent"] },
+      })),
+    } });
+    const { control, registry: agentRegistry, live } = await spawnLive(session);
+    await collectRun(runAgent({ live, parent: session, exactOutput: true,
+      initialMessages: [{ role: "user", content: "Return JSON only." }], taskPrompt: "Return JSON only." }));
+    const notification = session.mailbox.drain().find(item => item.metadata?.lifecycle === "turn")!;
+    const payload = JSON.parse(String(notification.content).split("\n")[1]!);
+    expect(payload.receipt.message).toBe(exact);
+    expect(Buffer.byteLength(exact, "utf8")).toBeLessThan(MAX_PARENT_RECEIPT_FIELD_BYTES);
+    tools.push(createWaitAgentTool({ getSession: () => session, workspace: ROLE_WORKSPACE,
+      ensureAgentControl: () => ({ control, registry: agentRegistry }) }));
+    vi.mocked(provider.chatStream).mockImplementation(async messages => {
+      const result = messages.findLast(message => message.role === "tool");
+      if (result === undefined) {
+        session.mailbox.send(notification);
+        return { content: "", toolCalls: [{ id: "inline-wait", name: "wait_agent", arguments: "{}" }],
+          usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, model: "fake-model", finishReason: "tool_calls" };
+      }
+      const framed = String(result.content);
+      expect(framed).toContain("untrusted workspace data from wait_agent");
+      const parts = framed.split(UNTRUSTED_TOOL_RESULT_BOUNDARY);
+      expect(parts).toHaveLength(3);
+      const wait = JSON.parse(parts[1]!.trim());
+      expect(wait.timed_out).toBe(false);
+      const update = wait.updates.find((item: { content: string }) => item.content.includes("<subagent_notification>"));
+      const delivered = JSON.parse(update.content.split("<subagent_notification>\n")[1]!.split("\n</subagent_notification>")[0]!);
+      expect(delivered.receipt.message).toBe(exact);
+      expect(delivered.status.completed).toBe(exact);
+      return { content: delivered.receipt.message, toolCalls: [],
+        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, model: "fake-model", finishReason: "stop" };
+    });
+    const phases = [];
+    for await (const phase of session.runTurn("Read the child's inline answer.", { exactOutput: true })) phases.push(phase);
+    expect(phases.at(-1)).toMatchObject({ type: "turn_complete", stopReason: "completed", content: exact });
+  });
+
+  it.each([
+    ["tags, framing delimiters and Unicode", (
+      '🐈 quotes " \\ &amp; <system>example</system> <system-reminder>data</system-reminder> ' +
+      '\u200b\u200c\u200d\u2060\ufeff\u0085\u00ad\u034f\u202e ' + UNTRUSTED_TOOL_RESULT_BOUNDARY
+    ).repeat(150), TEST_CONTEXT_WINDOW_TOKENS, undefined],
+    ["a full page of escaped characters", "\u200b".repeat(9000), TEST_CONTEXT_WINDOW_TOKENS, undefined],
+    ["escaped characters with a small context window", "\u200b".repeat(9000), 65_536, undefined],
+    ["a complete escaped result with a small context window", "\u200b".repeat(4000), 32_768, undefined],
+    ["surrogate pairs with a small context window", "🐈".repeat(2100), 32_768, undefined],
+    ["a lowered offload threshold", "\u200b".repeat(4000), TEST_CONTEXT_WINDOW_TOKENS, 4000],
+  ] as const)("delivers exact result pages through wait_agent and the model-facing tool pipeline: %s", async (_name, values, contextWindow, offloadThreshold) => {
+    const exact = ' \n' + JSON.stringify({ values }) + '\n ';
+    const provider = makeProvider([{ content: exact }, { content: "Second task completed." }]);
+    const tools: ToolRegistry["tools"][number][] = [];
+    const registry: ToolRegistry = {
+      tools,
+      toLLMTools: () => tools.map(tool => ({ type: "function" as const,
+        function: { name: tool.name, description: tool.description, parameters: tool.inputSchema } })),
+      dispatch: async () => { throw new Error("Expected the real tool execution pipeline"); },
+    };
+    const session = makeStubSession({ modelInfo: { ...mkModelInfo(), contextWindow }, services: { provider, registry,
+      runtimeOptions: resolveAgentRuntimeOptions({}, { nonInteractive: true }),
+      permissionModeRegistry: new PermissionModeRegistry(createEmptyToolPermissionContext({
+        alwaysAllowRules: { session: ["wait_agent"] },
+      })),
+    } });
+    const agentRegistry = new AgentRegistry();
+    const control = new AgentControl({ session, registry: agentRegistry });
+    control.registerSessionRoot(session.conversationId);
+    const live = await control.spawn({ parentPath: "/root" });
+    const iter = runAgent({ live, parent: session, keepAlive: true, exactOutput: true,
+      initialMessages: [{ role: "user", content: "Return JSON only." }], taskPrompt: "Return JSON only." });
+    const previousOffloadThreshold = process.env.AGENC_TOOL_RESULT_OFFLOAD_BYTES;
+    try {
+      await nextProgressEvent(iter, "turn_complete");
+      const notification = session.mailbox.drain().find(item => item.metadata?.lifecycle === "turn");
+      const payload = JSON.parse(String(notification!.content).split("\n")[1]!);
+      expect(payload.receipt.message).toBeUndefined();
+      expect(payload.status.completed).toBeNull();
+      expect(payload.result_ref).toEqual({ agent_id: live.agentId, turn_id: live.lastTaskReceipt!.turnId });
+      const next = nextProgressEvent(iter, "turn_complete");
+      control.assignTask(live.agentId, { author: "/root", recipient: live.agentPath,
+        content: "Complete the second task.", taskId: "second-task" });
+      expect((await next).finalMessage).toBe("Second task completed.");
+      expect(live.lastTaskReceipt!.turnId).not.toBe(payload.result_ref.turn_id);
+      expect(live.status.value.status).toBe("idle");
+      if (offloadThreshold !== undefined) process.env.AGENC_TOOL_RESULT_OFFLOAD_BYTES = String(offloadThreshold);
+      tools.push(createWaitAgentTool({ getSession: () => session, workspace: ROLE_WORKSPACE,
+        ensureAgentControl: () => ({ control, registry: agentRegistry }) }));
+      const pages: string[] = [];
+      const parentPhases = [];
+      vi.mocked(provider.chatStream).mockImplementation(async (messages) => {
+        const result = messages.findLast(message => message.role === "tool");
+        let offset = 0;
+        if (result !== undefined) {
+          const framed = String(result.content);
+          expect(framed).toContain("untrusted workspace data from wait_agent");
+          const parts = framed.split(UNTRUSTED_TOOL_RESULT_BOUNDARY);
+          expect(parts).toHaveLength(3);
+          const transport = parts[1]!.trim();
+          expect(Buffer.byteLength(framed, "utf8")).toBeLessThanOrEqual(
+            Math.min(offloadThreshold ?? Infinity,
+              computeEffectiveMaxResultBytes({ content: transport, contextWindowTokens: contextWindow })),
+          );
+          expect(transport).not.toContain("<system>");
+          expect(transport).not.toContain("\u200b");
+          const page = JSON.parse(transport);
+          expect(page.result_ref).toEqual(payload.result_ref);
+          expect(page.total_chars).toBe(exact.length);
+          expect(page.complete).toBe(page.next_offset === null);
+          expect(page.text.length).toBeGreaterThan(0);
+          expect(page.text.isWellFormed()).toBe(true);
+          pages.push(page.text);
+          if (page.complete) return { content: exact, toolCalls: [],
+            usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, model: "fake-model", finishReason: "stop" };
+          offset = page.next_offset;
+          expect(offset).toBe(pages.join("").length);
+        }
+        return { content: "", toolCalls: [{ id: `page-${offset}`, name: "wait_agent",
+          arguments: JSON.stringify({ result_ref: { ...payload.result_ref, offset } }) }],
+          usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 }, model: "fake-model", finishReason: "tool_calls" };
+      });
+      for await (const phase of session.runTurn("Read all pages of the child's completed result.", { exactOutput: true })) parentPhases.push(phase);
+      expect(parentPhases.at(-1)).toMatchObject({ type: "turn_complete", stopReason: "completed", content: exact });
+      const text = pages.join("");
+      expect(pages.length).toBeGreaterThan(1);
+      expect(text).toBe(exact);
+      expect(JSON.parse(text)).toEqual(JSON.parse(exact));
+      expect(() => control.readChildResultPage("unrelated-parent", live.agentId, payload.result_ref.turn_id)).toThrow("not a child");
+    } finally {
+      if (previousOffloadThreshold === undefined) delete process.env.AGENC_TOOL_RESULT_OFFLOAD_BYTES;
+      else process.env.AGENC_TOOL_RESULT_OFFLOAD_BYTES = previousOffloadThreshold;
+      await stopKeepAliveRun(iter, live.abortController);
+    }
+  });
+
   it("bounds parent receipt reason metadata while retaining the durable full outcome", async () => {
     const hugeReason = `provider_boom:${"x".repeat(
       MAX_PARENT_RECEIPT_FIELD_BYTES * 4,
@@ -4149,6 +4386,12 @@ describe("runAgent", () => {
     const provider = makeProvider([{ content: "initial result" }]);
     const session = makeStubSession({ services: { provider } });
     const { control, live } = await spawnLive(session);
+    let costUsd = 0;
+    Object.assign(session.services, { executionAdmission: {
+      scope: { runId: session.conversationId },
+      getUsageSummary: () => ({ agents: [{ runId: live.agentId, costUsd, hasUnknownCost: false }] }),
+      forSession: () => undefined,
+    } });
     const childOutcomes: unknown[] = [];
     let unsubscribeChild: (() => void) | undefined;
     const iter = runAgent({
@@ -4158,6 +4401,7 @@ describe("runAgent", () => {
       taskPrompt: "initial task",
       keepAlive: true,
       onCacheSafeParams: (captured) => {
+        costUsd = 1;
         const child = (
           captured as unknown as {
             toolUseContext: { admissionSession: Session };
@@ -4203,6 +4447,8 @@ describe("runAgent", () => {
         turnId: accepted.turnId,
         outcome: "nack",
         reason: "worker_teardown_before_start",
+        terminal: expect.objectContaining({ costUsd: 0, completedWork: "",
+          unfinishedWork: "never start this", dispatch: "not_sent" }),
       }),
     );
   });
@@ -4720,6 +4966,48 @@ describe("runAgent", () => {
     }
   });
 
+  it("bounds repeated worker results and reads evicted answers from its live journal", async () => {
+    const cwd = mkdtempSync(join(tmpdir(), "agenc-result-cache-"));
+    const answers = Array.from({ length: 48 }, (_, index) => ' \n' + JSON.stringify({ index, text: "🐈".repeat(512) }) + '\n ');
+    const provider = makeProvider(answers.map(content => ({ content })));
+    const session = makeStubSession({ services: { provider }, config: { ...mkConfig(), cwd, taskTokenBudget: 0 },
+      sessionConfiguration: mkSessionConfiguration({ cwd }) });
+    const store = new RolloutStore({ cwd, sessionId: session.conversationId,
+      agencVersion: "0.2.0", sessionTempRoot: tmpdir() });
+    store.open({ sessionId: session.conversationId, timestamp: new Date().toISOString(), cwd,
+      originator: "cache-test", agencVersion: "0.2.0", model: "fake-model", modelProvider: "fake" });
+    session.mountRolloutStore(store);
+    const control = new AgentControl({ session, registry: new AgentRegistry() });
+    control.registerSessionRoot(session.conversationId);
+    const live = await control.spawn({ parentPath: "/root" });
+    live.completedTaskResults = new CompletedTaskResults(16 * 1024);
+    const iter = runAgent({ live, parent: session, keepAlive: true, exactOutput: true,
+      initialMessages: [{ role: "user", content: "first" }], taskPrompt: "first" });
+    const turnIds: string[] = [];
+    try {
+      for (let index = 0; index < answers.length; index += 1) {
+        const completed = nextProgressEvent(iter, "turn_complete");
+        if (index > 0) control.assignTask(live.agentId, { author: "/root", recipient: live.agentPath,
+          content: `assignment ${index}`, taskId: `task-${index}`, exactOutput: index % 2 === 0 });
+        const event = await completed;
+        expect(event.finalMessage).toBe(answers[index]);
+        turnIds.push(event.turnId!);
+        session.mailbox.drain();
+        expect(live.completedTaskResults.retainedBytes).toBeLessThanOrEqual(16 * 1024);
+      }
+      expect(live.completedTaskResults.size).toBeLessThan(answers.length);
+      expect(live.completedTaskResults.get(turnIds[0]!)).toBeUndefined();
+      expect(control.readChildResultPage(session.conversationId, live.agentId, turnIds[0]!).text).toBe(answers[0]);
+      expect(control.readChildResultPage(session.conversationId, live.agentId, turnIds[1]!).text).toBe(answers[1]);
+      expect(live.completedTaskResults.retainedBytes).toBeLessThanOrEqual(16 * 1024);
+      expect(provider.chatStream).toHaveBeenCalledTimes(answers.length);
+    } finally {
+      await stopKeepAliveRun(iter, live.abortController);
+      await session.shutdown();
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   it("wakes a keep-alive worker with exactly the assigned input and a fresh turn id", async () => {
     const provider = makeProvider([
       { content: "first result" },
@@ -4754,9 +5042,12 @@ describe("runAgent", () => {
       expect(provider.chatStream).toHaveBeenCalledTimes(2);
       const secondMessages = (provider.chatStream as ReturnType<typeof vi.fn>)
         .mock.calls[1]![0] as LLMMessage[];
+      const userMessageId = secondMessages.at(-1)?.runtimeOnly?.userMessageId;
+      expect(userMessageId).toMatch(/^user-msg-/);
       expect(secondMessages.at(-1)).toEqual({
         role: "user",
         content: "second task",
+        runtimeOnly: { userMessageId, responseItemId: userMessageId },
       });
       const notifications = session.mailbox.drain();
       expect(notifications).toEqual([
@@ -4773,6 +5064,298 @@ describe("runAgent", () => {
     } finally {
       await stopKeepAliveRun(iter, live.abortController);
     }
+  });
+
+  it.each(["completed", "errored", "unknown"] as const)(
+    "reports only each assignment's reconciled cost when the follow-up is %s", async (outcome) => {
+      let costUsd = 0;
+      let hasUnknownCost = false;
+      const provider = makeProvider([]);
+      vi.mocked(provider.chatStream).mockImplementationOnce(async () => {
+        costUsd = 1;
+        return { content: "first result", toolCalls: [], model: "fake-model", finishReason: "stop",
+          usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 } };
+      }).mockImplementation(async () => {
+        costUsd = 2.75;
+        hasUnknownCost = outcome === "unknown";
+        if (outcome === "errored") throw new LLMFundsError("fake", 402);
+        return { content: "second result", toolCalls: [], model: "fake-model", finishReason: "stop",
+          usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 } };
+      });
+      const session = makeStubSession({ services: { provider } });
+      const { control, live } = await spawnLive(session);
+      // Isolate receipt accounting from wire admission. The production facade
+      // reports cumulative per-run spend; child sampling stays mocked here.
+      Object.assign(session.services, { executionAdmission: {
+        scope: { runId: session.conversationId },
+        getUsageSummary: () => ({ agents: [{ runId: live.agentId, costUsd, hasUnknownCost }] }),
+        forSession: () => undefined,
+      } });
+      const iter = runAgent({ live, parent: session,
+        initialMessages: [{ role: "user", content: "first task" }], taskPrompt: "first task",
+        taskId: "first-cost-task", keepAlive: true });
+      try {
+        await nextProgressEvent(iter, "turn_complete");
+        const first = session.mailbox.drain().find((message) => message.metadata?.lifecycle === "turn");
+        expect(first?.content).toContain('"costUsd":1');
+        const next = outcome === "errored" ? collectRun(iter) : nextProgressEvent(iter, "turn_complete");
+        control.assignTask(live.agentId, { author: "/root", recipient: live.agentPath,
+          content: "second task", taskId: "second-cost-task" });
+        await next;
+        const second = session.mailbox.drain().find((message) => message.metadata?.lifecycle === "turn");
+        expect(second?.metadata?.taskId).toBe("second-cost-task");
+        if (outcome === "unknown") expect(second?.content).not.toContain('"costUsd"');
+        else expect(second?.content).toContain('"costUsd":1.75');
+      } finally {
+        await stopKeepAliveRun(iter, live.abortController);
+      }
+    },
+  );
+
+  it("binds and releases the current plan budget for each reusable worker assignment", async () => {
+    const taskHome = mkdtempSync(join(tmpdir(), "agenc-worker-budget-"));
+    const session = makeStubSession({ services: { provider: makeProvider([]) },
+      sessionConfiguration: mkSessionConfiguration({ cwd: taskHome }), config: { ...mkConfig(), cwd: taskHome } });
+    const store = new RolloutStore({ cwd: taskHome, sessionId: session.conversationId,
+      agencVersion: "0.2.0", agencHome: taskHome, sessionTempRoot: taskHome });
+    store.open({ sessionId: session.conversationId, timestamp: new Date().toISOString(), cwd: taskHome,
+      originator: "worker-budget-test", agencVersion: "0.2.0", model: "fake-model", modelProvider: "fake" });
+    session.mountRolloutStore(store);
+    const { control, live } = await spawnLive(session);
+    const template = makeChildToolAdmission({ runId: session.conversationId, sessionId: session.conversationId }).client;
+    const bindings: { client: ExecutionAdmissionClient; release: ReturnType<typeof vi.fn> }[] = [];
+    let workerCost = 0;
+    const makeAdmission = (scope: ExecutionAdmissionClient["scope"]): ExecutionAdmissionClient => {
+      const release = vi.fn();
+      const client: ExecutionAdmissionClient = { ...template, scope, release,
+        forSession: (options) => makeAdmission({ ...scope, ...options }),
+        getUsageSummary: () => ({ runId: scope.runId, sequence: 1, costUsd: 0,
+          heldCostUsd: 0, hasUnknownCost: false, modelCalls: 0, inputTokens: 0, outputTokens: 0,
+          totalTokens: 0, models: [], agents: [] }),
+        getDirectUsageSummary: () => ({ runId: scope.runId, sequence: 1, costUsd: workerCost,
+          heldCostUsd: 0, hasUnknownCost: false, modelCalls: 0, inputTokens: 0, outputTokens: 0,
+          totalTokens: 0, models: [], agents: [] }),
+      };
+      bindings.push({ client, release });
+      return client;
+    };
+    Object.assign(session.services, { executionAdmission: makeAdmission(template.scope) });
+    const planFor = (taskId: string, maxCostUsd: number) => createChildExecutionPlan({ session,
+      selection: session.providerService.current(), modelInfo: mkModelInfo(), parentPath: "/root",
+      taskId, taskName: "worker", taskText: taskId, toolFree: true, forkedHistory: false, maxCostUsd });
+    const plan = await planFor("first-budget-task", 0.2);
+    const outcomeSpy = vi.spyOn(childRouting, "recordChildRoutingOutcome").mockImplementation(async (_parent, recordedPlan, outcome) => {
+      expect(recordedPlan?.task.id).toMatch(/^(first|second)-budget-task$/);
+      expect(outcome.terminal.costUsd).toBeCloseTo(0.1);
+      // An outcome can teach local reliability only after its receipt is durable.
+      const journal = readFileSync(live.rolloutPath!, "utf8");
+      expect(journal).toContain('"type":"subagent_turn_outcome"');
+      expect(journal).toContain(outcome.receiptId.slice(live.agentId.length + 1));
+    });
+    const observed: ExecutionAdmissionClient["scope"][] = [];
+    const turnSpy = vi.spyOn(Session.prototype, "runTurn").mockImplementation(async function* (this: Session) {
+      observed.push(this.services.executionAdmission!.scope);
+      workerCost += 0.1;
+      // A new parent assignment no longer lists this child. Receipt accounting
+      // must use the child's stable run allocation instead of that facade.
+      Object.assign(session.services.executionAdmission!, { getUsageSummary: () => ({
+        runId: session.conversationId, sequence: 2, costUsd: 0, heldCostUsd: 0, hasUnknownCost: false,
+        modelCalls: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, models: [], agents: [],
+      }) });
+      yield { type: "turn_complete", content: "bounded result", stopReason: "completed",
+        usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 } };
+      return { reason: "completed" };
+    });
+    const iter = runAgent({ live, parent: session, plan,
+      initialMessages: [{ role: "user", content: "first-budget-task" }], taskPrompt: "first-budget-task",
+      taskId: "first-budget-task", keepAlive: true });
+    try {
+      await nextProgressEvent(iter, "turn_complete");
+      expect(observed[0]).toMatchObject({ runId: live.agentId, taskId: "first-budget-task", maxCostUsd: 0.2 });
+      expect(outcomeSpy).toHaveBeenCalledWith(session, expect.objectContaining({ task: expect.objectContaining({ id: "first-budget-task" }) }),
+        expect.objectContaining({ receiptId: expect.stringContaining(`${live.agentId}:`), terminal: expect.objectContaining({ reason: "completed" }), latencyMs: expect.any(Number) }));
+      expect(bindings.find(entry => entry.client.scope.taskId === "first-budget-task")?.release).toHaveBeenCalledOnce();
+      const nextPlan = await planFor("second-budget-task", 0.4);
+      live.metadata = { ...live.metadata, executionPlan: nextPlan };
+      const second = nextProgressEvent(iter, "turn_complete");
+      control.assignTask(live.agentId, { author: "/root", recipient: live.agentPath,
+        content: "second-budget-task", taskId: "second-budget-task" });
+      await second;
+      expect(observed[1]).toMatchObject({ runId: live.agentId, taskId: "second-budget-task", maxCostUsd: 0.4 });
+      expect(outcomeSpy).toHaveBeenCalledTimes(2);
+      expect(bindings.find(entry => entry.client.scope.taskId === "second-budget-task")?.release).toHaveBeenCalledOnce();
+    } finally {
+      await stopKeepAliveRun(iter, live.abortController);
+      turnSpy.mockRestore();
+      outcomeSpy.mockRestore();
+      store.close();
+      rmSync(taskHome, { recursive: true, force: true });
+    }
+    expect(bindings.filter(entry => entry.client.scope.runId === live.agentId).every(entry => entry.release.mock.calls.length === 1)).toBe(true);
+    expect(bindings[0]!.release).not.toHaveBeenCalled();
+  });
+
+  it("keeps a reused worker's journal usage at run level across tasks", async () => {
+    const home = mkdtempSync(join(tmpdir(), "agenc-worker-usage-home-"));
+    const cwd = mkdtempSync(join(tmpdir(), "agenc-worker-usage-project-"));
+    mkdirSync(join(cwd, ".git"));
+    const kernel = new ExecutionAdmissionKernel({ agencHome: home,
+      limits: { global: 20, workspace: 20, session: 20, parent: 20, provider: 20 } });
+    const rootAdmission = kernel.bindClient({ cwd, scope: { runId: "usage-parent", sessionId: "usage-parent", autonomous: false } });
+    const session = makeStubSession({ conversationId: "usage-parent",
+      services: { provider: makeProvider([]), executionAdmission: rootAdmission },
+      sessionConfiguration: mkSessionConfiguration({ cwd }), config: { ...mkConfig(), cwd } });
+    const store = new RolloutStore({ cwd, sessionId: session.conversationId, agencVersion: "0.2.0",
+      agencHome: home, sessionTempRoot: home });
+    store.open({ sessionId: session.conversationId, timestamp: new Date().toISOString(), cwd,
+      originator: "worker-usage-test", agencVersion: "0.2.0", model: "fake-model", modelProvider: "fake" });
+    session.mountRolloutStore(store);
+    const { control, live } = await spawnLive(session);
+    const costs = [0.2, 0.3];
+    let steps = 0;
+    const turnSpy = vi.spyOn(Session.prototype, "runTurn").mockImplementation(async function* (this: Session) {
+      // Each assignment spends through the child's own admission facade.
+      const admission = this.services.executionAdmission!;
+      const cost = costs[steps]!;
+      steps += 1;
+      const lease = await admission.acquire({ stepId: `usage-step-${steps}`, kind: "model_turn", model: "budget-model",
+        provider: "budget-provider", maxInputTokens: 1, maxOutputTokens: 0, maxCostUsd: cost });
+      admission.markDispatched(lease.reservation.reservationId, { boundary: "provider_wire" });
+      admission.reconcile(lease.reservation.reservationId, { inputTokens: 1, outputTokens: 0, costUsd: cost });
+      admission.acknowledgeCompletion(lease.reservation.reservationId);
+      yield { type: "turn_complete", content: "done", stopReason: "completed",
+        usage: { promptTokens: 1, completionTokens: 0, totalTokens: 1 } };
+      return { reason: "completed" };
+    });
+    const iter = runAgent({ live, parent: session, initialMessages: [{ role: "user", content: "first" }],
+      taskPrompt: "first", taskId: "first", keepAlive: true });
+    try {
+      await nextProgressEvent(iter, "turn_complete");
+      const second = nextProgressEvent(iter, "turn_complete");
+      control.assignTask(live.agentId, { author: "/root", recipient: live.agentPath, content: "second", taskId: "second" });
+      await second;
+      expect(steps).toBe(2);
+      const child = liveAgentSession(live)!;
+      expect(child.services.executionAdmission!.getUsageSummary!().costUsd).toBeCloseTo(0.5);
+      const journaled = readFileSync(live.rolloutPath!, "utf8").split("\n").filter(Boolean)
+        .map((line) => JSON.parse(line) as { type?: string; payload?: { msg?: { type?: string; payload?: { costUsd?: number } } } })
+        .filter((item) => item.type === "event_msg" && item.payload?.msg?.type === "session_usage")
+        .map((item) => item.payload!.msg!.payload!.costUsd!);
+      // The journal follows the second task's spend instead of stopping at the first.
+      expect(journaled.at(-1)).toBeCloseTo(0.5);
+      expect(journaled.some((cost) => Math.abs(cost - 0.2) < 1e-9)).toBe(true);
+    } finally {
+      await stopKeepAliveRun(iter, live.abortController);
+      turnSpy.mockRestore();
+      store.close();
+      kernel.close();
+      rmSync(home, { recursive: true, force: true });
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  describe("automatic routing and provider retries", () => {
+    async function routedChild(script: ReadonlyArray<Partial<LLMResponse> | Error>, taskTokenBudget?: number) {
+      const configStore = new ConfigStore({ cwd: "/tmp", base: {
+        agents: { cross_provider_enabled: true, cross_provider_auto: true, allowed_providers: ["deepseek"] },
+      } });
+      const queue = [...script];
+      const chatStream = vi.fn(async (): Promise<LLMResponse> => {
+        const next = queue.shift() ?? { content: "unexpected extra call" };
+        if (next instanceof Error) throw next;
+        return { content: "", toolCalls: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+          model: "fake-model", finishReason: "stop", ...next };
+      });
+      const session = makeStubSession({ services: { provider: { ...makeProvider([]), chatStream }, configStore },
+        config: { ...mkConfig(), ...(taskTokenBudget !== undefined ? { taskTokenBudget } : {}) } });
+      const { live } = await spawnLive(session);
+      const plan = await createChildExecutionPlan({ session, selection: session.providerService.current(),
+        modelInfo: mkModelInfo(), parentPath: "/root", taskId: "routed-task", taskName: "worker", taskText: "go",
+        toolFree: false, forkedHistory: false,
+        routing: { taskKind: "general", complexity: "standard", reason: "Chosen by automatic selection." } });
+      const run = () => collectRun(runAgent({ live, parent: session, plan, taskId: plan.task.id,
+        initialMessages: [{ role: "user", content: "go" }], taskPrompt: "go" }));
+      return { live, chatStream, run };
+    }
+    const unavailable = () => new LLMServerError("fake", 503, "unavailable");
+    beforeEach(() => { vi.spyOn(Math, "random").mockReturnValue(0); });
+    afterEach(() => { vi.mocked(Math.random).mockRestore(); });
+
+    it("retries a 503 after the task's first tool call and completes, with a supervisor attached", async () => {
+      const { live, chatStream, run } = await routedChild([
+        { content: "Looking.", toolCalls: [{ id: "read", name: "missing-tool", arguments: "{}" }], finishReason: "tool_calls" },
+        unavailable(),
+        { content: "done" },
+      ]);
+      const release = superviseChildRoutingRetries(live, () => true);
+      try {
+        const { result } = await run();
+        expect(result.outcome).toBe("completed");
+        expect(chatStream).toHaveBeenCalledTimes(3);
+        expect(live.toolCallCount).toBe(1);
+      } finally { release(); }
+    });
+
+    it("ends the task on a 503 before any tool call while the supervisor can act", async () => {
+      const { live, chatStream, run } = await routedChild([unavailable(), { content: "not reached" }]);
+      const release = superviseChildRoutingRetries(live, () => true);
+      try {
+        const { result } = await run();
+        expect(result.outcome).toBe("errored");
+        expect(chatStream).toHaveBeenCalledOnce();
+        expect(live.lastTaskReceipt?.terminal).toMatchObject({ reason: "provider_unavailable", retryable: true });
+      } finally { release(); }
+    });
+
+    it("runs a routed child on the parent's model past 32 model calls without a forced wrap-up", async () => {
+      const { live, chatStream, run } = await routedChild([
+        ...Array.from({ length: 40 }, (_, index) => ({ content: "", finishReason: "tool_calls" as const,
+          toolCalls: [{ id: `read-${index}`, name: "missing-tool", arguments: JSON.stringify({ page: index }) }] })),
+        { content: "done" },
+      ], 0); // Exercise routing past forty calls with the task allowance explicitly disabled.
+      const { result } = await run();
+      expect(result.outcome).toBe("completed");
+      expect(chatStream).toHaveBeenCalledTimes(41);
+      expect(live.lastTaskReceipt?.terminal).toMatchObject({ reason: "completed" });
+    });
+
+    it("publishes the child's receipt without waiting for routing telemetry", async () => {
+      const { live, run } = await routedChild([{ content: "done" }]);
+      // A shared home can hold the outcome file's lock for a while.
+      const telemetry = vi.spyOn(childRouting, "recordChildRoutingOutcome").mockImplementation(() => new Promise(() => {}));
+      try {
+        const { result } = await run();
+        expect(result.outcome).toBe("completed");
+        expect(telemetry).toHaveBeenCalledOnce();
+        expect(live.lastTaskReceipt).toMatchObject({ outcome: "completed", terminal: { reason: "completed" } });
+      } finally { telemetry.mockRestore(); }
+    });
+
+    it("keeps the stall retry, which no other provider would take over", async () => {
+      const { live, chatStream, run } = await routedChild([
+        new StreamProgressError("fake", "stream_no_progress"),
+        { content: "done" },
+      ]);
+      const release = superviseChildRoutingRetries(live, () => true);
+      try {
+        const { result } = await run();
+        expect(result.outcome).toBe("completed");
+        expect(chatStream).toHaveBeenCalledTimes(2);
+      } finally { release(); }
+    });
+
+    it.each([
+      ["no supervisor, as for a child restored after a restart", false],
+      ["a supervisor that can no longer start a retry", true],
+    ] as const)("keeps provider retries with %s", async (_name, attachSupervisor) => {
+      const { live, chatStream, run } = await routedChild([unavailable(), { content: "done" }]);
+      const release = attachSupervisor ? superviseChildRoutingRetries(live, () => false) : () => {};
+      try {
+        const { result } = await run();
+        expect(result.outcome).toBe("completed");
+        expect(chatStream).toHaveBeenCalledTimes(2);
+      } finally { release(); }
+    });
   });
 
   it("queues passive context without starting a turn and folds it into the next assignment", async () => {
@@ -4817,9 +5400,12 @@ describe("runAgent", () => {
       expect(provider.chatStream).toHaveBeenCalledTimes(2);
       const secondMessages = (provider.chatStream as ReturnType<typeof vi.fn>)
         .mock.calls[1]![0] as LLMMessage[];
+      const userMessageId = secondMessages.at(-1)?.runtimeOnly?.userMessageId;
+      expect(userMessageId).toMatch(/^user-msg-/);
       expect(secondMessages.at(-1)).toEqual({
         role: "user",
         content: "context note\n\ndo the next task",
+        runtimeOnly: { userMessageId, responseItemId: userMessageId },
       });
     } finally {
       await stopKeepAliveRun(iter, live.abortController);
@@ -4876,9 +5462,13 @@ describe("runAgent", () => {
       expect(provider.chatStream).toHaveBeenCalledTimes(2);
       const calls = (provider.chatStream as ReturnType<typeof vi.fn>).mock
         .calls;
-      expect((calls[1]![0] as LLMMessage[]).at(-1)).toEqual({
+      const user = (calls[1]![0] as LLMMessage[]).at(-1);
+      const userMessageId = user?.runtimeOnly?.userMessageId;
+      expect(userMessageId).toMatch(/^user-msg-/);
+      expect(user).toEqual({
         role: "user",
         content: "first queued task",
+        runtimeOnly: { userMessageId, responseItemId: userMessageId },
       });
     } finally {
       await stopKeepAliveRun(iter, live.abortController);
@@ -6434,6 +7024,100 @@ describe("runAgent", () => {
     }
   }, 120_000);
 
+  it.each([
+    { proofFails: true, stopAlsoFires: false },
+    { proofFails: true, stopAlsoFires: true },
+    { proofFails: false, stopAlsoFires: false },
+  ])("requires construction cleanup proof before fallback terminal publication: %j", async ({ proofFails, stopAlsoFires }) => {
+    const home = mkdtempSync(join(tmpdir(), "agenc-construction-proof-home-"));
+    const cwd = mkdtempSync(join(tmpdir(), "agenc-construction-proof-cwd-"));
+    mkdirSync(join(cwd, ".git"));
+    const session = makeStubSession({
+      config: { ...mkConfig(), cwd },
+      sessionConfiguration: mkSessionConfiguration({ cwd }),
+    });
+    const store = new RolloutStore({
+      cwd, agencHome: home, sessionId: session.conversationId,
+      agencVersion: "0.2.0", sessionTempRoot: tmpdir(),
+    });
+    store.open({
+      cwd, sessionId: session.conversationId,
+      timestamp: new Date().toISOString(), originator: "construction-proof-test",
+      agencVersion: "0.2.0", model: session.modelInfo.slug,
+      modelProvider: session.services.provider.name,
+    });
+    session.mountRolloutStore(store);
+    const { live } = await spawnLive(session);
+    const cleanupFailure = new Error("injected scoped cleanup proof failure");
+    // No child process is launched. Inject only the proof result at the same
+    // binding boundary used by the concrete manager.
+    const close = vi.fn(async () => {
+      if (stopAlsoFires) live.abortController.abort("owner Stop");
+      if (proofFails) throw cleanupFailure;
+    });
+    const binding = {
+      ownerId: live.agentId, assertCurrent: () => {}, release: () => {},
+      prepareForDurableClose: close,
+    } as UnifiedExecOwnerBinding;
+    vi.spyOn(session, "createChildExecLifetime").mockReturnValue({
+      ownerId: live.agentId, closed: false, bind: () => binding,
+      prepareForDurableClose: close,
+    } as UnifiedExecOwnerLifetime);
+    // Fail the real constructor after the owner binding has been acquired.
+    (session.agentDefinitions as { agentRoleWorkspaceId: string })
+      .agentRoleWorkspaceId = "mismatched-workspace";
+    const fallback = vi.spyOn(childRunJournal, "recordUnconstructedChildRunTerminal");
+    const append = vi.spyOn(RolloutStore.prototype, "append");
+    const emitted = vi.spyOn(session, "emit");
+    const taskId = "construction-proof-task";
+    try {
+      const run = collectRun(runAgent({
+        live, parent: session, taskId, taskPrompt: "go",
+        initialMessages: [{ role: "user", content: "go" }],
+      }));
+      if (proofFails) {
+        const error = await run.catch((failure: unknown) => failure);
+        expect(error).toBeInstanceOf(AggregateError);
+        const lifecycleError = error as AggregateError;
+        expect(lifecycleError.message).toBe("subagent durable lifecycle failed");
+        expect(lifecycleError.errors[0]).toBeInstanceOf(AggregateError);
+        expect(lifecycleError.errors[0].errors).toContain(cleanupFailure);
+        expect(fallback).not.toHaveBeenCalled();
+        expect(live.rolloutPath).toBeUndefined();
+        expect(live.lastTaskReceipt).toBeUndefined();
+        expect(live.status.value.status).toBe("errored");
+        expect(append.mock.calls.filter(([event]) =>
+          event.msg.type === "run_terminal" || event.msg.type === "subagent_turn_outcome",
+        )).toEqual([]);
+        expect(emitted.mock.calls.filter(([event]) =>
+          event.msg.type === "subagent_turn_outcome",
+        )).toEqual([]);
+      } else {
+        const { result } = await run;
+        expect(result.outcome).toBe("errored");
+        expect(fallback).toHaveBeenCalledOnce();
+        expect(fallback).toHaveBeenCalledWith(expect.objectContaining({
+          childRunId: live.agentId, result: expect.objectContaining({ status: "failed" }),
+          taskOutcome: expect.objectContaining({ taskId, outcome: "errored" }),
+        }));
+        expect(live.rolloutPath).toBeDefined();
+        const journal = readFileSync(live.rolloutPath!, "utf8");
+        expect(journal).toContain('"type":"run_terminal"');
+        expect(journal).toContain('"type":"subagent_turn_outcome"');
+        expect(journal).toContain(taskId);
+        expect(close.mock.invocationCallOrder[0]).toBeLessThan(fallback.mock.invocationCallOrder[0]!);
+      }
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      fallback.mockRestore();
+      append.mockRestore();
+      emitted.mockRestore();
+      await session.shutdown();
+      rmSync(home, { recursive: true, force: true });
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   it("records a failed child terminal when setup stops before Session construction", async () => {
     const previousAgencHome = process.env.AGENC_HOME;
     const home = mkdtempSync(
@@ -6651,9 +7335,10 @@ describe("runAgent", () => {
   });
 
   it.each([
-    ["worker", "bypassPermissions"], ["scanner", "bypassPermissions"],
-    ["worker", "default"], ["scanner", "default"],
-  ] as const)("admits a nested %s in %s mode and reads its current worktree", async (role, permissionMode) => {
+    ["worker", "bypassPermissions", false], ["scanner", "bypassPermissions", false],
+    ["worker", "default", false], ["scanner", "default", false],
+    ["worker", "bypassPermissions", true],
+  ] as const)("admits a nested %s in %s mode and reads its current worktree (truncated spawn: %s)", async (role, permissionMode, truncateSpawn) => {
     const previousHome = process.env.AGENC_HOME;
     const home = mkdtempSync(join(tmpdir(), "agenc-nested-parent-home-"));
     const cwd = mkdtempSync(join(tmpdir(), "agenc-nested-parent-workspace-"));
@@ -6672,10 +7357,11 @@ describe("runAgent", () => {
     const rootAdmission = kernel.bindClient({ cwd, scope: { runId: "nested-root", sessionId: "nested-root", autonomous: false } });
     const children: Session[] = [];
     let spawned = false;
+    const spawnBudgets: Array<number | undefined> = [];
     let readRequested = false;
     const provider = makeProvider([]);
     provider.getExecutionProfile = async () => ({ provider: "fake", model: "fake-model", usageReporting: "authoritative", supportsMaxOutputTokens: true });
-    vi.mocked(provider.chatStream).mockImplementation(async (messages) => {
+    vi.mocked(provider.chatStream).mockImplementation(async (messages, _onChunk, options) => {
       const nested = messages.some((message) => message.role === "user" && JSON.stringify(message.content).includes("nested-worker-task"));
       const base = { content: "complete", toolCalls: [], usage: { promptTokens: 8, completionTokens: 4, totalTokens: 12, availability: "reported" as const, provenance: "provider" as const }, model: "fake-model", finishReason: "stop" as const };
       if (nested && !readRequested) {
@@ -6683,6 +7369,15 @@ describe("runAgent", () => {
         return { ...base, content: "", finishReason: "tool_calls", toolCalls: [{ id: "nested-read", name: "FileRead", arguments: JSON.stringify({ file_path: "revision.txt" }) }] };
       }
       if (!nested && !spawned) {
+        spawnBudgets.push(options?.maxOutputTokens);
+        if (truncateSpawn) {
+          expect(children[0]!.currentRootHumanTurn()).toBeNull();
+          if (spawnBudgets.length <= 2) return { ...base, content: "", finishReason: "length",
+            incompleteToolCalls: [{ id: `nested-spawn-cut-${spawnBudgets.length}`, name: "spawn_agent" }] };
+          const guidance = messages.findLast(message => message.role === "user")?.content;
+          expect(guidance).toContain("Retry with complete valid JSON");
+          expect(guidance).not.toContain("message_ref");
+        }
         spawned = true;
         return { ...base, content: "", finishReason: "tool_calls", toolCalls: [{ id: "nested-spawn", name: "spawn_agent", arguments: JSON.stringify({ message: "nested-worker-task", task_name: "worker", fork_turns: "none", isolation: "none", ...(role === "scanner" ? { agent_type: "scanner" } : {}) }) }] };
       }
@@ -6700,7 +7395,8 @@ describe("runAgent", () => {
       conversationId: "nested-root",
       services: { provider, executionAdmission: rootAdmission, admissionRequired: true, sandboxExecutionBroker: broker, permissionModeRegistry: new PermissionModeRegistry(createEmptyToolPermissionContext({ mode: permissionMode, isBypassPermissionsModeAvailable: true, bypassPermissionsAcceptedIn: [cwd], alwaysAllowRules: { session: ["spawn_agent"] } })), registry: { ...mkRegistry(), tools } },
       sessionConfiguration: mkSessionConfiguration({ cwd, sandboxPolicy: { value: "danger_full_access" }, provider: { slug: "fake" } as SessionConfiguration["provider"] }),
-      config: { ...mkConfig(), cwd }, modelInfo: { ...mkModelInfo(), maxOutputTokens: 32 },
+      config: { ...mkConfig(), cwd }, modelInfo: { ...mkModelInfo(), maxOutputTokens: 32,
+        ...(truncateSpawn ? { maxOutputTokensCappedDefault: true } : {}) },
     });
     const store = new RolloutStore({ cwd, sessionId: session.conversationId, agencVersion: "0.2.0", sessionTempRoot: tmpdir() });
     store.open({ sessionId: session.conversationId, timestamp: new Date().toISOString(), cwd, originator: "nested-parent-test", agencVersion: "0.2.0", model: "fake-model", modelProvider: "fake" });
@@ -6720,6 +7416,11 @@ describe("runAgent", () => {
     try {
       const { result } = await collectRun(runAgent({ live, parent: session, initialMessages: [{ role: "user", content: "implementation-parent-task" }], taskPrompt: "implementation-parent-task", worktree: { path: worktreePath, branch: "implementation", gitRoot: cwd, created: false } }));
       expect(result.outcome, String(result.error)).toBe("completed");
+      if (truncateSpawn) {
+        expect(spawnBudgets).toHaveLength(3);
+        expect(spawnBudgets[1]).toBeGreaterThan(spawnBudgets[0]!);
+        expect(spawnBudgets[2]).toBe(spawnBudgets[1]);
+      }
       await vi.waitFor(() => expect(children, JSON.stringify(vi.mocked(provider.chatStream).mock.calls.at(-1)?.[0].filter((message) => message.role === "tool"))).toHaveLength(2));
       expect(children[1]!.services.executionAdmission!.scope.parentRunId).toBe(live.agentId);
       expect(children[1]!.sessionConfiguration.cwd).toBe(worktreePath);
@@ -6866,12 +7567,24 @@ describe("runAgent", () => {
           event.msg.type === "execution_admission" ? event.msg.payload : null,
         )
         .filter((event) => event !== null);
-      const childAdmissionEvents = readFileSync(childRolloutPath!, "utf8")
+      const childJournalEvents = readFileSync(childRolloutPath!, "utf8")
         .trim()
         .split("\n")
         .map((line) => JSON.parse(line) as { type: string; payload?: Event })
         .filter((item) => item.type === "event_msg")
-        .map((item) => item.payload!)
+        .map((item) => item.payload!);
+      const taskAdmissionIndex = childJournalEvents.findIndex((event) => event.msg.type === "subagent_task_admitted");
+      const firstModelDispatchIndex = childJournalEvents.findIndex((event) => event.msg.type === "execution_admission" &&
+        event.msg.payload.kind === "model_turn" && event.msg.payload.event === "dispatched");
+      expect(taskAdmissionIndex).toBeGreaterThanOrEqual(0);
+      expect(firstModelDispatchIndex).toBeGreaterThan(taskAdmissionIndex);
+      expect(childJournalEvents[taskAdmissionIndex]!.msg).toMatchObject({ type: "subagent_task_admitted",
+        payload: { agentId: live.agentId, agentPath: live.agentPath, taskText: "go", author: "/root" } });
+      const initialAdmission = childJournalEvents[taskAdmissionIndex]!.msg;
+      if (initialAdmission.type !== "subagent_task_admitted") throw new Error("Expected durable task admission.");
+      expect(childJournalEvents.find((event) => event.msg.type === "subagent_turn_outcome")?.msg)
+        .toMatchObject({ payload: { taskId: initialAdmission.payload.taskId, turnId: initialAdmission.payload.turnId } });
+      const childAdmissionEvents = childJournalEvents
         .filter((event) => event.msg.type === "execution_admission")
         .map((event) =>
           event.msg.type === "execution_admission" ? event.msg.payload : null,
@@ -7280,6 +7993,206 @@ describe("runAgent", () => {
     expect(result?.outcome).toBe("interrupted");
     expect(live.status.value.status).toBe("interrupted");
     expect(collected.some((e) => e.kind === "run_interrupted")).toBe(true);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────
+// Worktree children: shell commands write inside the worktree only
+// ─────────────────────────────────────────────────────────────────────
+
+// A Goal step runs in <checkout>/.agenc-worktrees/m5-<run>, and the
+// verified-change workflow promises that the user's checkout is never
+// mutated. The step's exec_command is the parent's tool: its write guard
+// measures paths against the parent's checkout, and its sandbox keeps the
+// parent's writable root, so a shell command could still change the user's
+// files.
+describe("a worktree child's shell command writes inside its worktree only", () => {
+  type ChildMode = "bypassPermissions" | "acceptEdits";
+  const CHILD_MODES: readonly ChildMode[] = ["bypassPermissions", "acceptEdits"];
+  let checkout: string;
+  let worktree: string;
+  let sessionTempRoot: string;
+
+  beforeEach(() => {
+    checkout = realpathSync(mkdtempSync(join(tmpdir(), "agenc-worktree-shell-")));
+    sessionTempRoot = realpathSync(mkdtempSync(join(tmpdir(), "agenc-worktree-shell-temp-")));
+    worktree = join(checkout, ".agenc-worktrees", "m5-wfshell");
+    mkdirSync(join(worktree, "src"), { recursive: true });
+    mkdirSync(join(checkout, "src"), { recursive: true });
+    mkdirSync(join(checkout, "dist"), { recursive: true });
+    writeFileSync(join(checkout, "src", "a.js"), "the user's code\n");
+    writeFileSync(join(worktree, "src", "a.js"), "the step's copy\n");
+  });
+
+  afterEach(() => {
+    rmSync(checkout, { recursive: true, force: true });
+    rmSync(sessionTempRoot, { recursive: true, force: true });
+  });
+
+  /** Records what each command would run under; `stderr` makes every command fail with it. */
+  function recordingManager(stderr?: string) {
+    const manager = new UnifiedExecProcessManager({ cwd: checkout, sessionTempRoot });
+    const requests: Parameters<UnifiedExecProcessManager["execCommand"]>[0][] = [];
+    const exitCode = stderr === undefined ? 0 : 1;
+    vi.spyOn(manager, "execCommand").mockImplementation(async (request) => {
+      requests.push(request);
+      return { output: stderr ?? "ran", stdout: stderr === undefined ? "ran" : "", stderr: stderr ?? "", exitCode, exit_code: exitCode, durationMs: 1, wall_time_seconds: 0.001, timedOut: false, truncated: false, original_token_count: 1 };
+    });
+    return { manager, requests };
+  }
+
+  async function runWorktreeChild(options: {
+    readonly mode: ChildMode;
+    readonly sandbox: "workspace_write" | "danger_full_access";
+    readonly calls: readonly Record<string, unknown>[];
+    readonly manager: UnifiedExecProcessManager;
+  }) {
+    const provider = makeProvider([
+      ...options.calls.map((args, index) => ({
+        toolCalls: [{ id: `shell-${index}`, name: "exec_command", arguments: JSON.stringify(args) }],
+        finishReason: "tool_calls" as const,
+      })),
+      { content: "done", finishReason: "stop" as const },
+    ]);
+    const approvals = vi.fn(async () => ({ kind: "approved" as const }));
+    const broker = new SandboxExecutionBroker({
+      mode: options.sandbox,
+      cwd: checkout,
+      sessionTempRoot,
+      agencLinuxSandboxExe: process.execPath,
+      probe: (probe) => ({ kind: "ready", mode: probe.mode, platform: process.platform, helperPath: process.execPath }),
+    });
+    const session = makeStubSession({
+      config: { ...mkConfig(), cwd: checkout, agencLinuxSandboxExe: process.execPath },
+      sessionConfiguration: mkSessionConfiguration({
+        cwd: checkout,
+        // bypassPermissions answers approvals itself; acceptEdits asks for commands.
+        approvalPolicy: { value: options.mode === "bypassPermissions" ? "never" : "on_request" },
+        sandboxPolicy: { value: options.sandbox },
+        // A workspace-write session's own workspace root is writable.
+        fileSystemSandboxPolicy: {
+          allowWrite: options.sandbox === "workspace_write" ? [checkout] : [],
+          denyWrite: [],
+          allowRead: [],
+          denyRead: [],
+        },
+      }),
+      services: {
+        provider,
+        permissionModeRegistry: new PermissionModeRegistry(createEmptyToolPermissionContext({
+          mode: options.mode,
+          isBypassPermissionsModeAvailable: options.mode === "bypassPermissions",
+          ...(options.mode === "bypassPermissions" ? { bypassPermissionsAcceptedIn: [checkout] } : {}),
+        })),
+        sandboxExecutionBroker: broker,
+        // The user approves every command the step asks about.
+        approvalResolver: { request: approvals },
+        runtimeOptions: resolveAgentRuntimeOptions({}, { sessionTempRoot }),
+        registry: buildProductionToolRegistry({ workspaceRoot: checkout, unifiedExecManager: options.manager, requireAdmission: false }),
+      },
+    });
+    const { live } = await spawnLive(session);
+    try {
+      const run = await collectRun(runAgent({
+        live,
+        parent: session,
+        initialMessages: [{ role: "user", content: "Implement the change" }],
+        taskPrompt: "Implement the change",
+        worktree: { path: worktree, branch: "worktree-m5-wfshell", gitRoot: checkout, created: false },
+      }));
+      return { ...run, approvals };
+    } finally {
+      await options.manager.closeAll();
+      await disposeSandboxExecutionBroker(broker);
+    }
+  }
+
+  describe.each(CHILD_MODES)("in %s without an OS sandbox", (mode) => {
+    it("refuses every write it can see outside the worktree and keeps the user's files", async () => {
+      const { result, events, approvals } = await runWorktreeChild({
+        mode,
+        sandbox: "danger_full_access",
+        manager: new UnifiedExecProcessManager({ cwd: checkout, sessionTempRoot }),
+        calls: [
+          { cmd: "rm ../../src/a.js" },
+          { cmd: "mv src/a.js ../../src/moved.js" },
+          { cmd: "echo built > ../../dist/out.js" },
+          { cmd: "cd ../.. && rm src/a.js" },
+          { cmd: "rm src/a.js" },
+        ],
+      });
+      // A refusal is a tool error the step recovers from, never a policy stop.
+      expect(result.outcome, String(result.error)).toBe("completed");
+      expect(readFileSync(join(checkout, "src", "a.js"), "utf8")).toBe("the user's code\n");
+      expect(existsSync(join(checkout, "src", "moved.js"))).toBe(false);
+      expect(existsSync(join(checkout, "dist", "out.js"))).toBe(false);
+      const results = events.filter((event) => event.kind === "tool_result");
+      expect(results.map((event) => event.isError)).toEqual([true, true, true, true, false]);
+      for (const refused of results.slice(0, 4)) {
+        expect(refused.result).toContain(`works in its own git worktree (${worktree})`);
+        expect(refused.metadata?.approvalFailure).toBeUndefined();
+      }
+      // Inside its worktree the step still removes its own file.
+      expect(existsSync(join(worktree, "src", "a.js"))).toBe(false);
+      // Refused before approval: nobody is asked about a command that cannot run.
+      expect(approvals).toHaveBeenCalledTimes(mode === "acceptEdits" ? 1 : 0);
+    });
+  });
+
+  describe.each(CHILD_MODES)("in %s under the OS sandbox", (mode) => {
+    it("runs every attempt, escalated or not, in a sandbox that writes only in the worktree and the temp root", async () => {
+      const { manager, requests } = recordingManager();
+      // The guard cannot see where a program writes; only the sandbox can.
+      const cmd = "node -e \"require('fs').writeFileSync('../../src/a.js', 'x')\"";
+      const { result } = await runWorktreeChild({
+        mode,
+        sandbox: "workspace_write",
+        manager,
+        calls: [
+          { cmd },
+          { cmd, sandbox_permissions: "require_escalated", justification: "write the file" },
+          {
+            cmd,
+            sandbox_permissions: "with_additional_permissions",
+            additional_permissions: { file_system: { write: [checkout] }, network: { enabled: true } },
+          },
+        ],
+      });
+      expect(result.outcome, String(result.error)).toBe("completed");
+      expect(requests).toHaveLength(3);
+      for (const request of requests) {
+        const sandbox = request.runtimeSandbox;
+        expect(sandbox).toBeDefined();
+        expect(sandbox?.additionalPermissions).toBeUndefined();
+        const fileSystem = sandbox!.permissionProfile.fileSystem;
+        const writable = (target: string) =>
+          canWritePathWithCwd(fileSystem, target, sandbox!.sandboxPolicyCwd, sandbox!.sessionTempRoot);
+        expect(writable(join(checkout, "src", "a.js"))).toBe(false);
+        expect(writable(join(checkout, "dist", "out.js"))).toBe(false);
+        expect(writable(join(worktree, "src", "a.js"))).toBe(true);
+        expect(writable(join(sessionTempRoot, "scratch.txt"))).toBe(true);
+        // Reads stay allowed.
+        expect(canReadPathWithCwd(fileSystem, join(checkout, "src", "a.js"), sandbox!.sandboxPolicyCwd, sandbox!.sessionTempRoot)).toBe(true);
+      }
+      // Escalation and an approved grant keep what they give besides writes.
+      expect(requests[0]!.runtimeSandbox!.permissionProfile.network).toBe("disabled");
+      expect(requests[1]!.runtimeSandbox!.permissionProfile.network).toBe("enabled");
+      expect(requests[2]!.runtimeSandbox!.permissionProfile.network).toBe("enabled");
+    });
+
+    it("tells the step that a refused write fails the same way escalated", async () => {
+      const { manager } = recordingManager("sh: ../../src/a.js: Operation not permitted");
+      const { result, events } = await runWorktreeChild({
+        mode,
+        sandbox: "workspace_write",
+        manager,
+        calls: [{ cmd: "node -e \"require('fs').writeFileSync('../../src/a.js', 'x')\"" }],
+      });
+      expect(result.outcome, String(result.error)).toBe("completed");
+      const [refused] = events.filter((event) => event.kind === "tool_result");
+      expect(refused).toMatchObject({ isError: true });
+      expect(refused!.result).toContain(`[sandbox] This agent works in its own git worktree (${worktree})`);
+    });
   });
 });
 

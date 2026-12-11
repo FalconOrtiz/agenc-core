@@ -14,6 +14,22 @@ import {
 import { isRecord } from "../../utils/record.js";
 
 const MICROCOMPACT_MIN_CHARS = 6_000;
+
+/** No result can enter the pressure calculation below this individual bound.
+ * Restrict the shortcut to text content: other blocks can carry nested tool results.
+ */
+export function hasOnlySmallTextToolResults(messages: readonly { readonly role?: string; readonly content?: unknown }[]): boolean {
+  return messages.every(message => {
+    const content = message.content;
+    let chars: number;
+    if (typeof content === "string") chars = content.length;
+    else if (content === null) chars = 0;
+    else if (Array.isArray(content) && content.every(part => part?.type === "text" && typeof part.text === "string")) {
+      chars = content.reduce((total, part) => total + part.text.length, Math.max(0, content.length - 1));
+    } else return false;
+    return message.role !== "tool" || chars < MICROCOMPACT_MIN_CHARS;
+  });
+}
 const MICROCOMPACT_KEEP_RECENT = 5;
 /** Live compactable tool output (characters) a history may hold before the oldest results are cleared. */
 const MICROCOMPACT_PRESSURE_CHARS = 120_000;
@@ -60,7 +76,7 @@ function standaloneKey(message: RuntimeMessage, index: number): string {
 
 interface CompactableResultPosition {
   readonly toolUseId: string;
-  /** Length of the result text as the model would see it. */
+  /** Eligible text pressure; mixed results contribute zero and cannot be cleared. */
   readonly chars: number;
 }
 
@@ -294,9 +310,12 @@ function collectCompactableToolResultPositions(
   const positions: CompactableResultPosition[] = [];
   for (const message of messages) {
     if (isStandaloneCompactableResult(message, compactableIds)) {
+      // Keep mixed positions for path recency and stable marker numbering,
+      // but never clear their images, documents or resource links.
       positions.push({
         toolUseId: message.toolCallId!,
-        chars: messageText(message).length,
+        chars: isTextOnlyResult(message.message?.content ?? message.content)
+          ? messageText(message).length : 0,
       });
       continue;
     }
@@ -307,12 +326,18 @@ function collectCompactableToolResultPositions(
       if (compactableIds.size === 0 || compactableIds.has(block.tool_use_id)) {
         positions.push({
           toolUseId: block.tool_use_id,
-          chars: stringifyContent(block.content ?? "").length,
+          chars: isTextOnlyResult(block.content) ? stringifyContent(block.content).length : 0,
         });
       }
     }
   }
   return positions;
+}
+
+function isTextOnlyResult(content: unknown): boolean {
+  return typeof content === "string" ||
+    (Array.isArray(content) && content.every((part) =>
+      isRecord(part) && part.type === "text" && typeof part.text === "string"));
 }
 
 /**
@@ -360,4 +385,3 @@ function asContentBlocks(content: unknown): Array<Record<string, unknown>> {
 function isCompactableTool(name: string): boolean {
   return COMPACTABLE_TOOLS.has(name) || name.startsWith(MCP_TOOL_PREFIX);
 }
-

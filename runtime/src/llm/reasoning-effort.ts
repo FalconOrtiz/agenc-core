@@ -1,13 +1,20 @@
+import { isKimiK3Model } from "./registry/kimi-models.js";
 /** Provider-scoped effort contract shared by session validation and wire gating.
- * Registered models retain their catalog levels and defaults. Hosted NIM
- * models have separate contracts, even when the model id names another vendor.
+ * Registered models retain their catalog levels and defaults, except that a
+ * DeepSeek model through a gateway defaults to DeepSeek's own high
+ * (model-family.ts). Hosted NIM models have separate contracts, even when the
+ * model id names another vendor.
  */
+import { resolveNvidiaCurrentModel } from "./registry/nvidia-current-models.js";
+import { resolveQwenTokenPlanHostedModel } from "./registry/qwen-token-plan-models.js";
 import { supportsXaiReasoningEffortParam } from "./structured-output.js";
 import { isOpenAiReasoningFamilyModel } from "./registry/openai-reasoning-models.js";
 import { isAgenCDeepSeekModel, AGENC_DEEPSEEK_REASONING_LEVELS } from "./registry/agenc-deepseek.js";
 import { isNativeDeepSeekModel, DEEPSEEK_REASONING_LEVELS } from "./registry/deepseek-models.js";
+import { isOllamaGptOssModel, OLLAMA_GPT_OSS_REASONING_LEVELS } from "./registry/ollama-gpt-oss.js";
 import { anthropicEffortLevels } from "../utils/model/anthropicThinkingControl.js";
 import { normalizeProviderIdentity } from "../provider-identity.js";
+import { gatewayFamilyDefaultEffort } from "./model-family.js";
 import {
   bedrockConverseEffortLevels,
   resolveRegisteredModelCatalogEntry,
@@ -65,8 +72,8 @@ function nimReasoningEffortValues(
   )?.values;
 }
 
-// Conservative Muse Spark fallback. Exact registered models use their catalog
-// enum below; newly documented tiers must not leak into unknown model variants.
+// Conservative Muse fallback. Exact registered models use their catalog enum
+// below; newly documented tiers must not leak into unknown model variants.
 const META_REASONING_EFFORT_VALUES = new Set([
   "minimal",
   "low",
@@ -75,10 +82,12 @@ const META_REASONING_EFFORT_VALUES = new Set([
   "xhigh",
 ]);
 
-// Qwen3.8 exposes these values on both QwenCloud billing routes. Older
-// families use different thinking controls, so they stay fail-closed rather
-// than inheriting a field that their endpoint may reject.
+// Qwen3.8 Max and Flash expose these values on both QwenCloud billing routes
+// (`none` turns thinking off). Older families use different thinking controls,
+// so they stay fail-closed rather than inheriting a field that their endpoint
+// may reject.
 const QWEN_38_REASONING_EFFORT_VALUES = new Set([
+  "none",
   "low",
   "medium",
   "xhigh",
@@ -122,7 +131,7 @@ export function resolveReasoningEffort(input: {
   const isManagedDeepSeek = input.managedGateway === true && slug === "openrouter" && isAgenCDeepSeekModel(model);
   const isNativeDeepSeek = slug === "deepseek" && isNativeDeepSeekModel(model);
   const isZai = slug === "zai" || slug === "zai-coding-plan";
-  const isKimiK3 = slug === "kimi" && model?.trim().toLowerCase() === "kimi-k3";
+  const isKimiK3 = slug === "kimi" && isKimiK3Model(model);
   // Preserve the existing transport compatibility gates. OpenAI and Grok
   // family matching permits forwarding, but does not verify a session enum.
   let acceptsReasoningEffort = false;
@@ -133,11 +142,22 @@ export function resolveReasoningEffort(input: {
   } else if (isNativeDeepSeek) {
     acceptsReasoningEffort = true;
     reasoningEffortAllowedValues = new Set(DEEPSEEK_REASONING_LEVELS);
+  } else if (slug === "openrouter" && input.managedGateway !== true) {
+    const entry = resolveRegisteredModelCatalogEntry({ provider: slug, model });
+    reasoningEffortAllowedValues = new Set(entry?.supportedReasoningLevels ?? []);
+    acceptsReasoningEffort = reasoningEffortAllowedValues.size > 0;
+  } else if (slug === "mistral") {
+    const entry = resolveRegisteredModelCatalogEntry(input);
+    reasoningEffortAllowedValues = new Set(entry?.supportedReasoningLevels ?? []);
+    acceptsReasoningEffort = reasoningEffortAllowedValues.size > 0;
+  } else if (slug === "qwen" || (slug === "qwen-token-plan" && resolveQwenTokenPlanHostedModel(model) !== undefined)) {
+    reasoningEffortAllowedValues = new Set(resolveRegisteredModelCatalogEntry(input)?.supportedReasoningLevels ?? []);
+    acceptsReasoningEffort = reasoningEffortAllowedValues.size > 0;
   } else if (slug === "openai") {
     acceptsReasoningEffort = isUpstreamReasoningModel(model);
   } else if (slug === "grok") {
     acceptsReasoningEffort = supportsXaiReasoningEffortParam(model);
-  } else if (slug === "meta" && /(?:^|[/:])muse-spark-/i.test(model ?? "")) {
+  } else if (slug === "meta" && /(?:^|[/:])muse-(?:spark|wonder|ember)-/i.test(model ?? "")) {
     const entry = resolveRegisteredModelCatalogEntry({ provider: slug, model });
     reasoningEffortAllowedValues = entry !== undefined
       ? new Set(entry.supportedReasoningLevels)
@@ -158,10 +178,13 @@ export function resolveReasoningEffort(input: {
     acceptsReasoningEffort = true;
   } else if (
     isZai &&
-    /(?:^|[/:])glm-5\.3(?:-flash)?$/i.test(model ?? "")
+    /(?:^|[/:])glm-5\.3(?:-flashx?)?$/i.test(model ?? "")
   ) {
     reasoningEffortAllowedValues = ZAI_GLM_53_REASONING_EFFORT_VALUES;
     acceptsReasoningEffort = true;
+  } else if (isZai && model?.trim().toLowerCase() === "glm-5.2") {
+    reasoningEffortAllowedValues = new Set(resolveRegisteredModelCatalogEntry(input)?.supportedReasoningLevels ?? []);
+    acceptsReasoningEffort = reasoningEffortAllowedValues.size > 0;
   } else if (isKimiK3) {
     reasoningEffortAllowedValues = KIMI_K3_REASONING_EFFORT_VALUES;
     acceptsReasoningEffort = true;
@@ -172,12 +195,16 @@ export function resolveReasoningEffort(input: {
     reasoningEffortAllowedValues =
       CEREBRAS_QWEN_GEMMA_REASONING_EFFORT_VALUES;
     acceptsReasoningEffort = true;
-  } else if (slug === "ollama-cloud") {
+  } else if (slug === "ollama" && isOllamaGptOssModel(model)) {
+    reasoningEffortAllowedValues = new Set(OLLAMA_GPT_OSS_REASONING_LEVELS);
+    acceptsReasoningEffort = true;
+  } else if (slug === "ollama-cloud" || slug === "groq" || slug === "venice" || slug === "abliteration") {
     const entry = resolveRegisteredModelCatalogEntry({ provider: slug, model });
     reasoningEffortAllowedValues = new Set(entry?.supportedReasoningLevels ?? []);
     acceptsReasoningEffort = reasoningEffortAllowedValues.size > 0;
   } else if (slug === "nvidia-nim") {
-    reasoningEffortAllowedValues = nimReasoningEffortValues(model);
+    const current = resolveNvidiaCurrentModel(model);
+    reasoningEffortAllowedValues = current ? (current.efforts.length ? new Set(current.efforts) : undefined) : nimReasoningEffortValues(model);
     acceptsReasoningEffort = (reasoningEffortAllowedValues?.size ?? 0) > 0;
   } else if (
     slug === "amazon-bedrock" &&
@@ -197,7 +224,10 @@ export function resolveReasoningEffort(input: {
     (slug === "anthropic" && model !== undefined
       ? anthropicEffortLevels(model)
       : [...(reasoningEffortAllowedValues ?? [])]);
-  const defaultLevel = entry?.defaultReasoningLevel;
+  // A DeepSeek model through a gateway defaults to DeepSeek's own high
+  // (model-family.ts), so the status line shows what the session sends.
+  const defaultLevel = gatewayFamilyDefaultEffort(slug, model, levels, { managedGateway: input.managedGateway }) ??
+    entry?.defaultReasoningLevel;
   return {
     registered: entry !== undefined,
     levels,

@@ -1,6 +1,9 @@
 /** Shared M3 boundary for logical model calls. */
 
+import { accountingEnvironment, planAccountingEnabled, isChatGptPlan } from "../session/usage-billing.js";
+
 import type { Session } from "../session/session.js";
+import { billableTokenUsage as reconciledTokenUsage } from "../llm/usage.js";
 import type {
   LLMChatOptions,
   LLMMessage,
@@ -13,6 +16,7 @@ import {
   type ProviderFactoryOptions,
   type ProviderRuntimeExtra,
 } from "../llm/provider.js";
+import { supportsDeepSeekAppTools } from "../llm/providers/deepseek/app-tools.js";
 import { readGeminiRuntimeOptions } from "../llm/providers/gemini/runtime-options.js";
 import { getProviderNativeToolDefinitions } from "../llm/provider-native-search.js";
 import {
@@ -25,6 +29,8 @@ import { getContextWindowForModel } from "../utils/context.js";
 import {
   computeUsdCostWithResolution,
   DEFAULT_MODEL_COSTS,
+  conservativeModelCost,
+  hasManagedRoutePrice,
   resolveModelCostEntry,
   selectCallRates,
   type ModelCostEntry,
@@ -35,9 +41,22 @@ import {
   anthropicSupportsFastMode,
 } from "../llm/providers/anthropic/fast-mode.js";
 import { xaiSendsPriorityProcessing } from "../llm/providers/grok/priority-processing.js";
+import { taskBudgetOf, prepareInteractiveTaskBudgetCall } from "../session/task-budget.js";
 import { AdmissionDeniedError } from "./admission-client.js";
 import { hitM4DurabilityFailpoint } from "../durability/failpoints.js";
-import { LLMManagedAdmissionError } from "../llm/errors.js";
+import {
+  isLLMPreGenerationRejection,
+  LLMCapabilityError,
+  LLMContextWindowExceededError,
+  LLMManagedAdmissionError,
+} from "../llm/errors.js";
+import { oneShotFastModeActive } from "../one-shot-fast-mode.js";
+import { OpenAIAuthRetryError, type OpenAIAuthRetryChatOptions } from "../llm/providers/openai/auth.js";
+
+// A local-only count has no cache consumer. Match a SHA-256 revision's encoded
+// width so omitting that unused digest does not change the aggregate byte cap.
+// This label is never supplied to a provider-native token counter.
+const UNCACHED_CONFIGURATION_REVISION = "uncached-local-fallback".padEnd(64, "-");
 
 export interface AdmittedModelCallOptions {
   readonly session: Session;
@@ -113,7 +132,11 @@ export function projectProviderAccountingRequest(
   provider: LLMProvider,
   messages: readonly LLMMessage[],
   options: LLMChatOptions,
-): { readonly messages: readonly LLMMessage[]; readonly options: LLMChatOptions } {
+): {
+  readonly messages: readonly LLMMessage[];
+  readonly options: LLMChatOptions;
+  readonly providerNativeTools?: readonly Readonly<Record<string, unknown>>[];
+} {
   return provider.projectRequestForAccounting?.(messages, options) ?? { messages, options };
 }
 
@@ -124,6 +147,12 @@ export function providerNativeToolsForAccounting(
   extra: ProviderRuntimeExtra,
   options: LLMChatOptions,
 ): readonly Readonly<Record<string, unknown>>[] {
+  if (provider.name === "deepseek" && options.deepSeekAppTools === true &&
+      options.toolChoice !== "none" && supportsDeepSeekAppTools(providerName, model)) {
+    return ["deepseek_web_search", "deepseek_read_url"].map(name => ({
+      name, toolType: "web_search", payload: { type: name },
+    }));
+  }
   if (provider.name !== "grok" && providerName !== "grok") return [];
   const definitions = getProviderNativeToolDefinitions({
     provider: "grok",
@@ -188,12 +217,12 @@ export function providerLocalModelSlug(
   return model;
 }
 
-function pricedEntry(model: string, provider: string): ModelCostEntry | null {
+function pricedEntry(model: string, provider: string): ModelCostEntry {
   const resolved = resolveModelCostEntry(
     { model, provider },
     DEFAULT_MODEL_COSTS,
   );
-  if (resolved === null) return null;
+  if (resolved === null || resolved.entry.costEstimated) return conservativeModelCost();
   const entry = resolved.entry;
   // Entries explicitly declared localZeroCost are the registry's statement
   // that this provider bills nothing. Treating them as unpriced held every
@@ -206,12 +235,13 @@ function pricedEntry(model: string, provider: string): ModelCostEntry | null {
     entry.outputUsdPer1K,
     entry.cachedInputUsdPer1K ?? 0,
     entry.cacheCreationUsdPer1K ?? 0,
+    entry.cacheCreation1hUsdPer1K ?? 0,
     entry.reasoningOutputUsdPer1K ?? 0,
     entry.webSearchUsdPerRequest ?? 0,
   ];
   // A zero-rate entry without the explicit local label does not prove that an
-  // arbitrary provider/model alias is free. Keep hard USD caps fail-closed.
-  return rates.some((rate) => rate > 0) ? entry : null;
+  // arbitrary provider/model alias is free. Use the conservative estimate.
+  return rates.some((rate) => rate > 0) ? entry : conservativeModelCost();
 }
 
 /**
@@ -269,13 +299,12 @@ function requestsXaiPriorityProcessing(
 }
 
 /**
- * The rates the most expensive outcome of this request bills at, or null
- * when the model is unpriced. A request that asks for fast mode is reserved
- * at fast rates. A reservation admits up to `inputTokens + outputTokens`
+ * Reserve the most expensive documented outcome, or the registry ceiling
+ * when the model or requested tier is unpriced. Fast requests reserve fast
+ * rates. A reservation admits up to `inputTokens + outputTokens`
  * before reconciliation counts a token overrun, so a price that depends on
  * one request's input length (OpenAI long context above 272K) is taken at
- * the tier that total can reach. `documented` is false when the provider
- * publishes no rate for that tier.
+ * the tier that total can reach. Undocumented tiers use the registry ceiling.
  */
 function reservationRates(
   model: string,
@@ -284,30 +313,33 @@ function reservationRates(
   outputTokens: number,
   options: LLMChatOptions,
   factoryOptions: ProviderFactoryOptions,
-): ReturnType<typeof selectCallRates> | null {
+): ModelCostEntry {
   const standardEntry = pricedEntry(model, provider);
-  if (standardEntry === null) return null;
   const fast =
     requestsAnthropicFastMode(model, provider, options) ||
     requestsOpenAiFastMode(provider, options) ||
+    (provider.trim().toLowerCase() === "minimax" &&
+      model.trim().toLowerCase() === "minimax-m3" && options.serviceTier === "priority") ||
     requestsXaiPriorityProcessing(model, provider, options, factoryOptions);
-  return selectCallRates(standardEntry, {
+  const selected = selectCallRates(standardEntry, {
     ...(fast ? { speed: "fast" as const } : {}),
     singleCallInputTokens: inputTokens + outputTokens,
   });
+  return selected.documented ? selected.rates : conservativeModelCost();
 }
 
 function maximumTokenCostUsd(
   entry: Readonly<ModelCostEntry> | null,
   inputTokens: number,
   outputTokens: number,
-  options: LLMChatOptions,
+  serverTools: readonly string[],
 ): number | null {
   if (entry === null) return null;
   const worstInputRate = Math.max(
     entry.inputUsdPer1K,
     entry.cachedInputUsdPer1K ?? 0,
     entry.cacheCreationUsdPer1K ?? 0,
+    entry.cacheCreation1hUsdPer1K ?? 0,
   );
   const worstOutputRate = Math.max(
     entry.outputUsdPer1K,
@@ -316,7 +348,6 @@ function maximumTokenCostUsd(
   const tokenCost =
     (inputTokens / 1_000) * worstInputRate +
     (outputTokens / 1_000) * worstOutputRate;
-  const serverTools = paidServerToolNames(options);
   if (
     serverTools.some((name) => name !== "web_search" && name !== "x_search")
   ) {
@@ -336,16 +367,20 @@ function maximumTokenCostUsd(
   return tokenCost + outputTokens * entry.webSearchUsdPerRequest;
 }
 
+function withoutProviderCharge(usage: LLMResponse["usage"]): LLMResponse["usage"] {
+  const { providerCostUsd: _charge, ...rest } = usage;
+  return rest;
+}
+
 function usageCostUsd(
   model: string,
   provider: string,
   usage: LLMResponse["usage"],
-  options: LLMChatOptions,
-): number | null {
+  serverTools: readonly string[],
+): { costUsd: number; costEstimated?: boolean } | null {
   const entry = pricedEntry(model, provider);
-  if (entry === null) return null;
   if (
-    paidServerToolNames(options).some(
+    serverTools.some(
       (name) => name !== "web_search" && name !== "x_search",
     )
   ) {
@@ -376,6 +411,7 @@ function usageCostUsd(
     cachedInputTokens,
     cacheCreationInputTokens:
       reconstructedCacheWriteTokens ?? usage.cacheCreationInputTokens ?? 0,
+    cacheCreation1hInputTokens: usage.cacheCreation1hInputTokens,
     reasoningOutputTokens: usage.reasoningOutputTokens ?? 0,
     webSearchRequests: usage.webSearchRequests ?? 0,
     totalTokens: usage.totalTokens,
@@ -385,45 +421,35 @@ function usageCostUsd(
     // Charge by the speed the provider reports it served, not the one
     // requested: a fast request served at standard speed bills standard.
     ...(usage.speed === "fast" ? { speed: "fast" as const } : {}),
+    // What the provider says it charged is the price of record.
+    ...(usage.providerCostUsd !== undefined ? { providerCostUsd: usage.providerCostUsd } : {}),
   };
   const resolved = computeUsdCostWithResolution(
     modelUsage,
     DEFAULT_MODEL_COSTS,
   );
-  return resolved.known ? resolved.costUsd : null;
+  return {
+    costUsd: resolved.costUsd,
+    ...(resolved.costEstimated ? { costEstimated: true } : {}),
+  };
 }
 
-function reconciledTokenUsage(usage: LLMResponse["usage"]): {
-  readonly inputTokens: number;
-  readonly outputTokens: number;
-} {
-  const outputTokens = Math.max(
-    usage.completionTokens,
-    usage.reasoningOutputTokens ?? 0,
-  );
-  const inputTokens = Math.max(
-    usage.promptTokens,
-    (usage.cachedInputTokens ?? 0) + (usage.cacheCreationInputTokens ?? 0),
-    usage.totalTokens - outputTokens,
-  );
-  return { inputTokens, outputTokens };
-}
 
-function hasUnboundedPaidServerTool(options: LLMChatOptions): boolean {
-  return paidServerToolNames(options).length > 0;
-}
-
-function paidServerToolNames(options: LLMChatOptions): readonly string[] {
+function paidServerToolNames(
+  options: LLMChatOptions,
+  nativeTools: readonly Readonly<Record<string, unknown>>[],
+  actualCatalogKnown = false,
+): readonly string[] {
   const paidNames = new Set([
-    "web_search",
-    "x_search",
-    "code_interpreter",
-    "file_search",
-    "mcp",
+    "web_search", "x_search", "code_interpreter", "file_search", "mcp",
   ]);
-  return (options.toolRouting?.allowedToolNames ?? []).filter((name) =>
-    paidNames.has(name),
-  );
+  // Native definitions include defaults selected without an allowlist and
+  // normalize named MCP servers to their billable tool type. Keep explicit
+  // routing guards for providers whose native catalogs are not projected here.
+  return [...new Set([
+    ...(actualCatalogKnown ? [] : options.toolRouting?.allowedToolNames ?? []),
+    ...nativeTools.map((tool) => tool.toolType),
+  ].filter((name): name is string => typeof name === "string" && paidNames.has(name)))];
 }
 
 function cancellationAfterDispatch(signal: AbortSignal): Error | undefined {
@@ -470,7 +496,19 @@ function isSameModelIdentity(reported: string, requested: string): boolean {
  * uselessness and the turn is better refused with a reason than answered with
  * a fragment. Compaction is the path back from here, not a smaller ceiling.
  */
-const MIN_ADMISSIBLE_OUTPUT_TOKENS = 1_024;
+export const MIN_ADMISSIBLE_OUTPUT_TOKENS = 1_024;
+
+/** The provider's context-length refusal, when it is the error or one of its causes. */
+function contextWindowRefusalIn(
+  error: unknown,
+): LLMContextWindowExceededError | undefined {
+  let current: unknown = error;
+  for (let depth = 0; depth < 4 && current instanceof Error; depth += 1) {
+    if (current instanceof LLMContextWindowExceededError) return current;
+    current = (current as { readonly cause?: unknown }).cause;
+  }
+  return undefined;
+}
 
 /**
  * Shared context-fit authority for admission and advisory-compaction preflight.
@@ -502,8 +540,47 @@ export function fitOutputReservationToContext(
 export async function runAdmittedModelCall(
   params: AdmittedModelCallOptions,
 ): Promise<LLMResponse> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      const response = await runAdmittedModelAttempt(attempt === 0 ? params : {
+        ...params,
+        stepId: `${params.stepId}:openai-auth:${attempt}`,
+        options: { ...params.options, openAiAuthRetryAttempt: attempt } as typeof params.options & OpenAIAuthRetryChatOptions,
+      });
+      if (isChatGptPlan(params.providerName, readProviderFactoryOptions(params.provider), accountingEnvironment(params.session))) {
+        return { ...response, usage: { ...response.usage, billingMode: "plan" } };
+      }
+      return response;
+    } catch (error) {
+      if (params.providerName !== "openai" || !(error instanceof OpenAIAuthRetryError) || attempt >= 2) {
+        throw error;
+      }
+      params.signal?.throwIfAborted();
+    }
+  }
+}
+
+async function runAdmittedModelAttempt(
+  params: AdmittedModelCallOptions,
+): Promise<LLMResponse> {
+  const taskBudget = taskBudgetOf(params.session);
   const client = params.session.services.executionAdmission;
+  const invoke = (options: LLMChatOptions): Promise<LLMResponse> => {
+    if (!taskBudget) return params.invoke(options);
+    return (async () => {
+      const reserve = (options.accountedInputTokens ?? 0) + (options.maxOutputTokens ?? 0);
+      // Admission checked the checkpoint before acquiring its lease. Reading
+      // durable usage again here would count that same lease a second time and
+      // could pause after markDispatched. Embedders without admission still
+      // need the local checkpoint before invoking the provider.
+      if (client === undefined) {
+        await prepareInteractiveTaskBudgetCall(params.session, reserve, params.signal);
+      }
+      return taskBudget.invoke(reserve, () => params.invoke(options));
+    })();
+  };
   const providerFactoryOptions = readProviderFactoryOptions(params.provider);
+  const accountingEnv = accountingEnvironment(params.session);
   // A few structurally typed embedding/test providers predate the explicit
   // identity fields on this boundary. Keep the admission path fail-safe at
   // runtime by resolving the same concrete identity from request, factory,
@@ -528,6 +605,38 @@ export async function runAdmittedModelCall(
       "unknown",
     requestedProvider,
   );
+
+  const recordLocalRejection = async (error: unknown, localValidation = false): Promise<void> => {
+    if (!(error instanceof LLMCapabilityError) && !localValidation) return;
+    const capability = error instanceof LLMCapabilityError ? error.capability : "request_features";
+    // Never persist request text, arbitrary adapter messages or credentials in
+    // this diagnostic. The capability is a closed, local classification.
+    params.session.emit?.({
+      id: `${params.stepId}:capability`,
+      msg: { type: "warning", payload: {
+        cause: "local_provider_capability_rejection",
+        message: `Local provider capability rejection (${capability}); no model request was dispatched.`,
+      } },
+    });
+    if (client === undefined) return;
+    try {
+      const rejectedLease = await client.acquire({
+        stepId: params.stepId, kind: "model_turn",
+        ...(params.sessionId !== undefined ? { sessionId: params.sessionId } : {}),
+        ...(params.parentRunId !== undefined ? { parentRunId: params.parentRunId } : {}),
+        ...(params.parentScopeId !== undefined ? { parentScopeId: params.parentScopeId } : {}),
+        model: requestedModel, provider: requestedProvider,
+        maxInputTokens: 0, maxOutputTokens: 0, maxCostUsd: 0,
+        denialReason: "local_provider_capability_rejection",
+      }, params.signal);
+      // Embedders must honor denialReason. Remain fail-closed even if an old
+      // client incorrectly grants this explicitly rejected request.
+      try { client.void(rejectedLease.reservation.reservationId, "local_provider_capability_rejection"); }
+      finally { client.acknowledgeCompletion(rejectedLease.reservation.reservationId); }
+    } catch (denial) {
+      if (!(denial instanceof AdmissionDeniedError)) throw denial;
+    }
+  };
 
   const stagedFallbackEvent =
     params.fallback === undefined
@@ -563,6 +672,7 @@ export async function runAdmittedModelCall(
         // recovery authority. Preserve the profile error as the primary cause.
       }
     }
+    await recordLocalRejection(error);
     throw error;
   }
   const routedProvider = profile?.provider?.trim();
@@ -577,19 +687,41 @@ export async function runAdmittedModelCall(
     usesConcreteExecutionIdentity && profile?.model?.trim()
       ? providerLocalModelSlug(profile.model.trim(), effectiveProvider)
       : requestedModel;
+  // A managed AgenC call is charged in AgenC credits at the gateway's price
+  // for the route it was admitted on, not at the concrete provider's public
+  // price. A route with its own `agenc:` price is reserved and settled at it.
+  // The gateway refuses a response whose model is not a reviewed id of the
+  // route, so a reported generation id never changes that price. Any other
+  // managed route keeps the concrete provider's price.
+  const managedRoutePriced =
+    requestedProvider === "agenc" &&
+    usesConcreteExecutionIdentity &&
+    hasManagedRoutePrice(effectiveModel);
+  const pricingProvider = managedRoutePriced ? "agenc" : effectiveProvider;
   const configuredMaxOutputTokens =
     positiveInteger(params.options.maxOutputTokens) ??
     positiveInteger(profile?.maxOutputTokens);
-  // A denied preflight still enters the durable admission API. Zero is only
-  // a persisted placeholder for the rejected request; it never reaches a
-  // provider because denialReason is resolved before queue/claim.
-  const maxOutputTokens = configuredMaxOutputTokens ?? 0;
   const hasHardCostCap =
     client?.scope.hasHardCostCap === true ||
     client?.scope.maxCostUsd !== undefined;
   const hasHardTokenCap =
     client?.scope.hasHardTokenCap === true ||
     client?.scope.maxTokens !== undefined;
+  // A provider that cannot take a request ceiling may still declare the
+  // model's documented maximum output (the ChatGPT sign-in backend). No
+  // answer can exceed it, so under a hard cap the reservation uses it.
+  const modelOutputBound = profile?.supportsMaxOutputTokens === true
+    ? undefined
+    : positiveInteger(profile?.modelMaximumOutputTokens);
+  // A denied preflight still enters the durable admission API. Zero is only
+  // a persisted placeholder for the rejected request; it never reaches a
+  // provider because denialReason is resolved before queue/claim.
+  const maxOutputTokens =
+    (hasHardCostCap || hasHardTokenCap) &&
+    modelOutputBound !== undefined &&
+    configuredMaxOutputTokens !== undefined
+      ? Math.max(configuredMaxOutputTokens, modelOutputBound)
+      : configuredMaxOutputTokens ?? 0;
   // Under a hard aggregate token/USD cap the reservation must be a real
   // upper bound, so the provider has to enforce the request-scoped output
   // ceiling and report authoritative usage. Without a hard cap that
@@ -599,8 +731,9 @@ export async function runAdmittedModelCall(
   // their usage is conservatively held unknown after dispatch.
   const providerContractUnavailable =
     (hasHardCostCap || hasHardTokenCap) &&
-    (profile?.supportsMaxOutputTokens !== true ||
-      profile.usageReporting !== "authoritative");
+    (profile?.usageReporting !== "authoritative" ||
+      (profile.supportsMaxOutputTokens !== true &&
+        modelOutputBound === undefined));
 
   const contextWindowTokens =
     positiveInteger(params.options.contextWindowTokens) ??
@@ -632,14 +765,29 @@ export async function runAdmittedModelCall(
     },
     contextWindowTokens,
   );
-  const providerNativeTools = providerNativeToolsForAccounting(
+  let accountingProjection: ReturnType<typeof projectProviderAccountingRequest>;
+  try {
+    await params.provider.validateRequest?.(params.messages, accountingOptions);
+    accountingProjection = projectProviderAccountingRequest(params.provider, params.messages, accountingOptions);
+  } catch (error) {
+    // Validation and pure accounting projection prove no model dispatch,
+    // including a local builder's TypeError. Never infer this around invoke().
+    await recordLocalRejection(error, true);
+    throw error;
+  }
+  const providerNativeTools = accountingProjection.providerNativeTools ?? providerNativeToolsForAccounting(
     params.provider,
     effectiveProvider,
     effectiveModel,
     providerFactoryOptions.extra ?? {},
-    accountingOptions,
+    accountingProjection.options,
   );
-  const accountingProjection = projectProviderAccountingRequest(params.provider, params.messages, accountingOptions);
+  const paidServerTools = paidServerToolNames(
+    accountingProjection.options,
+    providerNativeTools,
+    accountingProjection.providerNativeTools !== undefined,
+  );
+  const tokenCountCapability = params.provider.tokenCountCapability;
   const accountingRequest = createTokenAccountingRequest({
     provider: effectiveProvider,
     model: effectiveModel,
@@ -651,10 +799,12 @@ export async function runAdmittedModelCall(
     options: accountingProjection.options,
     ...(providerNativeTools.length > 0 ? { providerNativeTools } : {}),
     endpointIdentity: providerFactoryOptions.baseURL,
-    configurationRevision: createTokenAccountingConfigurationRevision({
-      systemPrompt: accountingOptions.systemPrompt ?? "",
-      tools: accountingOptions.tools ?? [],
-      temperature: accountingOptions.temperature ?? null,
+    configurationRevision: oneShotFastModeActive() && tokenCountCapability === undefined
+      ? UNCACHED_CONFIGURATION_REVISION
+      : createTokenAccountingConfigurationRevision({
+      systemPrompt: accountingProjection.options.systemPrompt ?? "",
+      tools: accountingProjection.options.tools ?? [],
+      temperature: accountingProjection.options.temperature ?? null,
       providerNativeTools,
       contextWindowTokens,
       maxOutputTokens,
@@ -670,8 +820,8 @@ export async function runAdmittedModelCall(
   let admittedMaxOutputTokens = maxOutputTokens;
   try {
     accountingResult = await tokenAccountingService.count(accountingRequest, {
-      ...(params.provider.tokenCountCapability !== undefined
-        ? { capability: params.provider.tokenCountCapability }
+      ...(tokenCountCapability !== undefined
+        ? { capability: tokenCountCapability }
         : {}),
       ...(params.signal !== undefined ? { signal: params.signal } : {}),
     });
@@ -720,28 +870,26 @@ export async function runAdmittedModelCall(
   // estimate. This only widens the reservation; the authoritative reported
   // usage is still what gets charged at reconciliation.
   const maxInputTokens =
-    hasUnboundedPaidServerTool(accountingOptions) &&
+    paidServerTools.length > 0 &&
     contextWindowTokens > countedInputTokens
       ? contextWindowTokens
       : countedInputTokens;
   const unboundedPaidServerTool =
-    hasHardCostCap && hasUnboundedPaidServerTool(accountingOptions);
+    hasHardCostCap && paidServerTools.length > 0;
   const reservedRates = reservationRates(
     effectiveModel,
-    effectiveProvider,
+    pricingProvider,
     maxInputTokens,
     admittedMaxOutputTokens,
-    accountingOptions,
+    accountingProjection.options,
     providerFactoryOptions,
   );
-  const maximumCost = reservedRates?.documented === false
-    ? null
-    : maximumTokenCostUsd(
-      reservedRates?.rates ?? null,
-      maxInputTokens,
-      admittedMaxOutputTokens,
-      accountingOptions,
-    );
+  const maximumCost = maximumTokenCostUsd(
+    reservedRates,
+    maxInputTokens,
+    admittedMaxOutputTokens,
+    paidServerTools,
+  );
   const denialReason =
     accountingFailureReason ??
     (configuredMaxOutputTokens === undefined
@@ -750,11 +898,9 @@ export async function runAdmittedModelCall(
         ? "provider_budget_contract_unavailable"
         : unboundedPaidServerTool
           ? "unbounded_provider_tool_under_hard_cap"
-          : hasHardCostCap && reservedRates?.documented === false
-            ? "unpriced_service_tier_under_hard_cap"
-            : hasHardCostCap && maximumCost === null
-              ? "unpriced_model_under_hard_cap"
-              : undefined);
+          : hasHardCostCap && maximumCost === null
+            ? "unpriced_provider_tool_under_hard_cap"
+            : undefined);
   if (client === undefined) {
     if (params.session.services.admissionRequired !== false) {
       throw new AdmissionDeniedError("admission_kernel_unavailable");
@@ -762,7 +908,7 @@ export async function runAdmittedModelCall(
     if (accountingFailureReason !== undefined) {
       throw new AdmissionDeniedError(accountingFailureReason);
     }
-    return params.invoke({
+    return invoke({
       ...accountingOptions,
       ...(configuredMaxOutputTokens !== undefined
         ? { maxOutputTokens: admittedMaxOutputTokens }
@@ -800,6 +946,11 @@ export async function runAdmittedModelCall(
       }
     : undefined;
   let lease;
+  await prepareInteractiveTaskBudgetCall(params.session, maxInputTokens + admittedMaxOutputTokens, params.signal);
+  if (taskBudget?.limit !== undefined &&
+      taskBudget.tokens + maxInputTokens + admittedMaxOutputTokens > taskBudget.limit) {
+    taskBudget.stop();
+  }
   try {
     lease = await client.acquire(
       {
@@ -819,11 +970,15 @@ export async function runAdmittedModelCall(
         maxInputTokens,
         maxOutputTokens: admittedMaxOutputTokens,
         maxCostUsd: maximumCost,
+        ...(reservedRates.costEstimated || reservedRates.catalogEstimate ? { costEstimated: true } : {}),
         ...(denialReason !== undefined ? { denialReason } : {}),
       },
       params.signal,
     );
   } catch (error) {
+    if (error instanceof AdmissionDeniedError && error.reason === "model_call_budget_exceeded") {
+      taskBudget?.stop();
+    }
     // Denied/queued-then-cancelled attempts still need durable routing
     // evidence. recordFallback is a no-op only when acquisition failed before
     // the repository could create the step row.
@@ -850,6 +1005,8 @@ export async function runAdmittedModelCall(
       params.onFallbackRecorded?.();
     }
     if (routingEvent !== undefined) client.recordFallback(routingEvent);
+    taskBudget?.assertFits(maxInputTokens + Math.min(
+      admittedMaxOutputTokens, lease.request.estimate.maxOutputTokens));
     client.markDispatched(reservationId, {
       boundary: "provider_wire",
       details: {
@@ -865,6 +1022,10 @@ export async function runAdmittedModelCall(
         tokenAccountingSource: accountingResult?.source,
         tokenAccountingConfidence: accountingResult?.confidence,
         tokenAccountingCoverageComplete: accountingResult?.coverage.complete,
+        // The billing route, so a call that never reports usage is still known as a plan call.
+        ...(planAccountingEnabled(accountingEnv) && (isChatGptPlan(requestedProvider, providerFactoryOptions, accountingEnv) ||
+          resolveModelCostEntry({ model: effectiveModel, provider: effectiveProvider }, DEFAULT_MODEL_COSTS)?.entry.label === "plan")
+          ? { billingMode: "plan" } : {}),
       },
     });
     dispatched = true;
@@ -875,7 +1036,7 @@ export async function runAdmittedModelCall(
       admittedMaxOutputTokens,
       lease.request.estimate.maxOutputTokens,
     );
-    const response = await params.invoke({
+    const response = await invoke({
       ...accountingOptions,
       ...(profile?.providerExecutionHandle !== undefined
         ? { providerExecutionHandle: profile.providerExecutionHandle }
@@ -931,13 +1092,15 @@ export async function runAdmittedModelCall(
       });
     }
     const actualModel = response.model || effectiveModel;
-    const actualCost = usageCostUsd(
-      actualModel,
-      effectiveProvider,
-      usage,
-      params.options,
+    const actualPrice = usageCostUsd(
+      managedRoutePriced ? effectiveModel : actualModel,
+      pricingProvider,
+      // A managed call is billed in AgenC credits, never at what the upstream
+      // provider charged the gateway.
+      requestedProvider === "agenc" ? withoutProviderCharge(usage) : usage,
+      paidServerTools,
     );
-    if (actualCost === null) {
+    if (actualPrice === null) {
       if (hasHardCostCap) {
         // This is one durable transaction, not holdUnknown followed by a
         // separate cancellation: the dispatched reservation remains fully
@@ -945,7 +1108,10 @@ export async function runAdmittedModelCall(
         // locks are committed together before any live shutdown is attempted.
         client.cancelRun("unpriced_provider_response");
       } else {
-        client.holdUnknown(reservationId, "unpriced_provider_response");
+        // Tokens are authoritative even when monetary pricing is unavailable.
+        // Reconcile them while retaining the conservative monetary hold.
+        const reported = reconciledTokenUsage(usage);
+        client.reconcile(reservationId, { ...reported, costUsd: null });
       }
       settled = true;
       hitM4DurabilityFailpoint("after_model_response_commit");
@@ -980,7 +1146,20 @@ export async function runAdmittedModelCall(
     const outcome = client.reconcile(reservationId, {
       inputTokens: reconciled.inputTokens,
       outputTokens: reconciled.outputTokens,
-      costUsd: actualCost,
+      costUsd: actualPrice.costUsd,
+      ...(planAccountingEnabled(accountingEnv) ? { billingDetails: {
+        billingMode: isChatGptPlan(requestedProvider, providerFactoryOptions, accountingEnv) ||
+          resolveModelCostEntry({ model: actualModel, provider: pricingProvider }, DEFAULT_MODEL_COSTS)?.entry.label === "plan"
+          ? "plan" as const : "metered" as const,
+        ...(usage.cachedInputTokens !== undefined ? { cachedInputTokens: usage.cachedInputTokens } : {}),
+        ...(pricingProvider === "deepseek" ? { offPeakEligibleCostUsd: usage.providerCostUsd !== undefined ? 0 :
+          Math.max(0, actualPrice.costUsd - (usage.webSearchRequests ?? 0) *
+            (resolveModelCostEntry({ model: actualModel, provider: pricingProvider }, DEFAULT_MODEL_COSTS)?.entry.webSearchUsdPerRequest ?? 0)) } : {}),
+        ...(isChatGptPlan(requestedProvider, providerFactoryOptions, accountingEnv)
+          ? actualPrice.costEstimated ? { apiEquivalentUnknown: true } : { apiEquivalentUsd: actualPrice.costUsd }
+          : {}),
+      } } : {}),
+      ...(actualPrice.costEstimated ? { costEstimated: true } : {}),
     });
     settled = true;
     hitM4DurabilityFailpoint("after_model_response_commit");
@@ -995,12 +1174,23 @@ export async function runAdmittedModelCall(
     if (lateCancellation !== undefined) throw lateCancellation;
     return response;
   } catch (error) {
+    // A context-length refusal of a request admitted on a calibrated estimate
+    // corrects that calibration before compaction retries the request.
+    if (dispatched && accountingResult !== undefined) {
+      const refusal = contextWindowRefusalIn(error);
+      if (refusal !== undefined) {
+        tokenAccountingService.recordContextOverflow(accountingResult, refusal.message);
+      }
+    }
     if (settled) {
       // Reconciliation/unknown-hold already reached an exactly-once terminal
       // state. Never overwrite it from a broad catch path.
-    } else if (dispatched && params.providerName === "agenc" && error instanceof LLMManagedAdmissionError) {
-      // The trusted gateway rejected this exact attempt before provider work.
-      // Keep unrelated unknown holds, but do not fabricate usage for this one.
+    } else if (dispatched && (
+      isLLMPreGenerationRejection(error, effectiveProvider) ||
+      (params.providerName === "agenc" && error instanceof LLMManagedAdmissionError)
+    )) {
+      // The adapter/gateway proved this exact attempt never generated. A plain
+      // rate-limit error or missing/partial usage is not sufficient evidence.
       client.reconcile(reservationId, { inputTokens: 0, outputTokens: 0, costUsd: 0 });
     } else if (dispatched) {
       client.holdUnknown(reservationId, "provider_call_failed_after_dispatch");

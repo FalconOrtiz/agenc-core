@@ -1,3 +1,4 @@
+import { COMMAND_WRAPPERS, readWrapperOptions, wrapperCommandIndex, wrapperOnlyInspects, wrapperCommandText } from "../utils/shell/transparent-wrappers.js";
 /**
  * Dangerous-pattern constants for the live permission-mode path.
  *
@@ -7,6 +8,8 @@
  */
 
 import { expandTilde, isDangerousRemovalPath } from "./path-validation.js";
+import { isPowerShellForcedDeleteScript } from "../shell-command/safety.js";
+import { readShellWrapperCode } from "../utils/shell/wrapper-options.js";
 
 /**
  * Cross-platform code-execution entry points present on both Unix and Windows.
@@ -75,6 +78,10 @@ const DANGEROUS_SHELL_COMMAND_PATTERNS: readonly DangerousShellCommandPattern[] 
   {
     matches: isForceRemove,
     label: "rm -f",
+  },
+  {
+    matches: powerShellForcedDelete,
+    label: "Remove-Item -Force",
   },
   {
     matches: evalContainsDangerousCommand,
@@ -155,7 +162,7 @@ export function matchedDangerousShellCommandLabel(command: string): string | nul
       return entry.label;
     }
   }
-  return null;
+  return matchedWrappedCommandLabel(command, 0);
 }
 
 export function hasShellConstructRequiringAsk(command: string): boolean {
@@ -178,7 +185,15 @@ function matchedDangerousShellExpansionLabel(command: string): string | null {
   return label === null ? null : `dangerous shell expansion: ${label}`;
 }
 
-const RM_WRAPPER_COMMANDS: ReadonlySet<string> = new Set([
+const RM_WRAPPER_COMMANDS: ReadonlySet<string> = new Set(COMMAND_WRAPPERS.keys());
+
+/**
+ * Wrappers whose output is the wrapped command's output. Substitution
+ * evaluation keeps this list apart from RM_WRAPPER_COMMANDS: trusting a
+ * substitution's output drops the shell-construct ask, so a new floor wrapper
+ * must not widen it (`$(busybox --install echo)` runs no applet).
+ */
+const SUBSTITUTION_OUTPUT_WRAPPERS: ReadonlySet<string> = new Set([
   "env",
   "exec",
   "nice",
@@ -189,15 +204,68 @@ const RM_WRAPPER_COMMANDS: ReadonlySet<string> = new Set([
   "command",
 ]);
 
-const SHELL_SCRIPT_COMMANDS: ReadonlySet<string> = new Set([
+/**
+ * Shells that run one command-string word (`sh -c 'rm -rf /'`). Keep this in
+ * step with SHELL_INPUT_EVALUATORS in src/tools/system/bash.ts: a shell the
+ * bash tool treats as an input evaluator must not stop the floor at the
+ * wrapper. `hush` is the second BusyBox shell applet.
+ */
+const POSIX_SCRIPT_SHELLS: readonly string[] = [
   "sh",
   "bash",
   "zsh",
+  "dash",
+  "ash",
+  "hush",
   "fish",
   "ksh",
+  "ksh93",
+  "mksh",
+  "lksh",
+  "rksh",
+  "posh",
+  "yash",
+  "rbash",
   "csh",
   "tcsh",
+];
+
+/**
+ * Windows shells run the rest of their command line after the command
+ * switch: `pwsh -c rm -rf /` and `cmd /c rm -rf /` both run `rm -rf /`.
+ */
+const POWERSHELL_SCRIPT_SHELLS: ReadonlySet<string> = new Set([
+  "powershell",
+  "pwsh",
 ]);
+const CMD_SCRIPT_SHELL = "cmd";
+
+const SHELL_SCRIPT_COMMANDS: ReadonlySet<string> = new Set([
+  ...POSIX_SCRIPT_SHELLS,
+  ...POWERSHELL_SCRIPT_SHELLS,
+  CMD_SCRIPT_SHELL,
+]);
+
+/**
+ * The command a word runs on a case-insensitive disk (macOS, Windows) or
+ * under Git Bash: `RM`, `rm.exe` and `/BIN/RM` all run rm. Every floor check
+ * compares this name. Only the inert `echo` / `printf` checks keep the exact
+ * spelling, because trusting a lookalike there would skip checks, not add them.
+ */
+function normalizedCommandName(command: string): string {
+  return basename(stripShellQuotes(command))
+    .toLowerCase()
+    .replace(/\.(?:exe|com|cmd|bat)$/u, "");
+}
+
+function isShellScriptCommand(command: string): boolean {
+  return SHELL_SCRIPT_COMMANDS.has(normalizedCommandName(command));
+}
+
+function isRestOfLineShell(command: string): boolean {
+  const shell = normalizedCommandName(command);
+  return POWERSHELL_SCRIPT_SHELLS.has(shell) || shell === CMD_SCRIPT_SHELL;
+}
 
 function isRecursiveForceRemove(command: string): boolean {
   const fragments = splitShellFragments(command);
@@ -225,6 +293,32 @@ function isForceRemove(command: string): boolean {
   return containsForceRemove(words);
 }
 
+/**
+ * `pwsh -c 'Remove-Item -Recurse -Force /'`: PowerShell's own delete, judged
+ * with PowerShell's parameter rules on every platform, behind any wrapper or
+ * POSIX shell. The Windows-only check in shell-command/safety.ts never saw
+ * pwsh on macOS or Linux.
+ */
+function powerShellForcedDelete(command: string): boolean {
+  const fragments = splitShellFragments(command);
+  if (fragments.length > 1) {
+    return fragments.some((fragment) => powerShellForcedDelete(fragment));
+  }
+  const words = splitSimpleShellWords(command);
+  let commandIndex = firstCommandIndex(words, 0);
+  while (commandIndex !== null) {
+    const name = normalizedCommandName(words[commandIndex] ?? "");
+    if (isShellScriptCommand(name)) {
+      return shellCommandStrings(words, commandIndex).some((script) =>
+        (POWERSHELL_SCRIPT_SHELLS.has(name) && isPowerShellForcedDeleteScript(script)) ||
+        powerShellForcedDelete(script));
+    }
+    if (!RM_WRAPPER_COMMANDS.has(name)) return false;
+    commandIndex = commandIndexAfterWrapper(words, commandIndex, name);
+  }
+  return false;
+}
+
 function isDangerousDefaultBranchForcePush(command: string): boolean {
   const fragments = splitShellFragments(command);
   if (fragments.length > 1) {
@@ -236,7 +330,7 @@ function isDangerousDefaultBranchForcePush(command: string): boolean {
   const words = splitSimpleShellWords(command);
   const gitIndex = firstCommandIndex(words, 0);
   if (gitIndex === null) return false;
-  if (basename(stripShellQuotes(words[gitIndex] ?? "")) !== "git") {
+  if (normalizedCommandName(words[gitIndex] ?? "") !== "git") {
     return false;
   }
 
@@ -291,7 +385,7 @@ function evalContainsDangerousCommand(command: string): boolean {
   const words = splitSimpleShellWords(command);
   const evalIndex = firstCommandIndex(words, 0);
   if (evalIndex === null) return false;
-  if (basename(stripShellQuotes(words[evalIndex] ?? "")) !== "eval") {
+  if (normalizedCommandName(words[evalIndex] ?? "") !== "eval") {
     return false;
   }
 
@@ -313,7 +407,7 @@ function xargsContainsDangerousCommand(command: string): boolean {
   const words = splitSimpleShellWords(command);
   const xargsIndex = firstCommandIndex(words, 0);
   if (xargsIndex === null) return false;
-  if (basename(stripShellQuotes(words[xargsIndex] ?? "")) !== "xargs") {
+  if (normalizedCommandName(words[xargsIndex] ?? "") !== "xargs") {
     return false;
   }
 
@@ -326,27 +420,40 @@ function xargsContainsDangerousCommand(command: string): boolean {
   );
 
   const nested = words.slice(commandIndex);
-  const nestedCommand = basename(stripShellQuotes(nested[0] ?? ""));
-  if (nestedCommand === "rm" && rmArgsHaveRecursiveAndForce(nested.slice(1))) {
+  const target = xargsInputCommand(nested);
+  const targetCommand = normalizedCommandName(target[0] ?? "");
+  if (targetCommand === "rm" && rmArgsHaveRecursiveAndForce(target.slice(1))) {
     return true;
   }
   if (
-    nestedCommand === "rm" &&
-    rmArgsHaveRecursiveAndForceFlags(nested.slice(1)) &&
-    xargsStdinCanSupplyRmTarget(nested.slice(1), replacementTokens)
+    targetCommand === "rm" &&
+    rmArgsHaveRecursiveAndForceFlags(target.slice(1)) &&
+    xargsStdinCanSupplyRmTarget(target.slice(1), replacementTokens)
   ) {
     return true;
   }
   if (
     replacementTokens.length > 0 &&
-    commandAtIndexRemovesPlaceholder(nested, 0, replacementTokens)
+    commandAtIndexRemovesPlaceholder(target, 0, replacementTokens)
   ) {
     return true;
   }
-  if (xargsShellCommandRemovesSuppliedArgs(nested, replacementTokens)) {
+  if (xargsShellCommandRemovesSuppliedArgs(target, replacementTokens)) {
     return true;
   }
   return isDangerousShellCommand(nested.join(" "));
+}
+
+/**
+ * The command that receives what xargs reads. xargs appends its input to the
+ * command line and a Windows shell runs the rest of its line, so the input
+ * lands in the script's last command: `xargs cmd /c rm -rf` removes it.
+ */
+function xargsInputCommand(nested: readonly string[]): readonly string[] {
+  if (!isRestOfLineShell(nested[0] ?? "")) return nested;
+  const script = shellCommandStrings(nested, 0)[0];
+  const last = script === undefined ? undefined : splitShellFragments(script).at(-1);
+  return last === undefined ? nested : splitSimpleShellWords(last);
 }
 
 function xargsStdinCanSupplyRmTarget(
@@ -412,12 +519,22 @@ function xargsShellCommandRemovesSuppliedArgs(
   nestedWords: readonly string[],
   replacementTokens: readonly string[],
 ): boolean {
-  const command = basename(stripShellQuotes(nestedWords[0] ?? ""));
-  if (!SHELL_SCRIPT_COMMANDS.has(command)) return false;
+  const command = normalizedCommandName(nestedWords[0] ?? "");
+  if (!isShellScriptCommand(command)) return false;
 
-  const scriptIndex = shellCommandStringIndex(nestedWords, 0);
-  if (scriptIndex === null) return false;
-  const trailingArgs = nestedWords.slice(scriptIndex + 1);
+  let scripts: readonly string[];
+  let trailingArgs: readonly string[];
+  if (isRestOfLineShell(command)) {
+    const scriptIndex = shellCommandStringIndex(nestedWords, 0);
+    if (scriptIndex === null) return false;
+    scripts = [stripShellQuotes(nestedWords[scriptIndex]!)];
+    trailingArgs = nestedWords.slice(scriptIndex + 1);
+  } else {
+    // The options can leave the code unknown, so any word after the shell
+    // may follow it and receive what xargs supplies.
+    scripts = shellCommandStrings(nestedWords, 0);
+    trailingArgs = nestedWords.slice(1);
+  }
   const xargsCanSupplyPositionals = replacementTokens.length === 0 ||
     trailingArgs.some((arg) =>
       replacementTokens.some((token) =>
@@ -426,10 +543,8 @@ function xargsShellCommandRemovesSuppliedArgs(
     );
   if (!xargsCanSupplyPositionals) return false;
 
-  return shellScriptRemovesPlaceholder(
-    stripShellQuotes(nestedWords[scriptIndex]!),
-    SHELL_POSITIONAL_TARGETS,
-  );
+  return scripts.some((script) =>
+    shellScriptRemovesPlaceholder(script, SHELL_POSITIONAL_TARGETS));
 }
 
 function envSplitStringContainsDangerousCommand(command: string): boolean {
@@ -443,11 +558,11 @@ function envSplitStringContainsDangerousCommand(command: string): boolean {
   const words = splitSimpleShellWords(command);
   const commandIndex = firstCommandIndex(words, 0);
   if (commandIndex === null) return false;
-  if (basename(stripShellQuotes(words[commandIndex] ?? "")) !== "env") {
+  if (COMMAND_WRAPPERS.get(normalizedCommandName(words[commandIndex] ?? ""))?.kind !== "env") {
     return false;
   }
   const splitCommand = envSplitStringCommand(words, commandIndex + 1);
-  return splitCommand === null ? false : isDangerousShellCommand(splitCommand);
+  return splitCommand === undefined ? false : splitCommand === null || isDangerousShellCommand(splitCommand);
 }
 
 function shellCommandStringContainsDangerousCommand(command: string): boolean {
@@ -461,9 +576,9 @@ function shellCommandStringContainsDangerousCommand(command: string): boolean {
   const words = splitSimpleShellWords(command);
   const shellIndex = firstCommandIndex(words, 0);
   if (shellIndex === null) return false;
-  const shell = basename(stripShellQuotes(words[shellIndex] ?? ""));
+  const shell = normalizedCommandName(words[shellIndex] ?? "");
   return (
-    SHELL_SCRIPT_COMMANDS.has(shell) &&
+    isShellScriptCommand(shell) &&
     shellScriptContainsDanger(words, shellIndex, isDangerousShellCommand)
   );
 }
@@ -479,11 +594,11 @@ function shellPrecommandContainsDangerousCommand(command: string): boolean {
   const words = splitSimpleShellWords(command);
   const commandIndex = firstCommandIndex(words, 0);
   if (commandIndex === null) return false;
-  const commandName = basename(stripShellQuotes(words[commandIndex] ?? ""));
+  const commandName = normalizedCommandName(words[commandIndex] ?? "");
 
   let nestedIndex: number | null = null;
   if (commandName === "command") {
-    nestedIndex = commandBuiltinCommandIndex(words, commandIndex + 1);
+    nestedIndex = commandIndexAfterWrapper(words, commandIndex, commandName);
   } else if (
     commandName === "builtin" ||
     commandName === "coproc" ||
@@ -507,7 +622,7 @@ function trapContainsDangerousCommand(command: string): boolean {
   const words = splitSimpleShellWords(command);
   const trapIndex = firstCommandIndex(words, 0);
   if (trapIndex === null) return false;
-  if (basename(stripShellQuotes(words[trapIndex] ?? "")) !== "trap") {
+  if (normalizedCommandName(words[trapIndex] ?? "") !== "trap") {
     return false;
   }
 
@@ -526,7 +641,7 @@ function findExecContainsDangerousCommand(command: string): boolean {
   const words = splitSimpleShellWords(command);
   const findIndex = firstCommandIndex(words, 0);
   if (findIndex === null) return false;
-  if (basename(stripShellQuotes(words[findIndex] ?? "")) !== "find") {
+  if (normalizedCommandName(words[findIndex] ?? "") !== "find") {
     return false;
   }
   const criticalRoot = findCommandHasCriticalRoot(words, findIndex + 1);
@@ -590,7 +705,7 @@ function isFindPrePathOption(word: string): boolean {
 
 function findExecRemovesMatchedPath(execWords: readonly string[]): boolean {
   if (execWords.length === 0) return false;
-  const command = basename(stripShellQuotes(execWords[0] ?? ""));
+  const command = normalizedCommandName(execWords[0] ?? "");
   if (command !== "rm") return false;
   const args = execWords.slice(1);
   const parsed = rmArgs(args);
@@ -627,17 +742,19 @@ function shellExecutesDownloadedContent(command: string): boolean {
   const words = splitSimpleShellWords(command);
   let commandIndex = firstCommandIndex(words, 0);
   while (commandIndex !== null) {
-    const commandName = basename(stripShellQuotes(words[commandIndex] ?? ""));
+    const commandName = normalizedCommandName(words[commandIndex] ?? "");
     if (commandName === "eval") {
       return shellTextContainsDownloadSubstitution(
         words.slice(commandIndex + 1).join(" "),
       ) || rawEvalUsesDownloadSubstitution(command);
     }
-    if (SHELL_SCRIPT_COMMANDS.has(commandName)) {
+    if (isShellScriptCommand(commandName)) {
       if (shellCommandStringContainsDownloadSubstitution(words, commandIndex)) {
         return true;
       }
-      if (rawShellCommandStringUsesDownloadSubstitution(command)) return true;
+      if (rawShellCommandStringUsesDownloadSubstitution(command, words, commandIndex)) {
+        return true;
+      }
       return shellInputContainsDownloadSubstitution(command);
     }
     if (!RM_WRAPPER_COMMANDS.has(commandName)) return false;
@@ -650,18 +767,8 @@ function shellCommandStringContainsDownloadSubstitution(
   words: readonly string[],
   shellIndex: number,
 ): boolean {
-  for (let i = shellIndex + 1; i < words.length - 1; i++) {
-    const flag = stripShellQuotes(words[i]!);
-    if (flag === "--") continue;
-    if (!isShellCommandStringFlag(flag)) continue;
-    let scriptIndex = i + 1;
-    if (stripShellQuotes(words[scriptIndex] ?? "") === "--") {
-      scriptIndex++;
-    }
-    if (scriptIndex >= words.length) return false;
-    return shellTextContainsDownloadSubstitution(stripShellQuotes(words[scriptIndex]!));
-  }
-  return false;
+  return shellCommandStrings(words, shellIndex).some((script) =>
+    shellTextContainsDownloadSubstitution(script));
 }
 
 function shellInputContainsDownloadSubstitution(command: string): boolean {
@@ -671,11 +778,27 @@ function shellInputContainsDownloadSubstitution(command: string): boolean {
   );
 }
 
-function rawShellCommandStringUsesDownloadSubstitution(command: string): boolean {
-  return (
-    /(?:^|\s)-[A-Za-z]*c[A-Za-z]*\s+(?:--\s+)?(?:\$\(|`)/.test(command) &&
-    shellTextContainsDownloadSubstitution(command)
-  );
+const RAW_WINDOWS_SCRIPT_SUBSTITUTION_RE =
+  /(?:^|\s)(?:[-\u2013\u2014\u2015]{1,2}|\/{1,2})(?:[cC][A-Za-z]*|[kKrR])\s+(?:--\s+)?(?:\$\(|`)/u;
+/** A code word that an unquoted substitution was split across: `$`, `$(curl`, `` `curl ``. */
+const SPLIT_SUBSTITUTION_CODE_RE = /\$$|\$\(|`/u;
+
+/**
+ * An unquoted substitution splits into several words here, so the code word
+ * shows only its start (`bash -c $(curl URL)` gives the code `$`). When a
+ * code word the shell may run holds such a start, the raw command is checked
+ * for a download.
+ */
+function rawShellCommandStringUsesDownloadSubstitution(
+  command: string,
+  words: readonly string[],
+  shellIndex: number,
+): boolean {
+  const introduced = isRestOfLineShell(words[shellIndex] ?? "")
+    ? RAW_WINDOWS_SCRIPT_SUBSTITUTION_RE.test(command)
+    : shellCommandStrings(words, shellIndex).some((script) =>
+      SPLIT_SUBSTITUTION_CODE_RE.test(script));
+  return introduced && shellTextContainsDownloadSubstitution(command);
 }
 
 function rawEvalUsesDownloadSubstitution(command: string): boolean {
@@ -694,7 +817,7 @@ function chmodChownSystemPath(command: string): boolean {
   const words = splitSimpleShellWords(command);
   let commandIndex = firstCommandIndex(words, 0);
   while (commandIndex !== null) {
-    const commandName = basename(stripShellQuotes(words[commandIndex] ?? ""));
+    const commandName = normalizedCommandName(words[commandIndex] ?? "");
     if (commandName === "chmod" || commandName === "chown") {
       return chmodChownTargetArgs(words.slice(commandIndex + 1))
         .some((word) => isProtectedChmodChownTarget(stripShellQuotes(word)));
@@ -769,11 +892,11 @@ function isDownloadProducerCommand(command: string): boolean {
   const words = splitSimpleShellWords(command);
   let commandIndex = firstCommandIndex(words, 0);
   while (commandIndex !== null) {
-    const commandName = basename(stripShellQuotes(words[commandIndex] ?? ""));
+    const commandName = normalizedCommandName(words[commandIndex] ?? "");
     if (DOWNLOAD_PRODUCER_COMMANDS.has(commandName)) return true;
-    if (commandName === "env") {
+    if (COMMAND_WRAPPERS.get(commandName)?.kind === "env") {
       const splitCommand = envSplitStringCommand(words, commandIndex + 1);
-      if (splitCommand !== null) return isDownloadProducerCommand(splitCommand);
+      if (splitCommand !== undefined) return splitCommand === null || isDownloadProducerCommand(splitCommand);
     }
     if (!RM_WRAPPER_COMMANDS.has(commandName)) return false;
     commandIndex = commandIndexAfterWrapper(words, commandIndex, commandName);
@@ -785,11 +908,11 @@ function isShellSinkCommand(command: string): boolean {
   const words = splitSimpleShellWords(command);
   let commandIndex = firstCommandIndex(words, 0);
   while (commandIndex !== null) {
-    const commandName = basename(stripShellQuotes(words[commandIndex] ?? ""));
+    const commandName = normalizedCommandName(words[commandIndex] ?? "");
     if (SHELL_PIPE_SINK_COMMANDS.has(commandName)) return true;
-    if (commandName === "env") {
+    if (COMMAND_WRAPPERS.get(commandName)?.kind === "env") {
       const splitCommand = envSplitStringCommand(words, commandIndex + 1);
-      if (splitCommand !== null) return isShellSinkCommand(splitCommand);
+      if (splitCommand !== undefined) return splitCommand === null || isShellSinkCommand(splitCommand);
     }
     if (!RM_WRAPPER_COMMANDS.has(commandName)) return false;
     commandIndex = commandIndexAfterWrapper(words, commandIndex, commandName);
@@ -850,12 +973,12 @@ function commandAtIndexContainsRecursiveForceRemove(
   words: readonly string[],
   commandIndex: number,
 ): boolean {
-  const command = basename(stripShellQuotes(words[commandIndex] ?? ""));
+  const command = normalizedCommandName(words[commandIndex] ?? "");
   if (command === "rm") {
     return rmArgsHaveRecursiveAndForce(words.slice(commandIndex + 1));
   }
   if (
-    SHELL_SCRIPT_COMMANDS.has(command) &&
+    isShellScriptCommand(command) &&
     shellScriptContainsDanger(
       words,
       commandIndex,
@@ -864,6 +987,8 @@ function commandAtIndexContainsRecursiveForceRemove(
   ) {
     return true;
   }
+  const kind = COMMAND_WRAPPERS.get(command)?.kind;
+  if (kind === "xargs" || kind === "precommand") return false;
   if (!RM_WRAPPER_COMMANDS.has(command)) return false;
 
   const nestedCommandIndex = commandIndexAfterWrapper(words, commandIndex, command);
@@ -876,16 +1001,18 @@ function commandAtIndexContainsForceRemove(
   words: readonly string[],
   commandIndex: number,
 ): boolean {
-  const command = basename(stripShellQuotes(words[commandIndex] ?? ""));
+  const command = normalizedCommandName(words[commandIndex] ?? "");
   if (command === "rm") {
     return rmArgsHaveForceWithoutRecursive(words.slice(commandIndex + 1));
   }
   if (
-    SHELL_SCRIPT_COMMANDS.has(command) &&
+    isShellScriptCommand(command) &&
     shellScriptContainsDanger(words, commandIndex, isForceRemove)
   ) {
     return true;
   }
+  const kind = COMMAND_WRAPPERS.get(command)?.kind;
+  if (kind === "xargs" || kind === "precommand") return false;
   if (!RM_WRAPPER_COMMANDS.has(command)) return false;
 
   const nestedCommandIndex = commandIndexAfterWrapper(words, commandIndex, command);
@@ -899,7 +1026,7 @@ function commandAtIndexRemovesPlaceholder(
   commandIndex: number,
   placeholders: readonly string[],
 ): boolean {
-  const command = basename(stripShellQuotes(words[commandIndex] ?? ""));
+  const command = normalizedCommandName(words[commandIndex] ?? "");
   if (command === "rm") {
     return rmArgsHaveRecursiveAndForceFlags(words.slice(commandIndex + 1)) &&
       rmArgs(words.slice(commandIndex + 1)).targets.some((target) =>
@@ -909,7 +1036,7 @@ function commandAtIndexRemovesPlaceholder(
       );
   }
   if (
-    SHELL_SCRIPT_COMMANDS.has(command) &&
+    isShellScriptCommand(command) &&
     shellScriptContainsDanger(
       words,
       commandIndex,
@@ -954,304 +1081,26 @@ function firstCommandIndex(
   return index < words.length ? index : null;
 }
 
-function commandIndexAfterWrapper(
-  words: readonly string[],
-  wrapperIndex: number,
-  wrapper: string,
-): number | null {
-  switch (wrapper) {
-    case "env":
-      return envCommandIndex(words, wrapperIndex + 1);
-    case "nice":
-      return niceCommandIndex(words, wrapperIndex + 1);
-    case "timeout":
-      return timeoutCommandIndex(words, wrapperIndex + 1);
-    case "stdbuf":
-      return stdbufCommandIndex(words, wrapperIndex + 1);
-    case "time":
-      return timeCommandIndex(words, wrapperIndex + 1);
-    case "command":
-      return commandBuiltinCommandIndex(words, wrapperIndex + 1);
-    case "exec":
-      return execCommandIndex(words, wrapperIndex + 1);
-    case "nohup":
-      return nohupCommandIndex(words, wrapperIndex + 1);
-    default:
-      return null;
-  }
+function commandIndexAfterWrapper(words: readonly string[], wrapperIndex: number, name: string): number | null {
+  const wrapper = COMMAND_WRAPPERS.get(name);
+  if (!wrapper) return null;
+  const args = words.slice(wrapperIndex + 1).map(stripShellQuotes);
+  const read = readWrapperOptions(wrapper, args);
+  if (!read || wrapperOnlyInspects(wrapper, read)) return null;
+  const index = wrapperCommandIndex(wrapper, read, args);
+  return index < args.length ? wrapperIndex + 1 + index : null;
 }
 
-function envCommandIndex(words: readonly string[], startIndex: number): number | null {
-  let index = startIndex;
-  while (index < words.length) {
-    const word = stripShellQuotes(words[index]!);
-    if (word === "-u" || word === "--unset" || word === "-C" || word === "--chdir") {
-      index += 2;
-      continue;
-    }
-    if (word === "-" || isEnvironmentAssignment(word)) {
-      index++;
-      continue;
-    }
-    if (
-      word.startsWith("-u") ||
-      word.startsWith("--unset=") ||
-      word.startsWith("-C") ||
-      word.startsWith("--chdir=")
-    ) {
-      index++;
-      continue;
-    }
-    if (word.startsWith("-")) {
-      index++;
-      continue;
-    }
-    return index;
-  }
-  return null;
+/** The command `env -S` runs, as shell text: undefined without -S, null when the split cannot read it. */
+function envSplitStringCommand(words: readonly string[], startIndex: number): string | null | undefined {
+  const wrapper = COMMAND_WRAPPERS.get("env")!;
+  const args = words.slice(startIndex).map(stripShellQuotes);
+  const read = readWrapperOptions(wrapper, args);
+  return read === undefined ? undefined : wrapperCommandText(wrapper, read, args);
 }
-
-function envSplitStringCommand(
-  words: readonly string[],
-  startIndex: number,
-): string | null {
-  let index = startIndex;
-  while (index < words.length) {
-    const word = stripShellQuotes(words[index]!);
-    if (word === "--") return null;
-    if (word === "-S" || word === "--split-string") {
-      return joinedEnvSplitStringCommand(words, index + 1, index + 2);
-    }
-    if (word.startsWith("--split-string=")) {
-      return joinedEnvSplitStringCommand(
-        [word.slice("--split-string=".length), ...words.slice(index + 1)],
-        0,
-        1,
-      );
-    }
-    if (word.startsWith("-S") && word.length > 2) {
-      return joinedEnvSplitStringCommand(
-        [word.slice(2), ...words.slice(index + 1)],
-        0,
-        1,
-      );
-    }
-    if (word === "-u" || word === "--unset" || word === "-C" || word === "--chdir") {
-      index += 2;
-      continue;
-    }
-    if (word === "-" || isEnvironmentAssignment(word)) {
-      index++;
-      continue;
-    }
-    if (
-      word.startsWith("-u") ||
-      word.startsWith("--unset=") ||
-      word.startsWith("-C") ||
-      word.startsWith("--chdir=")
-    ) {
-      index++;
-      continue;
-    }
-    if (word.startsWith("-")) {
-      index++;
-      continue;
-    }
-    return null;
-  }
-  return null;
-}
-
-function joinedEnvSplitStringCommand(
-  words: readonly string[],
-  scriptIndex: number,
-  trailingStartIndex: number,
-): string | null {
-  const script = stripShellQuotes(words[scriptIndex] ?? "");
-  if (script.length === 0) return null;
-  const trailing = words.slice(trailingStartIndex).map(stripShellQuotes);
-  return [script, ...trailing].filter((word) => word.length > 0).join(" ");
-}
-
-function niceCommandIndex(words: readonly string[], startIndex: number): number | null {
-  let index = startIndex;
-  while (index < words.length) {
-    const word = stripShellQuotes(words[index]!);
-    if (word === "-n" || word === "--adjustment") {
-      index += 2;
-      continue;
-    }
-    if (word.startsWith("--adjustment=") || /^-\d+$/.test(word)) {
-      index++;
-      continue;
-    }
-    if (word.startsWith("-")) {
-      index++;
-      continue;
-    }
-    return index;
-  }
-  return null;
-}
-
-function timeoutCommandIndex(words: readonly string[], startIndex: number): number | null {
-  let index = startIndex;
-  while (index < words.length) {
-    const word = stripShellQuotes(words[index]!);
-    if (word === "--") {
-      index++;
-      break;
-    }
-    if (word === "-k" || word === "--kill-after" || word === "-s" || word === "--signal") {
-      index += 2;
-      continue;
-    }
-    if (
-      word === "--foreground" ||
-      word === "--preserve-status" ||
-      word.startsWith("--kill-after=") ||
-      word.startsWith("--signal=")
-    ) {
-      index++;
-      continue;
-    }
-    if (word.startsWith("-")) {
-      index++;
-      continue;
-    }
-    break;
-  }
-  return index + 1 < words.length ? index + 1 : null;
-}
-
-const XARGS_OPTIONS_WITH_VALUE: ReadonlySet<string> = new Set([
-  "-E",
-  "-e",
-  "-I",
-  "-i",
-  "-L",
-  "-n",
-  "-P",
-  "-s",
-  "-d",
-  "--eof",
-  "--replace",
-  "--max-lines",
-  "--max-args",
-  "--max-procs",
-  "--max-chars",
-  "--delimiter",
-]);
 
 function xargsCommandIndex(words: readonly string[], startIndex: number): number | null {
-  let index = startIndex;
-  while (index < words.length) {
-    const word = stripShellQuotes(words[index]!);
-    if (word === "--") {
-      index++;
-      break;
-    }
-    if (XARGS_OPTIONS_WITH_VALUE.has(word)) {
-      index += 2;
-      continue;
-    }
-    if (
-      [...XARGS_OPTIONS_WITH_VALUE].some((option) =>
-        word.startsWith(`${option}=`),
-      ) ||
-      /^-[EIiLlnPsde].+/.test(word)
-    ) {
-      index++;
-      continue;
-    }
-    if (word.startsWith("-")) {
-      index++;
-      continue;
-    }
-    return index;
-  }
-  return index < words.length ? index : null;
-}
-
-function stdbufCommandIndex(words: readonly string[], startIndex: number): number | null {
-  let index = startIndex;
-  while (index < words.length) {
-    const word = stripShellQuotes(words[index]!);
-    if (word === "-i" || word === "-o" || word === "-e") {
-      index += 2;
-      continue;
-    }
-    if (
-      word === "--input" ||
-      word === "--output" ||
-      word === "--error" ||
-      word.startsWith("--input=") ||
-      word.startsWith("--output=") ||
-      word.startsWith("--error=") ||
-      /^-[ioe].+/.test(word)
-    ) {
-      index++;
-      continue;
-    }
-    if (word.startsWith("-")) {
-      index++;
-      continue;
-    }
-    return index;
-  }
-  return null;
-}
-
-function timeCommandIndex(words: readonly string[], startIndex: number): number | null {
-  let index = startIndex;
-  while (index < words.length) {
-    const word = stripShellQuotes(words[index]!);
-    if (word === "-p" || word === "--portability") {
-      index++;
-      continue;
-    }
-    return index;
-  }
-  return null;
-}
-
-function commandBuiltinCommandIndex(
-  words: readonly string[],
-  startIndex: number,
-): number | null {
-  let index = startIndex;
-  while (index < words.length) {
-    const word = stripShellQuotes(words[index]!);
-    if (!word.startsWith("-") || word === "-") return index;
-    if (/[vV]/.test(word)) return null;
-    index++;
-  }
-  return null;
-}
-
-function execCommandIndex(words: readonly string[], startIndex: number): number | null {
-  let index = startIndex;
-  while (index < words.length) {
-    const word = stripShellQuotes(words[index]!);
-    if (word === "-a") {
-      index += 2;
-      continue;
-    }
-    if (word.startsWith("-")) {
-      index++;
-      continue;
-    }
-    return index;
-  }
-  return null;
-}
-
-function nohupCommandIndex(words: readonly string[], startIndex: number): number | null {
-  let index = startIndex;
-  while (index < words.length && stripShellQuotes(words[index]!) === "--") {
-    index++;
-  }
-  return index < words.length ? index : null;
+  return commandIndexAfterWrapper(words, startIndex - 1, "xargs");
 }
 
 function shellScriptContainsDanger(
@@ -1259,34 +1108,95 @@ function shellScriptContainsDanger(
   shellIndex: number,
   matchesDanger: (script: string) => boolean,
 ): boolean {
-  const scriptIndex = shellCommandStringIndex(words, shellIndex);
-  return scriptIndex === null
-    ? false
-    : matchesDanger(stripShellQuotes(words[scriptIndex]!));
+  return shellCommandStrings(words, shellIndex).some(matchesDanger);
+}
+
+/**
+ * The scripts a shell may run from its command line; empty when it reads a
+ * file or stdin instead. A Windows shell runs every word after its command
+ * switch, and cmd drops its `^` escapes first (`cmd /c r^m -rf /`).
+ * PowerShell's `-EncodedCommand` script is decoded. Any other shell is read
+ * the way it reads its options (`readShellWrapperCode`): `bash -c -e CODE`
+ * runs CODE, `tcsh -c A -c B` runs B, fish runs every `-c` and `-C`, and
+ * where the options leave the code unknown every later word is returned.
+ */
+function shellCommandStrings(
+  words: readonly string[],
+  shellIndex: number,
+): readonly string[] {
+  const shell = normalizedCommandName(words[shellIndex] ?? "");
+  if (!isRestOfLineShell(shell)) {
+    const args = words.slice(shellIndex + 1).map(stripShellQuotes);
+    return readShellWrapperCode(shell, args) ?? [];
+  }
+  const source = shellScriptSource(words, shellIndex);
+  if (source === null) return [];
+  const first = stripShellQuotes(words[source.index]!);
+  if (source.kind === "encoded") {
+    const decoded = decodePowerShellEncodedCommand(first);
+    return decoded === null ? [] : [decoded];
+  }
+  const script = words.slice(source.index).map(stripShellQuotes).join(" ");
+  return [
+    shell === CMD_SCRIPT_SHELL ? script.replace(/\^([\s\S])/gu, "$1") : script,
+  ];
 }
 
 function shellCommandStringIndex(
   words: readonly string[],
   shellIndex: number,
 ): number | null {
+  const source = shellScriptSource(words, shellIndex);
+  return source?.kind === "word" ? source.index : null;
+}
+
+function shellScriptSource(
+  words: readonly string[],
+  shellIndex: number,
+): { readonly kind: "word" | "encoded"; readonly index: number } | null {
+  const shell = normalizedCommandName(words[shellIndex] ?? "");
   for (let i = shellIndex + 1; i < words.length - 1; i++) {
     const flag = stripShellQuotes(words[i]!);
     if (flag === "--") continue;
-    if (isShellCommandStringFlag(flag)) {
-      let scriptIndex = i + 1;
-      if (stripShellQuotes(words[scriptIndex] ?? "") === "--") {
-        scriptIndex++;
-      }
-      if (scriptIndex >= words.length) return null;
-      return scriptIndex;
-    }
+    const kind = shellScriptSwitchKind(shell, flag);
+    if (kind === null) continue;
+    let index = i + 1;
+    if (stripShellQuotes(words[index] ?? "") === "--") index++;
+    return index < words.length ? { kind, index } : null;
   }
   return null;
 }
 
-function isShellCommandStringFlag(flag: string): boolean {
-  if (flag === "-c") return true;
-  return flag.startsWith("-") && !flag.startsWith("--") && flag.slice(1).includes("c");
+const WINDOWS_SWITCH_RE = /^(?:[-\u2013\u2014\u2015]{1,2}|\/{1,2})([a-z]+)$/iu;
+
+/**
+ * PowerShell and cmd take whole-word switches, so the POSIX `-c` cluster rule
+ * would misread `-NonInteractive` as a script flag. PowerShell reads its
+ * script after any prefix of `-Command` (`-c`, `-Com`, `--command`,
+ * `/command`, en or em dash forms) or `-CommandWithArgs`, and a base64 script
+ * after any prefix of `-EncodedCommand` (`-e`, `-enc`, `-ec`). cmd reads it
+ * after `/c`, `/k` or `/r`, and Git Bash users double the slash (`cmd //c`).
+ */
+function shellScriptSwitchKind(
+  shell: string,
+  flag: string,
+): "word" | "encoded" | null {
+  const option = WINDOWS_SWITCH_RE.exec(flag)?.[1]?.toLowerCase();
+  if (option === undefined) return null;
+  if (shell === CMD_SCRIPT_SHELL) {
+    return option === "c" || option === "k" || option === "r" ? "word" : null;
+  }
+  if ("command".startsWith(option) || option === "cwa" || option === "commandwithargs") {
+    return "word";
+  }
+  return "encodedcommand".startsWith(option) || option === "ec" ? "encoded" : null;
+}
+
+/** PowerShell decodes -EncodedCommand as base64 of UTF-16LE text; anything else runs nothing. */
+function decodePowerShellEncodedCommand(value: string): string | null {
+  if (value.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/u.test(value)) return null;
+  const bytes = Buffer.from(value, "base64");
+  return bytes.length % 2 === 0 ? bytes.toString("utf16le").replace(/^\uFEFF/u, "") : null;
 }
 
 function rmArgsHaveForceWithoutRecursive(args: readonly string[]): boolean {
@@ -1566,21 +1476,24 @@ function shellCommandHasShellConstruct(command: string, depth: number): boolean 
   const words = splitSimpleShellWords(normalized);
   let commandIndex = firstCommandIndex(words, 0);
   while (commandIndex !== null) {
-    const commandName = basename(stripShellQuotes(words[commandIndex] ?? ""));
+    const commandName = normalizedCommandName(words[commandIndex] ?? "");
     if (
-      commandName === "env" &&
-      envSplitStringCommand(words, commandIndex + 1) !== null
+      COMMAND_WRAPPERS.get(commandName)?.kind === "env" &&
+      envSplitStringCommand(words, commandIndex + 1) !== undefined
     ) {
       return true;
     }
-    if (SHELL_SCRIPT_COMMANDS.has(commandName)) {
-      const scriptIndex = shellCommandStringIndex(words, commandIndex);
-      return scriptIndex === null
-        ? shellInputContainsShellConstruct(normalized)
-        : shellCommandHasShellConstruct(
-            stripShellQuotes(words[scriptIndex]!),
-            depth + 1,
-          ) || shellInputContainsShellConstruct(normalized);
+    if (isShellScriptCommand(commandName)) {
+      return shellCommandStrings(words, commandIndex).some((script) =>
+        shellCommandHasShellConstruct(script, depth + 1)) ||
+        shellInputContainsShellConstruct(normalized);
+    }
+    const wrapper = COMMAND_WRAPPERS.get(commandName);
+    if (wrapper) {
+      const args = words.slice(commandIndex + 1).map(stripShellQuotes);
+      const read = readWrapperOptions(wrapper, args);
+      const script = read && !wrapperOnlyInspects(wrapper, read) ? wrapperCommandText(wrapper, read, args) : undefined;
+      if (script !== undefined) return script === null || shellCommandHasShellConstruct(script, depth + 1);
     }
     if (!RM_WRAPPER_COMMANDS.has(commandName)) return false;
     commandIndex = commandIndexAfterWrapper(words, commandIndex, commandName);
@@ -1858,7 +1771,7 @@ function evaluateKnownCommandSubstitutionOutput(
     if (commandName === "echo") {
       return words.slice(commandIndex + 1).map(stripShellQuotes).join(" ");
     }
-    if (!RM_WRAPPER_COMMANDS.has(commandName)) return null;
+    if (!SUBSTITUTION_OUTPUT_WRAPPERS.has(commandName)) return null;
     commandIndex = commandIndexAfterWrapper(words, commandIndex, commandName);
   }
   return null;
@@ -2070,4 +1983,32 @@ function isHomeShellExpansionTarget(target: string): boolean {
     normalized === "${HOME}/" ||
     normalized === "${HOME}/*"
   );
+}
+
+/** Judge command-text wrappers using shell semantics, argv wrappers using argv semantics. */
+function matchedWrappedCommandLabel(command: string, depth: number): string | null {
+  if (depth > 32) return "shell wrapper nesting limit";
+  for (const fragment of splitShellFragments(command)) {
+    const words = splitSimpleShellWords(fragment);
+    const index = firstCommandIndex(words, 0);
+    if (index === null) continue;
+    const name = normalizedCommandName(words[index]!);
+    const wrapper = COMMAND_WRAPPERS.get(name);
+    if (!wrapper) continue;
+    const args = words.slice(index + 1).map(stripShellQuotes);
+    const read = readWrapperOptions(wrapper, args);
+    if (!read || wrapperOnlyInspects(wrapper, read)) continue;
+    const next = wrapperCommandIndex(wrapper, read, args);
+    const text = wrapperCommandText(wrapper, read, args);
+    if (text === null) return "env split-string dangerous command";
+    if (next >= args.length && text === undefined) continue;
+    const script = text ?? formatShellWords(args.slice(next));
+    // Re-enter the existing predicates after a finite unwrap. Each call consumes a wrapper.
+    const nested = matchedWrappedCommandLabel(script, depth + 1);
+    if (nested !== null) return nested;
+    for (const entry of DANGEROUS_SHELL_COMMAND_PATTERNS) {
+      if (entry.matches?.(script) === true || (entry.pattern && shellExecutablePatternMatches(script, entry.pattern))) return entry.label;
+    }
+  }
+  return null;
 }

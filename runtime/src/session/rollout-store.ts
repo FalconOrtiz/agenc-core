@@ -23,6 +23,8 @@ import {
   readFileSync,
 } from "node:fs";
 import { createHash } from "node:crypto";
+import { acquireCanonicalCompactionLease, withCanonicalBackgroundWork } from "./canonical-background-work.js";
+import { EffectReviewRequiredError } from "./effect-review-gate.js";
 import {
   basename,
   dirname,
@@ -38,6 +40,8 @@ import {
   withAtomicArtifactObservationSync,
 } from "../durability/atomic-artifact.js";
 import { withPinnedOfflineRolloutLease } from "../durability/offline-rollout.js";
+import type { TurnDurabilityRelease } from "../durability/turn-durability.js";
+import { readSubagentTaskReceipts, type RecoveredChildTaskReceipt } from "./subagent-receipt-recovery.js";
 import {
   AgentIdExistsError,
   InvalidAgentMetadataError,
@@ -59,6 +63,7 @@ import {
   SessionStoreFlushScheduler,
   type AppendOptions,
   type CompactionIndexSnapshot,
+  type RolloutCommitNotice,
   type SessionStoreOpts,
 } from "./session-store.js";
 import {
@@ -93,7 +98,10 @@ import {
   type DurableCheckpointUpgradeFailure,
 } from "./durable-checkpoint-upgrade.js";
 import { StateToolPairProjection } from "../state/tool-pair-projection.js";
-import { DURABLE_ROLLOUT_SCHEMA_VERSION } from "./durable-checkpoint-reader.js";
+import {
+  DURABLE_ROLLOUT_SCHEMA_VERSION,
+  computeCheckpointPrefixHashV4,
+} from "./durable-checkpoint-reader.js";
 import {
   StreamingToolPairValidator,
   validateToolPairSequence,
@@ -103,7 +111,7 @@ import {
   type ToolPairProjection,
   type ToolPairValidationOutcome,
 } from "./tool-pair-validator.js";
-import { formatIdentityForLog } from "./tool-result-integrity.js";
+import { deterministicToolResultId, formatIdentityForLog, verifyToolResultIntegrity } from "./tool-result-integrity.js";
 import {
   CompactionPinQuotaError,
   CompactionRetentionRepository,
@@ -114,6 +122,7 @@ import {
   COMPACTION_ACCOUNTING_DIGEST_DOMAIN,
   COMPACTION_EVENT_FORMAT_VERSION,
   COMPACTION_MINIMUM_READER_RUNTIME,
+  MANUAL_PROPORTIONAL_COMPACTION_READER_RUNTIME,
   COMPACTION_RECONCILIATION_PAGE_SIZE,
   COMPACTION_RETENTION_EXTENSION_DIGEST_DOMAIN,
   COMPACTION_PRUNE_RECORDS_PER_PAGE,
@@ -173,6 +182,8 @@ import {
 import { redactDurableSecrets } from "./provider-replay-redaction.js";
 
 export interface RolloutStoreOpts extends SessionStoreOpts {
+  /** Drain auxiliary startup diagnostics before the existing one-shot seal. */
+  readonly beforeOneShotCheckpoint?: () => void;
   /** Session-owned temporary root captured at request ingress. */
   readonly sessionTempRoot: string;
   /** Flush interval in ms. Default 100. */
@@ -307,7 +318,6 @@ export interface ThreadSpawnEdgeRecord {
 }
 
 const THREAD_SPAWN_EDGE_SNAPSHOT_VERSION = 1;
-const activeCompactionLeases = new Map<string, symbol>();
 
 function rolloutItemsContainTerminal(
   items: readonly RolloutItem[],
@@ -702,6 +712,7 @@ function cloneProjectionMessage(
     ...(message.toolCalls !== undefined
       ? { toolCalls: message.toolCalls.map((call) => ({ ...call })) }
       : {}),
+    ...(message.providerContextHistory !== undefined ? { providerContextHistory: structuredClone(message.providerContextHistory) } : {}),
     ...(message.providerReasoning !== undefined
       ? { providerReasoning: { ...message.providerReasoning } }
       : {}),
@@ -728,6 +739,35 @@ function reviewedRollbackTargetOriginator(
       commit_sha256: rollback.commit_sha256,
     },
   )}`;
+}
+
+function reviewedRollbackTargetHistory(
+  rollback: CompactionRollbackCommittedV1,
+): CompactionProjectionMessageV1[] {
+  return rollback.source_history.map((source) => {
+    const message = cloneProjectionMessage(source);
+    const integrity = message.toolResultIntegrity;
+    if (integrity === undefined) return message;
+    if (message.role !== "tool" || message.toolCallId === undefined) {
+      throw new CompactionTransactionError("commit_failed", "rollback source has misplaced tool-result integrity");
+    }
+    const verified = verifyToolResultIntegrity({
+      integrity,
+      expectedRunId: rollback.source_session_id,
+      toolCallId: message.toolCallId,
+      content: message.content,
+    });
+    if (verified.status !== "valid") {
+      throw new CompactionTransactionError("commit_failed", "rollback source tool-result integrity could not be verified");
+    }
+    // The durable rollback authorizes this copy into a distinct run. Preserve
+    // both body digests and representation; only its run-scoped identity changes.
+    return { ...message, toolResultIntegrity: {
+      ...verified.integrity,
+      runId: rollback.target_session_id,
+      resultId: deterministicToolResultId(rollback.target_session_id, message.toolCallId),
+    } };
+  });
 }
 
 function assertCompactionItemFitsCanonicalLine(item: RolloutItem): void {
@@ -779,10 +819,34 @@ export class RolloutStore {
   private readonly canonicalScanner = new CanonicalRolloutScanner();
   private readonly durablyCommittedCompactionsAwaitingReconstruction =
     new Set<string>();
+  private readonly compactionOwnership = new Map<string, {
+    readonly release: () => void;
+    committed: boolean;
+  }>();
   private readonly compactionSourcePayloadBundles = new Map<
     string,
     CompactionSourcePayloadBundlesV1
   >();
+  /**
+   * The compaction attempt whose intent this store wrote and whose committed
+   * or failed record it has not. Inside that window the rollout admits
+   * nothing but the attempt's admission journal
+   * (canonical-rollout-scanner.ts observeAdmission); any other line fails
+   * the commit. Session state and metadata lines wait here and are written
+   * right after the attempt's terminal record, or when the attempt ends
+   * without one (its lease is released) or the store closes.
+   */
+  private compactionWindowAttemptId: string | undefined;
+  /**
+   * Attempts that ended without a terminal record and could not be closed when
+   * their lease was released (the state database or the rollout still failed).
+   * The next compaction tries again before it takes its source provenance.
+   */
+  private readonly unfinishedCompactionAttempts = new Set<string>();
+  private readonly linesAfterCompactionWindow: {
+    readonly item: RolloutItem;
+    readonly opts: AppendOptions;
+  }[] = [];
   private liveToolPairProjection: ToolPairProjection | undefined;
   private liveToolPairProjectionId: string | undefined;
   private liveToolPairValidator: StreamingToolPairValidator | undefined;
@@ -794,7 +858,10 @@ export class RolloutStore {
       throw new TypeError("RolloutStore sessionTempRoot must be absolute");
     }
     this.sessionTempRoot = normalize(opts.sessionTempRoot);
-    this.store = new SessionStore(opts);
+    this.store = new SessionStore({ ...opts, checkpointOneShot: () => {
+      opts.beforeOneShotCheckpoint?.();
+      this.stateDriver.checkpointDurability();
+    } });
     this.existingRolloutAtConstruction = existsSync(this.store.rolloutPath);
     this.scheduler = new SessionStoreFlushScheduler(
       this.store,
@@ -819,7 +886,10 @@ export class RolloutStore {
     this.stateDriver = openStateDatabases({
       cwd: opts.cwd,
       agencHome: this.store.agencHome,
+      durabilityRunId: opts.sessionId,
       projectRootMarkers: opts.projectRootMarkers,
+      // Rollout authority uses state; open logs only if a caller needs them.
+      deferLogs: true,
     });
     this.threadSpawnEdgeRepo = new ThreadSpawnEdgeRepository(this.stateDriver);
     this.runDurabilityRepo = new StateRunDurabilityRepository(this.stateDriver);
@@ -868,6 +938,17 @@ export class RolloutStore {
       }
 
       this.store.open(meta);
+      if (existingEpoch !== undefined) {
+        const liveHistoryRefs = this.compactionRetentionRepo
+          .listActiveForSourceBinding(
+            `rollout:${this.rolloutPath}#epoch:${existingEpoch.epoch}`,
+          )
+          .flatMap((pin) => pin.activeHistoryRefs);
+        this.store.rewriteFailedCompactionPayloadChunksAtomically(
+          COMPACTION_SOURCE_DIGEST_DOMAIN,
+          liveHistoryRefs,
+        );
+      }
       this.promoteDurableCheckpointSchema(meta);
       this.rebuildLiveToolPairProjection();
       // Re-check under the canonical rollout lease. Retention can retire the
@@ -977,6 +1058,7 @@ export class RolloutStore {
   }
 
   append(event: Event, opts: AppendOptions = {}): boolean {
+    this.appendLinesAfterCompactionWindowBestEffort();
     return this.store.append(event, opts);
   }
 
@@ -998,7 +1080,7 @@ export class RolloutStore {
    * writer lock prevents another process/store from owning the same rollout;
    * this lease serializes independent in-process contexts on that writer.
    */
-  acquireCompactionLease(attemptId: string): CompactionTransactionLease {
+  acquireCompactionLease(attemptId: string, signal?: AbortSignal): CompactionTransactionLease | Promise<CompactionTransactionLease> {
     if (attemptId.trim().length === 0) {
       throw new CompactionTransactionError(
         "pin_failed",
@@ -1006,24 +1088,95 @@ export class RolloutStore {
       );
     }
     const key = `${resolve(this.rolloutPath)}#epoch:${this.runEpoch}`;
-    if (activeCompactionLeases.has(key)) {
-      throw new CompactionTransactionError(
+    const acquired = acquireCanonicalCompactionLease(key, () => new CompactionTransactionError(
         "intent_failed",
         "compaction already in progress",
+      ), signal);
+    const bind = (lease: CompactionTransactionLease): CompactionTransactionLease => {
+      // An earlier attempt that could not be closed when it ended is closed
+      // now, under this lease, before this attempt takes source provenance.
+      for (const unfinished of [...this.unfinishedCompactionAttempts]) {
+        try {
+          this.closeUnfinishedCompactionAttempt(unfinished);
+          this.unfinishedCompactionAttempts.delete(unfinished);
+        } catch {
+          // Still failing: this attempt goes ahead and reports its own outcome.
+        }
+      }
+      const ownership = { release: () => { lease.release(); }, committed: false };
+      this.compactionOwnership.set(attemptId, ownership);
+      return { release: () => {
+        if (this.compactionOwnership.get(attemptId) !== ownership) return;
+        // The transaction has ended. An attempt that did not commit and left
+        // its pin preparing or bound (its intent could not be bound, or its
+        // failure could not be recorded) never will. Close it as
+        // reconciliation on open does, while this lease still excludes other
+        // compactions, so a later compaction does not take its pin as source
+        // provenance and fail until a restart.
+        if (!ownership.committed && !this.durablyCommittedCompactionsAwaitingReconstruction.has(attemptId)) {
+          try {
+            this.closeUnfinishedCompactionAttempt(attemptId);
+          } catch {
+            this.unfinishedCompactionAttempts.add(attemptId);
+          }
+        }
+        // Its window closes in any case, so the lines it held are written now,
+        // not only when the store closes.
+        if (this.compactionWindowAttemptId === attemptId) {
+          this.compactionWindowAttemptId = undefined;
+          this.appendLinesAfterCompactionWindowBestEffort();
+        }
+        // The transaction returns before its caller publishes replacement
+        // history and the forced checkpoint. Keep memory readers behind both.
+        if (ownership.committed || this.durablyCommittedCompactionsAwaitingReconstruction.has(attemptId)) return;
+        this.compactionOwnership.delete(attemptId);
+        ownership.release();
+      } };
+    };
+    return acquired instanceof Promise ? acquired.then(bind) : bind(acquired);
+  }
+
+  /**
+   * Close an attempt whose transaction ended without a committed or failed
+   * record, as reconciliation on open closes one it finds: a pin with its
+   * intent in the rollout is bound and gets a recovery_interrupted failure
+   * record and failure guard entry; a pin whose intent never reached the
+   * rollout is released. Either way it leaves the preparing state, which a
+   * later compaction would take as source provenance it cannot reference.
+   * Throws when the state database or the rollout still fails, or while the
+   * session store holds rows the file does not have yet.
+   */
+  private closeUnfinishedCompactionAttempt(attemptId: string): void {
+    const pin = this.compactionRetentionRepo.get(attemptId);
+    if (pin === undefined || (pin.state !== "preparing" && pin.state !== "intent_bound")) return;
+    // The scan below reads the file. A failure record the session store still
+    // holds (an ENOSPC write waiting in its degraded buffer) is not there yet:
+    // closing now would write a second terminal record, and the rollout could
+    // no longer be opened. The attempt stays unfinished until those rows land.
+    if (this.store.hasUnsettledRows) {
+      throw new CompactionTransactionError(
+        "pin_failed",
+        "rollout rows are still waiting for the disk; the unfinished compaction attempt is closed later",
       );
     }
-    const owner = Symbol(attemptId);
-    activeCompactionLeases.set(key, owner);
-    let released = false;
-    return {
-      release: () => {
-        if (released) return;
-        released = true;
-        if (activeCompactionLeases.get(key) === owner) {
-          activeCompactionLeases.delete(key);
-        }
-      },
-    };
+    this.store.syncCanonicalTail();
+    const scan = this.canonicalScanner.scan(this.rolloutPath, {
+      sessionTempRoot: this.sessionTempRoot,
+      expectedRunId: this.sessionId,
+      expectedEpoch: this.runEpoch,
+      maximumScanMilliseconds: MAX_COMPACTION_RECONCILIATION_MS_PER_START,
+      nowMilliseconds: this.nowMilliseconds,
+      compactionSourceDigestDomain: COMPACTION_SOURCE_DIGEST_DOMAIN,
+      additionalSourceLines: pin.activeHistoryRefs.map((ref) => ref.first_sequence),
+    });
+    const attempt = scan.attempts.get(attemptId);
+    // A commit on disk is the projection reconstruction's to finish, never this.
+    if (attempt?.records.some((record) => record.item.type === "compaction_committed") === true) return;
+    this.reconcileCompactionPin(pin, attempt, scan, { throwFailureAppend: true });
+  }
+
+  withCanonicalBackgroundWork<T>(work: () => T | Promise<T>): Promise<T> {
+    return withCanonicalBackgroundWork(`${resolve(this.rolloutPath)}#epoch:${this.runEpoch}`, work);
   }
   /** Bind the exact canonical records that currently project active history. */
   prepareSource(
@@ -1331,6 +1484,9 @@ export class RolloutStore {
   }
 
   commit(input: CompactionCommitInputV1): CompactionCommittedV1 {
+    if (input.accounting.savings_policy === "manual_proportional" && input.intent.automatic) {
+      throw new CompactionTransactionError("commit_failed", "manual proportional savings require a manual compaction intent");
+    }
     const commitBundles = input.payload_bundles;
     if (commitBundles === undefined) {
       throw new CompactionTransactionError(
@@ -1361,7 +1517,8 @@ export class RolloutStore {
     this.assertCompactionCommitFresh(input.intent);
     const committed: CompactionCommittedV1 = {
       format_version: COMPACTION_EVENT_FORMAT_VERSION,
-      minimum_reader_runtime: COMPACTION_MINIMUM_READER_RUNTIME,
+      minimum_reader_runtime: input.accounting.savings_policy === "manual_proportional"
+        ? MANUAL_PROPORTIONAL_COMPACTION_READER_RUNTIME : COMPACTION_MINIMUM_READER_RUNTIME,
       attempt_id: input.intent.attempt_id,
       recorded_at_ms: input.committed_at_ms,
       committed_at_ms: input.committed_at_ms,
@@ -1435,6 +1592,22 @@ export class RolloutStore {
       committed.replacement_history as readonly ToolPairMessage[],
       "transactional compaction commit",
     );
+    // Publishing an in-turn replacement immediately forces a checkpoint.
+    // Validate that exact consumer before the sole durable commit point;
+    // a producer/reader mismatch must not poison already-committed work.
+    // The strict reader retains and authenticates failed-tool metadata.
+    try {
+      computeCheckpointPrefixHashV4(
+        committed.replacement_history as readonly ResponseItem[],
+        committed.replacement_history.length,
+      );
+    } catch (error) {
+      throw new CompactionTransactionError(
+        "commit_failed",
+        "compaction replacement cannot be checkpointed; history was not changed",
+        { cause: error },
+      );
+    }
     try {
       this.appendCompactionPayloadBundles(
         [
@@ -1474,6 +1647,8 @@ export class RolloutStore {
         cause: error,
       });
     }
+    const ownership = this.compactionOwnership.get(committed.attempt_id);
+    if (ownership !== undefined) ownership.committed = true;
     return committed;
   }
 
@@ -1505,6 +1680,14 @@ export class RolloutStore {
           item.payload.attempt_id === expected.payload.attempt_id,
       );
     if (terminalItems.length === 0) {
+      // Rows the session store still holds reach the file later: a commit
+      // write that met a full disk waits in the degraded buffer with its
+      // payload chunks. A failure record now would land before them.
+      if (this.store.hasUnsettledRows) {
+        this.poisonCompactionProjection(expected.payload.attempt_id, [
+          appendError,
+        ]);
+      }
       // The canonical tail was repaired and fsynced without this commit. The
       // transaction layer may now append the single failure terminal.
       return;
@@ -1619,6 +1802,7 @@ export class RolloutStore {
 
   markCleanupComplete(attemptId: string): void {
     this.compactionRetentionRepo.markCleanupComplete(attemptId);
+    this.releaseCompactionOwnership(attemptId);
   }
 
   markCleanupPending(attemptId: string, reason: unknown): void {
@@ -1640,6 +1824,14 @@ export class RolloutStore {
       event.recorded_at_ms,
       reason,
     );
+    this.releaseCompactionOwnership(attemptId);
+  }
+
+  private releaseCompactionOwnership(attemptId: string): void {
+    const ownership = this.compactionOwnership.get(attemptId);
+    if (ownership === undefined) return;
+    this.compactionOwnership.delete(attemptId);
+    ownership.release();
   }
 
   /** Explicit operator extension; the durable minimum can never shrink. */
@@ -1902,6 +2094,29 @@ export class RolloutStore {
   private materializeReviewedRollbackTarget(
     rollback: CompactionRollbackCommittedV1,
   ): void {
+    // A completed branch owns its own writer and may have advanced. Check its
+    // authenticated contiguous initial projection without taking its lease.
+    // Later metadata and branch work do not belong to this source's prefix.
+    // Recovery only
+    // needs exclusive access when that original materialization is incomplete.
+    const target = this.reviewedRollbackTargetStore(rollback);
+    if (existsSync(target.rolloutPath)) {
+      const items = target.readAll();
+      const metadata = items[0];
+      const targetHistory = reviewedRollbackTargetHistory(rollback);
+      const prefix = items.slice(1, targetHistory.length + 1);
+      if (
+        metadata?.type === "session_meta" &&
+        metadata.payload.sessionId === rollback.target_session_id &&
+        metadata.payload.originator === reviewedRollbackTargetOriginator(rollback) &&
+        prefix.length === targetHistory.length &&
+        prefix.every((item, index) => item.type === "response_item" && (
+          canonicalizeSourceJson(item.payload) === canonicalizeSourceJson(targetHistory[index]) ||
+          // Older authorized copies retain the source run's tool receipt.
+          canonicalizeSourceJson(item.payload) === canonicalizeSourceJson(rollback.source_history[index])
+        ))
+      ) return;
+    }
     const reservation = this.reserveReviewedRollbackTarget(rollback);
     try {
       this.completeReviewedRollbackTarget(rollback, reservation);
@@ -1910,9 +2125,9 @@ export class RolloutStore {
     }
   }
 
-  private reserveReviewedRollbackTarget(
+  private reviewedRollbackTargetStore(
     rollback: CompactionRollbackCommittedV1,
-  ): ReviewedRollbackTargetReservation {
+  ): SessionStore {
     if (
       rollback.rollback_mode !== "reviewed_branch" ||
       rollback.target_session_id === this.sessionId
@@ -1946,6 +2161,13 @@ export class RolloutStore {
         "reviewed rollback target resolves outside the project session root",
       );
     }
+    return target;
+  }
+
+  private reserveReviewedRollbackTarget(
+    rollback: CompactionRollbackCommittedV1,
+  ): ReviewedRollbackTargetReservation {
+    const target = this.reviewedRollbackTargetStore(rollback);
     const reservation = { target, opened: false };
     try {
       target.acquireExclusiveReservation();
@@ -1966,11 +2188,42 @@ export class RolloutStore {
     const target = reservation.target;
     const lineageOriginator = reviewedRollbackTargetOriginator(rollback);
     if (!reservation.opened) {
+      const sourceMeta = this.store.readAll().find((item) => item.type === "session_meta");
+      const interactiveSource = sourceMeta?.type === "session_meta" &&
+        ((sourceMeta.payload.originator === "agenc-cli" &&
+          sourceMeta.payload.source === "interactive-root") ||
+         (/^c2-reviewed-rollback:[a-f0-9]{64}$/u.test(sourceMeta.payload.originator) &&
+          sourceMeta.payload.source === "interactive-root-reviewed-rollback"));
+      // Branches have no agent_runs row until their first interactive resume.
+      // Copy only the source's presentation profile, not its runtime options
+      // (which include permission/sandbox inputs). Older roots retain this
+      // profile in the exact project-local run row instead of session_meta.
+      let sourceLightMode = sourceMeta?.type === "session_meta"
+        ? sourceMeta.payload.lightMode : undefined;
+      if (interactiveSource) {
+        const row = this.stateDriver.prepareState<[string], { metadata_json: string | null }>(
+          "SELECT metadata_json FROM agent_runs WHERE id = ?",
+        ).get(rollback.source_session_id);
+        if (row?.metadata_json != null) {
+          const metadata: unknown = JSON.parse(row.metadata_json);
+          if (isRecord(metadata) && isRecord(metadata.runtimeOptions) &&
+              metadata.runtimeOptions.lightMode !== undefined) {
+            if (typeof metadata.runtimeOptions.lightMode !== "boolean") {
+              throw new CompactionTransactionError("commit_failed", "source has invalid persisted Light mode");
+            }
+            sourceLightMode = metadata.runtimeOptions.lightMode;
+          }
+        }
+      }
       target.open({
         sessionId: rollback.target_session_id,
         timestamp: new Date(rollback.recorded_at_ms).toISOString(),
         cwd: this.store.cwd,
         originator: lineageOriginator,
+        ...(interactiveSource ? {
+          source: "interactive-root-reviewed-rollback",
+          ...(sourceLightMode !== undefined ? { lightMode: sourceLightMode } : {}),
+        } : {}),
         agencVersion: this.store.agencVersion,
       });
       reservation.opened = true;
@@ -2003,12 +2256,13 @@ export class RolloutStore {
     const projected = existing.flatMap((item) =>
       item.type === "response_item" ? [item.payload] : [],
     );
+    const targetHistory = reviewedRollbackTargetHistory(rollback);
     if (
-      projected.length > rollback.source_history.length ||
+      projected.length > targetHistory.length ||
       projected.some(
         (message, index) =>
           canonicalizeSourceJson(message) !==
-          canonicalizeSourceJson(rollback.source_history[index]),
+          canonicalizeSourceJson(targetHistory[index]),
       )
     ) {
       throw new CompactionTransactionError(
@@ -2024,18 +2278,19 @@ export class RolloutStore {
   ): void {
     this.openAndValidateReviewedRollbackTarget(rollback, reservation);
     const target = reservation.target;
+    const targetHistory = reviewedRollbackTargetHistory(rollback);
     const projected = target
       .readAll()
       .flatMap((item) => (item.type === "response_item" ? [item.payload] : []));
     for (
       let index = projected.length;
-      index < rollback.source_history.length;
+      index < targetHistory.length;
       index += 1
     ) {
       target.appendRollout(
         {
           type: "response_item",
-          payload: cloneProjectionMessage(rollback.source_history[index]!),
+          payload: targetHistory[index]!,
         },
         { durable: true },
       );
@@ -2045,7 +2300,7 @@ export class RolloutStore {
       .flatMap((item) => (item.type === "response_item" ? [item.payload] : []));
     if (
       canonicalizeSourceJson(materialized) !==
-      canonicalizeSourceJson(rollback.source_history)
+      canonicalizeSourceJson(targetHistory)
     ) {
       throw new CompactionTransactionError(
         "commit_failed",
@@ -2708,6 +2963,12 @@ export class RolloutStore {
     listedPin: CompactionPinRecord,
     attemptScan: CanonicalCompactionAttemptScan | undefined,
     scan: CanonicalRolloutScan,
+    /**
+     * A live store closing an unfinished attempt: a failure record that cannot
+     * be written is thrown to the caller, which tries again later, instead of
+     * becoming a deferral for the next open.
+     */
+    options: { readonly throwFailureAppend?: boolean } = {},
   ): void {
     let pin = this.compactionRetentionRepo.require(listedPin.attemptId);
     const items = attemptScan?.records.map((record) => record.item) ?? [];
@@ -2916,6 +3177,7 @@ export class RolloutStore {
           automatic: pin.automatic,
         });
       } catch (error) {
+        if (options.throwFailureAppend === true) throw error;
         this.compactionRetentionRepo.createDeferral({
           sessionId: pin.sessionId,
           attemptId: pin.attemptId,
@@ -2980,6 +3242,17 @@ export class RolloutStore {
     }
     const eventId = canonicalRolloutEventId(event);
     const message = event.msg;
+    if (
+      projection === undefined && this.store.writeBehind.deferring &&
+      message.type === "effect_result" && message.payload.outcome === "committed"
+    ) {
+      // The intent and pre-dispatch gate remain synchronous. The completed
+      // projection follows its canonical result in the same queue; any
+      // independent recovery/admission reader drains before using it.
+      const captured = structuredClone(event);
+      this.store.writeBehind.defer("effect-result-projection", () => this.recordEffectEvent(captured));
+      return;
+    }
     if (message.type === "effect_intent") {
       const payload = message.payload;
       const epoch =
@@ -3201,7 +3474,29 @@ export class RolloutStore {
 
   assertModelExecutionAllowed(): void {
     if (this.rootReviewGateActive && this.hasPendingEffectReviews()) {
-      throw new Error(`run ${this.sessionId} requires effect review before model execution`);
+      let callIds: string[] = [];
+      try {
+        callIds = this.stateDriver.prepareState<[string, string], { readonly call_id: string }>(
+          `SELECT call_id FROM run_effects
+           WHERE session_id = ? AND review_status = 'pending'
+             AND recovery_category IN ('side-effecting', 'interactive')
+           UNION SELECT tool_call_id AS call_id FROM in_flight_tool_calls
+           WHERE session_id = ? AND status = 'poisoned'
+           LIMIT 8`,
+        ).all(this.sessionId, this.sessionId).map(row => row.call_id);
+      } catch {
+        // Failed recovery details must not lift the gate.
+      }
+      const review = callIds.length > 0
+        ? callIds.map(id => `/resolve ${id} <disposition> --session ${this.sessionId}`).join("; ")
+        : "/resolve <tool-call-id> <disposition>";
+      throw new EffectReviewRequiredError(
+        `run ${this.sessionId} requires effect review before model execution. ` +
+        `The owning session is ${this.sessionId}; its attached parent can also review this call. ` +
+        `Inspect the interrupted tool outcome, then run ${review}. ` +
+        "Choose confirmed_committed if it took effect, confirmed_no_effect if you verified no effect, " +
+        "or remains_unknown to keep execution blocked.",
+      );
     }
   }
 
@@ -3275,6 +3570,14 @@ export class RolloutStore {
   }
 
   appendRollout(item: RolloutItem, opts: AppendOptions = {}): void {
+    if (
+      this.compactionWindowAttemptId !== undefined &&
+      (item.type === "session_state" || item.type === "session_meta")
+    ) {
+      this.linesAfterCompactionWindow.push({ item, opts });
+      return;
+    }
+    this.appendLinesAfterCompactionWindowBestEffort();
     if (item.type === "response_item") {
       this.validateLiveResponseItem(item.payload);
     } else if (item.type === "compacted") {
@@ -3298,16 +3601,84 @@ export class RolloutStore {
       );
     }
     this.store.appendRollout(item, opts);
+    this.observeCompactionWindow(item);
   }
 
   private appendPersistedCompactionRollout(
     item: PersistedCompactionRolloutItem,
     opts: AppendOptions,
   ): void {
+    this.appendLinesAfterCompactionWindowBestEffort();
     // Persisted manifest rows deliberately differ from the hydrated in-memory
     // RolloutItem view. The strict persisted readers above are the sole cast
     // boundary; SessionStore hydration restores the public runtime shape.
     this.store.appendRollout(item as unknown as RolloutItem, opts);
+    this.observeCompactionWindow(item);
+  }
+
+  /**
+   * Open the window at an attempt's intent and close it at its terminal
+   * record, then write the lines the window held right after that record.
+   */
+  private observeCompactionWindow(
+    item: RolloutItem | PersistedCompactionRolloutItem,
+  ): void {
+    if (item.type === "compaction_intent") {
+      this.compactionWindowAttemptId = item.payload.attempt_id;
+    } else if (
+      (item.type === "compaction_committed" ||
+        item.type === "compaction_failed") &&
+      item.payload.attempt_id === this.compactionWindowAttemptId
+    ) {
+      this.compactionWindowAttemptId = undefined;
+      this.appendLinesAfterCompactionWindowBestEffort();
+    }
+  }
+
+  /** Lines held during a compaction window, in order, once it has closed. */
+  private appendLinesAfterCompactionWindow(): void {
+    while (
+      this.compactionWindowAttemptId === undefined &&
+      this.linesAfterCompactionWindow.length > 0
+    ) {
+      // A line leaves the queue once the session store has taken it, even when
+      // its write then fails: a durable write whose fsync fails has already
+      // appended its bytes, and one that meets a full disk waits in the
+      // degraded buffer, so writing the line again would leave it in the
+      // rollout twice. A line the store refused or dropped unwritten stays
+      // first in the queue.
+      const { item, opts } = this.linesAfterCompactionWindow[0]!;
+      const offer = this.store.offerRollout(item, opts);
+      if (offer.appended || offer.taken) this.linesAfterCompactionWindow.shift();
+      if (!offer.appended && !offer.taken) throw offer.error;
+    }
+  }
+
+  /**
+   * The same, for a terminal record or an ended attempt: the compaction's
+   * outcome is already settled, so a failed write of a held line must not
+   * fail it. A line the session store did not take stays for the next write.
+   * Ordinary appends use this too, so held rows cannot consume their sequence.
+   */
+  private appendLinesAfterCompactionWindowBestEffort(): void {
+    try {
+      this.appendLinesAfterCompactionWindow();
+    } catch {
+      // The caller's own append still reaches the store. Durable flush and close report persisting failures.
+    }
+  }
+
+  /**
+   * Every rollout item with the session state and metadata lines a compaction
+   * window still holds after them, in the order they will be written. A writer
+   * that derives a new line from the latest one (the thread store's memory
+   * mode) must see a line it is still waiting to follow.
+   */
+  readAllIncludingHeldLines(): RolloutItem[] {
+    return [
+      ...this.readAll(),
+      ...this.linesAfterCompactionWindow.map(({ item }) => item),
+    ];
   }
 
   private appendCompactionPayloadBundles(
@@ -3356,6 +3727,10 @@ export class RolloutStore {
     return {
       projection: new StateToolPairProjection(this.stateDriver, {
         discardOnTerminal,
+        // Exact pairing is reconstructed from canonical response items on
+        // every open. Committing the index does not acknowledge an effect;
+        // the journal's existing sync boundaries still own that guarantee.
+        rebuildable: true,
       }),
       projectionId: `checkpoint:${identity}`,
       sourceKey: `rollout:${checkpointProjectionIdentity(this.rolloutPath, "source")}`,
@@ -3659,6 +4034,24 @@ export class RolloutStore {
     return this.listThreadSpawnChildrenMatching(parentThreadId);
   }
 
+  /** Recover committed task results without reopening the worker's execution epoch. */
+  readThreadSpawnTaskReceipts(childThreadId: ThreadId, deadline?: number, turnId?: string, liveSource?: RolloutStore): readonly RecoveredChildTaskReceipt[] {
+    const edge = this.getThreadSpawnEdge(childThreadId);
+    if (edge === undefined) throw new Error("Child receipt recovery requires a durable spawn edge.");
+    return readSubagentTaskReceipts({ edge,
+      ...(turnId === undefined ? {} : { turnId }),
+      ...(liveSource === undefined ? {} : { scanLiveSource: (sourcePath: string, consume: (chunk: Uint8Array) => void) => {
+        if (liveSource.sessionId !== childThreadId || liveSource.rolloutPath !== sourcePath) return false;
+        liveSource.store.scanCanonicalChunks(64 * 1_024 * 1_024, consume);
+        return true;
+      } }),
+      projectDir: getProjectDir(this.store.cwd, this.projectRootMarkers, this.store.agencHome),
+      projectsDir: join(this.store.agencHome, "projects"),
+      bindings: this.runDurabilityRepo.listJournalBindings(childThreadId),
+      ...(deadline === undefined ? {} : { deadline }),
+      resolveSourcePath: resolveCurrentBoundRolloutPath });
+  }
+
   listThreadSpawnDescendants(
     rootThreadId: ThreadId,
   ): ReadonlyArray<ThreadSpawnEdgeRecord> {
@@ -3710,8 +4103,9 @@ export class RolloutStore {
         if (projectDir === rootProjectDir || !lstatSync(projectDir).isDirectory()) continue;
         const stateDbPath = join(projectDir, STATE_DATABASE_FILENAME);
         const logsDbPath = join(projectDir, LOGS_DATABASE_FILENAME);
-        if (!existsSync(stateDbPath) || !existsSync(logsDbPath)) continue;
-        const reader = new StateSqliteReader({ projectDir, stateDbPath, logsDbPath });
+        if (!existsSync(stateDbPath)) continue;
+        const reader = new StateSqliteReader(
+          { projectDir, stateDbPath, logsDbPath }, { deferLogs: true });
         try {
           const epoch = reader.prepareState<[string], { epoch: number }>(
             `SELECT epoch FROM run_lifecycle_epochs WHERE run_id = ? ORDER BY epoch DESC LIMIT 1`,
@@ -3811,7 +4205,8 @@ export class RolloutStore {
 
   /** Force an immediate flush (durable=true). */
   flushDurable(): void {
-    if (!this.store.flushBatch(true)) {
+    this.appendLinesAfterCompactionWindow();
+    if (!this.store.flushBatch(true) || this.store.isDegraded) {
       throw new Error("rollout flush was not fsync-committed");
     }
   }
@@ -3819,6 +4214,11 @@ export class RolloutStore {
   /** Fsync the existing canonical tail even when no batch is pending. */
   syncCanonicalTail(): void {
     this.store.syncCanonicalTail();
+  }
+
+  /** Turn-scoped durability; see {@link SessionStore.deferSyncsForTurn}. */
+  deferSyncsForTurn(): TurnDurabilityRelease {
+    return this.store.deferSyncsForTurn();
   }
 
   /** @internal Test seam for write-success/fsync-failure recovery. */
@@ -3831,7 +4231,7 @@ export class RolloutStore {
    * `FileThreadStore` uses this to keep `thread_rollout_items` current.
    */
   setOnRolloutCommitted(
-    listener: ((rolloutPath: string) => void) | undefined,
+    listener: ((rolloutPath: string, commit: RolloutCommitNotice) => void) | undefined,
   ): void {
     this.store.setOnRolloutCommitted(listener);
   }
@@ -3839,8 +4239,14 @@ export class RolloutStore {
   close(): void {
     this.scheduler.stop();
     this.canonicalScanner.close();
-    this.stateDriver.close();
-    this.store.close();
+    try {
+      // An attempt still open here can no longer commit; reopening closes it
+      // as interrupted. Keep the lines it held.
+      this.compactionWindowAttemptId = undefined;
+      this.appendLinesAfterCompactionWindow();
+    } finally {
+      try { this.store.close(); } finally { this.stateDriver.close(); }
+    }
   }
 
   private requireRunEpoch(runId: string) {
@@ -3868,7 +4274,7 @@ export class RolloutStore {
     if (this.runDurabilityRepo.getTerminalResult(runId, epoch) !== undefined) {
       return true;
     }
-    if (rolloutItemsContainTerminal(this.store.readAll(), runId, epoch)) {
+    if (this.store.hasTerminalRun(runId, epoch)) {
       return true;
     }
 
@@ -4800,6 +5206,7 @@ function runtimeMessageFromResponseItem(item: ResponseItem): RuntimeMessage {
       : {}),
     ...(message.toolName !== undefined ? { toolName: message.toolName } : {}),
     ...(message.phase !== undefined ? { phase: message.phase } : {}),
+    ...(message.providerContextHistory !== undefined ? { providerContextHistory: structuredClone(message.providerContextHistory) } : {}),
     ...(message.providerReasoningContent !== undefined
       ? { providerReasoningContent: message.providerReasoningContent }
       : {}),

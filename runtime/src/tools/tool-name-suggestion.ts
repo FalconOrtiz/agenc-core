@@ -2,8 +2,8 @@
  * The closest available tool for an unknown tool name.
  *
  * Models trained on other harnesses call tools by those harnesses' names
- * (`Read`, `edit_file`, `bash`). Core never aliases a name: the call still
- * fails with its terminal error. The error names the tool the model most
+ * (`Read`, `edit_file`, `bash`). Names outside the exact compatibility table
+ * fail with their terminal error. The error names the tool the model most
  * likely meant, so it can correct in one step. A suggestion needs a clear
  * match and is always one of the names the caller says are available.
  *
@@ -67,6 +67,17 @@ export const FOREIGN_TOOL_NAME_TARGETS: ReadonlyArray<{
 ];
 
 /**
+ * The AgenC tools that another harness's tool name `name` points to, in order
+ * of preference, or an empty list. `Agent`, `sub-agent` and `subagent` all
+ * point to spawn_agent. Tool search ranks these first for such a query.
+ */
+export function foreignToolNameTargets(name: string): readonly string[] {
+  const key = toolNameKey(name);
+  if (key.length === 0) return [];
+  return FOREIGN_TOOL_NAME_TARGETS.find((entry) => entry.names.includes(key))?.tools ?? [];
+}
+
+/**
  * The available tool `requested` most likely meant, or undefined without a
  * clear match. An available name that differs only in case or separators
  * wins (`grep` -> `Grep`) unless more than one does; otherwise the first
@@ -82,10 +93,7 @@ export function suggestAvailableToolName(
   if (key.length === 0) return undefined;
   const sameKey = [...available].filter((name) => toolNameKey(name) === key);
   if (sameKey.length > 0) return sameKey.length === 1 ? sameKey[0] : undefined;
-  const target = FOREIGN_TOOL_NAME_TARGETS.find((entry) =>
-    entry.names.includes(key),
-  );
-  return target?.tools.find((tool) => available.has(tool));
+  return foreignToolNameTargets(requested).find((tool) => available.has(tool));
 }
 
 /** What a suggestion needs to know about one tool the session can dispatch. */

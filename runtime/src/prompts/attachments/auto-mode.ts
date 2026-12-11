@@ -160,6 +160,13 @@ export const autoModeProducer: AttachmentProducer = async (
   if (!isAutoFamilyMode(mode)) {
     return attachments;
   }
+  // A bypass session whose permission instructions carry its head's autonomy
+  // note (Light, or standard with compact tools) already says that tool calls
+  // are pre-approved and that the action rules still apply; the pulse would
+  // repeat them on the user channel.
+  if (opts.autonomyStatedInPermissions === true) {
+    return attachments;
+  }
 
   // Throttle on human turns. First emission in a (re-)entry always fires.
   if (opts.messages.length > 0) {
@@ -176,11 +183,13 @@ export const autoModeProducer: AttachmentProducer = async (
   // Full / sparse cycle — count includes the attachment we are about to emit.
   const attachmentCount =
     countAutoModeAttachmentsSinceLastExit(opts.messages) + 1;
-  const variant: "full" | "sparse" =
+  const variant: "full" | "sparse" | "light" | "light-print" =
     attachmentCount %
       AUTO_MODE_ATTACHMENT_CONFIG.FULL_REMINDER_EVERY_N_ATTACHMENTS ===
     1
-      ? "full"
+      ? opts.lightMode === true
+        ? opts.lightPrint === true ? "light-print" : "light"
+        : "full"
       : "sparse";
 
   attachments.push({ kind: "auto_mode", variant });

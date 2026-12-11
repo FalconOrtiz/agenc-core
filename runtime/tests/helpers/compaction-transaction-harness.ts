@@ -8,6 +8,7 @@ import type { LLMMessage, LLMProvider, LLMResponse } from "../../src/llm/types.j
 import type { ProviderTokenCountCapability } from "../../src/llm/token-accounting.js";
 import { bindExecutionAdmissionJournal } from "../../src/session/execution-admission-journal.js";
 import { EventLog, type Event } from "../../src/session/event-log.js";
+import { SessionStore } from "../../src/session/session-store.js";
 import { RolloutStore } from "../../src/session/rollout-store.js";
 import type { Session } from "../../src/session/session.js";
 import type { CompactContext, RuntimeMessage } from "../../src/services/compact/types.js";
@@ -33,7 +34,7 @@ export function bindCompactionTransactionHarness(
   options: {
     readonly contextWindowTokens?: number;
     readonly maxOutputTokens?: number;
-    readonly chat?: (messages: LLMMessage[]) => Promise<LLMResponse>;
+    readonly chat?: LLMProvider["chat"];
   } = {},
 ): Pick<CompactionTransactionHarness, "context" | "provider" | "session" | "close"> {
   const home = process.env.AGENC_HOME;
@@ -113,7 +114,7 @@ export function createCompactionTransactionHarness(
     readonly contextWindowTokens?: number;
     readonly maxOutputTokens?: number;
     readonly compactionMode?: "automatic" | "manual";
-    readonly chat?: (messages: LLMMessage[]) => Promise<LLMResponse>;
+    readonly chat?: LLMProvider["chat"];
     readonly sessionId?: string;
   } = {},
 ): CompactionTransactionHarness {
@@ -124,14 +125,15 @@ export function createCompactionTransactionHarness(
   process.env.AGENC_HOME = home;
   const sessionId = options.sessionId ??
     `c2-harness-${Math.random().toString(36).slice(2)}`;
-  const store = new RolloutStore({
+  const storeOptions = {
     cwd,
     sessionId,
     agencVersion: "0.13.0",
     sessionTempRoot: tmpdir(),
     autoStartScheduler: false,
-  });
-  store.open({
+  };
+  const seedStore = new SessionStore(storeOptions);
+  const metadata = {
     sessionId,
     timestamp: new Date().toISOString(),
     cwd,
@@ -139,9 +141,10 @@ export function createCompactionTransactionHarness(
     agencVersion: "0.13.0",
     model: "grok-4.5",
     modelProvider: "grok",
-  });
+  };
+  seedStore.open(metadata);
   for (const message of messages) {
-    store.appendRollout({
+    seedStore.appendRollout({
       type: "response_item",
       payload: {
         role: message.originalRole ?? message.role ?? "user",
@@ -159,8 +162,15 @@ export function createCompactionTransactionHarness(
           ? { compactionHistory: message.runtimeOnly.compactionHistory }
           : {}),
       },
-    }, { durable: true });
+    });
   }
+  // Seed one durable source rather than simulating thousands of live turns.
+  // Reopening through RolloutStore validates the complete tool-pair history
+  // and builds its real SQLite projection in one transaction.
+  if (!seedStore.flushBatch(true)) throw new Error("fixture source was not durably flushed");
+  seedStore.close();
+  const store = new RolloutStore({ ...storeOptions, resume: true });
+  store.open(metadata);
 
   const provider = createProvider(options.chat);
   const kernel = new ExecutionAdmissionKernel({
@@ -229,7 +239,7 @@ export function createCompactionTransactionHarness(
 }
 
 export function createProvider(
-  chatOverride?: (messages: LLMMessage[]) => Promise<LLMResponse>,
+  chatOverride?: LLMProvider["chat"],
   countCompactionMarkersAsFixed = true,
 ): CompactionTransactionHarness["provider"] {
   const countTokens = vi.fn(async (request: {
@@ -247,51 +257,31 @@ export function createProvider(
     confidence: "exact" as const,
     countedComponents: ["system" as const, "messages" as const],
   }));
-  const defaultChat = async (messages: LLMMessage[]): Promise<LLMResponse> => {
-    const payload = JSON.parse(String(messages[0]?.content)) as {
-      readonly units?: ReadonlyArray<{
-        readonly messages: ReadonlyArray<{
-          readonly tool_call_id?: string;
-          readonly tool_result_sha256?: string;
-        }>;
-      }>;
-      readonly summaries?: ReadonlyArray<{
-        readonly body: {
-          readonly tool_pairs: ReadonlyArray<{
-            readonly tool_call_id: string;
-            readonly result_sha256: string;
-          }>;
-        };
-      }>;
-    };
-    const toolPairs = payload.units?.flatMap((unit) =>
-      unit.messages
-        .filter((message) => message.tool_call_id && message.tool_result_sha256)
-        .map((message) => ({
-          tool_call_id: message.tool_call_id!,
-          result_sha256: message.tool_result_sha256!,
-        })),
-    ) ?? payload.summaries?.flatMap((child) => child.body.tool_pairs) ?? [];
-    return {
-      content: JSON.stringify({
-        narrative: "Bounded summary.",
-        facts: [],
-        open_actions: [],
-        tool_pairs: toolPairs,
-      }),
-      toolCalls: [],
-      usage: {
-        promptTokens: 128,
-        completionTokens: 128,
-        totalTokens: 256,
-        availability: "reported",
-        provenance: "provider",
-      },
-      model: "grok-4.5",
-      finishReason: "stop",
-    };
+  // The runtime pins every tool pair itself; the summary is prose only.
+  const defaultChat: LLMProvider["chat"] = async () => ({
+    content: JSON.stringify({
+      narrative: "Bounded summary.",
+      facts: [],
+      open_actions: [],
+    }),
+    toolCalls: [],
+    usage: {
+      promptTokens: 128,
+      completionTokens: 128,
+      totalTokens: 256,
+      availability: "reported",
+      provenance: "provider",
+    },
+    model: "grok-4.5",
+    finishReason: "stop",
+  });
+  const chat = vi.fn<LLMProvider["chat"]>((messages, options) =>
+    (chatOverride ?? defaultChat)(messages, options));
+  const chatStream: LLMProvider["chatStream"] = async (messages, onChunk, options) => {
+    const response = await chat(messages, options);
+    onChunk({ content: response.content, done: true });
+    return response;
   };
-  const chat = vi.fn(chatOverride ?? defaultChat);
   return {
     name: "grok",
     getExecutionProfile: async () => ({
@@ -302,7 +292,7 @@ export function createProvider(
       supportsMaxOutputTokens: true,
     }),
     chat,
-    chatStream: chat,
+    chatStream,
     healthCheck: async () => true,
     tokenCountCapability: {
       capabilityVersion: "c2-test-v1",

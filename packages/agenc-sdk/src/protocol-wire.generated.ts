@@ -37,23 +37,49 @@ export const JSON_RPC_VERSION = "2.0" as const;
  * `project.trust`), resolved to the project root a session there would use.
  * 1.17 adds a bounded routine session preparation handshake.
  * 1.18 adds display attachment events and chunked artifact reads by digest.
+ * 1.19 adds optional session-owned Light mode (deferred tool exposure).
+ * 1.20 adds the optional exact-attempt precondition (`attempt`) to
+ * `session.resolveToolCall`: the review settles only that recorded attempt,
+ * and a mismatch is refused with `EFFECT_REVIEW_STALE`.
+ * 1.21 adds an ephemeral allowlisted envOverrides snapshot to run.start.
+ * 1.22 adds the step_limit child terminal reason for partial task results.
+ * 1.23 adds the no_progress child terminal reason.
+ * 1.24 adds durable child task admission and restart recovery references.
+ * 1.25 adds cooperative workflow pause/resume and its durable control status.
+ * 1.26 adds live workflow stop observations when terminal persistence fails.
+ * 1.27 adds explicit, idempotent continuation of completed verified results.
+ * 1.28 adds requirement_conflict for a failed structured planner report.
+ * 1.29 adds the model_loop child terminal reason.
+ * 1.30 adds authenticated local resident print invocations.
+ * 1.31 adds optional child routing explanations.
+ * 1.32 adds the optional `toolPolicy` on `agent.create`: a fixed tool
+ * allowlist for the session, with an optional frozen permission mode.
+ * 1.33 adds memory-only provider API key replacement for an idle session.
+ * 1.34 adds parent review of descendant effects, an optional effectSessionId
+ * owner selector, and owning-session metadata on pending effect reviews.
+ * 1.35 adds the optional `skillInvocation` on `message.stream`: the model,
+ * effort and allowed-tools of a skill the user invoked by name, for that turn
+ * only. A daemon that accepts it advertises the
+ * `message.stream.skillInvocation` capability; a client sends it only to
+ * such a daemon.
+ * 1.36 adds `elicitation.pending` and the live `elicitation_closed` session
+ * event, which names the closed request by its event id. Both are sent only to
+ * clients that negotiated 1.36, which use them to close elicitation prompts
+ * that are no longer pending.
+ * 1.37 REMOVES the AgenC account sign-in and phone/browser remote pairing:
+ * `auth.login`, `auth.whoami`, `auth.logout` and every `remote.*` method
+ * (`remote.capabilities`, `remote.status`, `remote.start`, `remote.stop`,
+ * `remote.pair.begin`, `remote.pair.refresh`, `remote.pair.cancel`,
+ * `remote.devices`, `remote.pending`, `remote.approve`, `remote.revoke`).
+ * Like 1.15, an older client still negotiates; those calls now answer
+ * `METHOD_NOT_FOUND`. An `initialize` with `remoteControlBridge: true` is
+ * refused with `REMOTE_CONTROL_DISABLED`.
  * Clients that need any of the additive surfaces above must not negotiate an
  * older daemon.
  */
-export const AGENC_DAEMON_PROTOCOL_VERSION = "1.18.0" as const;
+export const AGENC_DAEMON_PROTOCOL_VERSION = "1.37.0" as const;
 
 export const AGENC_DAEMON_METHODS = [
-    "remote.capabilities",
-    "remote.status",
-    "remote.start",
-    "remote.stop",
-    "remote.pair.begin",
-    "remote.pair.refresh",
-    "remote.pair.cancel",
-    "remote.devices",
-    "remote.pending",
-    "remote.approve",
-    "remote.revoke",
     "telegram.capabilities",
     "telegram.status",
     "telegram.configure",
@@ -71,6 +97,10 @@ export const AGENC_DAEMON_METHODS = [
     "telegram.agents.pair.cancel",
     "initialize",
     "request.cancel",
+    "print.invoke",
+    "print.admit",
+    "print.ack",
+    "print.cancel",
     "agent.create",
     "agent.list",
     "agent.attach",
@@ -81,6 +111,8 @@ export const AGENC_DAEMON_METHODS = [
     "run.replay",
     "run.evidence",
     "run.cancel",
+    "run.pause",
+    "run.resume",
     "run.start",
     "routine.capabilities",
     "routine.list",
@@ -126,6 +158,7 @@ export const AGENC_DAEMON_METHODS = [
     "tool.deny",
     "tool.cancel",
     "elicitation.respond",
+    "elicitation.pending",
     "permission.list",
     "project.trustStatus",
     "project.trust",
@@ -139,12 +172,12 @@ export const AGENC_DAEMON_METHODS = [
     "health.stats",
     "daemon.reload",
     "daemon.shutdown",
-    "auth.login",
-    "auth.whoami",
-    "auth.logout",
+    "daemon.shutdownIfIdle",
 ] as const;
 
 export const AGENC_DAEMON_NOTIFICATION_METHODS = [
+    "print.admission",
+    "print.output",
     "routine.updated",
     "routine.session.prepare",
     "commandExec.outputDelta",
@@ -186,13 +219,25 @@ export const AGENC_DAEMON_CLIENT_ENV_KEYS = [
     "AGENC_PROVIDER",
     "AGENC_PROFILE",
     "AGENC_EFFORT_LEVEL",
+    "AGENC_LIGHT_REQUEST",
     "AGENC_AUTONOMOUS",
     "AGENC_MAX_OUTPUT_TOKENS",
     "AGENC_CAPPED_DEFAULT_MAX_OUTPUT_TOKENS",
     "AGENC_MAX_BUDGET_USD",
     "AGENC_MAX_TURNS",
     "AGENC_COORDINATOR_MODE",
+    "AGENC_LEAN_SYSTEM_PROMPT",
+    "AGENC_EXEC_HARD_TIMEOUT",
+    "AGENC_EXEC_WAIT_WHILE_BUSY",
+    "AGENC_DEEPSEEK_SUBSHELL_BACKGROUND_GUARD",
+    "AGENC_EDIT_THEN_RUN",
+    "AGENC_EXEC_OUTPUT_KEEP",
+    "AGENC_READ_RANGE_NOTE",
+    "AGENC_READ_DEDUP",
     "AGENC_STREAM_IDLE_TIMEOUT_MS",
+    "AGENC_STREAM_QUIET_WARNING_MS",
+    // Retired AgenC account switches. Older clients still send them in their
+    // complete snapshot; nothing reads them.
     "AGENC_AUTH_BACKEND",
     "AGENC_AUTH_MANAGED_KEYS_ENABLED",
     "AGENC_ONBOARDING",
@@ -224,6 +269,8 @@ export const AGENC_DAEMON_CLIENT_ENV_KEYS = [
     "AGENC_TRANSACTION_GUARD_TIMEOUT_MS",
     "AGENC_TRANSACTION_GUARD_MAX_DOCKET_BYTES",
     "AGENC_XAI_STORE",
+    "AGENC_SHARED_PREFIX_TAIL",
+    "AGENC_KIMI_CACHE_TTL",
     "AGENC_GROK_CLI",
     "AGENC_GROK_ACP_PERMISSIONS",
     "AGENC_DISABLE_1M_CONTEXT",
@@ -237,12 +284,23 @@ export const AGENC_DAEMON_CLIENT_ENV_KEYS = [
     "AGENC_BLOCKING_LIMIT_OVERRIDE",
     "AGENC_TOKEN_BUDGET_CHECK_INTERVAL",
     "AGENC_FILE_READ_MAX_OUTPUT_TOKENS",
+    "AGENC_SPARSE_LINE_NUMBERS",
     "AGENC_MAX_CONTEXT_TOKENS",
     "AGENC_OPENAI_MAX_OUTPUT_TOKENS",
     "AGENC_OPENAI_CONTEXT_WINDOWS",
     "AGENC_OPENAI_REASONING_REPLAY",
+    "AGENC_OPENAI_TRANSPORT",
+    "AGENC_OPENAI_PRINT_PRECONNECT",
+    "AGENC_OPENAI_TOOL_FORMAT",
+    "AGENC_OPENAI_LIGHT_OUTPUT",
+    "AGENC_PLAN_ACCOUNTING",
+    "AGENC_DEEPSEEK_REASONING_ONLY_REPLAY",
+    "AGENC_DEEPSEEK_WEB_SEARCH",
+    "AGENC_DEEPSEEK_WEB_FETCH",
+    "AGENC_WEB_SEARCH",
     "AGENC_SESSION_ACCESS_TOKEN",
     "AGENC_AFTER_LAST_COMPACT",
+    "AGENC_CACHE_SESSION_TAIL",
     "AGENC_WEBSOCKET_AUTH_FILE_DESCRIPTOR",
     "AGENC_ORGANIZATION_UUID",
     "AGENC_ENABLE_TOKEN_USAGE_ATTACHMENT",
@@ -256,6 +314,7 @@ export const AGENC_DAEMON_CLIENT_ENV_KEYS = [
     "MCP_XAA_IDP_CLIENT_SECRET",
     "AGENC_ENABLE_XAA",
     "AGENC_PLUGIN_GIT_TIMEOUT_MS",
+    "AGENC_DEFER_RARE_TOOLS",
     "MAX_THINKING_TOKENS",
     "ATOMIC_CHAT_BASE_URL",
     "AGENC_AGENT_SDK_CLIENT_APP",
@@ -295,6 +354,9 @@ export const AGENC_DAEMON_CLIENT_ENV_KEYS = [
     "WEB_CUSTOM_ALLOW_ARBITRARY_HEADERS",
     "WEB_CUSTOM_MAX_BODY_KB",
     "WEB_CUSTOM_TIMEOUT_SEC",
+    "AGENC_WEB_SEARCH_ENDPOINT",
+    "AGENC_WEB_SEARCH_KIND",
+    "AGENC_WEB_SEARCH_API_KEY",
     "XAI_API_KEY",
     "GROK_API_KEY",
     "GROK_AUTH_MODE",
@@ -313,6 +375,11 @@ export const AGENC_DAEMON_CLIENT_ENV_KEYS = [
     "OPENROUTER_API_KEY",
     "AGENC_OPENROUTER_HTTP_REFERER",
     "AGENC_OPENROUTER_TITLE",
+    "VENICE_API_KEY",
+    "VENICE_BASE_URL",
+    "ABLIT_KEY",
+    "ABLITERATION_API_KEY",
+    "ABLITERATION_BASE_URL",
     "GROQ_API_KEY",
     "DEEPSEEK_API_KEY",
     "MODEL_API_KEY",
@@ -342,6 +409,7 @@ export const AGENC_DAEMON_CLIENT_ENV_KEYS = [
     "AWS_SESSION_TOKEN",
     "XAI_BASE_URL",
     "GROK_BASE_URL",
+    // Retired with the AgenC account provider; older clients still send it.
     "AGENC_BASE_URL",
     "OPENAI_BASE_URL",
     "OPENAI_API_BASE",
@@ -423,6 +491,38 @@ export interface AgenCDaemonRequestWithParams<Method extends AgenCDaemonMethod, 
     readonly id: RequestId;
     readonly method: Method;
     readonly params: Params;
+}
+
+export interface PrintInvokeParams extends JsonObject {
+    readonly invocationId: string;
+    /** User argv, excluding executable and script. */
+    readonly argv: readonly string[];
+    readonly cwd: string;
+    /** Ephemeral complete ingress snapshot, never journaled or logged. */
+    readonly env: Readonly<Record<string, string>>;
+    readonly caller: {
+        readonly pid: number;
+        readonly stdinIsTTY: boolean;
+        readonly stdoutIsTTY: boolean;
+        readonly stderrIsTTY: boolean;
+    };
+}
+
+export interface PrintAdmitParams extends JsonObject {
+    readonly invocationId: string;
+    readonly challenge: string;
+}
+
+export interface PrintAckParams extends JsonObject {
+    readonly invocationId: string;
+    readonly sequence: number;
+}
+
+export interface PrintCancelParams extends JsonObject {
+    readonly invocationId: string;
+    readonly reason: "signal" | "broken_pipe";
+    readonly signal?: "SIGINT" | "SIGTERM" | "SIGHUP";
+    readonly stream?: "stdout" | "stderr";
 }
 
 export type EmptyParams = Record<string, never>;
@@ -545,6 +645,11 @@ export interface InitializeParams extends JsonObject {
      */
     readonly protocol?: DaemonProtocolInfo;
     readonly clientName?: string;
+    /**
+     * Retired phone remote connector registration. An initialize that sets it
+     * to true is refused with `REMOTE_CONTROL_DISABLED`.
+     */
+    readonly remoteControlBridge?: boolean;
     readonly authCookie?: string;
     readonly capabilities?: JsonObject;
 }
@@ -575,8 +680,60 @@ export type MessageContentBlock = (JsonObject & {
 
 export type MessageContent = string | readonly MessageContentBlock[];
 
+/**
+ * A session's fixed tool allowlist (`agent.create` `toolPolicy`).
+ *
+ * Tools outside `enabledTools` are removed from the model-visible catalog AND
+ * from dispatch by name (a call to one is refused, never run), and are denied
+ * by the bypass-immune permission floor as well. Names are exact dispatch
+ * names: built-ins such as `FileRead`, MCP tools as `mcp.<server>.<tool>`. The
+ * policy is persisted with the agent, so a restored session keeps it, and it
+ * cannot be changed after creation.
+ */
+export interface AgentToolPolicy extends JsonObject {
+    /**
+     * Non-empty, well-formed, without duplicates. Two rules apply:
+     * - Bundled skills (the ones that ship inside the daemon) are offered only
+     *   when named `Skill:<name>` beside `Skill`. `Skill:` entries without
+     *   `Skill` are refused, and `Skill:agenc-marketplace-kit-installer` is
+     *   always refused. The slash commands `/claim`, `/delegate`, `/proof`,
+     *   `/settle` and `/stake` are never available in such a session.
+     * - MCP tools behind deferral are reached only through
+     *   `system.searchTools`, so a policy that defers them (`deferMcpTools: true`,
+     *   or omitted while an `mcp.` tool is listed) must list it too.
+     */
+    readonly enabledTools: readonly string[];
+    /**
+     * The session's permission mode may not become wider than it is at
+     * creation: `allowAllToolsForSession`, a wider `session.setPermissionMode`
+     * and widening `session.permissions.mutateRule` calls are refused.
+     * Narrowing (for example to `plan`) stays allowed.
+     */
+    readonly frozenPermissionMode?: boolean;
+    /**
+     * `false` advertises the allowlisted MCP tools directly instead of behind
+     * `system.searchTools` discovery. Omitted keeps the daemon default (deferred).
+     */
+    readonly deferMcpTools?: boolean;
+    /**
+     * MCP tools (`mcp.<server>.<tool>`, each also in `enabledTools`) that the
+     * client vouches write nothing through Core, so the sandbox does not try to
+     * infer their filesystem targets. It applies only to servers attached to
+     * this session (`session.mcp.addServer`), never to configured or plugin
+     * servers.
+     */
+    readonly noFsWriteTools?: readonly string[];
+}
+
 export interface AgentRuntimeOptionsParams extends JsonObject {
     readonly simpleMode: boolean;
+    /**
+     * Light mode: deferred tool exposure. Instructions, schemas and execution
+     * policy are unchanged. A new agent that omits it starts in the daemon
+     * default (config.toml `light_mode`, else Light); send false for standard.
+     * A resume keeps the mode the session recorded.
+     */
+    readonly lightMode?: boolean;
     /** Omission by an older client is normalized to false. */
     readonly dangerouslyBypassApprovalsAndSandbox?: boolean;
     /**
@@ -587,6 +744,10 @@ export interface AgentRuntimeOptionsParams extends JsonObject {
      * normalized to false.
      */
     readonly nonInteractive?: boolean;
+    /** Skip the completion checklist for an explicit machine-readable output contract. */
+    readonly exactOutput?: boolean;
+    /** Fresh print-run request only; the daemon rechecks eligibility. */
+    readonly relaxedOneShot?: boolean;
     readonly stdinDataMode: boolean;
     readonly remoteMode: boolean;
     readonly remoteMemoryRoot?: string;
@@ -628,6 +789,8 @@ export interface AgentCreateParams extends JsonObject {
     readonly profile?: string;
     /** Absolute explicit config layer selected by the invoking client. */
     readonly configPath?: string;
+    readonly taskTokenBudget?: number;
+    readonly taskMaxCalls?: number;
     /** Additional working directories selected by repeated CLI flags. */
     readonly addDirs?: readonly string[];
     readonly instructions?: string;
@@ -649,8 +812,15 @@ export interface AgentCreateParams extends JsonObject {
      * the daemon must validate it before the first model turn is admitted.
      */
     readonly initialDisplayUserMessage?: string | null;
+    /** Expanded human input for first-turn decisions, before skill/hook transforms. */
+    readonly initialUserPromptText?: string;
     readonly unattendedAllow?: readonly string[];
     readonly unattendedDeny?: readonly string[];
+    /**
+     * Fixed tool allowlist for this session. An older daemon rejects the unknown
+     * param, so a client that needs the restriction fails closed.
+     */
+    readonly toolPolicy?: AgentToolPolicy;
     readonly metadata?: JsonObject;
     /**
      * Session-wide permission mode override for the spawned agent. When
@@ -689,6 +859,8 @@ export interface AgentListParams extends JsonObject {
 }
 
 export interface AgentAttachParams extends JsonObject {
+    /** Collect only the initial print turn; new messages always restore full durability. */
+    readonly oneShotOutput?: boolean;
     readonly agentId: string;
     readonly clientId?: string;
 }
@@ -732,6 +904,22 @@ export interface RunCancelParams extends JsonObject {
     readonly reason?: string;
 }
 
+export interface RunPauseParams extends JsonObject {
+    readonly runId: string;
+    /** Caller-generated idempotency key, 1..128 identifier characters. */
+    readonly requestId: string;
+}
+
+export interface RunResumeParams extends JsonObject {
+    readonly runId: string;
+    /** Exact durable suspension event being resumed, not a later pause. */
+    readonly suspensionId: string;
+    /** Filtered credential snapshot. Never persisted in control evidence. */
+    readonly envOverrides?: {
+        readonly [key: string]: string;
+    };
+}
+
 /** One required verification command for a verified-change workflow run. */
 export interface RunStartVerificationCommand extends JsonObject {
     readonly label: string;
@@ -739,8 +927,24 @@ export interface RunStartVerificationCommand extends JsonObject {
 }
 
 export interface RunStartParams extends JsonObject {
+    /** New iteration from a completed result. Requires explicit cost and deadline. */
+    readonly continuation?: {
+        readonly sourceRunId: string;
+        readonly requestId: string;
+    };
+    /** Ephemeral client credential snapshot. Never persisted in the workflow spec. */
+    readonly envOverrides?: {
+        readonly [key: string]: string;
+    };
     /** The engineering goal / issue text driving the change. */
     readonly goal: string;
+    /**
+     * Run the Goal and all of its child sessions in Light mode (true) or
+     * standard mode (false). Omitted: a new Goal takes the daemon default
+     * (config.toml `light_mode`, else Light) and a continuation keeps its
+     * source Goal's mode.
+     */
+    readonly lightMode?: boolean;
     /** Absolute directory inside the target git repository (daemon cwd default). */
     readonly cwd?: string;
     readonly model?: string;
@@ -890,6 +1094,7 @@ export interface SessionCancelTurnParams extends JsonObject {
  */
 export interface SessionResolveToolCallLegacyParams extends JsonObject {
     readonly sessionId: string;
+    readonly effectSessionId?: string;
     /** When omitted, review every eligible legacy effect in the session. */
     readonly toolCallId?: string;
     readonly reviewer?: string;
@@ -897,17 +1102,37 @@ export interface SessionResolveToolCallLegacyParams extends JsonObject {
     readonly evidenceRef?: never;
     readonly evidenceSha256?: never;
     readonly attestation?: never;
+    readonly attempt?: never;
+}
+
+/**
+ * The exact recorded attempt a reviewer saw (protocol 1.20). Several attempts
+ * can share one tool call id, so a client that shows a recorded call sends
+ * the effect's `runId` and `stepId` and the canonical `effect_unknown_outcome`
+ * event id and journal sequence. The daemon settles that record only, and
+ * refuses a mismatch with `EFFECT_REVIEW_STALE` before appending a review.
+ * Without it, the daemon keeps the earlier rule: the pending attempt for the
+ * call id.
+ */
+export interface SessionResolveToolCallAttempt extends JsonObject {
+    readonly runId: string;
+    readonly stepId: string;
+    readonly unknownEventId: string;
+    readonly unknownSequence: number;
 }
 
 /** Evidence-bearing resolution required for every durable effect record. */
 export interface SessionResolveToolCallEvidenceParams extends JsonObject {
     readonly sessionId: string;
+    /** Canonical owner, restricted to this attached session's descendant tree. */
+    readonly effectSessionId?: string;
     readonly toolCallId: string;
     readonly disposition: "confirmed_committed" | "confirmed_no_effect" | "remains_unknown";
     readonly evidenceRef: string;
     readonly evidenceSha256: string;
     readonly reviewer?: string;
     readonly attestation?: never;
+    readonly attempt?: SessionResolveToolCallAttempt;
 }
 
 /**
@@ -918,12 +1143,14 @@ export interface SessionResolveToolCallEvidenceParams extends JsonObject {
  */
 export interface SessionResolveToolCallAttestationParams extends JsonObject {
     readonly sessionId: string;
+    readonly effectSessionId?: string;
     readonly toolCallId: string;
     readonly disposition: "confirmed_committed" | "confirmed_no_effect" | "remains_unknown";
     readonly attestation: "operator";
     readonly reviewer?: string;
     readonly evidenceRef?: never;
     readonly evidenceSha256?: never;
+    readonly attempt?: SessionResolveToolCallAttempt;
 }
 
 /**
@@ -983,7 +1210,34 @@ export interface MessageSendParams extends JsonObject {
     readonly metadata?: JsonObject;
 }
 
+/**
+ * Frontmatter settings of a skill the user invoked by name, for the one turn
+ * the message starts. The daemon checks each against the session (the model
+ * against the session provider's catalog and the managed model allowlist, the
+ * effort against that model, the grants against managed policy) and refuses
+ * the message when one does not apply. Nothing is kept for later turns.
+ */
+export interface MessageSkillInvocation extends JsonObject {
+    /** Invoked skill name, used in errors and warnings. */
+    readonly name: string;
+    /**
+     * Where the skill was loaded from. A durable resume of the turn checks the
+     * daemon's skill registry still has that skill there, unchanged.
+     */
+    readonly source?: "userSettings" | "projectSettings" | "localSettings" | "policySettings" | "flagSettings" | "plugin" | "bundled" | "mcp";
+    /** Model on the session's provider for this turn. */
+    readonly model?: string;
+    /** Reasoning effort for this turn. */
+    readonly effort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "none";
+    /** Permission allow rules (`/permissions` syntax) for this turn's tool calls. */
+    readonly allowedTools?: readonly string[];
+}
+
 export interface MessageStreamParams extends MessageSendParams {
+    /** Explicit output contract for this turn, including headless continuation. */
+    readonly exactOutput?: boolean;
+    /** Settings of the skill the user started this turn with. */
+    readonly skillInvocation?: MessageSkillInvocation;
     readonly streamId?: string;
 }
 
@@ -1065,11 +1319,17 @@ export interface ToolCancelParams extends JsonObject {
 }
 
 export interface ElicitationRespondParams extends JsonObject {
+    /** Exact request occurrence. Required from clients using elicitation.pending. */
+    readonly requestEventId?: string;
     readonly sessionId: string;
     readonly requestId: RequestId;
     readonly kind: "request_user_input" | "mcp";
     readonly serverName?: string;
     readonly response: JsonObject;
+}
+
+export interface ElicitationPendingParams extends JsonObject {
+    readonly sessionId: string;
 }
 
 export interface PermissionListParams extends JsonObject {
@@ -1151,7 +1411,25 @@ export interface DaemonShutdownParams extends JsonObject {
     readonly instanceId: string;
 }
 
-export type AgenCDaemonRequest = AgenCDaemonRequestWithParams<"telegram.capabilities" | "telegram.status" | "telegram.configure" | "telegram.start" | "telegram.stop" | "telegram.revoke", JsonObject> | AgenCDaemonRequestWithParams<"telegram.agents.list" | "telegram.agents.create" | "telegram.agents.update" | "telegram.agents.start" | "telegram.agents.stop" | "telegram.agents.remove" | "telegram.agents.pair.begin" | "telegram.agents.pair.confirm" | "telegram.agents.pair.cancel", JsonObject> | AgenCDaemonRequestWithParams<"remote.capabilities" | "remote.status" | "remote.start" | "remote.stop" | "remote.pair.begin" | "remote.pair.refresh" | "remote.pair.cancel" | "remote.devices" | "remote.pending" | "remote.approve" | "remote.revoke", JsonObject> | AgenCDaemonRequestWithoutParams<"routine.capabilities"> | AgenCDaemonRequestWithoutParams<"routine.list"> | AgenCDaemonRequestWithParams<"routine.get", RoutineIdParams> | AgenCDaemonRequestWithParams<"routine.create", RoutineCreateParams> | AgenCDaemonRequestWithParams<"routine.update", RoutineUpdateParams> | AgenCDaemonRequestWithParams<"routine.delete", RoutineDeleteParams> | AgenCDaemonRequestWithParams<"routine.run", RoutineRunParams> | AgenCDaemonRequestWithParams<"routine.runs", RoutineRunsParams> | AgenCDaemonRequestWithParams<"routine.cancel", RoutineCancelParams> | AgenCDaemonRequestWithParams<"routine.session.prepare.respond", RoutineSessionPrepareResponse> | AgenCDaemonRequestWithParams<"initialize", InitializeParams> | AgenCDaemonRequestWithParams<"request.cancel", RequestCancelParams> | AgenCDaemonRequestWithParams<"agent.create", AgentCreateParams> | AgenCDaemonRequestWithParams<"agent.list", AgentListParams> | AgenCDaemonRequestWithParams<"agent.attach", AgentAttachParams> | AgenCDaemonRequestWithParams<"agent.stop", AgentStopParams> | AgenCDaemonRequestWithParams<"agent.logs", AgentLogsParams> | AgenCDaemonRequestWithParams<"run.status", RunStatusParams> | AgenCDaemonRequestWithParams<"run.result", RunResultParams> | AgenCDaemonRequestWithParams<"run.replay", RunReplayParams> | AgenCDaemonRequestWithParams<"run.evidence", RunEvidenceParams> | AgenCDaemonRequestWithParams<"run.cancel", RunCancelParams> | AgenCDaemonRequestWithParams<"run.start", RunStartParams> | AgenCDaemonRequestWithParams<"csvJob.review.list", CsvJobReviewListParams> | AgenCDaemonRequestWithParams<"csvJob.review.show", CsvJobReviewShowParams> | AgenCDaemonRequestWithParams<"csvJob.review.resolve", CsvJobReviewResolveParams> | AgenCDaemonRequestWithParams<"session.create", SessionCreateParams> | AgenCDaemonRequestWithParams<"session.list", SessionListParams> | AgenCDaemonRequestWithParams<"session.attach", SessionAttachParams> | AgenCDaemonRequestWithParams<"session.detach", SessionDetachParams> | AgenCDaemonRequestWithParams<"session.terminate", SessionTerminateParams> | AgenCDaemonRequestWithParams<"session.clear", SessionClearParams> | AgenCDaemonRequestWithParams<"session.snapshot", SessionSnapshotParams> | AgenCDaemonRequestWithParams<"session.processes.list", SessionProcessesListParams> | AgenCDaemonRequestWithParams<"session.processes.stop", SessionProcessesStopParams> | AgenCDaemonRequestWithParams<"session.goal", SessionGoalParams> | AgenCDaemonRequestWithParams<"session.transcript", SessionTranscriptParams> | AgenCDaemonRequestWithParams<"session.transcript.v2", SessionTranscriptV2Params> | AgenCDaemonRequestWithParams<"session.artifact.read", SessionArtifactReadParams> | AgenCDaemonRequestWithParams<"session.cancelTurn", SessionCancelTurnParams> | AgenCDaemonRequestWithParams<"session.resolveToolCall", SessionResolveToolCallParams> | AgenCDaemonRequestWithParams<"session.mcp.status", SessionMcpStatusParams> | AgenCDaemonRequestWithParams<"session.mcp.addServer", SessionMcpAddServerParams> | AgenCDaemonRequestWithParams<"plugin.settings.get", PluginSettingsParams> | AgenCDaemonRequestWithParams<"plugin.settings.set", PluginSettingsSetParams> | AgenCDaemonRequestWithParams<"plugin.settings.reset", PluginSettingsParams> | AgenCDaemonRequestWithParams<"message.send", MessageSendParams> | AgenCDaemonRequestWithParams<"message.stream", MessageStreamParams> | AgenCDaemonRequestWithParams<"thread/realtime/start", ThreadRealtimeStartParams> | AgenCDaemonRequestWithParams<"thread/realtime/appendAudio", ThreadRealtimeAppendAudioParams> | AgenCDaemonRequestWithParams<"thread/realtime/appendText", ThreadRealtimeAppendTextParams> | AgenCDaemonRequestWithParams<"thread/realtime/stop", ThreadRealtimeStopParams> | AgenCDaemonRequestWithoutParams<"thread/realtime/listVoices"> | AgenCDaemonRequestWithParams<"tool.approve", ToolApproveParams> | AgenCDaemonRequestWithParams<"tool.deny", ToolDenyParams> | AgenCDaemonRequestWithParams<"tool.cancel", ToolCancelParams> | AgenCDaemonRequestWithParams<"elicitation.respond", ElicitationRespondParams> | AgenCDaemonRequestWithParams<"permission.list", PermissionListParams> | AgenCDaemonRequestWithParams<"project.trustStatus", ProjectTrustStatusParams> | AgenCDaemonRequestWithParams<"project.trust", ProjectTrustParams> | AgenCDaemonRequestWithParams<"fs.fuzzy_search", FuzzyFileSearchParams> | AgenCDaemonRequestWithParams<"commandExec.start", CommandExecStartParams> | AgenCDaemonRequestWithParams<"commandExec.write", CommandExecWriteParams> | AgenCDaemonRequestWithParams<"commandExec.resize", CommandExecResizeParams> | AgenCDaemonRequestWithParams<"commandExec.terminate", CommandExecTerminateParams> | AgenCDaemonRequestWithoutParams<"health.ping"> | AgenCDaemonRequestWithoutParams<"health.ready"> | AgenCDaemonRequestWithoutParams<"health.stats"> | AgenCDaemonRequestWithoutParams<"daemon.reload"> | AgenCDaemonRequestWithParams<"daemon.shutdown", DaemonShutdownParams> | AgenCDaemonRequestWithoutParams<"auth.login"> | AgenCDaemonRequestWithoutParams<"auth.whoami"> | AgenCDaemonRequestWithoutParams<"auth.logout">;
+export interface DaemonShutdownIfIdleParams extends JsonObject {
+    readonly instanceId: string;
+    /**
+     * Attachments of the client that asked for the restart and follows it (a
+     * TUI updating itself). Each must belong to `requesterAgentId`'s
+     * conversation; every other attachment counts as a client.
+     */
+    readonly exemptAttachmentIds?: readonly string[];
+    readonly requesterAgentId?: string;
+}
+
+export type AgenCDaemonRequest = AgenCDaemonRequestWithParams<"print.invoke", PrintInvokeParams> | AgenCDaemonRequestWithParams<"print.admit", PrintAdmitParams> | AgenCDaemonRequestWithParams<"print.ack", PrintAckParams> | AgenCDaemonRequestWithParams<"print.cancel", PrintCancelParams> | AgenCDaemonRequestWithParams<"telegram.capabilities" | "telegram.status" | "telegram.configure" | "telegram.start" | "telegram.stop" | "telegram.revoke", JsonObject> | AgenCDaemonRequestWithParams<"telegram.agents.list" | "telegram.agents.create" | "telegram.agents.update" | "telegram.agents.start" | "telegram.agents.stop" | "telegram.agents.remove" | "telegram.agents.pair.begin" | "telegram.agents.pair.confirm" | "telegram.agents.pair.cancel", JsonObject> | AgenCDaemonRequestWithoutParams<"routine.capabilities"> | AgenCDaemonRequestWithoutParams<"routine.list"> | AgenCDaemonRequestWithParams<"routine.get", RoutineIdParams> | AgenCDaemonRequestWithParams<"routine.create", RoutineCreateParams> | AgenCDaemonRequestWithParams<"routine.update", RoutineUpdateParams> | AgenCDaemonRequestWithParams<"routine.delete", RoutineDeleteParams> | AgenCDaemonRequestWithParams<"routine.run", RoutineRunParams> | AgenCDaemonRequestWithParams<"routine.runs", RoutineRunsParams> | AgenCDaemonRequestWithParams<"routine.cancel", RoutineCancelParams> | AgenCDaemonRequestWithParams<"routine.session.prepare.respond", RoutineSessionPrepareResponse> | AgenCDaemonRequestWithParams<"initialize", InitializeParams> | AgenCDaemonRequestWithParams<"request.cancel", RequestCancelParams> | AgenCDaemonRequestWithParams<"agent.create", AgentCreateParams> | AgenCDaemonRequestWithParams<"agent.list", AgentListParams> | AgenCDaemonRequestWithParams<"agent.attach", AgentAttachParams> | AgenCDaemonRequestWithParams<"agent.stop", AgentStopParams> | AgenCDaemonRequestWithParams<"agent.logs", AgentLogsParams> | AgenCDaemonRequestWithParams<"run.status", RunStatusParams> | AgenCDaemonRequestWithParams<"run.result", RunResultParams> | AgenCDaemonRequestWithParams<"run.replay", RunReplayParams> | AgenCDaemonRequestWithParams<"run.evidence", RunEvidenceParams> | AgenCDaemonRequestWithParams<"run.cancel", RunCancelParams> | AgenCDaemonRequestWithParams<"run.pause", RunPauseParams> | AgenCDaemonRequestWithParams<"run.resume", RunResumeParams> | AgenCDaemonRequestWithParams<"run.start", RunStartParams> | AgenCDaemonRequestWithParams<"csvJob.review.list", CsvJobReviewListParams> | AgenCDaemonRequestWithParams<"csvJob.review.show", CsvJobReviewShowParams> | AgenCDaemonRequestWithParams<"csvJob.review.resolve", CsvJobReviewResolveParams> | AgenCDaemonRequestWithParams<"session.create", SessionCreateParams> | AgenCDaemonRequestWithParams<"session.list", SessionListParams> | AgenCDaemonRequestWithParams<"session.attach", SessionAttachParams> | AgenCDaemonRequestWithParams<"session.detach", SessionDetachParams> | AgenCDaemonRequestWithParams<"session.terminate", SessionTerminateParams> | AgenCDaemonRequestWithParams<"session.clear", SessionClearParams> | AgenCDaemonRequestWithParams<"session.snapshot", SessionSnapshotParams> | AgenCDaemonRequestWithParams<"session.processes.list", SessionProcessesListParams> | AgenCDaemonRequestWithParams<"session.processes.stop", SessionProcessesStopParams> | AgenCDaemonRequestWithParams<"session.goal", SessionGoalParams> | AgenCDaemonRequestWithParams<"session.transcript", SessionTranscriptParams> | AgenCDaemonRequestWithParams<"session.transcript.v2", SessionTranscriptV2Params> | AgenCDaemonRequestWithParams<"session.artifact.read", SessionArtifactReadParams> | AgenCDaemonRequestWithParams<"session.cancelTurn", SessionCancelTurnParams> | AgenCDaemonRequestWithParams<"session.resolveToolCall", SessionResolveToolCallParams> | AgenCDaemonRequestWithParams<"session.mcp.status", SessionMcpStatusParams> | AgenCDaemonRequestWithParams<"session.mcp.addServer", SessionMcpAddServerParams> | AgenCDaemonRequestWithParams<"plugin.settings.get", PluginSettingsParams> | AgenCDaemonRequestWithParams<"plugin.settings.set", PluginSettingsSetParams> | AgenCDaemonRequestWithParams<"plugin.settings.reset", PluginSettingsParams> | AgenCDaemonRequestWithParams<"message.send", MessageSendParams> | AgenCDaemonRequestWithParams<"message.stream", MessageStreamParams> | AgenCDaemonRequestWithParams<"thread/realtime/start", ThreadRealtimeStartParams> | AgenCDaemonRequestWithParams<"thread/realtime/appendAudio", ThreadRealtimeAppendAudioParams> | AgenCDaemonRequestWithParams<"thread/realtime/appendText", ThreadRealtimeAppendTextParams> | AgenCDaemonRequestWithParams<"thread/realtime/stop", ThreadRealtimeStopParams> | AgenCDaemonRequestWithoutParams<"thread/realtime/listVoices"> | AgenCDaemonRequestWithParams<"tool.approve", ToolApproveParams> | AgenCDaemonRequestWithParams<"tool.deny", ToolDenyParams> | AgenCDaemonRequestWithParams<"tool.cancel", ToolCancelParams> | AgenCDaemonRequestWithParams<"elicitation.respond", ElicitationRespondParams> | AgenCDaemonRequestWithParams<"elicitation.pending", ElicitationPendingParams> | AgenCDaemonRequestWithParams<"permission.list", PermissionListParams> | AgenCDaemonRequestWithParams<"project.trustStatus", ProjectTrustStatusParams> | AgenCDaemonRequestWithParams<"project.trust", ProjectTrustParams> | AgenCDaemonRequestWithParams<"fs.fuzzy_search", FuzzyFileSearchParams> | AgenCDaemonRequestWithParams<"commandExec.start", CommandExecStartParams> | AgenCDaemonRequestWithParams<"commandExec.write", CommandExecWriteParams> | AgenCDaemonRequestWithParams<"commandExec.resize", CommandExecResizeParams> | AgenCDaemonRequestWithParams<"commandExec.terminate", CommandExecTerminateParams> | AgenCDaemonRequestWithoutParams<"health.ping"> | AgenCDaemonRequestWithoutParams<"health.ready"> | AgenCDaemonRequestWithoutParams<"health.stats"> | AgenCDaemonRequestWithoutParams<"daemon.reload"> | AgenCDaemonRequestWithParams<"daemon.shutdown", DaemonShutdownParams> | AgenCDaemonRequestWithParams<"daemon.shutdownIfIdle", DaemonShutdownIfIdleParams>;
+
+export type PrintInvokeResult = {
+    readonly kind: "fallback";
+} | {
+    readonly kind: "exit";
+    readonly exitCode: number;
+};
 
 export const AGENC_DAEMON_METHOD_CAPABILITIES_KEY = "daemon.methods" as const;
 
@@ -1166,6 +1444,7 @@ export const AGENC_DAEMON_INTERNAL_METHODS = [
     "session.previewFileRewind",
     "session.rewindFilesToMessage",
     "session.shell.execute",
+    "session.setProviderKey",
     "session.setModel",
     "session.setPermissionMode",
     "session.permissions.mutateRule",
@@ -1176,6 +1455,7 @@ export const AGENC_DAEMON_INTERNAL_METHODS = [
     "session.mcp.reconnectServer",
     "session.mcp.enableServer",
     "session.mcp.disableServer",
+    "session.mcp.removeServer",
 ] as const;
 
 export type AgenCDaemonInternalMethod = (typeof AGENC_DAEMON_INTERNAL_METHODS)[number];
@@ -1189,9 +1469,30 @@ export type AgenCDaemonMethodCapabilities = JsonObject & {
 /** A session authority may carry its in-flight toolCallId; that write answers during the turn. */
 export const AGENC_ROUTINE_SESSION_AUTHORITY_CAPABILITY = "routine.sessionAuthority.v1" as const;
 
+export const AGENC_WORKFLOW_CONTINUATION_CAPABILITY = "workflow.continuation.v1" as const;
+
+export const AGENC_RUN_START_LIGHT_MODE_CAPABILITY = "run.start.lightMode" as const;
+
+/** Optional per-session response-detail mutation on session.applyConfig. */
+export const AGENC_SESSION_APPLY_CONFIG_MODEL_VERBOSITY_CAPABILITY = "session.applyConfig.modelVerbosity" as const;
+
+/** session.applyConfig accepts reasoningEffort null: the session follows its model's default. */
+export const AGENC_SESSION_APPLY_CONFIG_REASONING_EFFORT_CLEAR_CAPABILITY = "session.applyConfig.reasoningEffortClear" as const;
+
+/**
+ * `message.stream` accepts `skillInvocation` (protocol 1.35): a daemon without
+ * it refuses the whole request when the field is present.
+ */
+export const AGENC_MESSAGE_STREAM_SKILL_INVOCATION_CAPABILITY = "message.stream.skillInvocation" as const;
+
 export type AgenCDaemonServerCapabilities = JsonObject & {
     readonly [AGENC_DAEMON_METHOD_CAPABILITIES_KEY]: AgenCDaemonMethodCapabilities;
     readonly [AGENC_ROUTINE_SESSION_AUTHORITY_CAPABILITY]?: true;
+    readonly [AGENC_WORKFLOW_CONTINUATION_CAPABILITY]?: true;
+    readonly [AGENC_RUN_START_LIGHT_MODE_CAPABILITY]?: true;
+    readonly [AGENC_SESSION_APPLY_CONFIG_MODEL_VERBOSITY_CAPABILITY]?: true;
+    readonly [AGENC_SESSION_APPLY_CONFIG_REASONING_EFFORT_CLEAR_CAPABILITY]?: true;
+    readonly [AGENC_MESSAGE_STREAM_SKILL_INVOCATION_CAPABILITY]?: true;
 };
 
 export interface DaemonInstanceIdentity extends JsonObject {
@@ -1426,6 +1727,13 @@ export interface PendingToolApproval extends JsonObject {
     readonly toolName: string;
     readonly input?: JsonObject;
     readonly turnId?: string;
+    /**
+     * What the request asks for, as its `event.permission_request` lists it:
+     * `tool.use`, plus `run_without_sandbox`, `mcp_no_fs_writes` or
+     * `single_call` when they apply. Clients say from it what a session grant
+     * covers. Absent from daemons that predate it.
+     */
+    readonly permissions?: readonly string[];
     readonly reason?: string;
     readonly planContent?: string;
     readonly planFilePath?: string;
@@ -1465,6 +1773,7 @@ export interface RunAdmissionSummary extends JsonObject {
     readonly reservedCostUsd: number;
     readonly actualTokens: number;
     readonly actualCostUsd: number;
+    readonly costEstimated?: boolean;
     readonly unpricedActualReservationCount: number;
     readonly allocationCount: number;
     readonly usedTokens: number;
@@ -1487,6 +1796,12 @@ export interface RunStateSource extends JsonObject {
 
 export type RunWorkflowStepStatus = "pending" | "running" | "committed" | "failed" | "cancelled" | "unknown_outcome" | "blocked";
 
+export interface RunWorkflowProviderWait extends JsonObject {
+    readonly cause: "provider_outage_wait" | "provider_rate_limited";
+    readonly message: string;
+    readonly retryAt?: string;
+}
+
 /** JSON-serializable mirror of a workflow step's content-addressed artifact. */
 export interface RunWorkflowArtifactPointer extends JsonObject {
     readonly step: {
@@ -1505,9 +1820,82 @@ export interface RunWorkflowStatusStep extends JsonObject {
     readonly stepId: string;
     readonly stage: string;
     readonly status: RunWorkflowStepStatus;
+    /** Live provider retry wait; omitted when the call proceeds or the step ends. */
+    readonly providerWait?: RunWorkflowProviderWait;
     readonly attempts: number;
     readonly verdict?: string;
     readonly artifacts?: readonly RunWorkflowArtifactPointer[];
+}
+
+/** Authoritative workflow control state. A pause is not a terminal result. */
+export interface RunWorkflowControlState extends JsonObject {
+    readonly runId: string;
+    readonly state: "running" | "pause_requested" | "paused" | "terminal";
+    readonly requestId?: string;
+    readonly suspensionId?: string;
+    readonly requestedAt?: string;
+    readonly pausedAt?: string;
+    /** Active stage that must settle before a requested pause can take effect. */
+    readonly afterStage?: string;
+}
+
+/**
+ * A live daemon observation, not a persisted terminal result. The execution
+ * has stopped, so clients must stop spinners and disable workflow controls,
+ * while retaining durable run tracking for recovery and result inspection.
+ * A recovered durable terminal supersedes this observation.
+ */
+export interface RunWorkflowRuntimeFailure extends JsonObject {
+    readonly state: "stopped";
+    readonly reason: "terminal_persistence_failed";
+    readonly observedAt: string;
+    readonly message: string;
+    readonly worktree?: {
+        readonly path: string;
+        readonly branch: string;
+    };
+    /** Last canonical usage observed before shutdown, omitted when unavailable. */
+    readonly usage?: {
+        readonly inputTokens: number;
+        readonly outputTokens: number;
+        readonly totalTokens: number;
+        readonly costUsd: number;
+        readonly costEstimated?: boolean;
+    };
+}
+
+/** Immutable provenance pinned by Core, never supplied as a git revision by a client. */
+export interface RunWorkflowContinuation extends JsonObject {
+    readonly sourceRunId: string;
+    readonly sourceSpecDigest: string;
+    readonly sourceBaseCommit: string;
+    readonly sourceHeadCommit: string;
+    readonly sourceTreeHash: string;
+    readonly sourcePatchDigest: string;
+    readonly sourceSealDigest: string;
+    readonly seriesRootRunId: string;
+    readonly requestId: string;
+    readonly requestDigest: string;
+    /** Earlier iteration spend, including the source. Null remains unknown. */
+    readonly previousCostUsd: number | null;
+    readonly previousCostEstimated?: boolean;
+    readonly sourceUsage: {
+        readonly inputTokens: number;
+        readonly outputTokens: number;
+        readonly totalTokens: number;
+        readonly costUsd: number;
+        readonly costKnown?: boolean;
+        readonly costEstimated?: boolean;
+    } | null;
+}
+
+/** Recorded source for the Continue form. Core revalidates its Git snapshot at intake. */
+export interface RunWorkflowCompletedResult extends JsonObject {
+    readonly headCommit: string;
+    readonly specDigest: string;
+    readonly baseCommit: string;
+    readonly cumulativeCostUsd: number | null;
+    readonly cumulativeCostEstimated?: boolean;
 }
 
 /** Live runtime modes, declared as a pure wire union for SDK generation. */
@@ -1520,11 +1908,18 @@ export type RunEffectivePermissionMode = "default" | "acceptEdits" | "plan" | "b
  */
 export interface RunWorkflowStatus extends JsonObject {
     readonly steps: readonly RunWorkflowStatusStep[];
+    /** Frozen at intake and available after recovery. */
+    readonly lightMode?: boolean;
+    /** Absent on daemons without durable workflow controls. */
+    readonly control?: RunWorkflowControlState;
+    readonly runtimeFailure?: RunWorkflowRuntimeFailure;
+    readonly continuationOf?: RunWorkflowContinuation;
+    readonly completedResult?: RunWorkflowCompletedResult;
     /** Mode requested in the frozen workflow spec; does not establish live authority. */
     readonly requestedPermissionMode?: RunStartParams["permissionMode"];
     /** Actual mode observed from the owning live session; absent when unavailable. */
     readonly effectivePermissionMode?: RunEffectivePermissionMode;
-    /** Present when the run terminated with a frozen workflow stop reason. */
+    /** Present when the run terminated with a workflow stop reason. Protocol 1.28 adds requirement_conflict for a failed planner report. */
     readonly stopReason?: string;
 }
 
@@ -1534,7 +1929,7 @@ export interface RunStatusResult extends JsonObject {
     readonly status: string;
     /** Terminal is true only for the current lifecycle epoch. */
     readonly terminal: boolean;
-    readonly statusSource: "run_terminal_result" | "run_lifecycle_epoch" | "agent_run" | "admission_state";
+    readonly statusSource: "runtime_observation" | "run_terminal_result" | "run_lifecycle_epoch" | "agent_run" | "admission_state";
     readonly durableRun?: RunDurableRecord;
     readonly admission: RunAdmissionSummary;
     readonly source: RunStateSource;
@@ -1549,8 +1944,10 @@ export interface RunUsageTotals extends JsonObject {
     readonly outputTokens: number;
     readonly totalTokens: number;
     readonly costUsd: number;
-    /** False when historical coverage or model pricing is incomplete. */
+    /** False when cost accounting does not cover the reported usage. */
     readonly costKnown?: boolean;
+    /** True when cost includes conservative fallback rates. */
+    readonly costEstimated?: boolean;
 }
 
 /** Terminal output committed by M4 and readable after disconnect/restart. */
@@ -1734,6 +2131,10 @@ export interface RunCancelResult extends JsonObject {
     readonly voidedHolds: number;
 }
 
+export type RunPauseResult = RunWorkflowControlState;
+
+export type RunResumeResult = RunWorkflowControlState;
+
 /** Dirty-state summary of the user's checkout captured at workflow intake. */
 export interface RunStartBaseDirty extends JsonObject {
     readonly dirty: boolean;
@@ -1741,7 +2142,11 @@ export interface RunStartBaseDirty extends JsonObject {
 }
 
 export interface RunStartResult extends JsonObject {
+    /** True when the exact continuation request already owns this run and budget. */
+    readonly replayed?: boolean;
+    readonly continuationOf?: RunWorkflowContinuation;
     readonly runId: string;
+    readonly lightMode?: boolean;
     /** Canonical digest of the frozen WorkflowSpec (the spec's durable identity). */
     readonly specDigest: string;
     /** Exact base commit recorded before any work began. */
@@ -1971,7 +2376,7 @@ export interface SessionClearResult extends JsonObject {
 export interface ChildTerminalOutcomeWire extends JsonObject {
     readonly provider: string;
     readonly model: string;
-    readonly reason: "completed" | "insufficient_funds" | "rate_limited" | "provider_unavailable" | "timeout" | "auth_required" | "model_unavailable" | "context_insufficient" | "tool_protocol_unreliable" | "model_refused" | "parent_cancelled" | "policy_revoked" | "resume_blocked" | "cost_cap_reached" | "effect_outcome_unknown" | "consent_denied" | "consent_unavailable";
+    readonly reason: "completed" | "insufficient_funds" | "rate_limited" | "provider_unavailable" | "step_limit" | "no_progress" | "timeout" | "auth_required" | "model_unavailable" | "context_insufficient" | "tool_protocol_unreliable" | "model_refused" | "parent_cancelled" | "policy_revoked" | "resume_blocked" | "cost_cap_reached" | "effect_outcome_unknown" | "consent_denied" | "consent_unavailable" | "model_loop";
     readonly retryable: boolean;
     readonly retryAfterMs?: number;
     readonly dispatch: "not_sent" | "sent" | "unknown";
@@ -2014,8 +2419,9 @@ export interface SessionSnapshotResult extends JsonObject {
         readonly outputTokens: number;
         readonly totalTokens: number;
         readonly costUsd: number;
-        /** False when historical coverage or model pricing is incomplete. */
+        /** False when cost accounting does not cover the reported usage. */
         readonly costKnown?: boolean;
+        readonly costEstimated?: boolean;
     };
     /** Cumulative cache metrics across API calls this session. */
     readonly cacheStats: {
@@ -2041,6 +2447,14 @@ export interface SessionSnapshotResult extends JsonObject {
         readonly windowTokens: number;
         /** Daemon-owned capacity after effective-model and compaction-window policy. */
         readonly effectiveWindowTokens?: number;
+        /** The prepared main request's input pressure, including image accounting. */
+        readonly compactionInputTokens?: number;
+        /** Same effective denominator used by the pre-request compaction gate. */
+        readonly compactionWindowTokens?: number;
+        /** Exact configured trigger in the same input-token accounting scale. */
+        readonly compactionThresholdTokens?: number;
+        /** Reported separately; never subtracted from the window denominator. */
+        readonly compactionReservedOutputTokens?: number;
         readonly messageTokens: number;
         readonly systemPromptTokens: number;
         /** Always-loaded built-in tool schemas. */
@@ -2085,6 +2499,23 @@ export interface SessionGoalBudget extends JsonObject {
     readonly deadlineAt?: string;
 }
 
+export interface SessionGoalFileIdentity extends JsonObject {
+    readonly kind: "file" | "symlink";
+    readonly mode: number;
+    readonly sha256: string;
+}
+
+export interface SessionGoalBaselineFile extends JsonObject {
+    readonly path: string;
+    readonly identity: SessionGoalFileIdentity | null;
+}
+
+export interface SessionGoalWorkingTreeBaseline extends JsonObject {
+    readonly version: 1 | 2;
+    readonly trackedChanges: SessionGoalBaselineFile[];
+    readonly untrackedFiles: SessionGoalBaselineFile[];
+}
+
 export interface SessionGoalVerdict extends JsonObject {
     readonly verdict: "met" | "not_met" | "impossible" | "blocked" | "verification_failed";
     readonly reason: string;
@@ -2105,6 +2536,7 @@ export interface SessionGoalSnapshot extends JsonObject {
     readonly startedAt: string;
     readonly startCostUsd: number;
     readonly baseCommit?: string;
+    readonly worktreeBaseline?: SessionGoalWorkingTreeBaseline;
     readonly lastVerdict?: SessionGoalVerdict;
     readonly pauseReason?: string;
 }
@@ -2131,11 +2563,28 @@ export interface SessionTranscriptResult extends JsonObject {
     readonly messages: readonly SessionTranscriptMessage[];
 }
 
+export interface PendingEffectReview extends JsonObject {
+    readonly sessionId?: string;
+    /** False for a descendant's review: its parent can still take prompts. */
+    readonly blocksSession?: boolean;
+    readonly callId: string;
+    readonly toolName: string;
+    readonly description: string;
+    readonly error: string;
+}
+
 export interface SessionTranscriptV2Message extends JsonObject {
+    /** Runtime user event ID shared with the file checkpoint and history. */
+    readonly canonicalUserMessageId?: string;
     readonly messageId: string;
     readonly commitEventId: string;
     readonly role: "user" | "assistant";
     readonly text: string;
+    /** Original user submission time, when retained by the durable journal. */
+    readonly acceptedAt?: string;
+    /** Display-only delta prefix, never a committed response or model-history item. */
+    readonly partial?: "streaming" | "interrupted";
+    readonly partialTruncated?: boolean;
     /** Full UTF-8 text when the snapshot substitutes a bounded reference. */
     readonly textArtifact?: {
         readonly id: string;
@@ -2152,6 +2601,8 @@ export interface SessionTranscriptV2Message extends JsonObject {
 export interface SessionTranscriptV2ActiveTurn extends JsonObject {
     readonly turnId: string;
     readonly clientMessageId?: string;
+    /** Display-delta replay watermark, including discarded attempts with no fresh text. */
+    readonly partialSequence?: number;
 }
 
 /**
@@ -2201,6 +2652,17 @@ export interface SessionTranscriptV2Event extends JsonObject {
         readonly outputTokens?: number;
         readonly modelCalls?: number;
         readonly hasUnknownCost?: boolean;
+        readonly costEstimated?: boolean;
+        readonly unpricedCallCount?: number;
+        readonly unpricedCalls?: readonly {
+            readonly reservationId: string;
+            readonly runId: string;
+            readonly stepId: string;
+            readonly kind: string;
+            readonly model?: string;
+            readonly provider?: string;
+            readonly reason: string;
+        }[];
         readonly models?: readonly {
             readonly model: string;
             readonly provider?: string;
@@ -2211,6 +2673,7 @@ export interface SessionTranscriptV2Event extends JsonObject {
             readonly totalTokens: number;
             readonly modelCalls: number;
             readonly hasUnknownCost: boolean;
+            readonly costEstimated?: boolean;
         }[];
         readonly agents?: readonly {
             readonly runId: string;
@@ -2221,6 +2684,7 @@ export interface SessionTranscriptV2Event extends JsonObject {
             readonly totalTokens: number;
             readonly modelCalls: number;
             readonly hasUnknownCost: boolean;
+            readonly costEstimated?: boolean;
         }[];
         readonly promptTokens?: number;
         readonly completionTokens?: number;
@@ -2248,6 +2712,10 @@ export interface SessionTranscriptV2Event extends JsonObject {
 }
 
 export interface SessionTranscriptV2Result extends JsonObject {
+    /** Independent of the visible transcript boundary and truncation. */
+    readonly pendingEffectReviews?: readonly PendingEffectReview[];
+    /** Active selectable canonical user IDs; archived display rows are not targets. */
+    readonly activeUserMessageIds?: readonly string[];
     readonly schemaVersion: 2;
     readonly sessionId: string;
     readonly runId: string;
@@ -2356,9 +2824,20 @@ export interface PluginSettingsResult extends JsonObject {
     readonly needsSetup: readonly string[];
 }
 
+/** Content-free facts that survive phase wrappers and can be persisted safely. */
+export type TransportFailure = {
+    readonly category: "stream_truncated" | "http_5xx" | "connection_lost" | "timeout";
+    readonly status?: number;
+};
+
 export interface MessageSendTerminalResult extends JsonObject {
     readonly code: 0 | 1 | 130;
     readonly message?: string;
+    readonly failureCode?: string;
+    readonly durationMs?: number;
+    readonly remainingDeadlineMs?: number;
+    readonly usableFinalAnswer?: boolean;
+    readonly transportFailure?: TransportFailure;
 }
 
 export interface MessageSendResult extends JsonObject {
@@ -2406,6 +2885,30 @@ export interface ToolDecisionResult extends JsonObject {
 export interface ElicitationRespondResult extends JsonObject {
     readonly requestId: RequestId;
     readonly resolved: boolean;
+}
+
+/**
+ * One request still waiting for an answer. `eventId` and `sequence` are the
+ * request event's own (`event.user_input_request` or
+ * `event.mcp_elicitation_request` params `eventId` and `sequence`).
+ */
+export interface ElicitationPendingEntry extends JsonObject {
+    readonly eventId: string;
+    readonly sequence?: number;
+    readonly kind: "request_user_input" | "mcp";
+    readonly requestId: RequestId;
+    readonly serverName?: string;
+    readonly turnId: string;
+}
+
+export interface ElicitationPendingResult extends JsonObject {
+    readonly sessionId: string;
+    /**
+     * The session event sequence the list is current at: a request event at or
+     * below it that is not listed is no longer pending.
+     */
+    readonly asOfSequence: number;
+    readonly pending: readonly ElicitationPendingEntry[];
 }
 
 export interface PermissionGrant extends JsonObject {
@@ -2594,41 +3097,25 @@ export interface DaemonShutdownResult extends JsonObject {
     readonly instanceId: string;
 }
 
-export interface AuthDaemonSocketIdentity extends JsonObject {
-    readonly transport: "daemon";
-    readonly verifiedBy: "cookie" | "peerUid" | "privateSocketOwner";
-    readonly cookie?: "verified";
-    readonly peerUid?: number | null;
-    readonly privateSocketOwnerUid?: number | null;
-}
-
-export interface AuthIdentity extends JsonObject {
-    readonly accountId?: string;
-    readonly email?: string;
-    readonly handle?: string;
-    readonly displayName?: string;
-    readonly plan?: string;
-    readonly daemon?: AuthDaemonSocketIdentity;
-}
-
-export interface AuthLoginResult extends JsonObject {
-    readonly authenticated: true;
-    readonly provider?: string;
-    readonly identity?: AuthIdentity;
-}
-
-export interface AuthWhoamiResult extends JsonObject {
-    readonly authenticated: boolean;
-    readonly provider?: string;
-    readonly identity?: AuthIdentity;
-    readonly subscriptionTier?: "free" | "pro" | "team" | "enterprise";
-}
-
-export interface AuthLogoutResult extends JsonObject {
-    readonly authenticated: false;
+export interface DaemonShutdownIfIdleResult extends JsonObject {
+    /** False when work was running; the daemon keeps running. */
+    readonly shuttingDown: boolean;
+    readonly instanceId: string;
+    /** Why the daemon is busy, when it stays up. */
+    readonly reason?: string;
 }
 
 export interface AgenCDaemonResultByMethod {
+    readonly "print.invoke": PrintInvokeResult;
+    readonly "print.admit": {
+        readonly ok: true;
+    };
+    readonly "print.ack": {
+        readonly ok: true;
+    };
+    readonly "print.cancel": {
+        readonly ok: true;
+    };
     readonly initialize: InitializeResult;
     readonly "request.cancel": RequestCancelResult;
     readonly "agent.create": AgentCreateResult;
@@ -2641,19 +3128,10 @@ export interface AgenCDaemonResultByMethod {
     readonly "run.replay": RunReplayResult;
     readonly "run.evidence": RunEvidenceResult;
     readonly "run.cancel": RunCancelResult;
+    readonly "run.pause": RunPauseResult;
+    readonly "run.resume": RunResumeResult;
     readonly "run.start": RunStartResult;
     readonly "routine.capabilities": RoutineCapabilities;
-    readonly "remote.capabilities": JsonObject;
-    readonly "remote.status": JsonObject;
-    readonly "remote.start": JsonObject;
-    readonly "remote.stop": JsonObject;
-    readonly "remote.pair.begin": JsonObject;
-    readonly "remote.pair.refresh": JsonObject;
-    readonly "remote.pair.cancel": JsonObject;
-    readonly "remote.devices": JsonObject;
-    readonly "remote.pending": JsonObject;
-    readonly "remote.approve": JsonObject;
-    readonly "remote.revoke": JsonObject;
     readonly "telegram.capabilities": JsonObject;
     readonly "telegram.status": JsonObject;
     readonly "telegram.configure": JsonObject;
@@ -2714,6 +3192,7 @@ export interface AgenCDaemonResultByMethod {
     readonly "tool.deny": ToolDecisionResult;
     readonly "tool.cancel": ToolDecisionResult;
     readonly "elicitation.respond": ElicitationRespondResult;
+    readonly "elicitation.pending": ElicitationPendingResult;
     readonly "permission.list": PermissionListResult;
     readonly "project.trustStatus": ProjectTrustStatusResult;
     readonly "project.trust": ProjectTrustResult;
@@ -2727,9 +3206,14 @@ export interface AgenCDaemonResultByMethod {
     readonly "health.stats": HealthStatsResult;
     readonly "daemon.reload": DaemonReloadResult;
     readonly "daemon.shutdown": DaemonShutdownResult;
-    readonly "auth.login": AuthLoginResult;
-    readonly "auth.whoami": AuthWhoamiResult;
-    readonly "auth.logout": AuthLogoutResult;
+    readonly "daemon.shutdownIfIdle": DaemonShutdownIfIdleResult;
+}
+
+export interface PrintOutputParams extends JsonObject {
+    readonly invocationId: string;
+    readonly sequence: number;
+    readonly stream: "stdout" | "stderr";
+    readonly data: string;
 }
 
 /** Invalidation only: clients refresh list/detail; no instructions or results are broadcast. */
@@ -2899,6 +3383,8 @@ export interface ThreadRealtimeClosedParams extends ThreadRealtimeBaseParams {
 }
 
 export interface AgenCDaemonNotificationParamsByMethod {
+    readonly "print.admission": PrintAdmitParams;
+    readonly "print.output": PrintOutputParams;
     readonly "routine.updated": RoutineUpdatedEvent;
     readonly "routine.session.prepare": RoutineSessionPrepareEvent;
     readonly "commandExec.outputDelta": CommandExecOutputDeltaParams;

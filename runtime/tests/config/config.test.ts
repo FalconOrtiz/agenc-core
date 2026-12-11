@@ -20,7 +20,6 @@ import {
   resolveModelDisambiguated,
   AmbiguousModelError,
   InvalidAgentConfigError,
-  InvalidAuthConfigError,
   InvalidMcpConfigError,
   InvalidMcpServerModeConfigError,
   InvalidPluginsConfigError,
@@ -35,7 +34,6 @@ import {
   isValidPermissionMode,
   validateAgentConfig,
   validateAgenCConfigBlocks,
-  validateAuthConfig,
   validateMcpServerModeConfig,
   validatePermissionsConfig,
   validatePluginsConfig,
@@ -95,9 +93,11 @@ describe("schema: defaultConfig", () => {
     expect(cfg.max_turns).toBeUndefined();
     expect(cfg.agent_max_threads).toBeUndefined();
     expect(cfg.agent_max_depth).toBe(1);
-    expect(cfg.stream_watchdog_timeout_ms).toBe(600_000);
-    expect(cfg.auth?.backend).toBe("remote");
-    expect(cfg.auth?.managedKeys?.enabled).toBe(true);
+    expect(cfg.stream_watchdog_timeout_ms).toBe(1_200_000);
+    expect(cfg.stream_quiet_warning_ms).toBe(600_000);
+    // Retired with the AgenC account sign-in.
+    expect(cfg).not.toHaveProperty("auth");
+    expect(cfg).not.toHaveProperty("remote_control");
     expect(cfg.plugins?.enabled).toBe(false);
     expect(cfg.plugins?.allowlist).toEqual([]);
     expect(cfg.mcp?.server).toEqual({
@@ -107,7 +107,7 @@ describe("schema: defaultConfig", () => {
     expect(cfg.daemon?.autostart).toBe(true);
     expect(cfg.daemon?.autostart).toBe(true);
     expect(cfg.permissions?.defaultMode).toBeUndefined();
-    expect(cfg.tui?.theme).toBe("dark");
+    expect(cfg.tui?.theme).toBe("auto");
     expect(cfg.agent?.budget).toEqual({});
     expect(cfg.agent?.retention).toEqual({
       completed_days: 30,
@@ -305,16 +305,9 @@ describe("schema: normalizeRawConfig", () => {
     expect(KNOWN_CONFIG_KEYS.includes("configVersion")).toBe(true);
   });
 
-  test("preserves auth config on the typed path", () => {
-    const out = normalizeRawConfig({
-      auth: { backend: "remote", managedKeys: { enabled: true } },
-    });
-    expect(out.auth).toEqual({
-      backend: "remote",
-      managedKeys: { enabled: true },
-    });
-    expect(out._unknown).toBeUndefined();
-    expect(KNOWN_CONFIG_KEYS.includes("auth")).toBe(true);
+  test("no longer knows the retired auth and remote_control tables", () => {
+    expect(KNOWN_CONFIG_KEYS.includes("auth" as never)).toBe(false);
+    expect(KNOWN_CONFIG_KEYS.includes("remote_control" as never)).toBe(false);
   });
 
   test("preserves plugin config on the typed path", () => {
@@ -664,19 +657,21 @@ describe("provider resolution (T13)", () => {
     });
   });
 
-  test("buildProviderModelCatalog omits retired Groq Mixtral models", () => {
+  test("buildProviderModelCatalog lists current Groq routes and omits retired models", () => {
     const catalog = buildProviderModelCatalog(defaultConfig());
 
     expect(catalog.groq).toEqual([
-      "llama-3.3-70b-versatile",
-      "llama-3.1-8b-instant",
+      "openai/gpt-oss-120b",
+      "openai/gpt-oss-20b",
+      "qwen/qwen3.8-27b",
+      "minimaxai/minimax-m2.7",
     ]);
-    expect(
-      resolveModelDisambiguated("llama-3.1-8b-instant", catalog),
-    ).toEqual({
+    expect(resolveModelDisambiguated("groq:openai/gpt-oss-120b", catalog)).toEqual({
       provider: "groq",
-      model: "llama-3.1-8b-instant",
+      model: "openai/gpt-oss-120b",
     });
+    expect(catalog.groq).not.toContain("llama-3.1-8b-instant");
+    expect(catalog.groq).not.toContain("llama-3.3-70b-versatile");
     expect(() =>
       resolveModelDisambiguated("mixtral-8x7b-32768", catalog)
     ).toThrow(/unknown model/u);
@@ -843,30 +838,6 @@ describe("schema: statusLine / outputStyle block (T12)", () => {
 });
 
 describe("schema: closed config block validators (CF-13)", () => {
-  test("validateAuthConfig accepts managed local/remote auth settings", () => {
-    const out = validateAuthConfig({
-      backend: "remote",
-      managedKeys: { enabled: true },
-    });
-    expect(out).toEqual({
-      backend: "remote",
-      managedKeys: { enabled: true },
-    });
-    expect(Object.isFrozen(out)).toBe(true);
-    expect(Object.isFrozen(out?.managedKeys)).toBe(true);
-  });
-
-  test("validateAuthConfig rejects unknown auth fields with field metadata", () => {
-    let caught: unknown;
-    try {
-      validateAuthConfig({ backend: "local", typo: true });
-    } catch (error) {
-      caught = error;
-    }
-    expect(caught).toBeInstanceOf(InvalidAuthConfigError);
-    expect((caught as InvalidAuthConfigError).field).toBe("typo");
-  });
-
   test("validateProviderConfig accepts provider fallbacks and capabilities", () => {
     const out = validateProviderConfig({
       grok: {
@@ -911,6 +882,37 @@ describe("schema: closed config block validators (CF-13)", () => {
       expect(() =>
         validateProviderConfig({ [provider]: { zero_data_retention: true } }),
       ).toThrow(/supported only under providers\.openrouter/u);
+    }
+  });
+
+  test("validateProviderConfig accepts transport only under providers.openai", () => {
+    expect(validateProviderConfig({ openai: { transport: "websocket" } })).toEqual({
+      openai: { transport: "websocket" },
+    });
+    expect(validateProviderConfig({ openai: { transport: "http" } })).toEqual({
+      openai: { transport: "http" },
+    });
+    expect(() => validateProviderConfig({ openai: { transport: "ws" } })).toThrow(/must be http or websocket/u);
+    for (const provider of ["deepseek", "grok", "anthropic", "openrouter"]) {
+      expect(() =>
+        validateProviderConfig({ [provider]: { transport: "websocket" } }),
+      ).toThrow(/applies only under providers\.openai/u);
+    }
+  });
+
+  test("validateProviderConfig accepts auth only for the providers with an account sign-in", () => {
+    expect(validateProviderConfig({ openai: { auth: "oauth" }, grok: { auth: "api-key" } })).toEqual({
+      openai: { auth: "oauth" },
+      grok: { auth: "api-key" },
+    });
+    expect(validateProviderConfig({ grok: { auth: "auto" } })).toEqual({ grok: { auth: "auto" } });
+    expect(() => validateProviderConfig({ openai: { auth: "token" } })).toThrow(
+      /must be auto, oauth, or api-key/u,
+    );
+    for (const provider of ["anthropic", "deepseek", "openrouter"]) {
+      expect(() => validateProviderConfig({ [provider]: { auth: "oauth" } })).toThrow(
+        /only under providers\.openai and providers\.grok/u,
+      );
     }
   });
 
@@ -1086,17 +1088,88 @@ describe("schema: closed config block validators (CF-13)", () => {
     ).toThrow(InvalidMcpServerModeConfigError);
   });
 
+  test("validateMcpServerModeConfig accepts a list of exact allowed origins", () => {
+    expect(validateMcpServerModeConfig({ allowed_origins: [] })).toEqual({
+      allowed_origins: [],
+    });
+    const validated = validateMcpServerModeConfig({
+      enabled: true,
+      transport: "sse",
+      allowed_origins: [
+        "http://localhost:5173",
+        "https://app.example",
+        "chrome-extension://abcdefghijklmnopabcdefghijklmnop",
+      ],
+    });
+    expect(validated).toEqual({
+      enabled: true,
+      transport: "sse",
+      allowed_origins: [
+        "http://localhost:5173",
+        "https://app.example",
+        "chrome-extension://abcdefghijklmnopabcdefghijklmnop",
+      ],
+    });
+    expect(Object.isFrozen(validated?.allowed_origins)).toBe(true);
+    expect(
+      validateAgenCConfigBlocks(
+        normalizeRawConfig({
+          mcp: { server: { allowed_origins: ["http://localhost:5173"] } },
+        }),
+      ).mcp?.server,
+    ).toEqual({ allowed_origins: ["http://localhost:5173"] });
+  });
+
+  test("validateMcpServerModeConfig rejects anything but exact origins", () => {
+    for (const allowed_origins of [
+      "http://localhost:5173",
+      { origin: "http://localhost:5173" },
+      [5173],
+      ["*"],
+      ["null"],
+      ["localhost"],
+      ["localhost:5173"],
+      ["http://localhost:5173/"],
+      ["http://localhost:5173/mcp"],
+      ["http://*.example.com"],
+      ["http://LOCALHOST:5173"],
+      ["https://app.example:443"],
+      ["http://localhost:5173", ""],
+    ]) {
+      let caught: unknown;
+      try {
+        validateMcpServerModeConfig({ allowed_origins });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught, JSON.stringify(allowed_origins)).toBeInstanceOf(
+        InvalidMcpServerModeConfigError,
+      );
+      expect((caught as InvalidMcpServerModeConfigError).field).toBe(
+        "allowed_origins",
+      );
+      expect((caught as Error).message).toContain(
+        "Invalid mcp.server.allowed_origins",
+      );
+    }
+    expect(() =>
+      validateMcpServerModeConfig({ allowed_origins: ["http://LOCALHOST:5173"] }),
+    ).toThrow('origin "http://LOCALHOST:5173" must be written as http://localhost:5173');
+    // A misspelled key is still an unknown field, never a silently open list.
+    expect(() =>
+      validateMcpServerModeConfig({ allowedOrigins: ["http://localhost:5173"] }),
+    ).toThrow(InvalidMcpServerModeConfigError);
+  });
+
   test("validateAgenCConfigBlocks checks typed blocks including mcp.server", () => {
     const out = validateAgenCConfigBlocks(
       normalizeRawConfig({
-        auth: { backend: "local" },
         agent: { retention: { completed_days: 7 } },
         providers: { grok: { default_model: "grok-4.5" } },
         plugins: { plugins: { local: { enabled: true } } },
         mcp: { server: { enabled: true, transport: "sse", port: 4444 } },
       }),
     );
-    expect(out.auth?.backend).toBe("local");
     expect(out.agent?.retention?.completed_days).toBe(7);
     expect(out.providers?.grok?.default_model).toBe("grok-4.5");
     expect(out.plugins?.plugins?.local).toEqual({ enabled: true });
@@ -1659,43 +1732,17 @@ describe("env: resolvers", () => {
     },
   );
 
-  test("applyEnvOverrides — AGENC_AUTH_MANAGED_KEYS_ENABLED wins over TOML auth flag", () => {
-    const base = mergeConfigs(defaultConfig(), {
-      auth: { managedKeys: { enabled: true } },
-    });
-    const out = applyEnvOverrides(base, {
-      AGENC_AUTH_MANAGED_KEYS_ENABLED: "false",
-    });
-    expect(out.auth?.backend).toBe("remote");
-    expect(out.auth?.managedKeys?.enabled).toBe(false);
-  });
-
-  test("applyEnvOverrides — AGENC_AUTH_BACKEND selects remote auth", () => {
-    const base = defaultConfig();
-    const warnings: string[] = [];
-    const out = applyEnvOverrides(base, {
-      AGENC_AUTH_BACKEND: " remote ",
-      AGENC_AUTH_MANAGED_KEYS_ENABLED: "true",
-    }, (warning) => warnings.push(warning));
-
-    expect(out.auth?.backend).toBe("remote");
-    expect(out.auth?.managedKeys?.enabled).toBe(true);
-    expect(warnings).toEqual([]);
-  });
-
-  test("applyEnvOverrides — invalid AGENC_AUTH_BACKEND warns and preserves config", () => {
-    const base = mergeConfigs(defaultConfig(), {
-      auth: { backend: "local", managedKeys: { enabled: false } },
-    });
-    const warnings: string[] = [];
-    const out = applyEnvOverrides(base, {
-      AGENC_AUTH_BACKEND: "google",
-    }, (warning) => warnings.push(warning));
-
-    expect(out.auth?.backend).toBe("local");
-    expect(warnings).toEqual([
-      '[agenc:config] invalid AGENC_AUTH_BACKEND="google"; expected "local" or "remote"',
-    ]);
+  test("applyEnvOverrides ignores the retired AgenC account switches", () => {
+    for (const value of [" remote ", "local", "google"]) {
+      const warnings: string[] = [];
+      const out = applyEnvOverrides(defaultConfig(), {
+        AGENC_AUTH_BACKEND: value,
+        AGENC_AUTH_MANAGED_KEYS_ENABLED: "true",
+      }, (warning) => warnings.push(warning));
+      expect(out).toEqual(defaultConfig());
+      expect(out).not.toHaveProperty("auth");
+      expect(warnings).toEqual([]);
+    }
   });
 
   test("applyEnvOverrides is a no-op when no overrides set", () => {
@@ -1737,17 +1784,21 @@ describe("env: resolvers", () => {
       AGENC_MAX_TURNS: "42",
       AGENC_COORDINATOR_MODE: "off",
       AGENC_STREAM_IDLE_TIMEOUT_MS: "15_000",
+      AGENC_STREAM_QUIET_WARNING_MS: "10_000",
     });
     expect(out.max_turns).toBe(42);
     expect(out.coordinator_mode).toBe(false);
     expect(out.stream_watchdog_timeout_ms).toBe(15_000);
+    expect(out.stream_quiet_warning_ms).toBe(10_000);
 
     const disabled = applyEnvOverrides(out, {
       AGENC_COORDINATOR_MODE: "yes",
       AGENC_STREAM_IDLE_TIMEOUT_MS: "0",
+      AGENC_STREAM_QUIET_WARNING_MS: "0",
     });
     expect(disabled.coordinator_mode).toBe(true);
     expect(disabled.stream_watchdog_timeout_ms).toBe(0);
+    expect(disabled.stream_quiet_warning_ms).toBe(0);
   });
 
   test("applyEnvOverrides folds AGENC_XAI_INCREMENTAL into providers.grok", () => {
@@ -1793,6 +1844,49 @@ describe("env: resolvers", () => {
     ).toThrow(/allowed only under providers.grok/u);
   });
 
+  test("providers.deepseek takes web_search and no other Grok capability field", () => {
+    expect(
+      normalizeRawConfig({
+        providers: { deepseek: { web_search: false } },
+      }).providers?.deepseek,
+    ).toEqual({ web_search: false });
+    expect(
+      validateProviderConfig({ deepseek: { web_search: true, base_url: "https://api.deepseek.com/v1" } }),
+    ).toEqual({ deepseek: { web_search: true, base_url: "https://api.deepseek.com/v1" } });
+    expect(() =>
+      validateProviderConfig({ deepseek: { web_search: "auto" } }),
+    ).toThrow(InvalidProviderConfigError);
+    expect(() =>
+      validateProviderConfig({ deepseek: { x_search: true } }),
+    ).toThrow(/providers.deepseek accepts only web_search/u);
+    expect(() =>
+      validateProviderConfig({ openai: { web_search: true } }),
+    ).toThrow(/allowed only under providers.grok/u);
+    // Unset means auto; nothing is written by default.
+    expect(defaultConfig().providers?.deepseek).toBeUndefined();
+  });
+
+  test("providers.deepseek takes web_fetch, and no other provider table does", () => {
+    expect(
+      normalizeRawConfig({
+        providers: { deepseek: { web_fetch: false } },
+      }).providers?.deepseek,
+    ).toEqual({ web_fetch: false });
+    expect(
+      validateProviderConfig({ deepseek: { web_search: true, web_fetch: true, base_url: "https://api.deepseek.com/v1" } }),
+    ).toEqual({ deepseek: { web_search: true, web_fetch: true, base_url: "https://api.deepseek.com/v1" } });
+    expect(() =>
+      validateProviderConfig({ deepseek: { web_fetch: "auto" } }),
+    ).toThrow(InvalidProviderConfigError);
+    for (const provider of ["grok", "openai", "ollama-cloud"]) {
+      expect(() =>
+        validateProviderConfig({ [provider]: { web_fetch: true } }),
+      ).toThrow(/web_fetch is allowed only under providers.deepseek/u);
+    }
+    // Unset means auto; nothing is written by default.
+    expect(defaultConfig().providers?.deepseek).toBeUndefined();
+  });
+
   test("applyEnvOverrides diagnoses invalid loop, coordinator, and watchdog values", () => {
     const warnings: string[] = [];
     const out = applyEnvOverrides(
@@ -1806,8 +1900,8 @@ describe("env: resolvers", () => {
     );
     expect(out.max_turns).toBeUndefined();
     expect(out.coordinator_mode).toBeUndefined();
-    // An invalid override leaves the ten-minute default in place.
-    expect(out.stream_watchdog_timeout_ms).toBe(600_000);
+    // An invalid override leaves the twenty-minute default in place.
+    expect(out.stream_watchdog_timeout_ms).toBe(1_200_000);
     expect(warnings).toEqual([
       '[agenc:config] invalid AGENC_MAX_TURNS="0"; expected a positive integer',
       '[agenc:config] invalid AGENC_COORDINATOR_MODE="sometimes"; expected boolean-like value',
@@ -1862,11 +1956,10 @@ describe("env: resolvers", () => {
     );
     expect(out.max_output_tokens).toBeUndefined();
     expect(out.capped_default_max_output_tokens).toBeUndefined();
-    expect(out.auth?.managedKeys?.enabled).toBe(true);
+    expect(out).not.toHaveProperty("auth");
     expect(warnings).toEqual([
       '[agenc:config] invalid AGENC_MAX_OUTPUT_TOKENS="bogus"; expected a positive integer',
       '[agenc:config] invalid AGENC_CAPPED_DEFAULT_MAX_OUTPUT_TOKENS="maybe"; expected boolean-like value',
-      '[agenc:config] invalid AGENC_AUTH_MANAGED_KEYS_ENABLED="sometimes"; expected boolean-like value',
     ]);
   });
 
@@ -1925,9 +2018,6 @@ describe("env: resolvers", () => {
     expect(resolveProviderBaseURL("github", {
       GITHUB_BASE_URL: "https://github-proxy.example",
     })).toBe("https://github-proxy.example");
-    expect(resolveProviderBaseURL("agenc", {
-      AGENC_BASE_URL: "https://managed.example/v1",
-    })).toBe("https://managed.example/v1");
     expect(
       resolveProviderBaseURL("amazon-bedrock", {
         AWS_BEDROCK_BASE_URL:

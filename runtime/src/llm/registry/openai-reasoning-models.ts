@@ -4,18 +4,33 @@
  * (GPT-5.6 and GPT-6 Astra) and 2026-09-22 (GPT-6 Sol and GPT-6 Luna).
  * GPT-6 Sol and Luna also document `none`, which the turn pipeline sends on
  * the wire for them (omitting the field would run their `medium` default).
- * Astra takes no `none`, and GPT-5.6 does not document it.
+ * Astra and GPT-6.1 Sol take no `none`. GPT-5.6 now documents it (2026-09-29).
+ * GPT-6.1 Terra documents and accepts `none` (2026-10-28).
  * Desktop generates its matching rows from this module, not a second enum.
  */
 const POSITIVE_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 const EFFORTS_WITH_NONE = ["none", ...POSITIVE_EFFORTS] as const;
 
+/** Rows whose model page names `medium` as the default effort. */
+const DEFAULTS_TO_MEDIUM: ReadonlySet<string> = new Set(["gpt-6.1-sol", "gpt-6.1-terra"]);
+
 export const OPENAI_REASONING_MODELS = [
-  { model: "gpt-5.6-sol", label: "GPT-5.6 Sol", efforts: POSITIVE_EFFORTS },
-  { model: "gpt-5.6-terra", label: "GPT-5.6 Terra", efforts: POSITIVE_EFFORTS },
-  { model: "gpt-5.6-luna", label: "GPT-5.6 Luna", efforts: POSITIVE_EFFORTS },
+  { model: "gpt-5.6-sol", label: "GPT-5.6 Sol", efforts: EFFORTS_WITH_NONE },
+  { model: "gpt-5.6-terra", label: "GPT-5.6 Terra", efforts: EFFORTS_WITH_NONE },
+  { model: "gpt-5.6-luna", label: "GPT-5.6 Luna", efforts: EFFORTS_WITH_NONE },
   // Keep the existing default order. Adding Astra must not select it for users.
   { model: "gpt-6-astra", label: "GPT-6 Astra", efforts: POSITIVE_EFFORTS },
+  // The GPT-6.2 model pages publish the same limits. Codex Ultra uses
+  // subagents. The highest single-model API effort is max.
+  { model: "gpt-6.2-astra", label: "GPT-6.2 Astra", efforts: POSITIVE_EFFORTS },
+  { model: "gpt-6.2-sol", label: "GPT-6.2 Sol", efforts: POSITIVE_EFFORTS },
+  // /api/docs/models/gpt-6.1-sol independently verifies the limits below
+  // (2026-09-29); live Responses verifies low..max and rejects none/minimal.
+  { model: "gpt-6.1-sol", label: "GPT-6.1 Sol", efforts: POSITIVE_EFFORTS },
+  // /api/docs/models/gpt-6.1-terra verifies the limits below and none..max
+  // with a medium default (2026-10-28); live Responses accepts all six
+  // efforts, runs medium when the effort is omitted, and rejects minimal.
+  { model: "gpt-6.1-terra", label: "GPT-6.1 Terra", efforts: EFFORTS_WITH_NONE },
   // Appended after Astra for the same reason: the first row stays GPT-5.6 Sol.
   { model: "gpt-6-sol", label: "GPT-6 Sol", efforts: EFFORTS_WITH_NONE },
   { model: "gpt-6-luna", label: "GPT-6 Luna", efforts: EFFORTS_WITH_NONE },
@@ -25,6 +40,7 @@ export const OPENAI_REASONING_MODELS = [
   contextWindow: 1_050_000,
   maxOutputTokens: 128_000,
   efforts,
+  ...(DEFAULTS_TO_MEDIUM.has(model) ? { defaultEffort: "medium" as const } : {}),
   vision: true,
   chatgpt: true,
 }));
@@ -100,19 +116,44 @@ export function openAiAcceptsSamplingTemperature(
 }
 
 /**
- * Chat Completions rejects function tools on GPT-6 Sol and Luna unless
- * `reasoning_effort` is `none` (their default is medium), and never accepts
- * them on GPT-6 Astra (Using GPT-6 guide, 2026-09-22; live: "Function tools
- * with reasoning_effort are not supported for gpt-6-sol in
- * /v1/chat/completions"). The Responses API takes them at every effort.
+ * GPT-5.6 and later (the verified rows above and their dated snapshots) route
+ * the prompt cache themselves, and `prompt_cache_key` only separates cache
+ * scopes: a request reads no entry that a request with another key, or with
+ * no key, wrote (developers.openai.com prompt-caching guide, and a gpt-6-luna
+ * probe through the oa recorder, 2026-10-20). A key per conversation
+ * therefore keeps every session from reading the prefix the previous session
+ * of the same user wrote.
+ */
+export function openAiModelScopesPromptCacheByKey(model: string): boolean {
+  const normalized = model.trim().toLowerCase().replace(/^openai[/:]/, "");
+  return OPENAI_REASONING_MODELS.some((entry) =>
+    isModelOrDatedSnapshot(normalized, entry.model)
+  );
+}
+
+/**
+ * Chat Completions rejects function tools on GPT-6 Sol, GPT-6 Luna and
+ * GPT-6.1 Terra unless `reasoning_effort` is `none` (their default is
+ * medium), and never accepts them on GPT-6 Astra (Using GPT-6 guide,
+ * 2026-09-22; live: "Function tools with reasoning_effort are not supported
+ * for gpt-6-sol in /v1/chat/completions"). The Responses API takes them at
+ * every effort.
  */
 export function openAiChatCompletionsRejectsFunctionTools(
   model: string,
   reasoningEffort: string | undefined,
 ): boolean {
   const normalized = model.trim().toLowerCase().replace(/^openai[/:]/, "");
-  if (normalized === "gpt-6-astra") return true;
-  if (normalized === "gpt-6-sol" || normalized === "gpt-6-luna") {
+  // GPT-6.1 Sol never accepts function tools on Chat Completions, including
+  // when the effort is omitted (official guide and live 400, 2026-09-29).
+  // The GPT-6.2 migration guide requires Responses for tool calling too.
+  if (normalized === "gpt-6-astra" || normalized === "gpt-6.1-sol" ||
+      normalized === "gpt-6.2-astra" || normalized === "gpt-6.2-sol") return true;
+  // The guide says Terra's tool calls need Responses. The live API
+  // (2026-10-28) answers 400 when the effort is omitted or is not none
+  // ("use /v1/responses or set reasoning_effort to 'none'") and returns the
+  // tool call at none: the same contract as GPT-6 Sol and Luna.
+  if (normalized === "gpt-6-sol" || normalized === "gpt-6-luna" || normalized === "gpt-6.1-terra") {
     return reasoningEffort !== "none";
   }
   return false;

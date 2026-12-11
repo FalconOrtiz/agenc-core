@@ -9,10 +9,13 @@
  */
 
 import type { LLMMessage } from "../llm/types.js";
+import { oneShotFastModeActive } from "../one-shot-fast-mode.js";
+import { hasOnlySmallTextToolResults, microcompactMessages } from "../services/compact/microCompact.js";
 import { isAuthenticatedCompactionBoundary } from "./compaction-history-marker.js";
 import {
   fromAgenCRuntimeMessages,
   toAgenCRuntimeMessages,
+  projectUncompactedLlmMessages,
   type AgenCRuntimeMessage,
 } from "./runtime-message-conversion.js";
 import {
@@ -28,10 +31,12 @@ import { FILE_READ_TOOL_NAME } from "../tools/system/file-read.js";
 import type { AssistantMessage, Terminal, TurnState } from "./turn-state.js";
 import {
   buildAgenCToolUseContext,
+  buildAgenCQueryProjectionContext,
   toAgenCModelContext,
   type AgenCToolUseContext,
 } from "./agenc-tool-use-context.js";
 import { cloneLLMMessage, finitePositive } from "./run-turn-messages.js";
+import { freezesToolResultsUntilCompaction } from "./query-prefix-providers.js";
 
 const PREPARED_TERMINAL = Symbol("agenc_prepared_terminal");
 
@@ -53,9 +58,10 @@ async function prepareAgenCTurnContext(
 ): Promise<void> {
   delete (state as PreparedState)[PREPARED_TERMINAL];
   if (signal?.aborted) return;
-  toAgenCModelContext(ctx);
+  const fast = oneShotFastModeActive();
+  if (!fast) toAgenCModelContext(ctx);
   const messages = messagesAfterAgenCBoundary(state.messages);
-  const toolUseContext = buildAgenCToolUseContext(session, ctx, {
+  const toolUseContext = fast ? buildAgenCQueryProjectionContext(session, ctx) : buildAgenCToolUseContext(session, ctx, {
     querySource,
   });
   try {
@@ -64,6 +70,7 @@ async function prepareAgenCTurnContext(
       toolUseContext,
       querySource,
       contentReplacementState: state.contentReplacementState,
+      preservePrefix: freezesToolResultsUntilCompaction(ctx.modelProviderId ?? session.services.provider.name),
     });
     state.messagesForQuery = prepared.messages;
     state.snipTokensFreed = prepared.snipTokensFreed;
@@ -88,26 +95,54 @@ function getAgenCPreparedTerminal(
 function messagesAfterAgenCBoundary(
   messages: readonly LLMMessage[],
 ): LLMMessage[] {
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index];
-    if (isAuthenticatedCompactionBoundary(message)) {
-      return messages.slice(index + 1).map((item) => ({ ...item }));
-    }
-  }
-  return messages.map((item) => ({ ...item }));
+  // The canonical transaction has already replaced the selected history.
+  // Retained user requests and invocation channels can precede its marker;
+  // slicing here discarded those authenticated retained messages on the wire.
+  return messages.filter((message) => !isAuthenticatedCompactionBoundary(message))
+    .map((item) => ({ ...item }));
 }
 
 async function prepareAgenCQueryMessages(params: {
   readonly messages: readonly LLMMessage[];
-  readonly toolUseContext: AgenCToolUseContext;
+  readonly toolUseContext: { readonly options: Pick<AgenCToolUseContext["options"], "contextWindowTokens"> };
   readonly querySource: string;
   readonly contentReplacementState?: ContentReplacementState;
+  readonly preservePrefix?: boolean;
 }): Promise<{
   readonly messages: LLMMessage[];
   readonly snipTokensFreed: number;
   readonly committed: boolean;
 }> {
   try {
+    if (params.preservePrefix) {
+      // Freeze each result's first-send budget decision. Context reduction
+      // belongs to the admitted durable compaction gate, which measures the
+      // complete prepared request including fresh tool output. Replacing an
+      // older result here invalidates the provider's whole cached suffix.
+      const budgeted = await applyToolResultBudget(params.messages, params.contentReplacementState, {
+        limitChars: resolveToolResultBudgetChars(params.toolUseContext.options.contextWindowTokens),
+        persist: persistOversizedToolResult,
+      });
+      return { messages: projectUncompactedLlmMessages(budgeted.messages), snipTokensFreed: 0, committed: false };
+    }
+    if (oneShotFastModeActive() && hasOnlySmallTextToolResults(params.messages)) {
+      // The aggregate budget must still freeze new IDs and reapply prior
+      // replacements. It supports the flat message shape directly.
+      const budgeted = await applyToolResultBudget(params.messages, params.contentReplacementState, {
+        limitChars: resolveToolResultBudgetChars(params.toolUseContext.options.contextWindowTokens),
+        persist: persistOversizedToolResult,
+      });
+      if (hasOnlySmallTextToolResults(budgeted.messages)) {
+        return {
+          messages: truncateToolResultsToFit(projectUncompactedLlmMessages(budgeted.messages),
+            params.toolUseContext.options.contextWindowTokens),
+          snipTokensFreed: 0,
+          committed: false,
+        };
+      }
+      // A retained replacement may itself be large. Continue through the full
+      // projection; budget decisions just made are stable on reapplication.
+    }
     let messages = toAgenCRuntimeMessages(params.messages);
     const budgeted = await applyToolResultBudget(
       messages,
@@ -120,8 +155,6 @@ async function prepareAgenCQueryMessages(params: {
       },
     );
     messages = budgeted.messages as AgenCRuntimeMessage[];
-    const { microcompactMessages } =
-      await import("../services/compact/microCompact.js");
     const microcompactResult = await microcompactMessages(
       messages,
       params.toolUseContext,
@@ -336,9 +369,8 @@ function boundInMemoryToolResultContent(
   // The decision now belongs to the OUTBOUND projection alone. This function
   // may only:
   //   - adopt, byte for byte, content the request that just went out already
-  //     carried in shrunken form (zero delta by construction), or
-  //   - clear results before the newest authenticated compaction boundary,
-  //     which no future request will ever carry again (free).
+  //     carried in shrunken form (zero delta by construction).
+  // Retained results before a compaction marker are still active context.
   // Anything the wire still carries in full stays full here.
   const outboundContentByCallId = new Map<string, LLMMessage["content"]>();
   for (const message of outboundMessages ?? []) {
@@ -346,38 +378,6 @@ function boundInMemoryToolResultContent(
     const callId = message.toolCallId;
     if (callId === undefined) continue;
     outboundContentByCallId.set(callId, message.content);
-  }
-  // Messages at or after this index are still reachable by future requests.
-  let boundaryIndex = -1;
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index];
-    if (message !== undefined && isAuthenticatedCompactionBoundary(message)) {
-      boundaryIndex = index;
-      break;
-    }
-  }
-  let clearedBeforeBoundary = 0;
-  // Everything before the newest boundary is sliced away by
-  // `messagesAfterAgenCBoundary` on every future projection, so no request
-  // will ever carry it again. Clearing there is free, which is why it needs
-  // none of the eligibility rules below: no keep-recent window, no
-  // compactable-tool list, no path retention. The durable rollout still holds
-  // the full bytes for resume.
-  const preBoundaryLimit = Math.min(boundaryIndex, boundUpToIndex);
-  for (let index = 0; index < preBoundaryLimit; index += 1) {
-    const message = messages[index];
-    if (message === undefined || !isToolResultMessage(message)) continue;
-    if (message.content === IN_MEMORY_TOOL_RESULT_CLEARED_MARKER) continue;
-    if (
-      toolResultContentLength(message.content) < IN_MEMORY_TOOL_RESULT_MAX_CHARS
-    ) {
-      continue;
-    }
-    messages[index] = {
-      ...message,
-      content: IN_MEMORY_TOOL_RESULT_CLEARED_MARKER,
-    };
-    clearedBeforeBoundary += 1;
   }
   // Compactability is keyed off the assistant `toolCalls` that requested each
   // tool, exactly like microcompact's `collectCompactableToolUseIds` — the
@@ -481,12 +481,14 @@ function boundInMemoryToolResultContent(
     // a future projection may still carry it, so it stays whole. (Anything
     // before the boundary was already handled by the free pass above.)
   }
-  return cleared + clearedBeforeBoundary;
+  return cleared;
 }
 
 // Shared with run-turn.ts and its sibling modules.
 export {
   prepareAgenCTurnContext,
+  prepareAgenCQueryMessages,
   getAgenCPreparedTerminal,
+  messagesAfterAgenCBoundary,
   boundInMemoryToolResultContent,
 };

@@ -68,9 +68,17 @@ export interface DaemonWorkflowStartServiceOptions {
   ) => void | Promise<void>;
   readonly warn: (message: string) => void;
   readonly now?: () => Date;
+  /**
+   * Mode for a new Goal whose `run.start` omits `lightMode`: the daemon's
+   * config.toml `light_mode`, then Light. It is frozen with the run. A
+   * continuation that omits it keeps its source Goal's mode. Without it an
+   * omitted mode stays standard.
+   */
+  readonly defaultLightMode?: () => boolean;
 }
 
 export class DaemonWorkflowStartService {
+  readonly supportsContinuation = true as const;
   readonly #options: DaemonWorkflowStartServiceOptions;
   readonly #now: () => Date;
 
@@ -107,8 +115,14 @@ export class DaemonWorkflowStartService {
         ? { deadlineAt: params.deadlineAt }
         : {}),
     };
+    const lightMode = params.lightMode ??
+      (params.continuation === undefined
+        ? this.#options.defaultLightMode?.()
+        : undefined);
     const startParams: WorkflowStartParams = {
+      ...(params.continuation !== undefined ? { continuation: params.continuation } : {}),
       goal: params.goal,
+      ...(lightMode !== undefined ? { lightMode } : {}),
       repoPath,
       ...(params.model !== undefined ? { model: params.model } : {}),
       ...(params.provider !== undefined
@@ -144,7 +158,7 @@ export class DaemonWorkflowStartService {
       // use their environment defaults; the run's own sessions bind their
       // scopes as they start.
       started = await runWithBootstrapSessionScope(() =>
-        this.#options.controller.start(startParams),
+        this.#options.controller.start(startParams, params.envOverrides),
       );
     } catch (error) {
       if (error instanceof TypeError) {
@@ -165,7 +179,7 @@ export class DaemonWorkflowStartService {
       }
       throw error;
     }
-    if (this.#options.recordAgentRun !== undefined) {
+    if (this.#options.recordAgentRun !== undefined && started.replayed !== true) {
       const at = this.#now().toISOString();
       try {
         await this.#options.recordAgentRun({
@@ -175,7 +189,7 @@ export class DaemonWorkflowStartService {
           startedAt: at,
           lastActiveAt: at,
           currentSessionId: started.runId,
-          metadata: { kind: "verified-change-workflow" },
+          metadata: { kind: "verified-change-workflow", lightMode: started.lightMode === true },
           cwd: repoPath,
         });
       } catch (error) {
@@ -188,12 +202,16 @@ export class DaemonWorkflowStartService {
     }
     return {
       runId: started.runId,
+      lightMode: started.lightMode === true,
       specDigest: started.specDigest,
       requestedPermissionMode: started.requestedPermissionMode,
       ...(started.effectivePermissionMode !== undefined
         ? { effectivePermissionMode: started.effectivePermissionMode }
         : {}),
       baseCommit: started.baseCommit,
+      ...(started.replayed !== undefined ? { replayed: started.replayed } : {}),
+      ...(started.continuationOf !== undefined ? { continuationOf: { ...started.continuationOf,
+        sourceUsage: started.continuationOf.sourceUsage === null ? null : { ...started.continuationOf.sourceUsage } } } : {}),
       baseDirty: {
         dirty: started.baseDirty.dirty,
         fileCount: started.baseDirty.fileCount,

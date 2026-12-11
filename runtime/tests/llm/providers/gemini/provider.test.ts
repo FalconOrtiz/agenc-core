@@ -3,11 +3,18 @@ import { describe, expect, test, vi } from "vitest";
 import {
   LLMInvalidResponseError,
   LLMProviderError,
+  isLLMPreGenerationRejection,
 } from "../../../../src/llm/errors.js";
+import { ProviderHttpError } from "../../../../src/llm/client-session.js";
 import { createTokenAccountingRequest } from "../../token-accounting.js";
 import type { LLMChatOptions, LLMMessage, LLMTool } from "../../types.js";
 import { createGeminiEndpointPlan } from "./endpoint-plan.js";
 import { GeminiProvider } from "./index.js";
+import {
+  llmMessageToDurableResponseItem,
+  responseItemToLlmMessage,
+} from "../../../../src/session/message-history-conversion.js";
+import { serializeRolloutItem } from "../../../../src/session/rollout-item.js";
 import {
   createCsvAgentInvocationEnvelope,
   materializeAgentInvocationMessages,
@@ -83,6 +90,8 @@ function missingCredentialPlan(
 }
 
 const developerEndpointPlan = createGeminiEndpointPlan();
+// Gemini sends no functionCall id before Gemini 3; the adapter then makes one.
+const GENERATED_CALL_ID = /^gemini_call_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 const vertexEndpointPlan = createGeminiEndpointPlan({
   vertex: { project: "project-1", location: "us-central1" },
 });
@@ -112,6 +121,49 @@ function providerWithFetch(fetchImpl: typeof fetch): GeminiProvider {
   });
 }
 
+describe("Gemini pre-generation rejection evidence", () => {
+  test.each(["chat", "stream"] as const)("marks only single-attempt HTTP quota/payment rejections (%s)", async (operation) => {
+    for (const status of [402, 429, 500, 503]) {
+      const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () =>
+        Response.json({ error: { code: status, message: "request rejected" } }, { status }),
+      );
+      const error = await invokeGeminiWithOptions(providerWithFetch(fetchImpl), operation, {
+        singleWireAttempt: true,
+      }).catch(error => error);
+      expect(error).toBeInstanceOf(Error);
+      expect(isLLMPreGenerationRejection(error, "gemini")).toBe(status === 402 || status === 429);
+      expect(isLLMPreGenerationRejection(error, "deepseek")).toBe(false);
+      expect(fetchImpl).toHaveBeenCalledOnce();
+    }
+  });
+
+  test("does not certify an attempt that permits hidden retries", async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
+      Response.json({ error: { code: 402, message: "payment required" } }, { status: 402 }),
+    );
+    const error = await providerWithFetch(fetchImpl).chat([{ role: "user", content: "hello" }]).catch(error => error);
+    expect(error).toBeInstanceOf(Error);
+    expect(isLLMPreGenerationRejection(error, "gemini")).toBe(false);
+  });
+
+  test.each([false, true])("keeps a post-response status ambiguous (interim usage: %s)", async (withUsage) => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(sseResponse([
+      `data: ${JSON.stringify({
+        candidates: [{ content: { parts: [{ text: "partial" }] } }],
+        ...(withUsage ? { usageMetadata: { promptTokenCount: 100, candidatesTokenCount: 1 } } : {}),
+      })}\n\n`,
+    ]));
+    const error = await providerWithFetch(fetchImpl).chatStream(
+      [{ role: "user", content: "hello" }],
+      () => { throw new ProviderHttpError({ providerName: "gemini", status: 429,
+        headers: new Headers(), url: "https://example.test", message: "late rate limit" }); },
+      { singleWireAttempt: true },
+    ).catch(error => error);
+    expect(error).toBeInstanceOf(Error);
+    expect(isLLMPreGenerationRejection(error, "gemini")).toBe(false);
+  });
+});
+
 test("a Gemini daily quota HTTP response stops after one wire attempt", async () => {
   const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ error: {
     status: "RESOURCE_EXHAUSTED", message: "Daily quota exhausted",
@@ -123,6 +175,25 @@ test("a Gemini daily quota HTTP response stops after one wire attempt", async ()
   const provider = providerWithFetch(fetchImpl);
   await expect(provider.chat([{ role: "user", content: "hello" }]))
     .rejects.toMatchObject({ name: "LLMFundsError" });
+  expect(fetchImpl).toHaveBeenCalledOnce();
+});
+
+test.each(["chat", "stream"] as const)("a Gemini HTTP 402 says the Prepay credits ran out and stops (%s)", async (operation) => {
+  // ai.google.dev/gemini-api/docs/generate-content/api-errors: 402
+  // RESOURCE_EXHAUSTED, the Prepay credit balance is depleted, do not retry.
+  const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ error: {
+    code: 402, status: "RESOURCE_EXHAUSTED", message: "Your prepayment credits are depleted.",
+  } }, { status: 402 }));
+  const error = await invokeGeminiWithOptions(providerWithFetch(fetchImpl), operation, {
+    singleWireAttempt: true,
+  }).catch(caught => caught);
+  expect(error).toMatchObject({
+    name: "LLMFundsError",
+    statusCode: 402,
+    message: "gemini error: Gemini says the Prepay credit balance is used up. Add credits to the billing account or turn on auto-reload, then try again.",
+  });
+  // Nothing was generated, so a budget releases the call's hold.
+  expect(isLLMPreGenerationRejection(error, "gemini")).toBe(true);
   expect(fetchImpl).toHaveBeenCalledOnce();
 });
 
@@ -678,7 +749,68 @@ describe("GeminiProvider", () => {
       },
     });
     expect("model" in requestBody).toBe(false);
-    expect("store" in requestBody).toBe(false);
+    // The native request's own logging switch: since 2026-10-26 new paid
+    // projects keep generateContent requests unless a request says false
+    // (ai.google.dev/gemini-api/docs/logs-datasets).
+    expect(requestBody.store).toBe(false);
+  });
+
+  test.each([
+    { label: "Developer API", endpointPlan: developerEndpointPlan, store: false },
+    { label: "custom GEMINI_BASE_URL", endpointPlan: customEndpointPlan, store: false },
+    { label: "Vertex", endpointPlan: vertexEndpointPlan, store: undefined },
+  ].flatMap(entry => ["gemini-4-argon", "gemini-4-carbon"].map(model => ({ ...entry, selectedModel: model }))))("asks the $label for $selectedModel not to log generate, stream and count requests", async ({ endpointPlan, store, selectedModel }) => {
+    const payload = { candidates: [{ content: { role: "model", parts: [{ text: "ok" }] }, finishReason: "STOP" }] };
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async (url) =>
+      String(url).includes(":countTokens") ? jsonResponse({ totalTokens: 3 })
+        : String(url).includes(":streamGenerateContent")
+          ? sseResponse([`data: ${JSON.stringify(payload)}\n\n`])
+          : jsonResponse(payload));
+    const provider = new GeminiProvider({
+      credentialPlan: endpointPlan.kind === "vertex"
+        ? { kind: "access-token" as const, credential: "vertex-token", source: "GEMINI_ACCESS_TOKEN" as const }
+        : apiKeyCredentialPlan(),
+      endpointPlan,
+      model: selectedModel,
+      fetchImpl,
+    });
+    const messages = [{ role: "user" as const, content: "hello" }];
+    await provider.chat(messages);
+    await provider.chatStream(messages, () => {});
+    await provider.tokenCountCapability.countTokens(
+      createTokenAccountingRequest({ provider: "gemini", model: selectedModel, messages, options: {}, reservedOutputTokens: 0 }),
+      new AbortController().signal,
+    );
+    const bodies = fetchImpl.mock.calls.map(([, init]) => JSON.parse(String(init?.body)) as Record<string, unknown>);
+    expect(bodies).toHaveLength(3);
+    expect(bodies[0]?.store).toBe(store);
+    expect(bodies[1]?.store).toBe(store);
+    const counted = (endpointPlan.kind === "vertex" ? bodies[2] : bodies[2]?.generateContentRequest) as Record<string, unknown>;
+    expect(counted.store).toBe(store);
+    if (store === undefined) {
+      for (const body of bodies) expect("store" in body).toBe(false);
+    }
+  });
+
+  test.each((["chat", "stream"] as const).flatMap(operation => ["gemini-4-argon", "gemini-4-carbon"].map(model => [operation, model] as const)))("reports a Gemini 4 CONTINUATION stop as a length stop (%s, %s)", async (operation, selectedModel) => {
+    const payload = {
+      candidates: [{ content: { role: "model", parts: [{ text: "partial" }] }, finishReason: "CONTINUATION" }],
+    };
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(operation === "stream"
+      ? sseResponse([`data: ${JSON.stringify(payload)}\n\n`])
+      : jsonResponse(payload));
+    const provider = new GeminiProvider({
+      credentialPlan: apiKeyCredentialPlan(),
+      endpointPlan: developerEndpointPlan,
+      model: selectedModel,
+      fetchImpl,
+    });
+    const messages = [{ role: "user" as const, content: "hello" }];
+    const response = operation === "stream"
+      ? await provider.chatStream(messages, () => {})
+      : await provider.chat(messages);
+    expect(response.content).toBe("partial");
+    expect(response.finishReason).toBe("length");
   });
 
   test("defaults a malformed document MIME type without object stringification", async () => {
@@ -817,6 +949,56 @@ describe("GeminiProvider", () => {
     expect(headers.get("x-goog-api-key")).toBe("gemini-test");
   });
 
+  test("keeps the functionCall id Gemini sends", async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
+      jsonResponse({
+        candidates: [{
+          content: { role: "model", parts: [{ functionCall: { id: "call_1081714", name: "system.echo", args: { text: "hi" } } }] },
+          finishReason: "STOP",
+        }],
+      }),
+    );
+    const provider = new GeminiProvider({
+      credentialPlan: apiKeyCredentialPlan(),
+      endpointPlan: developerEndpointPlan,
+      model: "gemini-3.8-flash",
+      fetchImpl,
+    });
+
+    const response = await provider.chat([{ role: "user", content: "call echo" }], { tools: [echoTool] });
+
+    expect(response.toolCalls).toEqual([
+      { id: "call_1081714", name: "system.echo", arguments: '{"text":"hi"}' },
+    ]);
+  });
+
+  test("gives id-less function calls ids that stay unique across responses", async () => {
+    // Every response numbers its parts from 0, so a position-based id made the
+    // second tool round of a turn repeat the first round's id.
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () =>
+      jsonResponse({
+        candidates: [{
+          content: { role: "model", parts: [{ functionCall: { name: "system.echo", args: { text: "hi" } } }] },
+          finishReason: "STOP",
+        }],
+      }),
+    );
+    const provider = new GeminiProvider({
+      credentialPlan: apiKeyCredentialPlan(),
+      endpointPlan: developerEndpointPlan,
+      model: "gemini-2.5-pro",
+      fetchImpl,
+    });
+    const messages = [{ role: "user" as const, content: "call echo" }];
+
+    const first = await provider.chat(messages, { tools: [echoTool] });
+    const second = await provider.chat(messages, { tools: [echoTool] });
+
+    expect(first.toolCalls[0]?.id).toMatch(GENERATED_CALL_ID);
+    expect(second.toolCalls[0]?.id).toMatch(GENERATED_CALL_ID);
+    expect(second.toolCalls[0]?.id).not.toBe(first.toolCalls[0]?.id);
+  });
+
   test("sends tools as Gemini function declarations and parses function calls", async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
       jsonResponse({
@@ -858,7 +1040,7 @@ describe("GeminiProvider", () => {
 
     expect(response.finishReason).toBe("tool_calls");
     expect(response.toolCalls).toEqual([
-      { id: "gemini_call_0", name: "system.echo", arguments: '{"text":"hi"}' },
+      { id: expect.stringMatching(GENERATED_CALL_ID), name: "system.echo", arguments: '{"text":"hi"}' },
     ]);
     expect(response.usage).toEqual({
       promptTokens: 4,
@@ -2450,6 +2632,8 @@ describe("GeminiProvider", () => {
       { tools: [echoTool] },
     );
 
+    const callId = response.toolCalls[0]?.id;
+    expect(callId).toMatch(GENERATED_CALL_ID);
     expect(chunks).toEqual([
       { content: "Hi ", done: false },
       { content: "there", done: false },
@@ -2457,11 +2641,11 @@ describe("GeminiProvider", () => {
         content: "",
         done: false,
         toolInputBlockStart: {
-          callId: "gemini_call_0",
+          callId,
           index: 0,
           contentBlock: {
             type: "tool_use",
-            id: "gemini_call_0",
+            id: callId,
             name: "system.echo",
             input: { text: "hi" },
           },
@@ -2471,7 +2655,7 @@ describe("GeminiProvider", () => {
         content: "",
         done: false,
         toolInputDelta: {
-          callId: "gemini_call_0",
+          callId,
           index: 0,
           partialJson: '{"text":"hi"}',
         },
@@ -2481,7 +2665,7 @@ describe("GeminiProvider", () => {
         done: true,
         toolCalls: [
           {
-            id: "gemini_call_0",
+            id: callId,
             name: "system.echo",
             arguments: '{"text":"hi"}',
           },
@@ -2491,7 +2675,7 @@ describe("GeminiProvider", () => {
     expect(response.content).toBe("Hi there");
     expect(response.finishReason).toBe("tool_calls");
     expect(response.toolCalls).toEqual([
-      { id: "gemini_call_0", name: "system.echo", arguments: '{"text":"hi"}' },
+      { id: callId, name: "system.echo", arguments: '{"text":"hi"}' },
     ]);
     expect(response.usage).toEqual({
       promptTokens: 7,
@@ -2584,6 +2768,553 @@ describe("GeminiProvider", () => {
     expect(requestBody.cachedContent).toBe("cachedContents/request-context");
   });
 
+  test.each([false, true])("replays a signed Gemini 3 function call after rollout resume (stream=%s)", async (stream) => {
+    const parts = [{
+      functionCall: { name: "system.echo", args: { text: "hi" } },
+      thoughtSignature: "c2lnbmVkLWZ1bmN0aW9uLWNhbGw=",
+    }];
+    const payload = {
+      candidates: [{ content: { role: "model", parts }, finishReason: "STOP" }],
+    };
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(stream
+        ? sseResponse([`data: ${JSON.stringify(payload)}\n\n`])
+        : jsonResponse(payload))
+      .mockResolvedValueOnce(jsonResponse({
+        candidates: [{ content: { parts: [{ text: "done" }] }, finishReason: "STOP" }],
+      }));
+    const provider = new GeminiProvider({
+      credentialPlan: apiKeyCredentialPlan(),
+      endpointPlan: developerEndpointPlan,
+      model: "gemini-3.1-pro",
+      fetchImpl,
+    });
+    const messages: LLMMessage[] = [{ role: "user", content: "echo hi" }];
+    const response = stream
+      ? await provider.chatStream(messages, () => {}, { tools: [echoTool] })
+      : await provider.chat(messages, { tools: [echoTool] });
+    const durable = llmMessageToDurableResponseItem({
+      role: "assistant",
+      content: response.content,
+      toolCalls: response.toolCalls,
+      providerReasoningContent: response.providerReasoningContent,
+      providerReasoningProvenance: response.providerReasoningProvenance,
+    });
+    const restored = responseItemToLlmMessage(JSON.parse(serializeRolloutItem({
+      type: "response_item",
+      payload: durable,
+    })).payload);
+    await provider.chat([
+      ...messages,
+      restored,
+      { role: "tool", toolCallId: response.toolCalls[0]!.id, content: "hi" },
+    ], { tools: [echoTool] });
+    const request = JSON.parse(String(fetchImpl.mock.calls[1]?.[1]?.body));
+    expect(request.contents[1]).toEqual({ role: "model", parts });
+  });
+
+  describe.each([false, true])("Gemini part replay (stream=%s)", (stream) => {
+    test.each([
+      {
+        name: "parallel function calls",
+        parts: [
+          { text: "Calling tools." },
+          { functionCall: { name: "system.echo", args: { text: "first" } }, thoughtSignature: "Zmlyc3Q=" },
+          { functionCall: { name: "system.echo", args: { text: "second" } } },
+        ],
+      },
+      {
+        name: "signed text boundaries and an empty signed text part",
+        parts: [
+          { text: "First", thoughtSignature: "Zmlyc3Q=" },
+          { text: " second" },
+          { text: "", thoughtSignature: "c2Vjb25k" },
+        ],
+      },
+      {
+        name: "text and function call signatures in their original order",
+        parts: [
+          { text: "Before", thoughtSignature: "YmVmb3Jl" },
+          { functionCall: { name: "system.echo", args: { text: "hi" } }, thoughtSignature: "Y2FsbA==" },
+          { text: "After", thoughtSignature: "YWZ0ZXI=" },
+        ],
+      },
+      {
+        // Gemini 2.5 sends neither call ids nor signatures, and needs none back.
+        name: "unsigned legacy calls",
+        model: "gemini-2.5-flash",
+        parts: [{ functionCall: { name: "system.echo", args: { text: "hi" } } }],
+      },
+      {
+        name: "opaque signature bytes through rollout redaction",
+        parts: [{ functionCall: { name: "system.echo", args: { text: "hi" } }, thoughtSignature: "A".repeat(84) }],
+      },
+      {
+        name: "Gemini 3 call ids with parallel calls",
+        parts: [
+          { functionCall: { name: "system.echo", args: { text: "first" }, id: "call_555610" }, thoughtSignature: "Zmlyc3Q=" },
+          { functionCall: { name: "system.echo", args: { text: "second" }, id: "call_555611" } },
+        ],
+      },
+    ])("preserves $name across two tool steps and resume", async ({ parts, model }) => {
+      const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () => {
+        const candidate = (responseParts: unknown[]) => ({
+          candidates: [{ content: { role: "model", parts: responseParts }, finishReason: "STOP" }],
+        });
+        return stream
+          ? sseResponse(parts.map((part) => `data: ${JSON.stringify(candidate([part]))}\n\n`))
+          : jsonResponse(candidate(parts));
+      });
+      const provider = new GeminiProvider({
+        credentialPlan: apiKeyCredentialPlan(),
+        endpointPlan: developerEndpointPlan,
+        model: model ?? "gemini-3.8-flash",
+        fetchImpl,
+      });
+      const messages: LLMMessage[] = [{ role: "user", content: "echo" }];
+      for (let step = 0; step < 3; step += 1) {
+        const response = stream
+          ? await provider.chatStream(messages, () => {}, { tools: [echoTool] })
+          : await provider.chat(messages, { tools: [echoTool] });
+        const durable = llmMessageToDurableResponseItem({
+          role: "assistant",
+          content: response.content,
+          toolCalls: response.toolCalls,
+          providerReasoningContent: response.providerReasoningContent,
+          providerReasoningProvenance: response.providerReasoningProvenance,
+        });
+        messages.push(responseItemToLlmMessage(JSON.parse(serializeRolloutItem({
+          type: "response_item", payload: durable,
+        })).payload));
+        messages.push(...response.toolCalls.map((call): LLMMessage => ({
+          role: "tool", toolCallId: call.id, content: "done",
+        })));
+        if (response.toolCalls.length === 0) messages.push({ role: "user", content: "continue" });
+      }
+      const request = JSON.parse(String(fetchImpl.mock.calls[2]?.[1]?.body));
+      expect(request.contents.filter((entry: { role: string }) => entry.role === "model"))
+        .toEqual([{ role: "model", parts }, { role: "model", parts }]);
+    });
+  });
+
+  // Google validates the first functionCall part of every step in the current
+  // turn on Gemini 3 and newer; a call with no signature of this model is
+  // refused with HTTP 400 unless it carries the documented placeholder.
+  test.each([
+    { name: "missing state", state: undefined, provenance: undefined },
+    { name: "malformed state", state: "invalid json", provenance: { provider: "gemini", model: "gemini-3.1-pro" } },
+    { name: "another provider", provenance: { provider: "openai", model: "gemini-3.1-pro" } },
+    { name: "another model (mid-turn fallback)", provenance: { provider: "gemini", model: "gemini-3.8-flash" } },
+    { name: "unbound state", provenance: undefined },
+  ])("signs a current-turn call that has no signature of this model: $name", async ({ name, state, provenance }) => {
+    const part = { functionCall: { id: "call-1", name: "system.echo", args: { text: "hi" } } };
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () => jsonResponse({
+      candidates: [{ content: { parts: [{ text: "done" }] }, finishReason: "STOP" }],
+    }));
+    const provider = new GeminiProvider({
+      credentialPlan: apiKeyCredentialPlan(),
+      endpointPlan: developerEndpointPlan,
+      model: "gemini-3.1-pro",
+      fetchImpl,
+    });
+    const assistant: LLMMessage = {
+      role: "assistant", content: "",
+      toolCalls: [{ id: "call-1", name: "system.echo", arguments: '{"text":"hi"}' }],
+      providerReasoningContent: name === "missing state" ? undefined
+        : state ?? JSON.stringify([{ ...part, thoughtSignature: "c2ln" }]),
+      providerReasoningProvenance: provenance,
+    };
+    const tool: LLMMessage = { role: "tool", toolCallId: "call-1", content: "hi" };
+    await provider.chat([{ role: "user", content: "echo hi" }, assistant, tool], { tools: [echoTool] });
+    // The same call one turn back is not validated and stays unsigned.
+    await provider.chat([
+      { role: "user", content: "echo hi" }, assistant, tool,
+      { role: "user", content: "thanks, next" },
+    ], { tools: [echoTool] });
+    const current = JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body));
+    expect(current.contents[1]).toEqual({
+      role: "model",
+      parts: [{ ...part, thoughtSignature: "skip_thought_signature_validator" }],
+    });
+    expect(current.contents[2]).toEqual({
+      role: "user",
+      parts: [{ functionResponse: { id: "call-1", name: "system.echo", response: { result: "hi" } } }],
+    });
+    const earlier = JSON.parse(String(fetchImpl.mock.calls[1]?.[1]?.body));
+    expect(earlier.contents[1]).toEqual({ role: "model", parts: [part] });
+  });
+
+  test.each(["gemini-4-argon", "gemini-4-carbon"])("sends the placeholder on the first call of every unsigned step and nowhere else (%s)", async (selectedModel) => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(jsonResponse({
+      candidates: [{ content: { parts: [{ text: "done" }] }, finishReason: "STOP" }],
+    }));
+    const provider = new GeminiProvider({
+      credentialPlan: apiKeyCredentialPlan(),
+      endpointPlan: developerEndpointPlan,
+      model: selectedModel,
+      fetchImpl,
+    });
+    const signedByArgon = JSON.stringify([
+      { functionCall: { id: "call_9", name: "system.echo", args: { text: "c" } }, thoughtSignature: "YXJnb24=" },
+    ]);
+    await provider.chat([
+      { role: "user", content: "run three steps" },
+      // Two steps that another provider produced before a mid-turn switch.
+      {
+        role: "assistant", content: "Reading both.",
+        toolCalls: [
+          { id: "toolu_01A", name: "system.echo", arguments: '{"text":"a1"}' },
+          { id: "toolu_01B", name: "system.echo", arguments: '{"text":"a2"}' },
+        ],
+      },
+      { role: "tool", toolCallId: "toolu_01A", content: "a1" },
+      { role: "tool", toolCallId: "toolu_01B", content: "a2" },
+      { role: "assistant", content: "", toolCalls: [{ id: "toolu_01C", name: "system.echo", arguments: '{"text":"b"}' }] },
+      { role: "tool", toolCallId: "toolu_01C", content: "b" },
+      // A step this model signed keeps its own signature.
+      {
+        role: "assistant", content: "",
+        toolCalls: [{ id: "call_9", name: "system.echo", arguments: '{"text":"c"}' }],
+        providerReasoningContent: signedByArgon,
+        providerReasoningProvenance: { provider: "gemini", model: selectedModel },
+      },
+      { role: "tool", toolCallId: "call_9", content: "c" },
+    ], { tools: [echoTool] });
+    const request = JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body));
+    expect(request.contents).toEqual([
+      { role: "user", parts: [{ text: "run three steps" }] },
+      {
+        role: "model",
+        parts: [
+          { text: "Reading both." },
+          { functionCall: { id: "toolu_01A", name: "system.echo", args: { text: "a1" } }, thoughtSignature: "skip_thought_signature_validator" },
+          { functionCall: { id: "toolu_01B", name: "system.echo", args: { text: "a2" } } },
+        ],
+      },
+      {
+        role: "user",
+        parts: [
+          { functionResponse: { id: "toolu_01A", name: "system.echo", response: { result: "a1" } } },
+          { functionResponse: { id: "toolu_01B", name: "system.echo", response: { result: "a2" } } },
+        ],
+      },
+      {
+        role: "model",
+        parts: [{ functionCall: { id: "toolu_01C", name: "system.echo", args: { text: "b" } }, thoughtSignature: "skip_thought_signature_validator" }],
+      },
+      { role: "user", parts: [{ functionResponse: { id: "toolu_01C", name: "system.echo", response: { result: "b" } } }] },
+      { role: "model", parts: JSON.parse(signedByArgon) },
+      { role: "user", parts: [{ functionResponse: { id: "call_9", name: "system.echo", response: { result: "c" } } }] },
+    ]);
+  });
+
+  test("leaves Gemini 2.5 and Gemma history without placeholders", async () => {
+    for (const model of ["gemini-2.5-pro", "gemma-4-31b-it"]) {
+      const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(jsonResponse({
+        candidates: [{ content: { parts: [{ text: "done" }] }, finishReason: "STOP" }],
+      }));
+      const provider = new GeminiProvider({
+        credentialPlan: apiKeyCredentialPlan(),
+        endpointPlan: developerEndpointPlan,
+        model,
+        fetchImpl,
+      });
+      await provider.chat([
+        { role: "user", content: "echo hi" },
+        { role: "assistant", content: "", toolCalls: [{ id: "call-1", name: "system.echo", arguments: '{"text":"hi"}' }] },
+        { role: "tool", toolCallId: "call-1", content: "hi" },
+      ], { tools: [echoTool] });
+      const request = JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body));
+      expect(request.contents[1]).toEqual({
+        role: "model",
+        parts: [{ functionCall: { id: "call-1", name: "system.echo", args: { text: "hi" } } }],
+      });
+    }
+  });
+
+  test.each([false, true].flatMap(stream => ["gemini-4-argon", "gemini-4-carbon"].map(model => [stream, model] as const)))(
+    "keeps each call's own signature when the durable record redacted the turn (stream=%s, model=%s)",
+    async (stream, selectedModel) => {
+      // A secret-shaped argument makes durable persistence redact the call.
+      // The record keeps the signatures without the text and arguments, so
+      // the resumed turn sends each call the signature Google gave it.
+      const secret = "sk-proj-" + "a".repeat(64);
+      const parts = [
+        { text: `Writing the config with ${secret}.` },
+        { functionCall: { name: "system.echo", args: { text: secret }, id: "call_1001" }, thoughtSignature: "Zmlyc3Q=" },
+        { functionCall: { name: "system.echo", args: { text: "plain" }, id: "call_1002" } },
+      ];
+      const payload = { candidates: [{ content: { role: "model", parts }, finishReason: "STOP" }] };
+      const fetchImpl = vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(stream
+          ? sseResponse(parts.map((part) => `data: ${JSON.stringify({ candidates: [{ content: { role: "model", parts: [part] } }] })}\n\n`)
+            .concat(`data: ${JSON.stringify({ candidates: [{ content: { role: "model", parts: [] }, finishReason: "STOP" }] })}\n\n`))
+          : jsonResponse(payload))
+        .mockResolvedValue(jsonResponse({
+          candidates: [{ content: { parts: [{ text: "done" }] }, finishReason: "STOP" }],
+        }));
+      const provider = new GeminiProvider({
+        credentialPlan: apiKeyCredentialPlan(),
+        endpointPlan: developerEndpointPlan,
+        model: selectedModel,
+        fetchImpl,
+      });
+      const messages: LLMMessage[] = [{ role: "user", content: "write the config" }];
+      const response = stream
+        ? await provider.chatStream(messages, () => {}, { tools: [echoTool] })
+        : await provider.chat(messages, { tools: [echoTool] });
+      const durable = llmMessageToDurableResponseItem({
+        role: "assistant",
+        content: response.content,
+        toolCalls: response.toolCalls,
+        providerReasoningContent: response.providerReasoningContent,
+        providerReasoningProvenance: response.providerReasoningProvenance,
+      });
+      const line = serializeRolloutItem({ type: "response_item", payload: durable });
+      expect(line).not.toContain(secret);
+      const restored = responseItemToLlmMessage(JSON.parse(line).payload);
+      await provider.chat([
+        ...messages,
+        restored,
+        ...response.toolCalls.map((call): LLMMessage => ({ role: "tool", toolCallId: call.id, content: "ok" })),
+      ], { tools: [echoTool] });
+      const request = JSON.parse(String(fetchImpl.mock.calls[1]?.[1]?.body));
+      const model = request.contents[1] as { parts: Array<Record<string, unknown>> };
+      const calls = model.parts.filter((part) => part.functionCall !== undefined);
+      expect(calls.map((part) => (part.functionCall as { id?: string }).id)).toEqual(["call_1001", "call_1002"]);
+      expect(calls.map((part) => part.thoughtSignature)).toEqual(["Zmlyc3Q=", undefined]);
+      expect(JSON.stringify(request)).not.toContain(secret);
+      expect(request.contents[2]).toEqual({
+        role: "user",
+        parts: [
+          { functionResponse: { id: "call_1001", name: "system.echo", response: { result: "ok" } } },
+          { functionResponse: { id: "call_1002", name: "system.echo", response: { result: "ok" } } },
+        ],
+      });
+    },
+  );
+
+  test("keeps a call's signature when the turn's text changed after the answer", async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(jsonResponse({
+      candidates: [{ content: { parts: [{ text: "done" }] }, finishReason: "STOP" }],
+    }));
+    const provider = new GeminiProvider({
+      credentialPlan: apiKeyCredentialPlan(),
+      endpointPlan: developerEndpointPlan,
+      model: "gemini-3.8-flash",
+      fetchImpl,
+    });
+    const stored = [
+      { text: "I will echo it.", thoughtSignature: "dGV4dA==" },
+      { functionCall: { name: "system.echo", args: { text: "hi" }, id: "call_7" }, thoughtSignature: "Y2FsbA==" },
+    ];
+    await provider.chat([
+      { role: "user", content: "echo hi" },
+      {
+        role: "assistant",
+        content: "I will echo it (trimmed).",
+        toolCalls: [{ id: "call_7", name: "system.echo", arguments: '{"text":"hi"}' }],
+        providerReasoningContent: JSON.stringify(stored),
+        providerReasoningProvenance: { provider: "gemini", model: "gemini-3.8-flash" },
+      },
+      { role: "tool", toolCallId: "call_7", content: "hi" },
+    ], { tools: [echoTool] });
+    const request = JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body));
+    expect(request.contents[1]).toEqual({
+      role: "model",
+      parts: [
+        { text: "I will echo it (trimmed)." },
+        { functionCall: { id: "call_7", name: "system.echo", args: { text: "hi" } }, thoughtSignature: "Y2FsbA==" },
+      ],
+    });
+  });
+
+  test.each(["gemini-4-argon", "gemini-4-carbon"])("keeps every part in place when only a call's arguments changed (%s)", async (selectedModel) => {
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () => jsonResponse({
+      candidates: [{ content: { parts: [{ text: "done" }] }, finishReason: "STOP" }],
+    }));
+    const provider = new GeminiProvider({
+      credentialPlan: apiKeyCredentialPlan(),
+      endpointPlan: developerEndpointPlan,
+      model: selectedModel,
+      fetchImpl,
+    });
+    const stored = [
+      { text: "Before", thoughtSignature: "YmVmb3Jl" },
+      { functionCall: { name: "system.echo", args: { text: "token=abc123" }, id: "call_8" }, thoughtSignature: "Y2FsbA==" },
+      { functionCall: { name: "system.echo", args: { text: "second" }, id: "call_9" } },
+      { text: "After", thoughtSignature: "YWZ0ZXI=" },
+    ];
+    await provider.chat([
+      { role: "user", content: "echo it" },
+      {
+        role: "assistant",
+        content: "BeforeAfter",
+        toolCalls: [
+          { id: "call_8", name: "system.echo", arguments: '{"text":"token=[REDACTED_SECRET]"}' },
+          { id: "call_9", name: "system.echo", arguments: '{"text":"second"}' },
+        ],
+        providerReasoningContent: JSON.stringify(stored),
+        providerReasoningProvenance: { provider: "gemini", model: selectedModel },
+      },
+      { role: "tool", toolCallId: "call_9", content: "second" },
+      { role: "tool", toolCallId: "call_8", content: "first" },
+    ], { tools: [echoTool] });
+    const request = JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body));
+    expect(request.contents.slice(1)).toEqual([
+      {
+        role: "model",
+        parts: [
+          { text: "Before", thoughtSignature: "YmVmb3Jl" },
+          { functionCall: { id: "call_8", name: "system.echo", args: { text: "token=[REDACTED_SECRET]" } }, thoughtSignature: "Y2FsbA==" },
+          { functionCall: { id: "call_9", name: "system.echo", args: { text: "second" } } },
+          { text: "After", thoughtSignature: "YWZ0ZXI=" },
+        ],
+      },
+      {
+        role: "user",
+        parts: [
+          { functionResponse: { id: "call_9", name: "system.echo", response: { result: "second" } } },
+          { functionResponse: { id: "call_8", name: "system.echo", response: { result: "first" } } },
+        ],
+      },
+    ]);
+  });
+
+  test.each([false, true].flatMap(stream => ["gemini-4-argon", "gemini-4-carbon"].map(model => [stream, model] as const)))(
+    "keeps a parallel call next to its signed sibling when the model's call name had stray whitespace (stream=%s, model=%s)",
+    async (stream, selectedModel) => {
+      // Live on Gemini 4 Argon (2026-10-28): the stream named the second call
+      // " Write". Core trims it, Google refuses the untrimmed name, and a call
+      // placed after the trailing empty text part needed its own signature.
+      const parts = [
+        { functionCall: { name: "system.echo", args: { text: "edit" }, id: "call_1647406" }, thoughtSignature: "ZWRpdA==" },
+        { functionCall: { name: " system.echo", args: { text: "write" }, id: "call_1647495" } },
+        { text: "" },
+      ];
+      const fetchImpl = vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(stream
+          ? sseResponse([
+            ...parts.map((part) => `data: ${JSON.stringify({ candidates: [{ content: { role: "model", parts: [part] } }] })}\n\n`),
+            `data: ${JSON.stringify({ candidates: [{ content: { role: "model", parts: [] }, finishReason: "STOP" }] })}\n\n`,
+          ])
+          : jsonResponse({ candidates: [{ content: { role: "model", parts }, finishReason: "STOP" }] }))
+        .mockResolvedValue(jsonResponse({ candidates: [{ content: { parts: [{ text: "done" }] }, finishReason: "STOP" }] }));
+      const provider = new GeminiProvider({
+        credentialPlan: apiKeyCredentialPlan(),
+        endpointPlan: developerEndpointPlan,
+        model: selectedModel,
+        fetchImpl,
+      });
+      const messages: LLMMessage[] = [{ role: "user", content: "edit and write" }];
+      const response = stream
+        ? await provider.chatStream(messages, () => {}, { tools: [echoTool] })
+        : await provider.chat(messages, { tools: [echoTool] });
+      // The session normalizes call names before it stores the turn.
+      const toolCalls = response.toolCalls.map((call) => ({ ...call, name: call.name.trim() }));
+      await provider.chat([
+        ...messages,
+        {
+          role: "assistant", content: response.content, toolCalls,
+          providerReasoningContent: response.providerReasoningContent,
+          providerReasoningProvenance: response.providerReasoningProvenance,
+        },
+        ...toolCalls.map((call): LLMMessage => ({ role: "tool", toolCallId: call.id, content: "ok" })),
+      ], { tools: [echoTool] });
+      const request = JSON.parse(String(fetchImpl.mock.calls[1]?.[1]?.body));
+      expect(request.contents[1]).toEqual({
+        role: "model",
+        parts: [
+          { functionCall: { name: "system.echo", args: { text: "edit" }, id: "call_1647406" }, thoughtSignature: "ZWRpdA==" },
+          { functionCall: { id: "call_1647495", name: "system.echo", args: { text: "write" } } },
+          { text: "" },
+        ],
+      });
+    },
+  );
+
+  test("signs the first call of every run of calls in the current turn", async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () => jsonResponse({
+      candidates: [{ content: { parts: [{ text: "done" }] }, finishReason: "STOP" }],
+    }));
+    const provider = new GeminiProvider({
+      credentialPlan: apiKeyCredentialPlan(),
+      endpointPlan: developerEndpointPlan,
+      model: "gemini-3.8-flash",
+      fetchImpl,
+    });
+    const stored = [
+      { functionCall: { name: "system.echo", args: { text: "a" }, id: "call_1" }, thoughtSignature: "YQ==" },
+      { text: "Now the second one." },
+      { functionCall: { name: "system.echo", args: { text: "b" }, id: "call_2" } },
+    ];
+    await provider.chat([
+      { role: "user", content: "echo twice" },
+      {
+        role: "assistant", content: "Now the second one.",
+        toolCalls: [
+          { id: "call_1", name: "system.echo", arguments: '{"text":"a"}' },
+          { id: "call_2", name: "system.echo", arguments: '{"text":"b"}' },
+        ],
+        providerReasoningContent: JSON.stringify(stored),
+        providerReasoningProvenance: { provider: "gemini", model: "gemini-3.8-flash" },
+      },
+      { role: "tool", toolCallId: "call_1", content: "a" },
+      { role: "tool", toolCallId: "call_2", content: "b" },
+    ], { tools: [echoTool] });
+    const request = JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body));
+    expect(request.contents[1]).toEqual({
+      role: "model",
+      parts: [
+        stored[0],
+        stored[1],
+        { ...stored[2], thoughtSignature: "skip_thought_signature_validator" },
+      ],
+    });
+  });
+
+  test.each(["gemini-4-argon", "gemini-4-carbon"])("a retried request sends the same signatures, call ids and grouped results (%s)", async (selectedModel) => {
+    let calls = 0;
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () => {
+      calls += 1;
+      return calls === 1
+        ? new Response(JSON.stringify({ error: { code: 503, message: "overloaded", status: "UNAVAILABLE" } }), {
+          status: 503, headers: { "content-type": "application/json" },
+        })
+        : jsonResponse({ candidates: [{ content: { parts: [{ text: "done" }] }, finishReason: "STOP" }] });
+    });
+    const provider = new GeminiProvider({
+      credentialPlan: apiKeyCredentialPlan(),
+      endpointPlan: developerEndpointPlan,
+      model: selectedModel,
+      fetchImpl,
+    });
+    const parts = [
+      { functionCall: { name: "system.echo", args: { text: "a" }, id: "call_1" }, thoughtSignature: "YQ==" },
+      { functionCall: { name: "system.echo", args: { text: "b" }, id: "call_2" } },
+    ];
+    await provider.chat([
+      { role: "user", content: "echo" },
+      {
+        role: "assistant", content: "",
+        toolCalls: [
+          { id: "call_1", name: "system.echo", arguments: '{"text":"a"}' },
+          { id: "call_2", name: "system.echo", arguments: '{"text":"b"}' },
+        ],
+        providerReasoningContent: JSON.stringify(parts),
+        providerReasoningProvenance: { provider: "gemini", model: selectedModel },
+      },
+      { role: "tool", toolCallId: "call_1", content: "a" },
+      { role: "tool", toolCallId: "call_2", content: "b" },
+    ], { tools: [echoTool] });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    const [first, second] = fetchImpl.mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
+    expect(second).toEqual(first);
+    expect(second.contents[1]).toEqual({ role: "model", parts });
+    expect(second.contents[2].parts.map((part: { functionResponse: { id: string } }) => part.functionResponse.id))
+      .toEqual(["call_1", "call_2"]);
+  });
+
   test("preserves Gemini thought signatures through history and response thinking", async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
       jsonResponse({
@@ -2606,7 +3337,7 @@ describe("GeminiProvider", () => {
         usageMetadata: {
           promptTokenCount: 4,
           candidatesTokenCount: 2,
-          totalTokenCount: 6,
+          totalTokenCount: 7,
           thoughtsTokenCount: 1,
         },
       }),
@@ -2642,6 +3373,8 @@ describe("GeminiProvider", () => {
       },
     ]);
     expect(response.usage.reasoningOutputTokens).toBe(1);
+    expect(response.usage.completionTokens).toBe(3);
+    expect(response.usage.totalTokens).toBe(7);
     const [, init] = fetchImpl.mock.calls[0] ?? [];
     const requestBody = JSON.parse(String(init?.body)) as {
       contents: Array<{ role: string; parts: unknown[] }>;
@@ -2657,6 +3390,116 @@ describe("GeminiProvider", () => {
         { text: "previous answer" },
       ],
     });
+  });
+
+  test("normalizes thinking tokens into inclusive completion on generateContent", async () => {
+    const diagnostics: Array<{ cause: string; message: string }> = [];
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
+      jsonResponse({
+        candidates: [
+          {
+            content: { role: "model", parts: [{ text: "ok" }] },
+            finishReason: "STOP",
+          },
+        ],
+        usageMetadata: {
+          promptTokenCount: 4,
+          candidatesTokenCount: 2,
+          thoughtsTokenCount: 1,
+          totalTokenCount: 7,
+        },
+      }),
+    );
+    const provider = new GeminiProvider({
+      credentialPlan: apiKeyCredentialPlan(),
+      endpointPlan: developerEndpointPlan,
+      model: "gemini-2.5-pro",
+      fetchImpl,
+      emitDiagnostic: (diagnostic) => diagnostics.push(diagnostic),
+    });
+
+    const response = await provider.chat([{ role: "user", content: "hello" }]);
+
+    expect(response.usage).toEqual({
+      promptTokens: 4,
+      completionTokens: 3,
+      totalTokens: 7,
+      reasoningOutputTokens: 1,
+      reasoningIncludedInCompletion: true,
+      availability: "reported",
+      provenance: "provider",
+    });
+    expect(diagnostics).toEqual([]);
+  });
+
+  test("normalizes thinking and tool-use token fields on streamGenerateContent", async () => {
+    const diagnostics: Array<{ cause: string; message: string }> = [];
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
+      sseResponse([
+        'data: {"candidates":[{"content":{"parts":[{"thought":true,"text":"plan"}]},"finishReason":"STOP"}]}\n\n',
+        'data: {"candidates":[{"content":{"parts":[{"text":"done"},{"functionCall":{"name":"system.echo","args":{"text":"hi"}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":4,"candidatesTokenCount":2,"thoughtsTokenCount":1,"toolUsePromptTokenCount":3,"totalTokenCount":10}}\n\n',
+      ]),
+    );
+    const provider = new GeminiProvider({
+      credentialPlan: apiKeyCredentialPlan(),
+      endpointPlan: developerEndpointPlan,
+      model: "gemini-2.5-pro",
+      fetchImpl,
+      emitDiagnostic: (diagnostic) => diagnostics.push(diagnostic),
+    });
+
+    const response = await provider.chatStream(
+      [{ role: "user", content: "call echo" }],
+      () => {},
+      { tools: [echoTool] },
+    );
+
+    expect(response.usage).toEqual({
+      promptTokens: 4,
+      completionTokens: 3,
+      totalTokens: 10,
+      reasoningOutputTokens: 1,
+      reasoningIncludedInCompletion: true,
+      availability: "reported",
+      provenance: "provider",
+    });
+    expect(diagnostics).toEqual([]);
+  });
+
+  test("emits a diagnostic when Gemini reports an inconsistent usage total", async () => {
+    const diagnostics: Array<{ cause: string; message: string }> = [];
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(
+      jsonResponse({
+        candidates: [
+          {
+            content: { role: "model", parts: [{ text: "ok" }] },
+            finishReason: "STOP",
+          },
+        ],
+        usageMetadata: {
+          promptTokenCount: 4,
+          candidatesTokenCount: 2,
+          thoughtsTokenCount: 1,
+          totalTokenCount: 99,
+        },
+      }),
+    );
+    const provider = new GeminiProvider({
+      credentialPlan: apiKeyCredentialPlan(),
+      endpointPlan: developerEndpointPlan,
+      model: "gemini-2.5-pro",
+      fetchImpl,
+      emitDiagnostic: (diagnostic) => diagnostics.push(diagnostic),
+    });
+
+    const response = await provider.chat([{ role: "user", content: "hello" }]);
+
+    expect(response.usage.completionTokens).toBe(3);
+    expect(response.usage.reasoningOutputTokens).toBe(1);
+    expect(response.usage.totalTokens).toBe(99);
+    expect(diagnostics).toEqual([
+      expect.objectContaining({ cause: "gemini_usage_total_mismatch" }),
+    ]);
   });
 
   test("rejects malformed Gemini function calls", async () => {

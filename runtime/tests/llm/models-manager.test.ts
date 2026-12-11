@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { mergeConfigs, defaultConfig } from "../config/schema.js";
 import { StaticModelsManager } from "./models-manager.js";
+import { ModelRegistry } from "../../src/llm/model-registry.js";
 import { CONSERVATIVE_CONTEXT_WINDOW_TOKENS } from "./model-metadata.js";
 
 function jsonResponse(value: unknown): Response {
@@ -12,6 +13,27 @@ function jsonResponse(value: unknown): Response {
 }
 
 describe("StaticModelsManager", () => {
+  it("defers picker enumeration until requested and shares the cached list", async () => {
+    const enumerate = vi.spyOn(ModelRegistry.prototype, "listEntriesSync");
+    try {
+      const manager = new StaticModelsManager({
+        config: defaultConfig(),
+        fallbackProvider: "openai",
+      });
+      expect(enumerate).not.toHaveBeenCalled();
+      expect(await manager.getModelInfo("gpt-5")).toMatchObject({ slug: "gpt-5" });
+      expect(enumerate).not.toHaveBeenCalled();
+      const picker = manager.tryListModels();
+      expect(picker?.length).toBeGreaterThan(0);
+      expect(enumerate).toHaveBeenCalledTimes(1);
+      expect(await manager.listModels()).toBe(picker);
+      expect(manager.tryListModels()).toBe(picker);
+      expect(enumerate).toHaveBeenCalledTimes(1);
+    } finally {
+      enumerate.mockRestore();
+    }
+  });
+
   it("returns concrete metadata for known built-in models", async () => {
     const manager = new StaticModelsManager({
       config: defaultConfig(),
@@ -84,7 +106,6 @@ describe("StaticModelsManager", () => {
     const manager = claudeManager();
     for (const model of [
       "claude-opus-5.5",
-      "anthropic/claude-opus-5.5",
       "claude-opus-5-5-20260922",
       "claude-opus-5-5[1m]",
     ]) {
@@ -99,13 +120,23 @@ describe("StaticModelsManager", () => {
     }
   });
 
+  it("caps the OpenRouter Opus default while retaining its catalog ceiling and effort contract", async () => {
+    expect(await claudeManager().getModelInfo("anthropic/claude-opus-5.5")).toMatchObject({
+      contextWindow: 1_000_000, maxOutputTokens: 32_000,
+      maxOutputTokensUpperLimit: 128_000,
+      maxOutputTokensExplicit: false,
+      maxOutputTokensCappedDefault: true,
+      supportedReasoningLevels: ["max", "xhigh", "high", "medium", "low"],
+      defaultReasoningLevel: "high",
+    });
+  });
+
   it("never lends the Opus 5.5 row by prefix to ids the parser rejects", async () => {
     const manager = claudeManager();
     for (const model of [
       "claude-opus-5-5-fast",
       "claude-opus-5-5-preview",
       "claude-opus-5-50",
-      "claude-opus-5",
     ]) {
       const info = await manager.getModelInfo(model);
       expect(info.contextWindow, model).toBe(200_000);
@@ -143,11 +174,14 @@ describe("StaticModelsManager", () => {
       expect(info.serviceTiers, model).toBeUndefined();
     }
     // Models without a registered contract keep their Bedrock fallback.
-    for (const model of ["anthropic.claude-opus-5", "amazon.nova-pro-v1:0"]) {
+    for (const model of ["anthropic.claude-opus-5-50", "amazon.nova-pro-v1:0"]) {
       const info = await manager.getModelInfo(model);
       expect(info.supportedReasoningLevels, model).toEqual([]);
       expect(info.contextWindow, model).toBe(CONSERVATIVE_CONTEXT_WINDOW_TOKENS);
     }
+    expect(await manager.getModelInfo("anthropic.claude-opus-5")).toMatchObject({
+      contextWindow: 1_000_000, supportedReasoningLevels: [],
+    });
   });
 
   it("reads a configured Bedrock application profile as the Claude model it serves", async () => {
@@ -267,6 +301,7 @@ describe("StaticModelsManager", () => {
       usedFallbackModelMetadata: false,
     });
     expect(info.supportedReasoningLevels).toEqual([
+      "none",
       "low",
       "medium",
       "high",
@@ -310,8 +345,10 @@ describe("StaticModelsManager", () => {
     const listed = await manager.listModels();
     expect(listed.map((entry) => entry.slug)).toEqual(
       expect.arrayContaining([
-        "llama-3.3-70b-versatile",
-        "llama-3.1-8b-instant",
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+        "qwen/qwen3.8-27b",
+        "minimaxai/minimax-m2.7",
       ]),
     );
     expect(listed.map((entry) => entry.slug)).not.toContain(
@@ -451,7 +488,7 @@ describe("StaticModelsManager", () => {
     });
 
     const info = await manager.getModelInfo("gpt-5.4-mini");
-    expect(info.contextWindow).toBe(272_000);
+    expect(info.contextWindow).toBe(400_000);
     expect(info.usedFallbackModelMetadata).toBe(false);
     expect(fetchImpl).not.toHaveBeenCalled();
   });
@@ -688,7 +725,10 @@ describe("StaticModelsManager", () => {
 
     const info = await manager.getModelInfo("openrouter:x-ai/grok-code-fast-1");
     expect(info.contextWindow).toBe(256_000);
-    expect(info.maxOutputTokens).toBe(64_000);
+    expect(info.maxOutputTokens).toBe(32_000);
+    expect(info.maxOutputTokensUpperLimit).toBe(64_000);
+    expect(info.maxOutputTokensExplicit).toBe(false);
+    expect(info.maxOutputTokensCappedDefault).toBe(true);
     expect(info.usedFallbackModelMetadata).toBe(false);
   });
 
@@ -1016,5 +1056,101 @@ describe("StaticModelsManager", () => {
     expect(info.maxOutputTokens).toBe(12_000);
     expect(info.maxOutputTokensExplicit).toBe(true);
     expect(info.maxOutputTokensCappedDefault).toBe(false);
+  });
+
+  // With a custom DeepSeek base URL (a proxy or gateway) a catalogued model
+  // starts from its registered limits while a background refresh reads the live
+  // /models listing, which reports DeepSeek's 393,216-token ceiling, and later
+  // turns use the refreshed result. Whether that listing beats the 1 s metadata
+  // timeout used to decide each session's cap: 393,216 when it answered in time,
+  // 64,000 when it was aborted. Both outcomes must keep the 64k default.
+  const deepSeekListing = {
+    object: "list",
+    data: [{
+      id: "deepseek-flash",
+      object: "model",
+      owned_by: "deepseek",
+      context_window: 1_048_576,
+      max_output_tokens: 393_216,
+    }],
+  };
+  const resolveDeepSeekAfterRefresh = async (
+    fetchImpl: typeof fetch,
+    config: Parameters<typeof mergeConfigs>[1] = {},
+    env: Record<string, string> = {},
+  ) => {
+    const manager = new StaticModelsManager({
+      config: mergeConfigs(defaultConfig(), {
+        model_provider: "deepseek",
+        model: "deepseek-flash",
+        ...config,
+      }),
+      fallbackProvider: "deepseek",
+      metadata: {
+        fetchImpl,
+        timeoutMs: 50,
+        env: {
+          DEEPSEEK_API_KEY: "test-placeholder",
+          DEEPSEEK_BASE_URL: "https://deepseek-proxy.invalid/v1",
+          ...env,
+        },
+      },
+    });
+    const first = await manager.getModelInfo("deepseek-flash");
+    // The refresh publishes into the session cache once the listing settles.
+    await vi.waitFor(() => {
+      expect(manager.tryGetModelInfoForProvider("deepseek", "deepseek-flash")).toBeDefined();
+    });
+    return { first, refreshed: await manager.getModelInfo("deepseek-flash") };
+  };
+
+  it.each([
+    ["answers before the metadata timeout", false],
+    ["loses the race to the metadata timeout", true],
+  ] as const)("keeps the native DeepSeek 64k default when the live listing %s", async (
+    _outcome,
+    stalls,
+  ) => {
+    const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+      expect(String(input)).toBe("https://deepseek-proxy.invalid/v1/models");
+      if (!stalls) return jsonResponse(deepSeekListing);
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () =>
+          reject(new DOMException("The operation was aborted.", "AbortError")));
+      });
+    });
+
+    const { first, refreshed } = await resolveDeepSeekAfterRefresh(fetchImpl);
+    const contract = {
+      contextWindow: 1_048_576,
+      maxOutputTokens: 64_000,
+      maxOutputTokensUpperLimit: 393_216,
+      maxOutputTokensExplicit: false,
+      maxOutputTokensCappedDefault: true,
+    };
+    expect(refreshed).toMatchObject(contract);
+    expect(first).toMatchObject(contract);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["max_output_tokens", { max_output_tokens: 393_216 }, {}],
+    ["AGENC_MAX_OUTPUT_TOKENS", {}, { AGENC_MAX_OUTPUT_TOKENS: "393216" }],
+  ] as const)("lets an explicit %s reach the native DeepSeek ceiling", async (
+    _setting,
+    config,
+    env,
+  ) => {
+    const fetchImpl = vi.fn<typeof fetch>(async () => jsonResponse(deepSeekListing));
+
+    const { first, refreshed } = await resolveDeepSeekAfterRefresh(fetchImpl, config, env);
+    const explicit = {
+      maxOutputTokens: 393_216,
+      maxOutputTokensUpperLimit: 393_216,
+      maxOutputTokensExplicit: true,
+      maxOutputTokensCappedDefault: false,
+    };
+    expect(refreshed).toMatchObject(explicit);
+    expect(first).toMatchObject(explicit);
   });
 });

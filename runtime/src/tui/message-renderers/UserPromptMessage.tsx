@@ -1,16 +1,17 @@
 import { feature } from 'bun:bundle';
 import React, { useContext, useMemo } from 'react';
-import { getKairosActive, getUserMsgOptIn } from '../../bootstrap/state';
+import { getKairosActive, getUserMsgOptIn } from '../../bootstrap/state.js';
 import type { AgenCTextBlockParam } from '../../types/message.js';
 import { Box } from '../ink.js';
 import { useAppState } from '../state/AppState.js';
-import { isEnvTruthy } from '../../utils/envUtils';
+import { isEnvTruthy } from '../../utils/envUtils.js';
 import { formatBriefTimestamp } from '../../utils/formatBriefTimestamp.js';
 import { logError } from '../../utils/log.js';
 import { countCharInString } from '../../utils/stringUtils.js';
 import { selectAgenCTuiGlyphs } from '../glyphs.js';
-import { MessageActionsSelectedContext } from '../components/messageActions';
-import { HighlightedThinkingText } from './HighlightedThinkingText';
+import { MessageActionsSelectedContext } from '../components/messageActions.js';
+import { useQueuedMessage } from '../context/QueuedMessageContext.js';
+import { HighlightedThinkingText } from './HighlightedThinkingText.js';
 import { Msg } from '../components/v2/primitives.js';
 type Props = {
   addMargin: boolean;
@@ -87,6 +88,11 @@ export function UserPromptMessage({
     return truncateUserPromptDisplayText(text);
   }, [text]);
   const isSelected = useContext(MessageActionsSelectedContext);
+  // A sent message sits in a band one row taller than its text on each side,
+  // the same height as the prompt band it was typed in. Queued previews and
+  // the brief layout keep their compact rows.
+  const isQueued = useQueuedMessage()?.isQueued ?? false;
+  const bandPaddingY = useBriefLayout || isQueued ? 0 : 1;
   if (!text) {
     logError(new Error('No content found in user prompt message'));
     return null;
@@ -97,7 +103,7 @@ export function UserPromptMessage({
   // the bg reset spills onto the next line's column 0 and the highlight box gets
   // a ragged right edge. Pinning the width makes every wrapped row pad/clip to
   // the same right edge and the highlight forms a clean rectangle.
-  return <Box flexDirection="column" width="100%" marginTop={addMargin ? 1 : 0} backgroundColor={isSelected ? 'messageActionsBackground' : useBriefLayout ? undefined : 'userMessageBackground'} paddingRight={useBriefLayout ? 0 : 1}>
+  return <Box flexDirection="column" width="100%" marginTop={addMargin ? 1 : 0} backgroundColor={isSelected ? 'messageActionsBackground' : useBriefLayout ? undefined : 'userBand'} paddingLeft={useBriefLayout ? 0 : 1} paddingRight={useBriefLayout ? 0 : 1} paddingTop={bandPaddingY} paddingBottom={bandPaddingY}>
       {useBriefLayout ? <HighlightedThinkingText text={displayText} useBriefLayout timestamp={timestamp} /> : <Msg role="user"><HighlightedThinkingText text={displayText} showPointer={false} /></Msg>}
     </Box>;
 }

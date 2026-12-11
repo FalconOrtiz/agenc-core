@@ -59,24 +59,31 @@ describe('SpinnerAnimationRow coverage', () => {
       120,
     )
 
-    expect(activeTools).toContain('⣟⣹')
+    // While tools run the three wave dots carry the motion: no Braille
+    // matrix, no star frame.
+    expect(activeTools).not.toMatch(/[\u2800-\u28FF✶◐]/u)
     expect(activeTools).toContain('Working')
     expect(activeTools).toContain('indexing')
     expect(activeTools).toContain('31s')
     expect(activeTools).toContain('4.5k tokens')
-    expect(activeTools).toContain('thinking deeply')
+    expect(activeTools).toContain('thinking')
+    expect(activeTools).not.toContain('deeply')
 
+    // Under one second the timer is still hidden, so the row is the
+    // thinking-only compact form. 25 columns leave room for the bare
+    // "thinking" label (2-cell inset, the wave dots and a space, the verb, a 2-cell gap)
+    // but not the effort.
     const compactThinking = await renderToString(
       <SpinnerAnimationRow
         {...props({
-          columns: 20,
+          columns: 25,
           effortSuffix: ' deeply',
-          loadingStartTimeRef: { current: NOW - 2_000 },
+          loadingStartTimeRef: { current: NOW - 500 },
           message: 'Ask',
           thinkingStatus: 'thinking',
         })}
       />,
-      20,
+      25,
     )
 
     expect(compactThinking).toContain('Ask')
@@ -97,7 +104,8 @@ describe('SpinnerAnimationRow coverage', () => {
       100,
     )
 
-    expect(thoughtSummary).toContain('↑')
+    // The requesting phase no longer gets an ↑ glyph; the byline is plain.
+    expect(thoughtSummary).not.toMatch(/[↑↓]/u)
     expect(thoughtSummary).toContain('1m 1s')
     expect(thoughtSummary).toContain('100 tokens')
     expect(thoughtSummary).toContain('thought for 1s')
@@ -124,7 +132,8 @@ describe('SpinnerAnimationRow coverage', () => {
       120,
     )
 
-    expect(foregroundedTeammate).toContain('⣟⣹')
+    expect(foregroundedTeammate).not.toMatch(/[\u2800-\u28FF✶◐]/u)
+    expect(foregroundedTeammate).toContain('Working')
     expect(foregroundedTeammate).toContain('(esc to interrupt Reviewer)')
     expect(foregroundedTeammate).not.toContain('9.1k tokens')
     expect(foregroundedTeammate).not.toContain('thinking')

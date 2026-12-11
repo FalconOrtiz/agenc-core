@@ -51,7 +51,7 @@ vi.mock("../../src/utils/xaiOauthCredentials.js", () => ({
   xaiOauthTokensToBlob: mocks.xaiOauthTokensToBlob,
 }));
 
-vi.mock("../../src/commands/auth.js", () => ({
+vi.mock("../../src/commands/open-url.js", () => ({
   openUrlInBrowser: mocks.openUrlInBrowser,
 }));
 
@@ -320,6 +320,20 @@ describe("xAI auth command authority", () => {
     expect(mocks.readXaiOauthCredentials).not.toHaveBeenCalled();
     expect(mocks.saveXaiOauthCredentials).not.toHaveBeenCalled();
     expect(mocks.clearXaiOauthCredentials).not.toHaveBeenCalled();
+  });
+
+  test("signs in without switching the session's provider", async () => {
+    const result = await grokLoginCommand.execute(
+      commandContext(Object.freeze({})),
+    );
+
+    expect(result.kind).toBe("text");
+    if (result.kind === "text") {
+      expect(result.text).toContain("Signed in to xAI as");
+      expect(result.text).toContain("Open /providers to use Grok with this account.");
+    }
+    expect(mocks.saveXaiOauthCredentials).toHaveBeenCalledOnce();
+    expect(mocks.applyProviderSwitch).not.toHaveBeenCalled();
   });
 
   test("does not report an ambient API key absent from the captured environment", async () => {

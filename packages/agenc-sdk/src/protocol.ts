@@ -23,7 +23,7 @@ export type {
 /** JSON-RPC 2.0 envelope version sent on every request. */
 export const AGENC_SDK_JSON_RPC_VERSION = "2.0" as const;
 /** Protocol the SDK advertises on `initialize`. Handshake rules are in docs/sdk.md. */
-export const AGENC_SDK_DAEMON_PROTOCOL_VERSION = "1.18.0" as const;
+export const AGENC_SDK_DAEMON_PROTOCOL_VERSION = "1.37.0" as const;
 
 /** Preserve named wire fields while allowing helpers to supply cwd. */
 export type AgencDefaultCwdParams<Params extends { readonly cwd: string }> =
@@ -52,17 +52,6 @@ export type RequestId = Wire.RequestId;
  * guard.
  */
 export const AGENC_SDK_DAEMON_METHODS = [
-  "remote.capabilities",
-  "remote.status",
-  "remote.start",
-  "remote.stop",
-  "remote.pair.begin",
-  "remote.pair.refresh",
-  "remote.pair.cancel",
-  "remote.devices",
-  "remote.pending",
-  "remote.approve",
-  "remote.revoke",
   "telegram.capabilities",
   "telegram.status",
   "telegram.configure",
@@ -80,6 +69,10 @@ export const AGENC_SDK_DAEMON_METHODS = [
   "telegram.agents.pair.cancel",
   "initialize",
   "request.cancel",
+  "print.invoke",
+  "print.admit",
+  "print.ack",
+  "print.cancel",
   "agent.create",
   "agent.list",
   "agent.attach",
@@ -90,6 +83,8 @@ export const AGENC_SDK_DAEMON_METHODS = [
   "run.replay",
   "run.evidence",
   "run.cancel",
+  "run.pause",
+  "run.resume",
   "run.start",
   "routine.capabilities",
   "routine.list",
@@ -135,6 +130,7 @@ export const AGENC_SDK_DAEMON_METHODS = [
   "tool.deny",
   "tool.cancel",
   "elicitation.respond",
+  "elicitation.pending",
   "permission.list",
   "project.trustStatus",
   "project.trust",
@@ -148,9 +144,7 @@ export const AGENC_SDK_DAEMON_METHODS = [
   "health.stats",
   "daemon.reload",
   "daemon.shutdown",
-  "auth.login",
-  "auth.whoami",
-  "auth.logout",
+  "daemon.shutdownIfIdle",
 ] as const;
 
 export type AgencDaemonMethod = (typeof AGENC_SDK_DAEMON_METHODS)[number];
@@ -160,6 +154,8 @@ export type AgencDaemonMethod = (typeof AGENC_SDK_DAEMON_METHODS)[number];
  * order. Mirror of `AGENC_DAEMON_NOTIFICATION_METHODS`.
  */
 export const AGENC_SDK_DAEMON_NOTIFICATION_METHODS = [
+  "print.admission",
+  "print.output",
   "routine.updated",
   "routine.session.prepare",
   "commandExec.outputDelta",
@@ -197,6 +193,7 @@ export type InitializeParams = Wire.InitializeParams;
 export type RequestCancelParams = Wire.RequestCancelParams;
 
 export type DaemonShutdownParams = Wire.DaemonShutdownParams;
+export type DaemonShutdownIfIdleParams = Wire.DaemonShutdownIfIdleParams;
 
 export type PermissionMode =
   "default" | "plan" | "acceptEdits" | "bypassPermissions";
@@ -230,6 +227,11 @@ export type RunReplayParams = Wire.RunReplayParams;
 export type RunEvidenceParams = Wire.RunEvidenceParams;
 
 export type RunCancelParams = Wire.RunCancelParams;
+export type RunPauseParams = Wire.RunPauseParams;
+export type RunPauseResult = Wire.RunPauseResult;
+export type RunResumeParams = Wire.RunResumeParams;
+export type RunResumeResult = Wire.RunResumeResult;
+export type RunWorkflowControlState = Wire.RunWorkflowControlState;
 
 /** One required verification command for a verified-change workflow run. */
 export type RunStartVerificationCommand = Wire.RunStartVerificationCommand;
@@ -278,6 +280,9 @@ export type SessionResolveToolCallEvidenceParams =
 /** Operator attestation of an outcome, recorded by Core as the evidence. */
 export type SessionResolveToolCallAttestationParams =
   Wire.SessionResolveToolCallAttestationParams;
+
+/** Protocol 1.20: the exact recorded attempt a review settles. */
+export type SessionResolveToolCallAttempt = Wire.SessionResolveToolCallAttempt;
 
 export type SessionResolveToolCallParams = Wire.SessionResolveToolCallParams;
 
@@ -603,12 +608,7 @@ export type HealthStatsResult = Wire.HealthStatsResult;
 export type DaemonReloadResult = Wire.DaemonReloadResult;
 
 export type DaemonShutdownResult = Wire.DaemonShutdownResult;
-
-export type AuthWhoamiResult = Wire.AuthWhoamiResult;
-
-export type AuthLoginResult = Wire.AuthLoginResult;
-
-export type AuthLogoutResult = Wire.AuthLogoutResult;
+export type DaemonShutdownIfIdleResult = Wire.DaemonShutdownIfIdleResult;
 
 export type AgencResultByMethod = Wire.AgenCDaemonResultByMethod;
 

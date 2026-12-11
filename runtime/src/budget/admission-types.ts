@@ -32,9 +32,12 @@ export interface AdmissionBudgetScope {
   readonly maxCostUsd?: number;
   /** Undefined means this scope has no token allocation. */
   readonly maxTokens?: number;
+  /** Physical model calls, including unknown outcomes; shared with descendants. */
+  readonly maxModelCalls?: number;
 }
 
 export interface RuntimeAdmissionRequest extends AdmissionRequest {
+  readonly costEstimated?: boolean;
   readonly workspaceId: string;
   readonly sessionId: string;
   /** Stable root-agent identity for cumulative calendar-window allocations. */
@@ -86,6 +89,15 @@ export interface AdmissionJournalEvent {
 export type AdmissionEventListener = (event: AdmissionJournalEvent) => void;
 
 export interface AdmissionUsageTotals {
+  readonly planCalls?: number;
+  readonly meteredCalls?: number;
+  readonly apiEquivalentUsd?: number;
+  readonly apiEquivalentUnknown?: boolean;
+  readonly cachedInputTokens?: number;
+  readonly cacheInputTokens?: number;
+  readonly cacheUnreportedCalls?: number;
+  readonly billedEstimateUsd?: number;
+  readonly costEstimated?: boolean;
   readonly costUsd: number;
   readonly inputTokens: number;
   readonly outputTokens: number;
@@ -95,9 +107,36 @@ export interface AdmissionUsageTotals {
   readonly heldCostUsd: number;
 }
 
+/** Bounded diagnostic identities; observation only, never spending authority. */
+export type UnpricedUsageCall = {
+  readonly reservationId: string;
+  readonly runId: string;
+  readonly stepId: string;
+  readonly kind: string;
+  readonly model?: string;
+  readonly provider?: string;
+  readonly reason: string;
+  /** The call ran on a subscription plan: it has no usage, and no charge either. */
+  readonly plan?: true;
+};
+
 export interface AdmissionUsageSummary extends AdmissionUsageTotals {
+  readonly includesSubagents?: boolean;
+  readonly agentModels?: readonly (AdmissionUsageTotals & {
+    readonly runId: string; readonly model: string; readonly provider?: string;
+    /** `tools`: the agent's paid tool work in one row; `toolCharges` counts those charges. */
+    readonly kind?: "tools"; readonly toolCharges?: number;
+  })[];
+  /** Display only: known cost adjusted by recorded per-call off-peak hours. Never budget authority. */
+  readonly billedEstimateUsd?: number;
+  /** Display only: at least one settled call has a recorded off-peak discount. */
+  readonly hasOffPeakDiscount?: boolean;
+  /** Display only: an eligible priced call has no usable dispatch time. */
+  readonly hasMissingDispatchTime?: boolean;
   readonly runId: string;
   readonly sequence: number;
+  readonly unpricedCalls?: readonly UnpricedUsageCall[];
+  readonly unpricedCallCount?: number;
   readonly models: readonly (AdmissionUsageTotals & {
     readonly model: string;
     readonly provider?: string;
@@ -105,6 +144,81 @@ export interface AdmissionUsageSummary extends AdmissionUsageTotals {
   readonly agents: readonly (AdmissionUsageTotals & {
     readonly runId: string;
   })[];
+}
+
+/**
+ * The model calls a tool makes for the session that called it, by the purpose
+ * that leads their admission step id (`<purpose>:<session sub id>`):
+ * WebSearch's Grok native search, XSearch, and web_fetch's prompt extraction.
+ * Their spend belongs to the tool call, not to a turn.
+ */
+export const TOOL_MODEL_CALL_PURPOSES = Object.freeze([
+  "web_search",
+  "x_search",
+  "web_fetch_extraction",
+] as const);
+
+export type ToolModelCallPurpose = (typeof TOOL_MODEL_CALL_PURPOSES)[number];
+
+/**
+ * The index just past the JSON string literal that opens at `start` in
+ * `text` (escapes included), or undefined when it does not close.
+ */
+function endOfJsonString(text: string, start: number): number | undefined {
+  let index = start + 1;
+  while (index < text.length && text[index] !== '"') {
+    index += text[index] === "\\" ? 2 : 1;
+  }
+  return index < text.length ? index + 1 : undefined;
+}
+
+/**
+ * Whether a stored admission step id is a tool's model call. The kernel
+ * stores a client's step as `[task:<JSON task id>:][session:<JSON session
+ * id>:]...<step>` (execution-admission-kernel.ts stepIdFor and forSession),
+ * so a call a task-bound client admitted reads
+ * `task:"call_1":web_fetch_extraction:sub-7`. Each prefix is removed as a
+ * whole (an id is one JSON string, so quotes or colons in it cannot end it
+ * early) before the purpose is read. Session prefixes written before ids
+ * were encoded (`session:<id>:`, never written by a production caller) get a
+ * best-effort read: the id ends at its first colon.
+ */
+export function isToolModelCallStep(stepId: string): boolean {
+  let rest = stepId;
+  if (rest.startsWith('task:"')) {
+    const end = endOfJsonString(rest, "task:".length);
+    if (end === undefined || rest[end] !== ":") return false;
+    rest = rest.slice(end + 1);
+  }
+  while (rest.startsWith("session:")) {
+    const idStart = "session:".length;
+    const end = rest[idStart] === '"'
+      ? endOfJsonString(rest, idStart)
+      : rest.indexOf(":", idStart);
+    if (end === undefined || end < 0 || rest[end] !== ":") return false;
+    rest = rest.slice(end + 1);
+  }
+  return TOOL_MODEL_CALL_PURPOSES.some((purpose) => rest.startsWith(`${purpose}:`));
+}
+
+/**
+ * What one run's own tool calls were charged: the fees tools report on their
+ * tool_exec reservations (web search and fetch, media generation) plus the
+ * model calls tools make ({@link isToolModelCallStep}), including those its
+ * task-bound clients admitted. Settled, priced reservations only; delegated
+ * runs are not included.
+ */
+export interface AdmissionToolCharges {
+  readonly costUsd: number;
+}
+
+/** Immutable observation at one admission revision, materialized at publication. */
+export interface AdmissionUsageSnapshot {
+  readonly runId: string;
+  readonly sequence: number;
+  /** Equality of all displayed fields, excluding the journal sequence. */
+  readonly signature: string;
+  read(): AdmissionUsageSummary;
 }
 
 /** Durable allow result produced by the SQLite repository. */
@@ -123,6 +237,8 @@ export interface AdmissionLease extends AdmissionGrant {
 }
 
 export interface AdmissionUsage {
+  readonly billingDetails?: import("../session/usage-billing.js").UsageBillingDetails;
+  readonly costEstimated?: boolean;
   readonly inputTokens: number;
   readonly outputTokens: number;
   /** Null means the provider/model could not be priced after the fact. */
@@ -174,6 +290,7 @@ export type AdmissionClaimResult =
         | "not_queued"
         | "deadline_expired"
         | "budget_exceeded"
+        | "model_call_budget_exceeded"
         | "unpriced_under_hard_cap"
         | "allocation_blocked"
         | "cancelled";
@@ -226,6 +343,8 @@ export interface PersistedAdmissionRecord {
   admittedAt?: string;
   completedAt?: string;
   reason?: string;
+  /** Cause of a parent_cancel_locked denial, recovered from its durable lock. */
+  parentLockCause?: "cancellation" | "unknown_outcome" | "provider_overrun";
   actualTokens?: number;
   actualCostUsd?: number | null;
 }

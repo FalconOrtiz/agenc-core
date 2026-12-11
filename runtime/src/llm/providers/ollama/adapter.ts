@@ -7,6 +7,9 @@
  * @module
  */
 
+import { observeInitialHttpResponse, withInitialHttpRejection } from "../../initial-http-rejection.js";
+import { ollamaRuntimeContextWindow, ollamaTrainedContextLength } from "./context-window.js";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import type {
   LLMChatOptions,
@@ -33,8 +36,21 @@ import { salvageTextToolCalls, streamableLength } from "./salvage-tool-calls.js"
 import { diagnoseRejectedTextToolCall } from "./text-tool-call-recovery.js";
 import { projectOllamaTextTools } from "./text-tools.js";
 import { ollamaTemplateRequiresTextTools } from "./template-tool-support.js";
+import {
+  assertOllamaToolChoiceResponse,
+  resolveOllamaToolChoice,
+  type OllamaToolChoiceResolution,
+} from "./tool-choice.js";
 import { createOllamaToolNameProjection, projectOllamaHistoryToolNames } from "./tool-naming.js";
-import { LLMProviderError, mapLLMError } from "../../errors.js";
+import {
+  LLMCapabilityError,
+  LLMInvalidResponseError,
+  LLMModelLoadError,
+  LLMProviderError,
+  mapLLMError,
+  isLLMPreGenerationRejection,
+  markLLMPreGenerationRejection,
+} from "../../errors.js";
 import { ensureLazyImport } from "../../lazy-import.js";
 import { fetchProviderRequest } from "../../credential-redirect-fetch.js";
 import {
@@ -47,6 +63,7 @@ import { repairToolTurnSequence, validateToolTurnSequence } from "../../tool-tur
 import { safeStringify } from "../../_deps/safe-stringify.js";
 import { resolveContextWindowProfile } from "../../_deps/context-window.js";
 import { withOllamaHealthSidecar } from "./health.js";
+import { isOllamaGptOssModel, ollamaGptOssThinkLevel } from "../../registry/ollama-gpt-oss.js";
 import { isRecord } from "../../../utils/record.js";
 import { coerceUsage } from "../../wire/shared.js";
 import { validateAgentInvocationMessageSequence } from "../../../contracts/agent-invocation-envelope.js";
@@ -108,11 +125,14 @@ interface OllamaCapabilityProfile {
   readonly mode: "native" | "text";
   /** Only explicit model metadata can remove incompatible tool-result images. */
   readonly toolResultImagePolicy?: "strip";
+  /** The model's trained context length from `/api/show`, when it reports one. */
+  readonly trainedContextLength?: number;
 }
 
 function collectParamDiagnostics(
   params: Record<string, unknown>,
   selection?: ToolSelectionDiagnostics,
+  toolChoice?: OllamaToolChoiceResolution,
 ): LLMRequestMetrics {
   const messages = Array.isArray(params.messages)
     ? (params.messages as Array<Record<string, unknown>>)
@@ -184,9 +204,10 @@ function collectParamDiagnostics(
     toolResolution: selection?.toolResolution,
     providerCatalogToolCount: selection?.providerCatalogToolCount,
     toolsAttached: tools.length > 0,
-    toolSuppressionReason: selection?.tools.length && !Array.isArray(params.tools)
-      ? "text_tool_protocol" : selection?.toolSuppressionReason,
-    toolChoice: undefined,
+    toolSuppressionReason: toolChoice?.toolSuppressionReason
+      ?? (selection?.tools.length && !Array.isArray(params.tools)
+        ? "text_tool_protocol" : selection?.toolSuppressionReason),
+    toolChoice: toolChoice?.effective,
     toolSchemaChars,
     serializedChars,
     store: undefined,
@@ -210,6 +231,41 @@ function cloneProviderTracePayload(
 
 function readString(value: unknown): string {
   return typeof value === "string" ? value : "";
+}
+
+/**
+ * A thinking model's reasoning for a reply that calls tools, kept on that
+ * assistant message so the next request of the same tool loop can send it
+ * back as `thinking`. Ollama's templates for thinking models (gpt-oss among
+ * them) render it there; without it the model starts its reasoning over
+ * after every tool result.
+ */
+function ollamaReplayReasoning(
+  provider: string,
+  model: string,
+  thinking: string,
+  toolCalls: readonly LLMToolCall[],
+): Pick<LLMResponse, "providerReasoningContent" | "providerReasoningProvenance"> {
+  return thinking.length > 0 && toolCalls.length > 0
+    ? { providerReasoningContent: thinking, providerReasoningProvenance: { provider, model } }
+    : {};
+}
+
+/** Thinking that `model` produced on `provider`, else undefined. */
+function replayableOllamaThinking(
+  message: LLMMessage,
+  provider: string,
+  model: string,
+): string | undefined {
+  const source = message.providerReasoningProvenance;
+  const thinking = message.providerReasoningContent;
+  const same = (left: string, right: string): boolean =>
+    left.trim().toLowerCase() === right.trim().toLowerCase();
+  return typeof thinking === "string" && thinking.length > 0 &&
+    typeof source?.provider === "string" && typeof source.model === "string" &&
+    same(source.provider, provider) && same(source.model, model)
+    ? thinking
+    : undefined;
 }
 
 function readNonNegativeNumber(value: unknown): number | undefined {
@@ -296,6 +352,7 @@ function emitProviderTraceEvent(
 function buildToolSelectionTraceContext(
   selection: ToolSelectionDiagnostics,
   timeoutMs?: number,
+  toolChoice?: OllamaToolChoiceResolution,
 ): Record<string, unknown> {
   return {
     requestedToolNames: selection.requestedToolNames,
@@ -305,6 +362,15 @@ function buildToolSelectionTraceContext(
     providerCatalogToolCount: selection.providerCatalogToolCount,
     toolsAttached: selection.toolsAttached,
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(toolChoice !== undefined
+      ? {
+          requestedToolChoice: toolChoice.requested,
+          effectiveToolChoice: toolChoice.effective,
+        }
+      : {}),
+    ...(toolChoice?.toolSuppressionReason
+      ? { toolSuppressionReason: toolChoice.toolSuppressionReason }
+      : {}),
   };
 }
 
@@ -421,6 +487,45 @@ function abortOllamaClient(client: unknown): void {
   }
 }
 
+const ollamaChatAbort = new AsyncLocalStorage<AbortSignal>();
+
+function mergeAbortSignals(
+  ...signals: Array<AbortSignal | undefined>
+): AbortSignal | undefined {
+  const present = signals.filter((signal): signal is AbortSignal => signal !== undefined);
+  if (present.length === 0) return undefined;
+  if (present.length === 1) return present[0];
+  return AbortSignal.any(present);
+}
+
+type OllamaChatResponse = {
+  readonly model?: unknown;
+  readonly done_reason?: unknown;
+};
+
+function isOllamaChatClient(client: unknown): client is {
+  chat: (
+    request: Record<string, unknown>,
+    options?: { readonly signal?: AbortSignal },
+  ) => Promise<OllamaChatResponse>;
+} {
+  return isRecord(client) && typeof client.chat === "function";
+}
+
+function invokeOllamaChat(
+  client: unknown,
+  params: Record<string, unknown>,
+  signal: AbortSignal,
+): Promise<OllamaChatResponse> {
+  if (!isOllamaChatClient(client)) {
+    throw new TypeError("Ollama client is missing chat");
+  }
+  // Official ollama-js ignores this second argument and omits AbortSignal on
+  // non-streaming POSTs. Injected clients observe it; the fetch wrapper below
+  // observes the same signal from ollamaChatAbort.
+  return ollamaChatAbort.run(signal, () => client.chat(params, { signal }));
+}
+
 function parseToolCallArguments(argumentsJson: string): Record<string, unknown> {
   try {
     const parsed = JSON.parse(argumentsJson) as unknown;
@@ -489,6 +594,10 @@ function extractOllamaContent(parts: LLMContentPart[]): {
   return { content: textPieces.join("\n"), images };
 }
 
+/** Ollama's messages for a model it could not load (server/sched.go, llm/server.go). */
+const OLLAMA_MODEL_LOAD_FAILURE =
+  /requires more system memory|not enough memory|insufficient memory|out of memory|unable to allocate|failed to allocate|llama runner process has terminated|llama runner process no longer running|error loading model|unable to load model|failed to load model|model runner has unexpectedly stopped/iu;
+
 export class OllamaProvider implements LLMProvider {
   readonly name = "ollama";
 
@@ -506,6 +615,7 @@ export class OllamaProvider implements LLMProvider {
     toolsFingerprint: string;
     mode: "native" | "text";
     toolResultImagePolicy?: "strip";
+    trainedContextLength?: number;
     names: ReturnType<typeof createOllamaToolNameProjection>;
   }>();
 
@@ -519,10 +629,20 @@ export class OllamaProvider implements LLMProvider {
     this.compactionConfig = resolveLLMCompactionConfig(undefined);
   }
 
+  validateRequest(_messages: readonly LLMMessage[], options: LLMChatOptions): void {
+    if (options.structuredOutput?.enabled !== false && options.structuredOutput?.schema) {
+      throw new LLMCapabilityError(this.name, "structured_output",
+        "The Ollama adapter does not implement structured output requests");
+    }
+    const tools = this.selectTools(options.toolRouting?.allowedToolNames, options.tools ?? this.tools).tools;
+    resolveOllamaToolChoice(options.toolChoice, createOllamaToolNameProjection(tools));
+  }
+
   async chat(
     messages: LLMMessage[],
     options?: LLMChatOptions,
   ): Promise<LLMResponse> {
+    this.validateRequest(messages, options ?? {});
     const client = await this.ensureClient();
     options = await this.pinExecution(options);
     const requestTools = options?.tools ? [...options.tools] : this.tools;
@@ -530,8 +650,9 @@ export class OllamaProvider implements LLMProvider {
       options?.toolRouting?.allowedToolNames,
       requestTools,
     );
-    const params = this.buildParams(messages, options, toolSelection);
-    const requestMetrics = collectParamDiagnostics(params, toolSelection);
+    const toolChoice = this.resolveToolChoice(options);
+    const params = this.buildParams(messages, options, toolSelection, toolChoice);
+    const requestMetrics = collectParamDiagnostics(params, toolSelection, toolChoice);
     const requestTimeoutMs = resolveRequestTimeoutMs(
       this.config.timeoutMs,
       options?.timeoutMs,
@@ -549,6 +670,7 @@ export class OllamaProvider implements LLMProvider {
         params,
         options,
         toolSelection,
+        toolChoice,
         requestTimeoutMs,
         requestMetrics,
         signal,
@@ -561,11 +683,12 @@ export class OllamaProvider implements LLMProvider {
     readonly params: Record<string, unknown>;
     readonly options: LLMChatOptions | undefined;
     readonly toolSelection: ReturnType<OllamaProvider["selectTools"]>;
+    readonly toolChoice: OllamaToolChoiceResolution;
     readonly requestTimeoutMs: number | undefined;
     readonly requestMetrics: ReturnType<typeof collectParamDiagnostics>;
     readonly signal: AbortSignal;
   }): Promise<LLMResponse> {
-    const { client, params, options, toolSelection, requestTimeoutMs, requestMetrics, signal } = args;
+    const { client, params, options, toolSelection, toolChoice, requestTimeoutMs, requestMetrics, signal } = args;
     try {
       emitProviderTraceEvent(options, {
         kind: "request",
@@ -575,10 +698,15 @@ export class OllamaProvider implements LLMProvider {
         payload:
           cloneProviderTracePayload(params) ??
           { error: "provider_request_trace_unavailable" },
-        context: buildToolSelectionTraceContext(toolSelection, requestTimeoutMs),
+        context: buildToolSelectionTraceContext(
+          toolSelection,
+          requestTimeoutMs,
+          toolChoice,
+        ),
       });
       const response = await withTimeout(
-        async () => (client as any).chat(params),
+        async (timeoutSignal) => withInitialHttpRejection(this.name, options?.singleWireAttempt,
+          () => invokeOllamaChat(client, params, timeoutSignal)),
         requestTimeoutMs,
         this.name,
         signal,
@@ -588,7 +716,7 @@ export class OllamaProvider implements LLMProvider {
         kind: "response",
         transport: "chat",
         provider: this.name,
-        model: String(response?.model ?? params.model ?? this.config.model),
+        model: readString(response?.model) || readString(params.model) || this.config.model,
         payload: {
           ...(cloneProviderTracePayload(response) ??
             { error: "provider_response_trace_unavailable" }),
@@ -618,6 +746,7 @@ export class OllamaProvider implements LLMProvider {
     onChunk: StreamProgressCallback,
     options?: LLMChatOptions,
   ): Promise<LLMResponse> {
+    this.validateRequest(messages, options ?? {});
     const client = await this.ensureClient();
     options = await this.pinExecution(options);
     const requestTools = options?.tools ? [...options.tools] : this.tools;
@@ -625,20 +754,24 @@ export class OllamaProvider implements LLMProvider {
       options?.toolRouting?.allowedToolNames,
       requestTools,
     );
+    const toolChoice = this.resolveToolChoice(options);
     const params: Record<string, unknown> = {
-      ...this.buildParams(messages, options, toolSelection),
+      ...this.buildParams(messages, options, toolSelection, toolChoice),
       stream: true,
     };
-    const requestMetrics = collectParamDiagnostics(params, toolSelection);
+    const requestMetrics = collectParamDiagnostics(params, toolSelection, toolChoice);
     const requestTimeoutMs = resolveRequestTimeoutMs(
       this.config.timeoutMs,
       options?.timeoutMs,
     );
     let content = "";
+    /** The model's thinking, sent back with its tool calls (ollamaReplayReasoning). */
+    let reasoningText = "";
     /** How much of `content` the caller has already been shown. */
     let emittedLength = 0;
     let holdingText = false;
-    let model = String(params.model ?? this.config.model);
+    const requestModel = String(params.model ?? this.config.model);
+    let model = requestModel;
     let toolCalls: LLMToolCall[] = [];
     let promptTokens = 0;
     let completionTokens = 0;
@@ -656,7 +789,11 @@ export class OllamaProvider implements LLMProvider {
         payload:
           cloneProviderTracePayload(params) ??
           { error: "provider_request_trace_unavailable" },
-        context: buildToolSelectionTraceContext(toolSelection, requestTimeoutMs),
+        context: buildToolSelectionTraceContext(
+          toolSelection,
+          requestTimeoutMs,
+          toolChoice,
+        ),
       });
       await withOllamaHealthSidecar({
         signal: options?.signal,
@@ -665,7 +802,8 @@ export class OllamaProvider implements LLMProvider {
           const cleanupClientAbort = onAbort(signal, () =>
             abortOllamaClient(client));
           const stream = await withTimeout(
-            async () => (client as any).chat(params),
+            async () => withInitialHttpRejection(this.name, options?.singleWireAttempt,
+              async () => (client as any).chat(params)),
             requestTimeoutMs,
             this.name,
             signal,
@@ -683,6 +821,11 @@ export class OllamaProvider implements LLMProvider {
               const chunk = isRecord(rawChunk) ? rawChunk : {};
               const message = isRecord(chunk.message) ? chunk.message : {};
               const chunkContent = readString(message.content);
+              const thinking = readString(message.thinking);
+              if (thinking) {
+                reasoningText += thinking;
+                onChunk({ content: "", done: false, thinkingDelta: { delta: thinking, index: 0 } });
+              }
 
               if (chunkContent) {
                 content += chunkContent;
@@ -691,7 +834,7 @@ export class OllamaProvider implements LLMProvider {
                 // salvage has decided; see streamableLength.
                 // Scan each delta once. Re-scanning the whole accumulated
                 // prose for every token makes a long answer quadratic.
-                const safeDeltaLength = toolSelection.tools.length > 0
+                const safeDeltaLength = toolChoice.advertisedWireTools.length > 0
                   ? holdingText ? 0 : streamableLength(chunkContent)
                   : chunkContent.length;
                 if (safeDeltaLength < chunkContent.length) holdingText = true;
@@ -703,12 +846,16 @@ export class OllamaProvider implements LLMProvider {
                   });
                   emittedLength = safeLength;
                 }
+                if (chunkContent.slice(safeDeltaLength).trim()) {
+                  onChunk({ content: "", done: false, bufferedContentProgress: true });
+                }
               }
 
-              toolCalls = [
-                ...toolCalls,
-                ...normalizeOllamaToolCalls(message.tool_calls),
-              ];
+              const chunkToolCalls = normalizeOllamaToolCalls(message.tool_calls);
+              if (chunkToolCalls.length > 0) {
+                toolCalls = [...toolCalls, ...chunkToolCalls];
+                onChunk({ content: "", done: false, bufferedContentProgress: true });
+              }
 
               const chunkModel = readString(chunk.model);
               if (chunkModel) model = chunkModel;
@@ -742,19 +889,40 @@ export class OllamaProvider implements LLMProvider {
       const normalizedDoneReason = normalizeOllamaDoneReason(doneReason);
       const acceptToolCalls = ollamaAcceptsToolCalls(normalizedDoneReason);
       if (toolCalls.length === 0 && acceptToolCalls) {
-        const salvaged = salvageTextToolCalls(content, execution.names.salvageTools);
+        const salvaged = salvageTextToolCalls(
+          content,
+          toolChoice.advertisedNames.salvageTools,
+        );
         if (salvaged.toolCalls.length > 0) {
           toolCalls = [...salvaged.toolCalls];
           content = salvaged.content;
         } else {
-          toolCallRecovery = diagnoseRejectedTextToolCall(content, execution.names.salvageTools);
+          toolCallRecovery = diagnoseRejectedTextToolCall(
+            content,
+            toolChoice.advertisedNames.salvageTools,
+          );
           if (toolCallRecovery) content = "";
         }
       }
-      toolCalls = acceptToolCalls ? this.canonicalizeCalls(toolCalls, execution) : [];
+      // Calls are withheld for truncation and for an unknown done_reason.
+      // Skip the choice check in both cases so that finish reason, and the
+      // unknown-reason error, stay visible to recovery.
+      if (acceptToolCalls && toolChoice.effective === "none" && toolCalls.length > 0) {
+        assertOllamaToolChoiceResponse(toolChoice, toolCalls);
+      }
+      toolCalls = acceptToolCalls
+        ? this.canonicalizeCalls(toolCalls, toolChoice.advertisedNames)
+        : [];
+      // `none` already failed above, before an empty catalog could hide it
+      // as an unadvertised-tool error. This check is the named-function case.
+      if (acceptToolCalls && toolChoice.effective !== "none") {
+        assertOllamaToolChoiceResponse(toolChoice, toolCalls);
+      }
       if (toolCallRecovery) toolCallRecovery = {
         ...toolCallRecovery,
-        toolName: execution.names.toCanonicalName(toolCallRecovery.toolName) ?? toolCallRecovery.toolName,
+        toolName: toolChoice.advertisedNames.toCanonicalName(toolCallRecovery.toolName)
+          ?? execution.names.toCanonicalName(toolCallRecovery.toolName)
+          ?? toolCallRecovery.toolName,
       };
       // Whatever was held back and is still part of the answer goes out now.
       // When the held text WAS the tool call, salvage removed it and there is
@@ -801,6 +969,7 @@ export class OllamaProvider implements LLMProvider {
         content,
         ...(toolCallRecovery ? { toolCallRecovery } : {}),
         toolCalls: completedToolCalls,
+        ...ollamaReplayReasoning(this.name, requestModel, reasoningText, completedToolCalls),
         usage: coerceUsage({
           promptTokens,
           completionTokens,
@@ -822,6 +991,9 @@ export class OllamaProvider implements LLMProvider {
         model,
         payload: buildProviderTraceErrorPayload(err),
       });
+      if (err instanceof LLMInvalidResponseError) {
+        throw err;
+      }
       if (content.length > 0) {
         const mappedError = this.mapError(err, requestTimeoutMs);
         // A failed stream is not authority to execute anything. Release held
@@ -916,10 +1088,27 @@ export class OllamaProvider implements LLMProvider {
     return execution;
   }
 
-  private canonicalizeCalls(calls: readonly LLMToolCall[], execution: ReturnType<OllamaProvider["requireExecution"]>): LLMToolCall[] {
+  private resolveToolChoice(
+    options: LLMChatOptions | undefined,
+  ): OllamaToolChoiceResolution {
+    return resolveOllamaToolChoice(
+      options?.toolChoice,
+      this.requireExecution(options ?? {}).names,
+    );
+  }
+
+  private canonicalizeCalls(
+    calls: readonly LLMToolCall[],
+    names: ReturnType<OllamaProvider["requireExecution"]>["names"],
+  ): LLMToolCall[] {
     return calls.map((call) => {
-      const canonical = execution.names.canonicalizeToolCall(call);
-      if (!canonical) throw new Error("Ollama returned a tool outside the advertised request catalog");
+      const canonical = names.canonicalizeToolCall(call);
+      if (!canonical) {
+        throw new LLMInvalidResponseError(
+          this.name,
+          "Ollama returned a tool outside the advertised request catalog",
+        );
+      }
       return canonical;
     });
   }
@@ -938,11 +1127,13 @@ export class OllamaProvider implements LLMProvider {
         // Missing, malformed, or unknown metadata is not proof tools are unsupported.
         if (!Array.isArray(capabilities) || !capabilities.every((item) => typeof item === "string") ||
           !capabilities.includes("completion")) return { mode: "native" };
+        const trainedContextLength = ollamaTrainedContextLength(metadata);
         return {
           mode: capabilities.includes("tools") &&
             !ollamaTemplateRequiresTextTools(isRecord(metadata) ? metadata.template : undefined)
             ? "native" : "text",
           ...(!capabilities.includes("vision") ? { toolResultImagePolicy: "strip" as const } : {}),
+          ...(trainedContextLength !== undefined ? { trainedContextLength } : {}),
         };
       } catch {
         return { mode: "native" };
@@ -954,13 +1145,28 @@ export class OllamaProvider implements LLMProvider {
 
   projectRequestForAccounting(messages: readonly LLMMessage[], options: LLMChatOptions) {
     const execution = this.requireExecution(options);
+    return this.projectExecutionRequest(
+      messages,
+      options,
+      execution,
+      resolveOllamaToolChoice(options.toolChoice, execution.names),
+    );
+  }
+
+  private projectExecutionRequest(
+    messages: readonly LLMMessage[],
+    options: LLMChatOptions,
+    execution: ReturnType<OllamaProvider["requireExecution"]>,
+    toolChoice: OllamaToolChoiceResolution,
+  ) {
     validateAgentInvocationMessageSequence([...messages]);
     const repaired = repairToolTurnSequence([...messages]);
     validateToolTurnSequence(repaired, { providerName: this.name });
     const wireMessages = projectOllamaHistoryToolNames(repaired);
-    const wireOptions = { ...options, tools: execution.names.wireTools };
+    const advertisedTools = [...toolChoice.advertisedWireTools];
+    const wireOptions = { ...options, tools: advertisedTools };
     return execution.mode === "text"
-      ? projectOllamaTextTools(wireMessages, wireOptions, execution.names.wireTools, execution.toolResultImagePolicy)
+      ? projectOllamaTextTools(wireMessages, wireOptions, advertisedTools, execution.toolResultImagePolicy)
       : { messages: wireMessages, options: wireOptions };
   }
 
@@ -972,14 +1178,25 @@ export class OllamaProvider implements LLMProvider {
       return new OllamaClass({
         host: this.config.host,
         // Metadata probing must be bounded physically, not merely stop awaiting
-        // a still-running fetch. Inference requests retain their existing policy.
+        // a still-running fetch. Non-streaming /api/chat inherits the
+        // withTimeout signal via ollamaChatAbort so official ollama-js POSTs
+        // become abortable even though the SDK ignores chat()'s second argument.
         fetch: ((input: RequestInfo | URL, init?: RequestInit) => {
           const url = input instanceof Request ? input.url : String(input);
+          const incoming = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+          const fetchImpl = this.config.fetchImpl ?? fetch;
           if (new URL(url).pathname.endsWith("/api/show")) {
-            const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
-            return fetchProviderRequest(input, { ...init, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(3_000)]) : AbortSignal.timeout(3_000) }, this.config.fetchImpl ?? fetch);
+            const showSignal = incoming
+              ? AbortSignal.any([incoming, AbortSignal.timeout(3_000)])
+              : AbortSignal.timeout(3_000);
+            return fetchProviderRequest(input, { ...init, signal: showSignal }, fetchImpl);
           }
-          return fetchProviderRequest(input, init ?? {}, this.config.fetchImpl ?? fetch);
+          const signal = mergeAbortSignals(incoming, ollamaChatAbort.getStore());
+          return fetchProviderRequest(
+            input,
+            signal ? { ...init, signal } : (init ?? {}),
+            fetchImpl,
+          ).then(observeInitialHttpResponse);
         }) as typeof fetch,
       });
     });
@@ -990,18 +1207,33 @@ export class OllamaProvider implements LLMProvider {
     messages: LLMMessage[],
     options?: LLMChatOptions,
     toolSelection?: ToolSelectionDiagnostics,
+    toolChoice?: OllamaToolChoiceResolution,
   ): Record<string, unknown> {
     const execution = this.requireExecution(options ?? {});
-    const projection = this.projectRequestForAccounting(messages, options ?? {});
+    const resolution = toolChoice ?? this.resolveToolChoice(options);
+    const projection = this.projectExecutionRequest(
+      messages,
+      options ?? {},
+      execution,
+      resolution,
+    );
     options = projection.options;
     const requestMessages =
       options?.systemPrompt?.trim()
         ? [{ role: "system" as const, content: options.systemPrompt.trim() }, ...projection.messages]
         : projection.messages;
 
+    const requestModel = options?.model?.trim() || this.config.model;
+    // Thinking goes back only inside the running tool loop: the assistant
+    // messages after the last user message, as Ollama's gpt-oss template
+    // renders it. Older thinking would only grow the prompt.
+    const lastUserIndex = requestMessages.map((m) => m.role).lastIndexOf("user");
     const params: Record<string, unknown> = {
-      model: options?.model?.trim() || this.config.model,
-      messages: requestMessages.map((m) => this.toOllamaMessage(m)),
+      model: requestModel,
+      messages: requestMessages.map((m, index) => this.toOllamaMessage(
+        m,
+        execution.mode === "native" && index > lastUserIndex ? requestModel : undefined,
+      )),
     };
 
     // Build model options
@@ -1018,7 +1250,11 @@ export class OllamaProvider implements LLMProvider {
       modelOptions.num_predict = Math.floor(
         (options?.maxOutputTokens ?? this.config.maxTokens)!,
       );
-    if (this.config.numCtx !== undefined) modelOptions.num_ctx = this.config.numCtx;
+    // One num_ctx per model, the same number admission uses: the configured
+    // window, else the default capped at the model's trained length. Without
+    // it Ollama runs at its own small default and drops the oldest messages.
+    const numCtx = this.config.numCtx ?? ollamaRuntimeContextWindow(execution.trainedContextLength);
+    if (numCtx !== undefined) modelOptions.num_ctx = numCtx;
     if (this.config.numGpu !== undefined) modelOptions.num_gpu = this.config.numGpu;
     if (options?.stopSequences !== undefined && options.stopSequences.length > 0) {
       modelOptions.stop = [...options.stopSequences];
@@ -1028,9 +1264,22 @@ export class OllamaProvider implements LLMProvider {
     if (this.config.keepAlive !== undefined)
       params.keep_alive = this.config.keepAlive;
 
-    // Tools use the provider-compatible function schema.
-    if (execution.mode === "native" && (toolSelection?.providerCatalogToolCount ?? execution.names.wireTools.length) > 0) {
-      params.tools = execution.names.wireTools;
+    // gpt-oss reasons at the session's effort; other models keep their own
+    // thinking default (registry/ollama-gpt-oss.ts).
+    const think = isOllamaGptOssModel(String(params.model))
+      ? ollamaGptOssThinkLevel(options?.reasoningEffort)
+      : undefined;
+    if (think !== undefined) params.think = think;
+
+    // Native Ollama chat accepts a tools list but no tool_choice. `none`
+    // omits the catalog so the provider cannot call tools. `auto` keeps
+    // the selected catalog. A specific function ships only that tool.
+    if (
+      resolution.effective !== "none" &&
+      execution.mode === "native" &&
+      (toolSelection?.providerCatalogToolCount ?? resolution.advertisedWireTools.length) > 0
+    ) {
+      params.tools = [...resolution.advertisedWireTools];
     }
 
     return params;
@@ -1096,7 +1345,7 @@ export class OllamaProvider implements LLMProvider {
       // allowlist constraint and shipped under
       // `fallback_full_catalog_no_matches`.
       console.warn(
-        `[OllamaAdapter] Tool allowlist resolved to ${requestedToolNames.length} names but zero matched the provider catalog — suppressing all tools for this call (requested: ${requestedToolNames.join(", ")})`,
+        `[OllamaAdapter] Tool allowlist resolved to ${requestedToolNames.length} names but zero matched the provider catalog: suppressing all tools for this call (requested: ${requestedToolNames.join(", ")})`,
       );
       return {
         tools: [],
@@ -1132,7 +1381,12 @@ export class OllamaProvider implements LLMProvider {
     };
   }
 
-  private toOllamaMessage(msg: LLMMessage): Record<string, unknown> {
+  /**
+   * `replayThinkingFor` names the request's model when this message belongs
+   * to the running tool loop; its thinking is sent back only when that same
+   * model produced it on this provider.
+   */
+  private toOllamaMessage(msg: LLMMessage, replayThinkingFor?: string): Record<string, unknown> {
     if (msg.role === "tool") {
       let content: string;
       if (Array.isArray(msg.content)) {
@@ -1152,9 +1406,13 @@ export class OllamaProvider implements LLMProvider {
       };
     }
     if (msg.role === "assistant" && msg.toolCalls?.length) {
+      const thinking = replayThinkingFor === undefined
+        ? undefined
+        : replayableOllamaThinking(msg, this.name, replayThinkingFor);
       return {
         role: "assistant",
         content: msg.content,
+        ...(thinking !== undefined ? { thinking } : {}),
         tool_calls: msg.toolCalls.map((toolCall) => ({
           function: {
             name: toolCall.name,
@@ -1186,17 +1444,32 @@ export class OllamaProvider implements LLMProvider {
     const message = isRecord(record.message) ? record.message : {};
     const rawContent = readString(message.content);
     const execution = this.requireExecution(options ?? {});
+    const toolChoice = resolveOllamaToolChoice(options?.toolChoice, execution.names);
     const normalizedDoneReason = normalizeOllamaDoneReason(record.done_reason);
     const acceptToolCalls = ollamaAcceptsToolCalls(normalizedDoneReason);
     const reported = acceptToolCalls ? normalizeOllamaToolCalls(message.tool_calls) : [];
     // Same recovery as the streaming path: a reply that IS a call becomes one.
+    // `none` advertises an empty salvage catalog so text cannot become a call.
+    // Skip the choice check whenever calls are withheld (truncation or an
+    // unknown done_reason) so main's finish reason stays visible.
+    if (acceptToolCalls && toolChoice.effective === "none" && reported.length > 0) {
+      assertOllamaToolChoiceResponse(toolChoice, reported);
+    }
     const salvaged =
       reported.length === 0 && acceptToolCalls
-        ? salvageTextToolCalls(rawContent, execution.names.salvageTools)
+        ? salvageTextToolCalls(rawContent, toolChoice.advertisedNames.salvageTools)
         : { toolCalls: [], content: rawContent };
-    const toolCalls = this.canonicalizeCalls(salvaged.toolCalls.length > 0 ? salvaged.toolCalls : reported, execution);
+    const toolCalls = this.canonicalizeCalls(
+      salvaged.toolCalls.length > 0 ? salvaged.toolCalls : reported,
+      toolChoice.advertisedNames,
+    );
+    // `none` already failed above, before an empty catalog could hide it
+    // as an unadvertised-tool error. This check is the named-function case.
+    if (acceptToolCalls && toolChoice.effective !== "none") {
+      assertOllamaToolChoiceResponse(toolChoice, toolCalls);
+    }
     const toolCallRecovery = toolCalls.length === 0 && acceptToolCalls
-      ? diagnoseRejectedTextToolCall(rawContent, execution.names.salvageTools)
+      ? diagnoseRejectedTextToolCall(rawContent, toolChoice.advertisedNames.salvageTools)
       : undefined;
     const content = toolCallRecovery ? "" : salvaged.toolCalls.length > 0 ? salvaged.content : rawContent;
     const finishReason = ollamaFinishReason(normalizedDoneReason, toolCalls.length);
@@ -1219,9 +1492,17 @@ export class OllamaProvider implements LLMProvider {
       content,
       ...(toolCallRecovery ? { toolCallRecovery: {
         ...toolCallRecovery,
-        toolName: execution.names.toCanonicalName(toolCallRecovery.toolName) ?? toolCallRecovery.toolName,
+        toolName: toolChoice.advertisedNames.toCanonicalName(toolCallRecovery.toolName)
+          ?? execution.names.toCanonicalName(toolCallRecovery.toolName)
+          ?? toolCallRecovery.toolName,
       } } : {}),
       toolCalls,
+      ...ollamaReplayReasoning(
+        this.name,
+        options?.model?.trim() || this.config.model,
+        readString(message.thinking),
+        toolCalls,
+      ),
       usage,
       model:
         readString(record.model) ||
@@ -1253,6 +1534,25 @@ export class OllamaProvider implements LLMProvider {
       return mapped;
     }
 
-    return mapLLMError(this.name, err, timeoutMs ?? this.config.timeoutMs ?? 0);
+    // The ollama SDK puts the HTTP status on `status_code` (its ResponseError);
+    // the shared mapper reads `status`. Without it a 500 or a 503 (server busy,
+    // model failed to load) became a plain provider error that ended the turn
+    // instead of a server error the turn retries, and a 401 from a cloud model
+    // was not an authentication error.
+    const statusCode = typeof e?.status_code === "number" ? e.status_code : undefined;
+    // A 500 can also be Ollama failing to load the model (its scheduler's
+    // default branch: not enough memory, a runner that exits while loading).
+    // That answer does not change on a retry, so it ends the turn at once with
+    // Ollama's message instead of waiting out an outage. 503 (busy) and other
+    // 500s stay retryable.
+    if (statusCode === 500 && OLLAMA_MODEL_LOAD_FAILURE.test(String(e?.message ?? ""))) {
+      return new LLMModelLoadError(this.name, String(e.message), statusCode);
+    }
+    const source = statusCode !== undefined && e?.status === undefined && e?.statusCode === undefined
+      ? Object.assign(new Error(String(e?.message ?? err)), { name: e?.name, status: statusCode, cause: err })
+      : err;
+    const mapped = mapLLMError(this.name, source, timeoutMs ?? this.config.timeoutMs ?? 0);
+    return isLLMPreGenerationRejection(err, this.name)
+      ? markLLMPreGenerationRejection(mapped, this.name) : mapped;
   }
 }

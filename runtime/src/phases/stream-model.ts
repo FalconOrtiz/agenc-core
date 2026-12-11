@@ -1,3 +1,10 @@
+import { projectRepeatedReads } from "../tools/read-result-projection.js";
+import { resolveLightRequest } from "../session/light-request/settings.js";
+import { defaultLightModelVerbosity } from "../llm/openai-light-verbosity.js";
+import { lightSessionUsesOpenAiSocket } from "../llm/openai-light-transport.js";
+import { openAiLightOutputEnabled } from "../llm/openai-light-output.js";
+import { DegenerateTextDetector } from "../llm/degenerate-text.js";
+import { completeReasoningCapSample, type ReasoningCapSample } from "../session/reasoning-cap-policy.js";
 /**
  * Phase 2 — Stream Model.
  *
@@ -11,10 +18,12 @@
  *
  * Invariants wired here:
  *   I-11 (stream idle watchdog) — installStreamWatchdog wraps the stream;
- *        `kick()` fires on every chunk. The canonical config carries a
- *        ten-minute default idle expiry (`stream_watchdog_timeout_ms`,
+ *        raw bytes (including keepalives) refresh the twenty-minute byte-idle
+ *        expiry (`stream_watchdog_timeout_ms`,
  *        `0` disables) that aborts the underlying fetch via the scoped
- *        AbortController; sessions without a config store stay unbounded.
+ *        AbortController. Reasoning progress is guarded even without a config store.
+ *        A separate non-aborting observer warns on quiet model output, including
+ *        when the byte-idle deadline is disabled.
  *   I-22 (token budget mid-stream) — per-chunk
  *        `budgetTracker.addEmitted(..., "estimate") + sampleMidStream`
  *        keeps a coarse estimate during streaming, but the actual
@@ -31,7 +40,6 @@
  * @module
  */
 
-import { resolveReasoningEffort } from "../llm/reasoning-effort.js";
 import type {
   LLMChatOptions,
   LLMMessage,
@@ -44,11 +52,23 @@ import type {
 } from "../llm/types.js";
 import { cloneLlmMessageSnapshot } from "../llm/content-conversion.js";
 import {
+  formatStreamQuietWarning,
   installStreamWatchdog,
   resolveSessionStreamIdleTimeoutMs,
+  resolveStreamIdleWarningMs,
   STREAM_IDLE_ABORT_REASON,
+  STREAM_IDLE_WARNING_REASON,
+  streamChunkHasDelta,
+  StreamByteIdleError,
 } from "../llm/stream-watchdog.js";
 import { DEFAULT_STREAM_WATCHDOG_TIMEOUT_MS } from "../config/schema.js";
+import { withStreamTransportActivity } from "../llm/stream-transport-activity.js";
+import { monotonicMs } from "../llm/_deps/monotonic.js";
+import {
+  REASONING_NO_PROGRESS_MS,
+  StreamProgressError,
+  StreamProgressTracker,
+} from "../llm/stream-progress.js";
 import {
   CitationStreamParser,
   ProposedPlanStreamParser,
@@ -70,120 +90,39 @@ import {
   type ProviderTraceSink,
 } from "../llm/provider-trace-sink.js";
 import { getAgencHomeDir } from "../session/session-store.js";
-import {
-  getInitialEffortSetting,
-} from "../utils/effort.js";
-import type { ReasoningEffort } from "../session/turn-context.js";
-import { resolveGeminiReasoningEffort } from "../llm/registry/gemini-thinking-models.js";
-
-type WireReasoningEffort = NonNullable<LLMChatOptions["reasoningEffort"]>;
-
-function resolveGeminiSessionReasoningEffort(
-  turnEffort: ReasoningEffort | undefined,
-  model: string,
-  effortSource: string | undefined,
-): WireReasoningEffort | undefined {
-  if (turnEffort !== undefined) return resolveGeminiReasoningEffort(model, turnEffort);
-  const configuredEffort = effortSource === "default"
-    ? undefined
-    : getInitialEffortSetting();
-  return resolveGeminiReasoningEffort(model, configuredEffort);
-}
-
-/**
- * Sessions created without an explicit reasoning effort — every
- * daemon-spawned interactive session today — must still honor the
- * persisted `reasoning_effort` from canonical config. Without this fallback the
- * provider default applies and grok-4.5 burns ~16k hidden reasoning
- * tokens per trivial reply at xAI's HIGH default (measured: ~2m30s for
- * a 150-word answer, matching the user's "grok is fucking slow").
- * An explicit per-session "none" stays respected as an opt-out.
- *
- * Persistence historically spells Grok's deepest `xhigh` tier as `max`, while
- * providers such as Z.AI use `max` as the literal wire value and do not accept
- * `xhigh`. Resolve that alias against the selected model's catalog: prefer the
- * requested top-tier spelling when supported, translate to the other top-tier
- * spelling when that is the model's only form, and otherwise clamp to `high`.
- */
-function resolveSessionReasoningEffort(
-  turnEffort: ReasoningEffort | undefined,
-  supportedReasoningLevels?: ReadonlyArray<ReasoningEffort>,
-  selection?: {
-    readonly provider: string;
-    readonly model: string;
-    readonly effortSource?: string;
-  },
-): WireReasoningEffort | undefined {
-  if (selection?.provider === "gemini") {
-    return resolveGeminiSessionReasoningEffort(
-      turnEffort,
-      selection.model,
-      selection.effortSource,
-    );
-  }
-  const requested = turnEffort ?? getInitialEffortSetting();
-  if (requested === undefined) return undefined;
-  // Hosted providers can expose an effort contract absent from ModelInfo.
-  // Preserve accepted literal tiers before applying legacy max/xhigh aliases.
-  const contract = selection === undefined ? undefined : resolveReasoningEffort(selection);
-  if (requested === "none") {
-    // OpenAI models that document `none` (GPT-6 Sol and Luna) run a
-    // reasoning default when the field is omitted, so the opt-out has to be
-    // sent literally. Elsewhere `none` still means "send no effort".
-    return selection?.provider === "openai" &&
-      (supportedReasoningLevels?.includes("none") === true ||
-        contract?.levels.includes("none") === true)
-      ? "none"
-      : undefined;
-  }
-  if (selection?.provider === "anthropic" && contract?.registered === false) {
-    // Settings fallback is legacy configuration, not a literal session choice.
-    // Configured max is seeded as xhigh for these older models; an explicit
-    // applyConfig max remains max and must be forwarded exactly as accepted.
-    if (turnEffort === undefined && !contract.levels.includes("xhigh") &&
-        (requested === "max" || requested === "xhigh")) return "high";
-    if (contract.levels.includes(requested)) return requested;
-    if (requested === "max" || requested === "xhigh") return "high";
-  }
-  if (contract?.registered === false && contract.levels.includes(requested)) {
-    return requested;
-  }
-  if (requested === "max" || requested === "xhigh") {
-    if (supportedReasoningLevels === undefined) {
-      return requested === "max" ? "xhigh" : requested;
-    }
-    if (supportedReasoningLevels.includes(requested)) return requested;
-    const topTierAlias = requested === "max" ? "xhigh" : "max";
-    if (supportedReasoningLevels.includes(topTierAlias)) return topTierAlias;
-    return "high";
-  }
-  return requested;
-}
-
-// Exported for unit tests; the wiring above is the single call site.
-export { resolveSessionReasoningEffort };
+import { promptCacheScopeKeyForHome } from "../llm/prompt-cache-key.js";
+import { resolveMainLoopReasoningEffort, supportsThinkingOffRecovery } from "../session/session-reasoning-effort.js";
 import type { Session } from "../session/session.js";
 import { disposeProviderStartupPrewarmHandle } from "../session/startup-prewarm.js";
 import type { TurnContext } from "../session/turn-context.js";
+import { skillInvocationRequestModel } from "../session/skill-invocation.js";
 import type { AssistantOutputStreamSink } from "../contracts/assistant-output-stream.js";
 import type {
   AssistantMessage,
   ToolUseBlock,
   TurnState,
 } from "../session/turn-state.js";
+import { preservesQueryPrefix } from "../session/query-prefix-providers.js";
+import { snapshotCompactionQueryPrefix, rememberCompactionQueryPrefix } from "../services/compact/query-prefix.js";
 import { runAdmittedModelCall } from "../budget/admitted-model-call.js";
 
 export interface StreamModelRequestContract {
+  readonly reasoningCapSample?: ReasoningCapSample;
+  readonly reasoningCapTarget?: { readonly provider: string; readonly model: string };
+  /** Snapshot of durable output-recovery intent, not a session config change. */
+  readonly reasoningOnlyRecovery?: true;
   /** Internal managed transport UUID, stable for every retry of this snapshot. */
   readonly managedRequestId?: string;
   readonly input: ReadonlyArray<LLMMessage>;
   readonly tools: ReadonlyArray<LLMTool>;
-  readonly parallelToolCalls: boolean;
+  readonly parallelToolCalls?: boolean;
   readonly baseInstructions: string;
+  readonly systemPromptLayout?: "single";
   readonly toolChoice?: LLMToolChoice;
   readonly contextWindowTokens?: number;
   readonly maxOutputTokens?: number;
   readonly skipCacheWrite?: boolean;
+  readonly deepSeekAppTools?: boolean;
 }
 
 type AdmittedModelAttempt = "primary" | "prewarm" | "prewarm_fallback";
@@ -234,6 +173,7 @@ interface ThinkingDisplayState {
 class AssistantVisibleTextStreamParser {
   private readonly citations = new CitationStreamParser();
   private readonly plan?: ProposedPlanStreamParser;
+  planText = "";
 
   constructor(planMode: boolean) {
     this.plan = planMode ? new ProposedPlanStreamParser() : undefined;
@@ -255,7 +195,11 @@ class AssistantVisibleTextStreamParser {
 
   private pushVisibleText(text: string): string {
     if (!this.plan || text.length === 0) return text;
-    return this.plan.pushStr(text).visibleText;
+    const parsed = this.plan.pushStr(text);
+    for (const segment of parsed.extracted) {
+      if (segment.kind === "proposed_plan_delta") this.planText += segment.text;
+    }
+    return parsed.visibleText;
   }
 }
 
@@ -277,7 +221,7 @@ function toVisibleAssistantText(
 function buildProviderMessages(
   request: StreamModelRequestContract,
 ): LLMMessage[] {
-  return request.input.map(cloneLlmMessageSnapshot);
+  return [...projectRepeatedReads(request.input)].map(cloneLlmMessageSnapshot);
 }
 
 function cloneProviderTools(tools: ReadonlyArray<LLMTool>): LLMTool[] {
@@ -302,6 +246,30 @@ function resolveSessionPromptCacheKey(session: Session): string | undefined {
   if (session.services.provider.name === "gemini") return undefined;
   const conversationId = String(session.conversationId ?? "").trim();
   return conversationId.length > 0 ? conversationId : undefined;
+}
+
+/**
+ * The local user's prompt-cache scope for OpenAI sessions (see
+ * `promptCacheScopeKeyForHome`). The OpenAI Responses wire sends it in place
+ * of the conversation key to GPT-5.6 and later on the platform API, where a
+ * key only separates cache scopes: with one key per conversation the first
+ * request of every session re-wrote the instructions, tools and session tail
+ * that the previous session had just written (0 of 22 first calls read any
+ * cache in the oa Luna race, against 1,821 cached tokens on the same prefix
+ * through gateways that send no key).
+ */
+function resolveSessionPromptCacheScopeKey(session: Session): string | undefined {
+  if (session.services.provider.name !== "openai") return undefined;
+  const configuredHome = (
+    session.services as {
+      configStore?: { homeContext?: { path?: string } };
+    }
+  ).configStore?.homeContext?.path;
+  try {
+    return promptCacheScopeKeyForHome(getAgencHomeDir(configuredHome));
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -340,21 +308,36 @@ export function buildProviderOptions(
   ctx: TurnContext,
   signal: AbortSignal,
   session: Session,
+  // Only for an owned, single-attempt request that will not be reused. The
+  // ordinary retry path keeps an independent clone for every attempt.
+  transferToolOwnership = false,
 ): LLMChatOptions {
   const allowedToolNames = request.tools.map((spec) => spec.function.name);
-  const planMode = isPlanMode(ctx);
+  // A skill turn names the skill's model on every request; the session's
+  // provider binding and its constructor model are unchanged.
+  const skillModel = skillInvocationRequestModel(session, ctx);
+  const model = skillModel ?? session.config?.model ?? ctx.modelInfo.slug;
+  // Plan mode restricts tool execution; it does not require a tool for answers.
+  // Text cannot exit plan mode or grant approval to mutate the workspace.
   const systemPrompt = request.baseInstructions.trim();
   const promptCacheKey = resolveSessionPromptCacheKey(session);
+  const promptCacheScopeKey = resolveSessionPromptCacheScopeKey(session);
   const traceSink = resolveProviderTraceSink(session);
   return {
     signal,
+    ...(skillModel !== undefined ? { model: skillModel } : {}),
     ...(request.managedRequestId !== undefined
       ? { managedRequestId: request.managedRequestId }
       : {}),
-    tools: cloneProviderTools(request.tools),
+    tools: transferToolOwnership ? request.tools : cloneProviderTools(request.tools),
     parallelToolCalls: request.parallelToolCalls,
+    ...(request.deepSeekAppTools === true ? { deepSeekAppTools: true } : {}),
     ...(systemPrompt.length > 0 ? { systemPrompt } : {}),
+    ...(request.systemPromptLayout !== undefined
+      ? { systemPromptLayout: request.systemPromptLayout }
+      : {}),
     ...(promptCacheKey !== undefined ? { promptCacheKey } : {}),
+    ...(promptCacheScopeKey !== undefined ? { promptCacheScopeKey } : {}),
     ...(traceSink !== undefined
       ? { trace: { onProviderTraceEvent: traceSink.onProviderTraceEvent } }
       : {}),
@@ -369,22 +352,35 @@ export function buildProviderOptions(
       : {}),
     ...(request.toolChoice !== undefined
       ? { toolChoice: request.toolChoice }
-      : planMode && request.tools.length > 0
-        ? { toolChoice: "required" as const }
-        : {}),
+      : {}),
     toolRouting: { allowedToolNames },
-    reasoningEffort: resolveSessionReasoningEffort(
-      ctx.reasoningEffort,
-      ctx.modelInfo.supportedReasoningLevels,
-      {
-        provider: session.services.provider.name,
-        model: session.config?.model ?? ctx.modelInfo.slug,
-        effortSource: session.services.configStore
-          ?.provenance?.("reasoning_effort")?.scope,
-      },
-    ),
-    reasoningSummary: ctx.reasoningSummary,
-    modelVerbosity: ctx.modelVerbosity,
+    reasoningEffort: resolveMainLoopReasoningEffort(session, ctx),
+    ...(request.deepSeekAppTools !== true && (request.reasoningOnlyRecovery === true ||
+      (request.reasoningCapSample?.kind === "extra" && session.config?.reasoningCapPolicy === "streak2" &&
+        request.reasoningCapTarget?.provider === session.services.provider.name &&
+        request.reasoningCapTarget.model === model)) && supportsThinkingOffRecovery(
+      session.services.provider.name,
+      model,
+    ) ? { disableThinkingForRecovery: true as const } : {}),
+    // `no-summary` (llm/openai-light-output.ts): a Light session on OpenAI whose user chose no
+    // summary level asks for none, so the wire adds no `summary: "auto"` for the replay.
+    ...(ctx.reasoningSummaryIsDefault === true && lightSessionUsesOpenAiSocket(session, session.services.provider.name) &&
+      openAiLightOutputEnabled(session.services.providerEnvironment, session.services.provider.name, "no-summary")
+      ? { reasoningSummary: "none" as const }
+      : {
+        reasoningSummary: ctx.reasoningSummary,
+        ...(ctx.reasoningSummaryIsDefault === true ? { reasoningSummaryIsDefault: true as const } : {}),
+      }),
+    // Light on the GPT-6 family asks for short answers through the native
+    // field unless the user chose a level (see openai-light-verbosity.ts).
+    modelVerbosity: ctx.modelVerbosity ??
+      defaultLightModelVerbosity(session, session.services.provider.name, model),
+    ...(lightSessionUsesOpenAiSocket(session, session.services.provider.name)
+      ? { lightSession: true as const } : {}),
+    // Lean carries this live preference in runtime context, outside the
+    // pinned system prefix. Do not let the wire fallback append it again.
+    responseDetailOverride: resolveLightRequest(session, session.services.provider.name) === undefined
+      ? ctx.responseDetailOverride ?? undefined : undefined,
     serviceTier:
       ctx.serviceTier === "priority" ||
       ctx.serviceTier === "flex"
@@ -695,7 +691,7 @@ function emitSanitizedAssistantDelta(
   return sanitized.text;
 }
 
-function parseToolUseBlocks(toolCalls: LLMToolCall[]): ToolUseBlock[] {
+export function parseToolUseBlocks(toolCalls: LLMToolCall[]): ToolUseBlock[] {
   if (toolCalls.length === 0) return [];
   return toolCalls.map((c) => {
     let input: unknown = undefined;
@@ -713,7 +709,7 @@ function parseToolUseBlocks(toolCalls: LLMToolCall[]): ToolUseBlock[] {
   });
 }
 
-function assistantMessageFromResponse(
+export function assistantMessageFromResponse(
   response: LLMResponse,
   planMode: boolean,
   providerName: string,
@@ -744,7 +740,7 @@ function assistantMessageFromResponse(
   // clear user-visible body so the renderer doesn't show a blank turn.
   const text =
     apiError === "refusal" && visible.text.length === 0
-      ? "The model declined to answer this request (stop reason: refusal). No content was returned — rephrase the request or try a different model."
+      ? "The model declined to answer this request (stop reason: refusal). No content was returned. Rephrase the request or try a different model."
       : visible.text;
   return {
     uuid: crypto.randomUUID(),
@@ -994,7 +990,9 @@ function emitMalformedToolCallSyntheticResults(
         type: "tool_call_completed",
         payload: {
           callId: id,
-          result: `<tool_use_error>malformed tool_use dropped (${failure.cause})</tool_use_error>`,
+          result: JSON.stringify({ code: "malformed_tool_call", cause: failure.cause,
+            retryable: true, executed: false,
+            error: "Invalid or incomplete tool arguments. Retry a complete JSON call using the advertised schema; use spawn_agent.message_ref for large context." }),
           isError: true,
         },
       },
@@ -1017,7 +1015,7 @@ const STREAM_WATCHDOG_CONFIG_KEY = "stream_watchdog_timeout_ms";
  * ConfigStore surface that names the layer a key came from.
  */
 type StreamWatchdogConfigStore = {
-  current?: () => { stream_watchdog_timeout_ms?: number };
+  current?: () => { stream_watchdog_timeout_ms?: number; stream_quiet_warning_ms?: number };
   provenance?: (key: string) => { scope?: string } | undefined;
 };
 
@@ -1074,7 +1072,7 @@ export async function streamModel(
   const planMode = isPlanMode(ctx);
 
   // Scoped AbortController: always follows the external signal. The stream
-  // watchdog (canonical config default of ten minutes, `0` disables) may also
+  // byte-idle watchdog (canonical config default of twenty minutes, `0` disables) may also
   // abort it.
   const scoped = new AbortController();
   const onExternalAbort = () => {
@@ -1086,12 +1084,8 @@ export async function streamModel(
     signal.addEventListener("abort", onExternalAbort, { once: true });
   }
 
-  // I-11 watchdog wiring is installed before the stream begins and takes its
-  // idle timeout from the canonical config snapshot (default ten minutes,
-  // `0` disables). Provider suggestions may raise a configured value; they
-  // never invent one. xAI streams reasoning deltas continuously, so ten
-  // minutes of total silence is a dead socket rather than thinking; the
-  // watchdog warns at half time and the abort is retryable (`stream_idle`).
+  // Byte liveness and model output are independent. Keepalives protect a quiet
+  // reasoning phase; only a model delta resets the soft warning window.
   const configuredWatchdogMs = (() => {
     const services = session.services as {
       configStore?: StreamWatchdogConfigStore;
@@ -1149,6 +1143,34 @@ export async function streamModel(
     },
   });
 
+  // This observer only warns and never cuts a turn.
+  let quietWarningActive = false;
+  let activeReasoningEffort: LLMChatOptions["reasoningEffort"];
+  const quietObserver = installStreamWatchdog({
+    abortController: scoped,
+    timeoutMs: 0,
+    warningMs: resolveStreamIdleWarningMs({
+      timeoutMs: 0,
+      warningMs: session.services.configStore?.current?.()?.stream_quiet_warning_ms,
+    }),
+    onWarning: (info) => {
+      quietWarningActive = true;
+      session.emit({
+        id: session.nextInternalSubId(),
+        msg: {
+          type: "warning",
+          payload: {
+            cause: STREAM_IDLE_WARNING_REASON,
+            message: formatStreamQuietWarning(info.elapsedMs),
+            ...(activeReasoningEffort !== undefined
+              ? { details: { reasoningEffort: activeReasoningEffort } }
+              : {}),
+          },
+        },
+      });
+    },
+  });
+
   const display: AssistantDisplayState = {
     parser: new AssistantVisibleTextStreamParser(planMode),
     visibleText: "",
@@ -1157,10 +1179,40 @@ export async function streamModel(
   };
   const thinkingDisplays = new Map<string, ThinkingDisplayState>();
   const providerName = session.services.provider.name;
+  const progressTracker = new StreamProgressTracker();
+  const degenerateGuardEnabled = session.services.configStore?.current?.()?.stream_degenerate_guard !== false;
+  let visibleDegeneration = degenerateGuardEnabled ? new DegenerateTextDetector() : undefined;
+  const thinkingDegeneration = degenerateGuardEnabled ? new DegenerateTextDetector() : undefined;
+  const summaryDegeneration = degenerateGuardEnabled ? new DegenerateTextDetector() : undefined;
+  let progressError: StreamProgressError | undefined;
+  let reasoningTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastProgressAtMs = monotonicMs();
+  const stopForProgress = (reason: "stream_loop" | "stream_no_progress" | "stream_degenerate"): void => {
+    if (scoped.signal.aborted) return;
+    progressError = new StreamProgressError(providerName, reason);
+    if (reason === "stream_degenerate") resetCanonicalAssistantOutput();
+    try {
+      session.emit({
+        id: session.nextInternalSubId(),
+        msg: { type: "stream_error", payload: { cause: reason, message: progressError.message } },
+      });
+    } finally {
+      scoped.abort(progressError);
+    }
+  };
   const streamedToolCalls = new Map<string, LLMToolCall>();
   const streamedToolBlocks = new Map<string, ToolUseBlock>();
   const malformedToolCompletionIds = new Set<string>();
+  const toolInputsStarted = new Map<string, string>();
+  const malformedToolNames = new Set<string>();
+  state.truncatedToolCallNames = undefined;
   let receivedProviderChunk = false;
+  let startupLogIndexFlushed = false;
+  const flushStartupLogIndex = (): void => {
+    if (startupLogIndexFlushed) return;
+    startupLogIndexFlushed = true;
+    session.services.flushStartupLogIndex?.();
+  };
   let streamedCanonicalAssistantText = "";
 
   const resetCanonicalAssistantOutput = (): void => {
@@ -1186,9 +1238,26 @@ export async function streamModel(
   };
 
   const onChunk = (chunk: LLMStreamChunk): void => {
+    if (scoped.signal.aborted) return;
+    // Includes tool-only chunks, before the early streaming executor can run.
+    flushStartupLogIndex();
     receivedProviderChunk = true;
-    // I-11: any chunk resets the idle timer.
-    watchdog.kick();
+    // Also covers embedded providers that emit chunks without an HTTP body.
+    watchdog.kick("bytes");
+    const hasDelta = streamChunkHasDelta(chunk);
+    quietObserver.kick(hasDelta ? "delta" : "bytes");
+    if (hasDelta && quietWarningActive) {
+      quietWarningActive = false;
+      session.emit({
+        id: session.nextInternalSubId(),
+        msg: { type: "warning", payload: {
+          cause: "stream_idle_resumed", message: "Model output resumed.",
+        } },
+      });
+    }
+    const previousVisibleText = display.visibleText;
+    const previousPlanText = display.parser.planText;
+    let newVisibleText = false;
 
     // I-22: per-chunk token accounting + sampling gate. The sampling
     // result is estimation-only; the continuation decision stays on
@@ -1197,6 +1266,17 @@ export async function streamModel(
     if (session.budgetTracker) {
       session.budgetTracker.addEmitted(estimateChunkTokens(chunk), "estimate");
       session.budgetTracker.sampleMidStream();
+    }
+
+    // Watch billed model text independently per channel, before rendering or
+    // dispatching tools from this chunk. Tool JSON is deliberately excluded.
+    // resetBuffer replaces answer text, so snapshots must not be appended.
+    if (chunk.resetBuffer && degenerateGuardEnabled) visibleDegeneration = new DegenerateTextDetector();
+    if (visibleDegeneration?.observe(chunk.content ?? "") ||
+      thinkingDegeneration?.observe(chunk.thinkingDelta?.delta ?? "") ||
+      summaryDegeneration?.observe(chunk.reasoningSummaryDelta?.delta ?? "")) {
+      stopForProgress("stream_degenerate");
+      return;
     }
 
     // Incremental assistant_message_delta emission for renderers. The
@@ -1229,6 +1309,31 @@ export async function streamModel(
         session,
       );
       writeCanonicalAssistantDelta(canonicalDelta);
+      newVisibleText = canonicalDelta.trim().length > 0 &&
+        (!chunk.resetBuffer || display.visibleText !== previousVisibleText);
+      const planDelta = display.parser.planText.slice(chunk.resetBuffer ? 0 : previousPlanText.length);
+      newVisibleText ||= planDelta.trim().length > 0 && display.parser.planText !== previousPlanText;
+    }
+
+    const progress = progressTracker.observe(chunk, newVisibleText);
+    if (progress.loop) {
+      stopForProgress("stream_loop");
+      return;
+    }
+    if (progress.progress) {
+      lastProgressAtMs = monotonicMs();
+      clearTimeout(reasoningTimer);
+      reasoningTimer = undefined;
+    }
+    // Unlike the optional socket-idle timer, observed reasoning must make
+    // progress even when the operator permits long silent model requests.
+    // Novel reasoning re-arms this timer indefinitely; bytes alone cannot.
+    // A quiet phase after novel reasoning is not evidence of a loop. Start
+    // this separate guard only when reasoning actually repeats or is empty.
+    if (progress.reasoning && !progress.progress && reasoningTimer === undefined) {
+      reasoningTimer = setTimeout(() => stopForProgress("stream_no_progress"),
+        Math.max(0, REASONING_NO_PROGRESS_MS - (monotonicMs() - lastProgressAtMs)));
+      reasoningTimer.unref?.();
     }
 
     // Incremental thinking emission. Messages-API providers emit
@@ -1238,6 +1343,9 @@ export async function streamModel(
     // synthesises start/stop for the latter on first/last sight per index.
     emitThinkingChunkEvents(chunk, session, thinkingDisplays);
 
+    if (chunk.toolInputBlockStart !== undefined) {
+      toolInputsStarted.set(chunk.toolInputBlockStart.callId, chunk.toolInputBlockStart.contentBlock.name);
+    }
     emitToolInputChunkEvents(chunk, session);
 
     if (chunk.toolCalls && chunk.toolCalls.length > 0) {
@@ -1256,6 +1364,10 @@ export async function streamModel(
       // id so the history has a matching entry — otherwise the next
       // iteration stalls on mismatched tool_use/tool_result pairing.
       if (validatedToolCalls.failures.length > 0) {
+        for (const failure of validatedToolCalls.failures) {
+          const name = (failure.raw as { name?: unknown } | null)?.name;
+          if (failure.cause === "invalid_json" && typeof name === "string") malformedToolNames.add(name);
+        }
         emitMalformedToolCallSyntheticResults(
           session,
           validatedToolCalls.failures,
@@ -1299,6 +1411,20 @@ export async function streamModel(
     resetCanonicalAssistantOutput();
     const messages = buildProviderMessages(request);
     const options = buildProviderOptions(request, ctx, scoped.signal, session);
+    if (options.disableThinkingForRecovery === true && request.reasoningOnlyRecovery === true) {
+      session.emit({
+        id: session.nextInternalSubId(),
+        msg: { type: "warning", payload: {
+          cause: "thinking_disabled_recovery",
+          message: JSON.stringify({
+            configuredEffort: resolveMainLoopReasoningEffort(session, ctx),
+            effectiveThinking: "disabled",
+            maxOutputTokens: options.maxOutputTokens,
+            scope: "reasoning_only_output_recovery_sample",
+          }),
+        } },
+      });
+    }
     const recoveryFallback = state.pendingAdmissionFallback;
     const clearRecoveryFallback = (): void => {
       // Do not clear a newer recovery decision installed while this attempt
@@ -1309,7 +1435,9 @@ export async function streamModel(
       }
     };
     const model =
-      recoveryFallback?.toModel ?? session.config?.model ?? ctx.config.model;
+      recoveryFallback?.toModel ?? skillInvocationRequestModel(session, ctx) ??
+        session.config?.model ?? ctx.config.model;
+    let successfulPrefix: ReturnType<typeof snapshotCompactionQueryPrefix> | undefined;
     const response = await runAdmittedModelCall({
       session,
       provider: session.services.provider,
@@ -1340,9 +1468,30 @@ export async function streamModel(
               },
             }
           : {}),
-      invoke: (admittedOptions) =>
-        provider.chatStream(messages, onChunk, admittedOptions),
+      invoke: (admittedOptions) => {
+        // The active request owns this label. UI settings may belong to a
+        // different session or may change while this stream is still quiet.
+        activeReasoningEffort = admittedOptions.reasoningEffort;
+        if (preservesQueryPrefix(providerName)) successfulPrefix = snapshotCompactionQueryPrefix({
+          provider: providerName, model: admittedOptions.model ?? model ?? ctx.modelInfo.slug,
+          messages, source: state.messages,
+          options: { systemPrompt: admittedOptions.systemPrompt,
+            systemPromptLayout: admittedOptions.systemPromptLayout,
+            tools: admittedOptions.tools, promptCacheKey: admittedOptions.promptCacheKey,
+            ...(admittedOptions.deepSeekAppTools === true ? { deepSeekAppTools: true } : {}) },
+        });
+        return withStreamTransportActivity(
+          () => watchdog.kick("bytes"),
+          () => provider.chatStream(messages, onChunk, admittedOptions),
+        );
+      },
     });
+    if (successfulPrefix && response.finishReason !== "error") rememberCompactionQueryPrefix(session, successfulPrefix);
+    // Some providers return an empty/nonstreamed result without any chunks.
+    flushStartupLogIndex();
+    // Legacy admission-disabled providers can resolve after an abort. Never
+    // accept that response as success. Admitted calls settle usage first.
+    if (scoped.signal.aborted) throw scoped.signal.reason;
     // Admission can be explicitly disabled for legacy callers. In that case
     // there is no durable evidence callback, but a completed wire call still
     // consumes the one-shot recovery decision.
@@ -1356,6 +1505,16 @@ export async function streamModel(
       signal: scoped.signal,
     });
   let shouldDisposeStartupPrewarmHandle = startupPrewarmHandle !== undefined;
+  const streamFailure = (error: unknown): StreamModelError => {
+    if (progressError !== undefined) return new StreamModelError(progressError);
+    if (scoped.signal.reason instanceof StreamProgressError) {
+      return new StreamModelError(scoped.signal.reason);
+    }
+    if (scoped.signal.aborted && watchdog.firedAt !== null) {
+      return new StreamModelError(new StreamByteIdleError(watchdog.timeoutMs));
+    }
+    return new StreamModelError(error);
+  };
   try {
     response =
       startupPrewarmHandle !== undefined
@@ -1366,6 +1525,7 @@ export async function streamModel(
     // error propagates so a retried attempt (reconnect ladder or the prewarm
     // fallback below) streams into fresh blocks instead of appending to, or
     // duplicating, reasoning the UI already rendered.
+    flushStartupLogIndex();
     closeOpenThinkingDisplays(thinkingDisplays, session);
     thinkingDisplays.clear();
     if (
@@ -1385,17 +1545,14 @@ export async function streamModel(
           "prewarm_fallback",
         );
       } catch (fallbackError) {
-        throw new StreamModelError(fallbackError);
+        closeOpenThinkingDisplays(thinkingDisplays, session);
+        throw streamFailure(fallbackError);
       }
     } else {
-      if (scoped.signal.aborted && watchdog.firedAt !== null) {
-        throw new StreamModelError(
-          new Error(`stream_idle: no data for ${watchdog.timeoutMs}ms`),
-        );
-      }
-      throw new StreamModelError(error);
+      throw streamFailure(error);
     }
   } finally {
+    clearTimeout(reasoningTimer);
     if (
       startupPrewarmHandle !== undefined &&
       shouldDisposeStartupPrewarmHandle
@@ -1407,6 +1564,7 @@ export async function streamModel(
       }
     }
     watchdog.stop();
+    quietObserver.stop();
     if (signal) signal.removeEventListener("abort", onExternalAbort);
   }
 
@@ -1461,6 +1619,10 @@ export async function streamModel(
     // pass (covers providers that only surface tool_use blocks in the
     // final response envelope rather than per-chunk).
     if (validatedMergedToolCalls.failures.length > 0) {
+      for (const failure of validatedMergedToolCalls.failures) {
+        const name = (failure.raw as { name?: unknown } | null)?.name;
+        if (failure.cause === "invalid_json" && typeof name === "string") malformedToolNames.add(name);
+      }
       emitMalformedToolCallSyntheticResults(
         session,
         validatedMergedToolCalls.failures,
@@ -1474,6 +1636,20 @@ export async function streamModel(
   }
   state.assistantMessages = [assistant];
   if (maxOutputTruncated) {
+    // A provider can terminate inside a JSON string. Close the visible call
+    // with a retryable error; never execute or silently forget that handoff.
+    for (const call of [...(response.incompleteToolCalls ?? []), ...(response.toolCalls ?? [])]) {
+      if (call.id && call.name) toolInputsStarted.set(call.id, call.name);
+    }
+    const unfinished = [...toolInputsStarted].filter(([id]) => !streamedToolCalls.has(id));
+    state.truncatedToolCallNames = unfinished.map(([, name]) => name);
+    for (const [id, name] of unfinished) {
+      session.emit({ id: session.nextInternalSubId(), msg: {
+        type: "tool_call_completed", payload: { callId: id, toolName: name,
+          isError: true, result: JSON.stringify({ code: "tool_arguments_truncated", retryable: true,
+            executed: false, error: "Output limit interrupted tool arguments. Retry a complete tool call; for spawn_agent use message_ref instead of copying context." }) },
+      } });
+    }
     state.toolUseBlocks = [];
     state.needsFollowUp = false;
   } else {
@@ -1536,9 +1712,13 @@ export async function streamModel(
   // `tryRunSamplingRequest` can thread it through SamplingRequestResult
   // instead of returning a hardcoded {0,0,0}. Downstream auto-compact
   // and the outer runTurn usage accumulator depend on real numbers.
+  // This sample completed. A new cap can re-arm recovery in Phase 3;
+  // ordinary tool/final continuations return to normal thinking.
+  state.reasoningOnlyRecoveryPending = undefined;
   if (response.usage) {
     const cached = response.usage.cachedInputTokens;
     const cacheCreation = response.usage.cacheCreationInputTokens;
+    const cacheCreation1h = response.usage.cacheCreation1hInputTokens;
     const reasoning = response.usage.reasoningOutputTokens;
     const webSearch = response.usage.webSearchRequests;
     const availability = response.usage.availability;
@@ -1548,6 +1728,7 @@ export async function streamModel(
       completionTokens: response.usage.completionTokens,
       totalTokens: response.usage.totalTokens,
       ...(cached !== undefined ? { cachedInputTokens: cached } : {}),
+      ...(cacheCreation1h !== undefined ? { cacheCreation1hInputTokens: cacheCreation1h } : {}),
       ...(cacheCreation !== undefined
         ? { cacheCreationInputTokens: cacheCreation }
         : {}),
@@ -1596,6 +1777,7 @@ export async function streamModel(
   state.messages.push({
     role: "assistant",
     content: response.content,
+    ...(response.providerContextHistory !== undefined ? { providerContextHistory: response.providerContextHistory } : {}),
     ...(response.providerReasoningContent !== undefined
       ? { providerReasoningContent: response.providerReasoningContent }
       : {}),
@@ -1639,6 +1821,7 @@ export async function streamModel(
   if (response.usage) {
     const cached = response.usage.cachedInputTokens;
     const cacheCreation = response.usage.cacheCreationInputTokens;
+    const cacheCreation1h = response.usage.cacheCreation1hInputTokens;
     const reasoning = response.usage.reasoningOutputTokens;
     const webSearch = response.usage.webSearchRequests;
     session.emit({
@@ -1651,17 +1834,25 @@ export async function streamModel(
           totalTokens: response.usage.totalTokens,
           model: response.model,
           provider: providerName,
+          ...(response.usage.billingMode === "plan" ? { billingMode: "plan" as const } : {}),
           ...(cached !== undefined ? { cachedInputTokens: cached } : {}),
+          ...(cacheCreation1h !== undefined ? { cacheCreation1hInputTokens: cacheCreation1h } : {}),
           ...(cacheCreation !== undefined
             ? { cacheCreationInputTokens: cacheCreation }
             : {}),
           ...(reasoning !== undefined
             ? { reasoningOutputTokens: reasoning }
             : {}),
+          ...(response.usage.reasoningIncludedInCompletion === true
+            ? { reasoningIncludedInCompletion: true as const }
+            : {}),
           ...(webSearch !== undefined ? { webSearchRequests: webSearch } : {}),
           // Served speed, not requested speed: fast mode bills at its own
           // rates only when the provider says the turn ran fast.
           ...(response.usage.speed === "fast" ? { speed: "fast" as const } : {}),
+          ...(response.usage.providerCostUsd !== undefined
+            ? { providerCostUsd: response.usage.providerCostUsd }
+            : {}),
         },
       },
     });
@@ -1669,6 +1860,11 @@ export async function streamModel(
 
   if (response.error) {
     throw new StreamModelError(response.error, response);
+  }
+  if (!maxOutputTruncated && assistant.toolCalls.length === 0 && streamedToolCalls.size === 0) {
+    const name = [...malformedToolNames].find(name => name.length <= 256 &&
+      /^[A-Za-z0-9_.:-]+$/.test(name) && request.tools.some(tool => tool.function.name === name));
+    if (name !== undefined) state.pendingTextToolCallCorrection = { toolName: name, reason: "invalid_arguments" };
   }
   if (response.toolCallRecovery !== undefined) {
     const marker = response.toolCallRecovery;
@@ -1684,13 +1880,32 @@ export async function streamModel(
         advertised.includes("system.searchTools") &&
         !advertised.includes(marker.toolName) &&
         /^mcp\.[A-Za-z0-9_-]+\.[A-Za-z0-9_.-]+$/.test(marker.toolName);
-    if (providerName !== "ollama" || !safeName || !safeMessage || !validTarget ||
-        response.content !== "" || response.toolCalls.length !== 0 ||
-        streamedToolCalls.size !== 0 || state.toolUseBlocks.length !== 0 ||
-        response.finishReason !== "stop") {
+    const nativeCorrection = marker.source === "native" && marker.reason === "invalid_arguments" &&
+      response.finishReason === "tool_calls";
+    const textCorrection = marker.source === undefined && providerName === "ollama" &&
+      response.finishReason === "stop";
+    // Native calls have a separate argument channel and may include prose.
+    // Text-parsed corrections still require the whole response to be rejected.
+    if ((!nativeCorrection && !textCorrection) || !safeName || !safeMessage || !validTarget ||
+        (textCorrection && response.content !== "") || response.toolCalls.length !== 0 ||
+        streamedToolCalls.size !== 0 || state.toolUseBlocks.length !== 0) {
       throw new StreamModelError(new Error("Invalid tool-call correction response; no correction was admitted."), response);
     }
     state.pendingTextToolCallCorrection = { toolName: marker.toolName, reason: marker.reason };
+  }
+  // A completed thinking-off recovery that yields a validated tool call or
+  // final answer is productive. Do not forgive visible/truncated retries,
+  // empty replies, rejected calls, caps, or transport failures.
+  const productiveRecoveryOutput = state.pendingTextToolCallCorrection === undefined &&
+    (response.finishReason === "stop" || response.finishReason === "tool_calls") &&
+    (assistant.toolCalls.length > 0 ||
+      (response.finishReason === "stop" && Boolean(assistant.text?.trim())));
+  completeReasoningCapSample(state, request.reasoningCapSample, productiveRecoveryOutput, maxOutputTruncated);
+  if (request.reasoningOnlyRecovery === true && supportsThinkingOffRecovery(
+      providerName,
+      skillInvocationRequestModel(session, ctx) ?? session.config?.model ?? ctx.modelInfo.slug,
+    ) && productiveRecoveryOutput) {
+    state.reasoningOnlyRecoveryCount = 0;
   }
   return state;
 }

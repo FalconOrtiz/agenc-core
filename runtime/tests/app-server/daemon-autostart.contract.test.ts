@@ -1,6 +1,7 @@
 import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:net";
 import { spawn } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -130,6 +131,28 @@ async function tempAgencHome(): Promise<string> {
   return mkdtemp(join(tmpdir(), "agenc-daemon-autostart-"));
 }
 
+it("prints startup progress while waiting and retains a finite readiness deadline", async () => {
+  const home = await tempAgencHome();
+  vi.useFakeTimers();
+  const host = createHost(home);
+  host.runningPids.add(5201);
+  host.recordDaemon(5201);
+  await writeAgenCDaemonPid(resolveAgenCDaemonPidPath(host.env, host.userHome), 5201);
+  host.sleep = async () => { vi.advanceTimersByTime(250); };
+  const write = vi.fn(() => true);
+  try {
+    await expect(ensureAgenCDaemonAutostart({
+      host, io: { stdout: { write }, stderr: { write } },
+      isReady: () => false, waitTimeoutMs: 1_500, pollMs: 250,
+      findOrphanDaemonPids: () => [], findSupersededDaemonPids: () => [],
+    })).rejects.toThrow("did not become ready before timeout");
+    expect(write.mock.calls.filter(([line]) => line === "Starting AgenC...\n")).toHaveLength(1);
+  } finally {
+    vi.useRealTimers();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 function createSignalProcess(): AgenCSignalProcess & {
   emit(signal: AgenCShutdownSignal): void;
 } {
@@ -224,6 +247,137 @@ async function closeServer(server: Server | null): Promise<void> {
 }
 
 describe("AgenC daemon autostart", () => {
+  it.each(["linux", "darwin"] as const)("retries a newly spawned %s daemon's timed-out identity probe within readiness", async (platform) => {
+    const agencHome = await tempAgencHome();
+    const host = createHost(agencHome);
+    host.platform = platform;
+    let now = 0;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    host.sleep = async (ms) => { now += ms; };
+    const request = vi.fn(() => {
+      if (request.mock.calls.length < 3) {
+        now += 2_000;
+        throw Object.assign(new Error("Timed out waiting for daemon response"), { code: "ETIMEDOUT" });
+      }
+      return host.requestDaemonInstanceIdentity();
+    });
+    const connect = vi.fn();
+    try {
+      await expect(ensureAgenCDaemonAutostart({
+        host, waitTimeoutMs: 10_000, isReady: () => true,
+        requestDaemonInstanceIdentity: request,
+        findOrphanDaemonPids: () => [], findSupersededDaemonPids: () => [], connect,
+      })).resolves.toMatchObject({ status: "started", connected: true });
+      expect(request).toHaveBeenCalledTimes(3);
+      expect(connect).toHaveBeenCalledExactlyOnceWith({ pid: 5201, pidPath: resolveAgenCDaemonPidPath(host.env, host.userHome) });
+      expect(now).toBeLessThan(10_000);
+    } finally {
+      clock.mockRestore();
+      await rm(agencHome, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps an existing daemon's identity timeout single-shot", async () => {
+    const agencHome = await tempAgencHome();
+    const host = createHost(agencHome);
+    host.runningPids.add(5302);
+    host.recordDaemon(5302);
+    await writeAgenCDaemonPid(resolveAgenCDaemonPidPath(host.env, host.userHome), 5302);
+    const request = vi.fn(() => { throw Object.assign(new Error("Timed out waiting for daemon response"), { code: "ETIMEDOUT" }); });
+    try {
+      await expect(ensureAgenCDaemonAutostart({ host, isReady: () => true, requestDaemonInstanceIdentity: request })).rejects.toThrow(/authenticated identity RPC failed/u);
+      expect(request).toHaveBeenCalledTimes(1);
+      expect(host.spawnedPids).toEqual([]);
+      expect(host.runningPids.has(5302)).toBe(true);
+    } finally {
+      await rm(agencHome, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["deadline", "sidecar", "generation", "authentication"] as const)("refuses a spawned daemon after identity retry %s failure", async (failure) => {
+    const agencHome = await tempAgencHome();
+    const host = createHost(agencHome);
+    let now = 0;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    host.sleep = async (ms) => { now += ms; };
+    const request = vi.fn(() => {
+      now += 2_000;
+      if (failure === "sidecar") host.recordDaemon(5201);
+      if (failure === "generation") host.readProcessIdentity = (pid) => `replacement:${pid}`;
+      throw Object.assign(new Error(failure === "authentication" ? "Authentication failed" : "Timed out waiting for daemon response"), { code: failure === "authentication" ? "EACCES" : "ETIMEDOUT" });
+    });
+    // Exercise the probe separately from the existing cleanup re-proof.
+    host.cancelSpawnedDaemon = (pid) => { host.runningPids.delete(pid); };
+    const connect = vi.fn();
+    try {
+      await expect(ensureAgenCDaemonAutostart({
+        host, waitTimeoutMs: 4_100, isReady: () => true,
+        requestDaemonInstanceIdentity: request,
+        findOrphanDaemonPids: () => [], findSupersededDaemonPids: () => [], connect,
+      })).rejects.toThrow(/identity|Authentication/u);
+      expect(request).toHaveBeenCalledTimes(failure === "deadline" ? 2 : 1);
+      expect(connect).not.toHaveBeenCalled();
+    } finally {
+      clock.mockRestore();
+      await rm(agencHome, { recursive: true, force: true });
+    }
+  });
+
+  it("wakes the owned provisional child's initial lifecycle acquisition, then proves identity", async () => {
+    const agencHome = await tempAgencHome();
+    const base = createHost(agencHome);
+    const pid = 5201;
+    base.runningPids.add(pid);
+    await writeAgenCDaemonPid(resolveAgenCDaemonPidPath(base.env, base.userHome), pid);
+    (await acquireAgenCDaemonLifecycleLock(base))();
+    const owner = new DatabaseSync(join(agencHome, "daemon-lifecycle.lock.sqlite"), { timeout: 0 });
+    owner.exec("BEGIN IMMEDIATE");
+    const ready = new AbortController();
+    const subscribed = Promise.withResolvers<void>();
+    const add = ready.signal.addEventListener.bind(ready.signal);
+    const addSpy = vi.spyOn(ready.signal, "addEventListener").mockImplementation((type, listener, options) => {
+      add(type, listener, options);
+      if (type === "abort") subscribed.resolve();
+    });
+    const hint = vi.fn((ownedPid: number) => ownedPid === pid ? ready.signal : undefined);
+    const proof = vi.fn(base.requestDaemonInstanceIdentity);
+    const connect = vi.fn();
+    const releaseControl = vi.fn();
+    let pending: ReturnType<typeof ensureAgenCDaemonAutostart> | undefined;
+    try {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      pending = ensureAgenCDaemonAutostart({
+        host: { ...base, spawnedDaemonReadinessSignal: hint, releaseSpawnedDaemonControl: releaseControl },
+        provisionalOwnedPid: pid,
+        isReady: () => true,
+        requestDaemonInstanceIdentity: proof,
+        findOrphanDaemonPids: () => [], findSupersededDaemonPids: () => [], connect,
+      });
+      void pending.catch(() => {});
+      await subscribed.promise;
+      expect(proof).not.toHaveBeenCalled();
+      expect(connect).not.toHaveBeenCalled();
+      base.recordDaemon(pid);
+      owner.exec("ROLLBACK");
+      ready.abort();
+      await expect(pending).resolves.toMatchObject({ pid, status: "started", ready: true });
+      expect(hint).toHaveBeenCalledExactlyOnceWith(pid);
+      expect(proof).toHaveBeenCalledOnce();
+      expect(connect).toHaveBeenCalledOnce();
+      expect(releaseControl).toHaveBeenCalledExactlyOnceWith(pid);
+      expect(base.spawnedPids).toEqual([]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      if (owner.isTransaction) owner.exec("ROLLBACK");
+      owner.close();
+      ready.abort();
+      vi.useRealTimers();
+      addSpy.mockRestore();
+      await pending?.catch(() => {});
+      await rm(agencHome, { recursive: true, force: true });
+    }
+  });
+
   it("keeps the default readiness window long enough for cold starts", () => {
     // Raised from 15s to give cold hydration comfortable margin, and kept in
     // sync with the shared bare-control default so both paths move together.
@@ -583,6 +737,83 @@ autostart = true
     } finally {
       finishProof();
       publicationCompleted();
+      await rm(agencHome, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ["a newer version", { runtimeVersion: "0.18.0", commit: "newer", buildTime: "2026-08-20T00:00:00.000Z" }],
+    ["a newer build of the same version", {
+      runtimeVersion: TEST_CURRENT_RUNTIME_BUILD.runtimeVersion,
+      commit: "rebuilt",
+      buildTime: "2026-08-20T00:00:00.000Z",
+    }],
+    ["a build whose order cannot be told", { runtimeVersion: "dev", commit: "dev", buildTime: "unknown" }],
+  ])("an older client keeps %s running and uses it", async (label, build) => {
+    const agencHome = await tempAgencHome();
+    const host = createHost(agencHome);
+    const pidPath = resolveAgenCDaemonPidPath(host.env, host.userHome);
+    // A distinct daemon per case: the notice is printed once per instance.
+    const daemonPid = 5410 + label.length;
+    host.runningPids.add(daemonPid);
+    await writeAgenCDaemonPid(pidPath, daemonPid);
+    host.recordDaemon(daemonPid, build);
+    const shutdowns: number[] = [];
+    host.requestDaemonShutdown = (expected) => {
+      shutdowns.push(expected.pid);
+      host.runningPids.delete(expected.pid);
+    };
+    const stderr: string[] = [];
+    try {
+      await expect(
+        ensureAgenCDaemonAutostart({
+          host,
+          io: {
+            stdout: { write: () => true },
+            stderr: { write: (text: string | Uint8Array) => { stderr.push(String(text)); return true; } },
+          },
+          findOrphanDaemonPids: () => [],
+          findSupersededDaemonPids: () => [],
+          isReady: ({ pid }) => host.runningPids.has(pid),
+        }),
+      ).resolves.toMatchObject({ pid: daemonPid, status: "already-running" });
+      // Never stopped, and no older runtime started in its place.
+      expect(shutdowns).toEqual([]);
+      expect(host.spawnedPids).toEqual([]);
+      expect(host.runningPids.has(daemonPid)).toBe(true);
+      await expect(readAgenCDaemonPid(pidPath)).resolves.toBe(daemonPid);
+      expect(stderr.join("")).toContain("so the daemon keeps running. Quit and start agenc again to use the same version.");
+      expect(stderr.join("")).not.toContain("daemon build identity differs");
+    } finally {
+      await rm(agencHome, { recursive: true, force: true });
+    }
+  });
+
+  it("still replaces a daemon older than the client", async () => {
+    const agencHome = await tempAgencHome();
+    const host = createHost(agencHome);
+    const pidPath = resolveAgenCDaemonPidPath(host.env, host.userHome);
+    const oldPid = 5420;
+    host.runningPids.add(oldPid);
+    await writeAgenCDaemonPid(pidPath, oldPid);
+    host.recordDaemon(oldPid, { runtimeVersion: "0.16.9", commit: "older", buildTime: "2026-08-01T00:00:00.000Z" });
+    const shutdowns: number[] = [];
+    host.requestDaemonShutdown = (expected) => {
+      shutdowns.push(expected.pid);
+      host.runningPids.delete(expected.pid);
+    };
+    try {
+      await expect(
+        ensureAgenCDaemonAutostart({
+          host,
+          findOrphanDaemonPids: () => [],
+          findSupersededDaemonPids: () => [],
+          isReady: ({ pid }) => host.runningPids.has(pid),
+        }),
+      ).resolves.toMatchObject({ pid: 5201, status: "started" });
+      expect(shutdowns).toEqual([oldPid]);
+      expect(host.spawnedPids).toEqual([5201]);
+    } finally {
       await rm(agencHome, { recursive: true, force: true });
     }
   });
@@ -1076,6 +1307,55 @@ autostart = true
     }
   });
 
+  it("waits for a Darwin daemon that needs more than a few seconds to stop after an update", async () => {
+    // The 0.19.11 update on a busy Mac: the old daemon needed more than the
+    // former 5 s to stop, so the first launch failed. The replacement now
+    // waits for the daemon's own shutdown budget and says why startup pauses.
+    const agencHome = await tempAgencHome();
+    const host = createHost(agencHome);
+    const pidPath = resolveAgenCDaemonPidPath(host.env, host.userHome);
+    const pid = 5306;
+    host.platform = "darwin";
+    host.runningPids.add(pid);
+    host.recordDaemon(pid, { buildTime: "1970-01-01T00:00:00.000Z" });
+    await writeAgenCDaemonPid(pidPath, pid);
+    let now = 0;
+    let stopRequestedAt: number | undefined;
+    host.requestDaemonShutdown = () => {
+      stopRequestedAt = now;
+    };
+    host.sleep = async (ms) => {
+      now += ms;
+      if (stopRequestedAt !== undefined && now - stopRequestedAt >= 8_000) host.runningPids.delete(pid);
+    };
+    const signals: NodeJS.Signals[] = [];
+    host.terminatePid = (_pid, signal = "SIGTERM") => {
+      signals.push(signal);
+    };
+    const stderr: string[] = [];
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+
+    try {
+      await expect(
+        ensureAgenCDaemonAutostart({
+          host,
+          io: {
+            stdout: { write: () => true },
+            stderr: { write: (text: string | Uint8Array) => { stderr.push(String(text)); return true; } },
+          },
+          findOrphanDaemonPids: () => [],
+          findSupersededDaemonPids: () => [],
+          isReady: ({ pid: readyPid }) => host.runningPids.has(readyPid),
+        }),
+      ).resolves.toMatchObject({ pid: 5201, status: "started" });
+      expect(signals).toEqual([]);
+      expect(stderr.filter((line) => line.includes("waiting for the previous daemon (pid 5306)"))).toHaveLength(1);
+    } finally {
+      nowSpy.mockRestore();
+      await rm(agencHome, { recursive: true, force: true });
+    }
+  });
+
   it("never signals a Darwin PID when self-shutdown acknowledges but survives", async () => {
     const agencHome = await tempAgencHome();
     const host = createHost(agencHome);
@@ -1108,7 +1388,7 @@ autostart = true
           isReady: () => true,
           findSupersededDaemonPids: () => [],
         }),
-      ).rejects.toThrow(/survived forced termination.*5305/u);
+      ).rejects.toThrow(/did not stop within 40 s of its shutdown request \(pid 5305\)/u);
       expect(signals).toEqual([]);
       expect(host.spawnedPids).toEqual([]);
     } finally {
@@ -1326,7 +1606,108 @@ autostart = true
         }),
       ).resolves.toMatchObject({ pid: 5201, status: "started" });
       expect(signals).toEqual([{ pid, signal: "SIGTERM" }]);
-      expect(now).toBe(5_000);
+      // SIGTERM only after the daemon's whole shutdown window (agent stop,
+      // hard stop and a flush margin), so a slow but healthy stop is not cut.
+      expect(now).toBe(40_000);
+    } finally {
+      nowSpy.mockRestore();
+      await rm(agencHome, { recursive: true, force: true });
+    }
+  });
+
+  it("gives Linux SIGTERM only 5 s after the full shutdown window, then SIGKILL", async () => {
+    // 54e64ef25: the longer first wait also applies on Linux, where only then
+    // AgenC signals. After that window SIGTERM gets the former 5 s, never
+    // another full 40 s, before SIGKILL.
+    const agencHome = await tempAgencHome();
+    const host = createHost(agencHome);
+    const pidPath = resolveAgenCDaemonPidPath(host.env, host.userHome);
+    const pid = 5315;
+    host.platform = "linux";
+    host.runningPids.add(pid);
+    host.recordDaemon(pid, {
+      buildTime: "1970-01-01T00:00:00.000Z",
+    });
+    await writeAgenCDaemonPid(pidPath, pid);
+    host.requestDaemonShutdown = () => {
+      // Acknowledged but deliberately hung through SIGTERM.
+    };
+    const signals: Array<{ pid: number; signal: NodeJS.Signals }> = [];
+    let now = 0;
+    host.sleep = async (ms) => {
+      now += ms;
+    };
+    host.terminatePid = (targetPid, signal = "SIGTERM") => {
+      signals.push({ pid: targetPid, signal });
+      if (signal === "SIGKILL") host.runningPids.delete(targetPid);
+    };
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+
+    try {
+      await expect(
+        ensureAgenCDaemonAutostart({
+          host,
+          inspectLegacyDaemonProcess: (targetPid) => ({
+            pid: targetPid,
+            processStart: `test-process:${targetPid}:initial`,
+          }),
+          isReady: ({ pid: readyPid }) => host.runningPids.has(readyPid),
+          findOrphanDaemonPids: () => [],
+          findSupersededDaemonPids: () => [],
+        }),
+      ).resolves.toMatchObject({ pid: 5201, status: "started" });
+      expect(signals).toEqual([
+        { pid, signal: "SIGTERM" },
+        { pid, signal: "SIGKILL" },
+      ]);
+      expect(now).toBe(45_000);
+    } finally {
+      nowSpy.mockRestore();
+      await rm(agencHome, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed when a Linux daemon survives SIGKILL after the short SIGTERM grace", async () => {
+    const agencHome = await tempAgencHome();
+    const host = createHost(agencHome);
+    const pidPath = resolveAgenCDaemonPidPath(host.env, host.userHome);
+    const pid = 5316;
+    host.platform = "linux";
+    host.runningPids.add(pid);
+    host.recordDaemon(pid, {
+      buildTime: "1970-01-01T00:00:00.000Z",
+    });
+    await writeAgenCDaemonPid(pidPath, pid);
+    host.requestDaemonShutdown = () => {};
+    const signals: Array<{ pid: number; signal: NodeJS.Signals }> = [];
+    let now = 0;
+    host.sleep = async (ms) => {
+      now += ms;
+    };
+    host.terminatePid = (targetPid, signal = "SIGTERM") => {
+      signals.push({ pid: targetPid, signal });
+    };
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+
+    try {
+      await expect(
+        ensureAgenCDaemonAutostart({
+          host,
+          inspectLegacyDaemonProcess: (targetPid) => ({
+            pid: targetPid,
+            processStart: `test-process:${targetPid}:initial`,
+          }),
+          isReady: () => true,
+          findOrphanDaemonPids: () => [],
+          findSupersededDaemonPids: () => [],
+        }),
+      ).rejects.toThrow(/survived forced termination \(pid 5316\)/u);
+      expect(signals).toEqual([
+        { pid, signal: "SIGTERM" },
+        { pid, signal: "SIGKILL" },
+      ]);
+      expect(host.spawnedPids).toEqual([]);
+      expect(now).toBe(47_000);
     } finally {
       nowSpy.mockRestore();
       await rm(agencHome, { recursive: true, force: true });
@@ -1363,6 +1744,122 @@ autostart = true
     expect(connectedPids).toEqual([5201]);
 
     await rm(agencHome, { recursive: true, force: true });
+  });
+
+  it("notifies after spawn and readiness starts, without bypassing publication or authentication", async () => {
+    const agencHome = await tempAgencHome();
+    const host = createHost(agencHome);
+    const events: string[] = [];
+    let makeReady!: (ready: boolean) => void;
+    const readyGate = new Promise<boolean>((resolve) => { makeReady = resolve; });
+    let notified!: () => void;
+    const notification = new Promise<void>((resolve) => { notified = resolve; });
+    let enteredPublication!: () => void;
+    const publication = new Promise<void>((resolve) => { enteredPublication = resolve; });
+    let publish!: () => void;
+    const publicationGate = new Promise<void>((resolve) => { publish = resolve; });
+    const identity = host.requestDaemonInstanceIdentity;
+    host.requestDaemonInstanceIdentity = () => {
+      events.push("authenticate");
+      return identity();
+    };
+    const connect = vi.fn(() => { events.push("connect"); });
+    let settled = false;
+    const ensuring = ensureAgenCDaemonAutostart({
+      host,
+      isReady: () => { events.push("wait"); return readyGate; },
+      onReadinessWaitStarted: () => {
+        events.push("notify");
+        notified();
+      },
+      identityPublicationBarrier: async () => {
+        events.push("publication");
+        enteredPublication();
+        await publicationGate;
+      },
+      findOrphanDaemonPids: () => [],
+      findSupersededDaemonPids: () => [],
+      connect,
+    }).then((result) => { settled = true; return result; });
+    try {
+      await notification;
+      expect(events).toEqual(["wait", "notify"]);
+      expect(host.spawnedPids).toEqual([5201]);
+      expect(settled).toBe(false);
+      expect(connect).not.toHaveBeenCalled();
+      makeReady(true);
+      await publication;
+      expect(events).toEqual(["wait", "notify", "publication"]);
+      expect(settled).toBe(false);
+      expect(connect).not.toHaveBeenCalled();
+      publish();
+      await expect(ensuring).resolves.toMatchObject({ status: "started", connected: true });
+      expect(events.indexOf("authenticate")).toBeGreaterThan(events.indexOf("publication"));
+      expect(events.at(-1)).toBe("connect");
+    } finally {
+      makeReady(true);
+      publish();
+      await ensuring.catch(() => {});
+      await rm(agencHome, { recursive: true, force: true });
+    }
+  });
+
+  it.each(["throw", "reject", "pending"])("does not let a %s observer replace an authenticated failure", async (mode) => {
+    const agencHome = await tempAgencHome();
+    const host = createHost(agencHome);
+    const pid = 5302;
+    host.runningPids.add(pid);
+    const original = host.recordDaemon(pid);
+    await writeAgenCDaemonPid(resolveAgenCDaemonPidPath(host.env, host.userHome), pid);
+    host.requestDaemonInstanceIdentity = () => {
+      host.recordDaemon(pid);
+      return original;
+    };
+    const observer = vi.fn(() => {
+      if (mode === "throw") throw new Error("observer error");
+      if (mode === "reject") return Promise.reject(new Error("observer error"));
+      return new Promise<void>(() => {});
+    });
+    const connect = vi.fn();
+    try {
+      await expect(ensureAgenCDaemonAutostart({
+        host, isReady: () => true, onReadinessWaitStarted: observer,
+        findSupersededDaemonPids: () => [], connect,
+      })).rejects.toThrow(/sidecar changed during proof/u);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(observer).toHaveBeenCalledTimes(1);
+      expect(connect).not.toHaveBeenCalled();
+      expect(host.spawnedPids).toEqual([]);
+      expect(host.runningPids.has(pid)).toBe(true);
+    } finally {
+      await rm(agencHome, { recursive: true, force: true });
+    }
+  });
+
+  it("starts the existing timeout budget before the optional observer", async () => {
+    const agencHome = await tempAgencHome();
+    const host = createHost(agencHome);
+    const pid = 5304;
+    host.runningPids.add(pid);
+    host.recordDaemon(pid);
+    await writeAgenCDaemonPid(resolveAgenCDaemonPidPath(host.env, host.userHome), pid);
+    let now = 0;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    const isReady = vi.fn(() => false);
+    const connect = vi.fn();
+    try {
+      await expect(ensureAgenCDaemonAutostart({
+        host, waitTimeoutMs: 100, isReady, connect,
+        onReadinessWaitStarted: () => { now = 101; },
+        findSupersededDaemonPids: () => [],
+      })).rejects.toThrow(/did not become ready before timeout/u);
+      expect(isReady).toHaveBeenCalledTimes(2); // first poll, then final check
+      expect(connect).not.toHaveBeenCalled();
+      expect(host.spawnedPids).toEqual([]);
+    } finally {
+      clock.mockRestore();
+      await rm(agencHome, { recursive: true, force: true });
+    }
   });
 
   it.skipIf(process.platform === "win32")(
@@ -2183,5 +2680,91 @@ autostart = true
     ).rejects.toBeInstanceOf(AgenCDaemonAutostartError);
 
     await rm(agencHome, { recursive: true, force: true });
+  });
+});
+
+describe("owned daemon IPC readiness", () => {
+  it.each(["autostart", "start"] as const)("%s wakes without polling and still proves identity", async (mode) => {
+    const agencHome = await tempAgencHome();
+    const base = createHost(agencHome);
+    let socketServer: Server | null = null;
+    const proof = vi.fn(() => base.requestDaemonInstanceIdentity());
+    const sleep = vi.fn(async () => { throw new Error("unexpected readiness polling"); });
+    const release = vi.fn();
+    const wait = vi.fn(async (pid: number) => {
+      expect(pid).toBe(5201);
+      await writeFile(resolveAgenCDaemonCookiePath(base.env, base.userHome), "cookie\n");
+      socketServer = await listenUnixSocket(resolveAgenCDaemonSocketPath(base.env, base.userHome));
+      return "ready" as const;
+    });
+    const host = { ...base, sleep, waitSpawnedDaemonReady: wait, releaseSpawnedDaemonControl: release };
+    try {
+      if (mode === "autostart") {
+        await expect(ensureAgenCDaemonAutostart({
+          host, requestDaemonInstanceIdentity: proof, findOrphanDaemonPids: () => [], findSupersededDaemonPids: () => [],
+        })).resolves.toMatchObject({ pid: 5201, ready: true, status: "started" });
+      } else {
+        await expect(runAgenCDaemonCli({ kind: "command", action: "start" }, {
+          host, requestDaemonInstanceIdentity: proof,
+        })).resolves.toBe(0);
+      }
+      expect(wait).toHaveBeenCalledOnce();
+      expect(sleep).not.toHaveBeenCalled();
+      expect(proof).toHaveBeenCalled();
+      expect(release).toHaveBeenCalledExactlyOnceWith(5201);
+    } finally {
+      await closeServer(socketServer);
+      await rm(agencHome, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a mismatching identity after a ready hint and cancels only its owned child", async () => {
+    const agencHome = await tempAgencHome();
+    const base = createHost(agencHome);
+    base.platform = "darwin";
+    let socketServer: Server | null = null;
+    const cancel = vi.fn((pid: number) => { base.runningPids.delete(pid); });
+    const signal = vi.fn();
+    const connect = vi.fn();
+    const host = {
+      ...base, terminatePid: signal, cancelSpawnedDaemon: cancel,
+      waitSpawnedDaemonReady: async () => {
+        await writeFile(resolveAgenCDaemonCookiePath(base.env, base.userHome), "cookie\n");
+        socketServer = await listenUnixSocket(resolveAgenCDaemonSocketPath(base.env, base.userHome));
+        return "ready" as const;
+      },
+    };
+    try {
+      await expect(ensureAgenCDaemonAutostart({
+        host, connect, findOrphanDaemonPids: () => [], findSupersededDaemonPids: () => [],
+        requestDaemonInstanceIdentity: () => ({ ...base.requestDaemonInstanceIdentity(), instanceId: "wrong-instance" }),
+      })).rejects.toThrow(/identity|instance/u);
+      expect(cancel).toHaveBeenCalledExactlyOnceWith(5201);
+      expect(signal).not.toHaveBeenCalled();
+      expect(connect).not.toHaveBeenCalled();
+    } finally {
+      await closeServer(socketServer);
+      await rm(agencHome, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps bounded polling when an owned IPC channel closes before publication", async () => {
+    const agencHome = await tempAgencHome();
+    const base = createHost(agencHome);
+    let socketServer: Server | null = null;
+    const sleep = vi.fn(async () => {
+      await writeFile(resolveAgenCDaemonCookiePath(base.env, base.userHome), "cookie\n");
+      socketServer = await listenUnixSocket(resolveAgenCDaemonSocketPath(base.env, base.userHome));
+    });
+    try {
+      await expect(ensureAgenCDaemonAutostart({
+        host: { ...base, sleep, waitSpawnedDaemonReady: async () => "closed" },
+        findOrphanDaemonPids: () => [], findSupersededDaemonPids: () => [],
+      })).resolves.toMatchObject({ pid: 5201, ready: true });
+      expect(sleep).toHaveBeenCalledOnce();
+    } finally {
+      await closeServer(socketServer);
+      await rm(agencHome, { recursive: true, force: true });
+    }
   });
 });

@@ -2,6 +2,7 @@ import type {
   PermissionMode,
   ToolPermissionContext,
 } from "../permissions/types.js";
+import type { SkillInvocationSettings } from "./skill-invocation.js";
 
 export const AUTONOMOUS_TICK_TAG = "tick";
 export const AUTONOMOUS_SUBMIT_SOURCE = "autonomous_tick";
@@ -10,6 +11,8 @@ const DEFAULT_AUTONOMOUS_TICK_DELAY_MS = 0;
 export type SessionSubmitSource = "user" | typeof AUTONOMOUS_SUBMIT_SOURCE;
 
 export interface SessionSubmitOptions {
+  /** Explicit caller output contract, scoped to this submitted turn. */
+  readonly exactOutput?: boolean;
   readonly clientMessageId?: string;
   readonly source?: SessionSubmitSource;
   readonly onAccepted?: () => void | Promise<void>;
@@ -19,6 +22,13 @@ export interface SessionSubmitOptions {
    * internal wakeups such as mailbox-triggered agent follow-ups.
    */
   readonly displayUserMessage?: string | null;
+  /** Expanded human input before skill/hook transforms, separate from display. */
+  readonly userPromptText?: string;
+  /**
+   * Model, effort and tool grants of a skill the user invoked by name,
+   * scoped to this submitted turn.
+   */
+  readonly skillInvocation?: SkillInvocationSettings;
 }
 
 function readPermissionMode(

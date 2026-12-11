@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -15,6 +15,7 @@ import {
   STATE_DATABASE_FILENAME,
   openStateDatabases,
   openStateDatabasePaths,
+  resolveStateDatabasePaths,
 } from "../../src/state/sqlite-driver.js";
 
 vi.mock("../../src/state/sqlite-driver.js", async (importOriginal) => {
@@ -161,6 +162,57 @@ function waitForAbort(signal: AbortSignal): Promise<unknown> {
     );
   });
 }
+
+describe("state-only admission storage", () => {
+  it("discovers idle projects without opening them and recovers before their first admission", async () => {
+    const first = kernel("lazy-original");
+    const client = bind(first, "lazy-run");
+    const lease = await acquire(client);
+    client.reconcile(lease.reservation.reservationId, { inputTokens: 3, outputTokens: 4, costUsd: 0 });
+    client.release?.();
+    first.close();
+    vi.mocked(openStateDatabasePaths).mockClear();
+    const restarted = kernel("lazy-restarted");
+    restarted.deferExistingState();
+    expect(openStateDatabasePaths).not.toHaveBeenCalled();
+    const resumed = bind(restarted, "lazy-run");
+    expect(openStateDatabasePaths).toHaveBeenCalledTimes(1);
+    expect(restarted.sumReconciledUsageByRunId("lazy-run").totalTokens).toBe(7);
+    resumed.release?.();
+  });
+
+  it("keeps FULL state recovery/admission without opening independent logs", async () => {
+    const paths = resolveStateDatabasePaths({ cwd, agencHome: home });
+    const value = kernel("state-only-admission");
+    const client = bind(value, "state-only-run");
+    const opened = vi.mocked(openStateDatabasePaths).mock.results
+      .filter((result) => result.type === "return")
+      .map((result) => result.value)
+      .find((driver) => driver.stateDbPath === paths.stateDbPath);
+    expect(opened).toBeDefined();
+    expect(opened!.state.pragma("synchronous", { simple: true })).toBe(2);
+    expect(existsSync(paths.logsDbPath)).toBe(false);
+    const lease = await acquire(client);
+    client.reconcile(lease.reservation.reservationId, { inputTokens: 1, outputTokens: 1, costUsd: 0 });
+    client.release?.();
+    value.close();
+    expect(existsSync(paths.logsDbPath)).toBe(false);
+
+    // A corrupt, unused logs file cannot hide state or change its authority.
+    writeFileSync(paths.logsDbPath, "invalid unused logs");
+    const restarted = kernel("state-only-restart");
+    expect(restarted.initializeExistingState().failures).toEqual([]);
+    expect(restarted.sumReconciledUsageByRunId("state-only-run").totalTokens).toBe(2);
+  });
+
+  it("still refuses a corrupt state database before binding a client", () => {
+    const paths = resolveStateDatabasePaths({ cwd, agencHome: home });
+    mkdirSync(paths.projectDir, { recursive: true });
+    writeFileSync(paths.stateDbPath, "invalid state");
+    expect(() => bind(kernel("invalid-state"), "refused-run")).toThrow();
+    expect(existsSync(paths.logsDbPath)).toBe(false);
+  });
+});
 
 describe("idle admission bindings", () => {
   it("opens only the child's bound project when 20 idle projects are known", () => {
@@ -556,11 +608,12 @@ describe("ExecutionAdmissionKernel recovery", () => {
     expect(second.scope.runId).toBe("root-run-id");
     expect(firstLease.request.step).toMatchObject({
       runId: "root-run-id",
-      stepId: "session:review-a:same-logical-step",
+      // The session id is one JSON string, so a colon in it stays in it.
+      stepId: 'session:"review-a":same-logical-step',
     });
     expect(secondLease.request.step).toMatchObject({
       runId: "root-run-id",
-      stepId: "session:review-b:same-logical-step",
+      stepId: 'session:"review-b":same-logical-step',
     });
     first.reconcile(firstLease.reservation.reservationId, {
       inputTokens: 0,
@@ -859,6 +912,83 @@ describe("ExecutionAdmissionKernel active cancellation", () => {
     });
   });
 
+  it.each([false, true])("preserves cancellation when a cancelled step is acquired again (dispatched=%s)", async (dispatched) => {
+    const value = kernel("cancelled-retry");
+    const client = bind(value, "cancelled-run");
+    const lease = await acquire(client);
+    if (dispatched) {
+      client.markDispatched(lease.reservation.reservationId, { boundary: "provider_wire" });
+    }
+    client.cancelRun("operator_cancel");
+    client.acknowledgeCompletion(lease.reservation.reservationId);
+
+    await expect(acquire(client)).rejects.toMatchObject({
+      reason: `cancelled_${dispatched ? "after" : "before"}_dispatch:operator_cancel`,
+      decision: "cancelled",
+    });
+    await expect(acquire(client, "next-stage")).rejects.toMatchObject({
+      reason: "parent_cancel_locked",
+      decision: "cancelled",
+    });
+  });
+
+  it.each([
+    { status: "cancelled", reason: undefined, decision: "cancelled" },
+    { status: "unknown_outcome", reason: undefined, decision: "deny" },
+    { status: "provider_overrun", reason: undefined, decision: "deny" },
+    { status: "running", reason: "operator_cancel", decision: "cancelled" },
+    { status: "running", reason: "unknown_outcome", decision: "deny" },
+    { status: "cancelled", reason: "provider_overrun", decision: "deny" },
+  ])("classifies an ancestor lock by its cause (status=$status, reason=$reason)", async ({ status, reason, decision }) => {
+    const setup = openStateDatabases({ cwd, agencHome: home });
+    try {
+      const at = new Date().toISOString();
+      upsertAgentRun(setup, {
+        id: "locked-parent",
+        objective: "ancestor lock classification",
+        status,
+        startedAt: at,
+        lastActiveAt: at,
+      });
+      if (reason !== undefined) {
+        new ExecutionAdmissionRepository(setup).cancel("locked-parent", { reason });
+      }
+    } finally {
+      setup.close();
+    }
+    const value = kernel("ancestor-lock-cause");
+    const parent = bind(value, "locked-parent");
+    const child = parent.forSession({ runId: "child-run", sessionId: "child-run" });
+
+    // Both the initial denial and a replay of its durable record retain the cause.
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await expect(acquire(child)).rejects.toMatchObject({
+        reason: "parent_cancel_locked",
+        decision,
+      });
+    }
+  });
+
+  it("preserves cancellation when it wins between enqueue and claim", async () => {
+    const value = kernel("cancel-before-claim");
+    const client = bind(value, "cancelled-run");
+    const claim = ExecutionAdmissionRepository.prototype.claim;
+    const spy = vi.spyOn(ExecutionAdmissionRepository.prototype, "claim")
+      .mockImplementationOnce(function (options) {
+        this.cancel("cancelled-run", { reason: "operator_cancel" });
+        return claim.call(this, options);
+      });
+    try {
+      await expect(acquire(client)).rejects.toMatchObject({
+        decision: "cancelled",
+      });
+      expect(spy).toHaveBeenCalledOnce();
+      expect(value.activeCount).toBe(0);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it("cancels a dispatched child when its parent is cancelled", async () => {
     const value = kernel("parent-cancel");
     const parent = bind(value, "parent-run");
@@ -981,7 +1111,7 @@ describe("ExecutionAdmissionKernel active cancellation", () => {
     const client = value.bindClient({
       cwd,
       scope: { runId: "atomic_overrun_root", sessionId: "atomic_overrun_root", autonomous: false },
-      budget: { runMaxTokens: 100 },
+      budget: { runMaxTokens: 100, runMaxCostUsd: 1 },
     });
     const lease = await acquire(client);
     client.markDispatched(lease.reservation.reservationId, {
@@ -1005,7 +1135,7 @@ describe("ExecutionAdmissionKernel active cancellation", () => {
         client.reconcile(lease.reservation.reservationId, {
           inputTokens: 2,
           outputTokens: 1,
-          costUsd: 0,
+          costUsd: 0.01,
         }),
       ).toThrow(/fault-injected canonical cascade failure/);
 
@@ -1073,7 +1203,7 @@ describe("ExecutionAdmissionKernel active cancellation", () => {
         client.reconcile(lease.reservation.reservationId, {
           inputTokens: 2,
           outputTokens: 1,
-          costUsd: 0,
+          costUsd: 0.01,
         }),
       ).toMatchObject({ applied: true, outcome: "provider_overrun" });
       expect(
@@ -1644,5 +1774,81 @@ describe("ExecutionAdmissionKernel active cancellation", () => {
         .filter((event) => event.event === "allowed")
         .map((event) => event.stepId),
     ).toEqual(["month-one", "month-two"]);
+  });
+});
+
+
+it("exposes durable admission dimensions for Goal without relabeling other callers", async () => {
+  const value = kernel("goal-stop-dimensions");
+  const parent = value.bindClient({ cwd, scope: { runId: "goal", sessionId: "goal", autonomous: true },
+    budget: { runMaxTokens: 1, runMaxCostUsd: 1 } });
+  const child = parent.forSession({ runId: "goal-child", sessionId: "goal-child" });
+  await expect(acquire(child)).rejects.toMatchObject({ reason: "budget_exceeded" });
+  expect(value.getLatestJournalEventByRunId("goal-child")).toMatchObject({
+    event: "denied", reason: "budget_exceeded", details: { budgetDimension: "tokens" },
+  });
+  expect(value.getLatestJournalEventByRunId("absent")).toBeUndefined();
+  child.release?.();
+  parent.release?.();
+  expect(value.getLatestJournalEventByRunId("goal-child")).toMatchObject({
+    event: "denied", details: { budgetDimension: "tokens" },
+  });
+});
+
+describe("observation capacity without durable admission", () => {
+  const observationInput = { stepId: "read-1", kind: "tool_exec" as const,
+    maxInputTokens: 0, maxOutputTokens: 0, maxCostUsd: 0 };
+  it("uses shared capacity and cancellation without creating jobs, usage or journal records", async () => {
+    const value = kernel("observations");
+    const client = bind(value, "reader");
+    const before = value.listJournal({ cwd, runId: "reader" });
+    const lease = client.tryAcquireObservation!(observationInput)!;
+    expect(lease).toBeDefined();
+    expect(value.activeCount).toBe(1);
+    expect(client.tryAcquireObservation!({ ...observationInput, stepId: "read-2" })).toBeUndefined();
+    expect(value.listJournal({ cwd, runId: "reader" })).toEqual(before);
+    const queued = acquire(bind(value, "writer"));
+    await flushScheduler();
+    expect(value.queuedCount).toBe(1);
+    client.cancelAdmissions!("cancel-reader");
+    expect(lease.signal.aborted).toBe(true);
+    expect(value.activeCount).toBe(1);
+    lease.release();
+    const writer = await queued;
+    expect(value.activeCount).toBe(1);
+    const writerClient = bind(value, "writer");
+    writerClient.void(writer.reservation.reservationId, "test-finished");
+    writerClient.acknowledgeCompletion(writer.reservation.reservationId);
+    expect(() => client.tryAcquireObservation!(observationInput)).toThrow(/cancel/);
+    expect(value.listJournal({ cwd, runId: "reader" }).some(event => event.stepId === "read-1")).toBe(false);
+  });
+  it("holds abort-ignoring observations until released and preserves deadline and close signals", async () => {
+    const value = kernel("observation-abort");
+    const client = bind(value, "reader");
+    const abort = new AbortController();
+    const lease = client.tryAcquireObservation!(observationInput, abort.signal)!;
+    abort.abort(new Error("stop"));
+    expect(lease.signal.aborted).toBe(true);
+    expect(value.activeCount).toBe(1);
+    lease.release(); lease.release();
+    expect(value.activeCount).toBe(0);
+    expect(() => client.tryAcquireObservation!(observationInput, abort.signal)).toThrow("stop");
+    const closed = client.tryAcquireObservation!(observationInput)!;
+    value.close();
+    expect(closed.signal.aborted).toBe(true);
+    closed.release();
+    expect(() => client.tryAcquireObservation!(observationInput)).toThrow();
+  });
+  it("rejects invalid per-call deadlines the same way acquire does", () => {
+    const value = kernel("observation-deadline");
+    const client = bind(value, "reader");
+    const invalid = { ...observationInput, deadlineAt: "not-a-timestamp" };
+    expect(() => client.acquire({ ...invalid, stepId: "write-1" })).toThrow(
+      "request.deadlineAt must be an ISO timestamp",
+    );
+    expect(() => client.tryAcquireObservation!(invalid)).toThrow(
+      "request.deadlineAt must be an ISO timestamp",
+    );
+    expect(value.activeCount).toBe(0);
   });
 });

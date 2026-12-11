@@ -14,6 +14,8 @@ import {
   BUILT_IN_PROVIDER_DEFAULT_MODELS,
   BUILT_IN_PROVIDER_MODEL_CATALOG,
 } from "../config/resolve-provider.js";
+import { BudgetTracker } from "../conversation/token-budget.js";
+import { monotonicMs } from "../../src/utils/monotonic.js";
 
 const ZERO_COST_DEFAULT_PROVIDERS = new Set([
   "lmstudio",
@@ -227,7 +229,8 @@ describe("cost helpers", () => {
         1.5 * inputUsdPer1K + 0.5 * cachedInputUsdPer1K + outputUsdPer1K,
         10,
       );
-      for (const alias of [model, `openai/${model}`, `openrouter:openai/${model}`]) {
+      // OpenRouter has its own published tariff, tested in openrouter-catalog.test.ts.
+      for (const alias of [model, `openai/${model}`]) {
         expect(DEFAULT_MODEL_COSTS[alias]).toBe(DEFAULT_MODEL_COSTS[`openai:${model}`]);
       }
     },
@@ -257,6 +260,30 @@ describe("cost helpers", () => {
     }
   });
 
+  test("reuses slug normalization without retaining provider prices or live registry entries", () => {
+    const first = { inputUsdPer1K: 1, outputUsdPer1K: 2 };
+    const updated = { inputUsdPer1K: 3, outputUsdPer1K: 4 };
+    const registry: Record<string, typeof first> = {
+      "openai:gpt-5.6-sol": first,
+      "custom:gpt-5.6-sol": updated,
+    };
+    const resolve = (model: string, provider = "openai") =>
+      resolveModelCostEntry({ model, provider }, registry);
+    expect(resolve("gpt-5.6")?.entry).toBe(first);
+    expect(resolve("gpt-5.6")?.entry).toBe(first);
+    expect(resolve("gpt-5.6", "custom")?.entry).toBe(updated);
+    registry["openai:gpt-5.6-sol"] = updated;
+    expect(resolve("gpt-5.6")?.entry).toBe(updated);
+    delete registry["openai:gpt-5.6-sol"];
+    expect(resolve("gpt-5.6")).toBeNull();
+    registry["openai:gpt-5.6-sol"] = first;
+    for (const model of ["unpriced", "x".repeat(300), "gpt-5.6-sol-unverified"]) {
+      expect(resolve(model)).toBeNull();
+      expect(resolve(model)).toBeNull();
+      expect(resolve("gpt-5.6")?.entry).toBe(first);
+    }
+  });
+
   test("computeUsdCost reports unknown pricing without throwing", () => {
     const usage = {
       provider: "unknown-provider",
@@ -272,31 +299,15 @@ describe("cost helpers", () => {
     };
     const resolution = computeUsdCostWithResolution(usage, DEFAULT_MODEL_COSTS);
     expect(resolution.known).toBe(false);
-    expect(resolution.costUsd).toBeCloseTo(0.175, 6);
+    expect(resolution.costUsd).toBeCloseTo(4.5, 6);
+    expect(resolution.costEstimated).toBe(true);
   });
 
   test("built-in provider defaults with authoritative pricing resolve as known costs", () => {
     for (const [provider, model] of Object.entries(
       BUILT_IN_PROVIDER_DEFAULT_MODELS,
     )) {
-      // Meta and QwenCloud Token Plan do not expose a single authoritative
-      // per-token rate. Qwen PayGo pricing is model/region/tier dependent and
-      // is intentionally not guessed here. Ollama Cloud is the same shape: its
-      // published peak tariff is NOT MODELLED in this registry, and its
-      // built-in default model has no entry here at all, so any single
-      // per-token rate would misprice it. Their regressions below remain
-      // unknown rather than claiming the conservative fallback as a rate.
-      // The explicit regression after this test pins ollama-cloud as unknown
-      // and NOT free, so skipping it here cannot quietly become zero-rating.
-      if (
-        provider === "meta" ||
-        provider === "qwen" ||
-        provider === "qwen-token-plan" ||
-        provider === "zai-coding-plan" ||
-        provider === "ollama-cloud"
-      ) {
-        continue;
-      }
+      if (["openrouter", "qwen-token-plan", "zai-coding-plan", "agenc", "nvidia-nim", "amazon-bedrock"].includes(provider)) continue;
       const sidecar = new CostSidecar({
         defaultProvider: provider,
         defaultModel: model,
@@ -331,38 +342,13 @@ describe("cost helpers", () => {
     }
   });
 
-  // Skipping ollama-cloud above removes it from the known-price sweep. This
-  // pins what must stay true meanwhile: it resolves UNKNOWN, and it must never
-  // fall through to the local free-inference entry that #2537 closed off.
-  // When the peak tariff is modelled, replace this with a real rate assertion.
-  test("ollama-cloud stays unknown and never free while its tariff is unmodelled", () => {
-    const model = BUILT_IN_PROVIDER_DEFAULT_MODELS["ollama-cloud"]!;
-    const sidecar = new CostSidecar({
-      defaultProvider: "ollama-cloud",
-      defaultModel: model,
-    });
-    sidecar.onEvent({
-      id: "usage-ollama-cloud",
-      seq: 1,
-      msg: {
-        type: "token_count",
-        payload: {
-          promptTokens: 1000,
-          completionTokens: 500,
-          totalTokens: 1500,
-        },
-      },
-    });
-    const usage = sidecar.getPerModelUsage()[0]!;
-    expect(sidecar.hasUnknownModelCost()).toBe(true);
-    expect(computeUsdCostWithResolution(usage, DEFAULT_MODEL_COSTS).known).toBe(
-      false,
-    );
-    expect(resolveModelCostEntry(usage, DEFAULT_MODEL_COSTS)).toBeNull();
+  test("prices Ollama Cloud at the published peak rate", () => {
+    expect(resolveModelCostEntry({provider: "ollama-cloud", model: "deepseek-v4.1-flash"}, DEFAULT_MODEL_COSTS)?.entry)
+      .toMatchObject({ inputUsdPer1K: 0.0003, outputUsdPer1K: 0.0012, cachedInputUsdPer1K: 0.000006 });
   });
 
   test.each(BUILT_IN_PROVIDER_MODEL_CATALOG.meta)(
-    "keeps Meta model %s pricing unknown without an authoritative rate",
+    "prices Meta model %s at its published rate",
     (model) => {
       const usage = {
         provider: "meta",
@@ -377,15 +363,25 @@ describe("cost helpers", () => {
         turns: 1,
       };
 
-      expect(resolveModelCostEntry(usage, DEFAULT_MODEL_COSTS)).toBeNull();
+      expect(resolveModelCostEntry(usage, DEFAULT_MODEL_COSTS)?.entry).toMatchObject(
+        model === "muse-ember-1.0"
+          ? { inputUsdPer1K: 0.0001, outputUsdPer1K: 0.0005, cachedInputUsdPer1K: 0.000004 }
+          : model === "muse-wonder-1.0"
+          ? { inputUsdPer1K: 0.004, outputUsdPer1K: 0.02, cachedInputUsdPer1K: 0.0002 }
+          : {
+            inputUsdPer1K: model.endsWith("-contributor") ? 0.0001 : 0.00125,
+            outputUsdPer1K: model.endsWith("-contributor") ? 0.0002 : 0.00425,
+            cachedInputUsdPer1K: model.endsWith("-contributor") ? 0.000002 : 0.00015,
+          },
+      );
       expect(computeUsdCostWithResolution(usage, DEFAULT_MODEL_COSTS))
-        .toMatchObject({ known: false });
+        .toMatchObject({ known: true });
     },
   );
 
   test.each(
-    (["qwen", "qwen-token-plan"] as const).flatMap((provider) =>
-      BUILT_IN_PROVIDER_MODEL_CATALOG[provider].map((model) => [
+    (["qwen"] as const).flatMap((provider) =>
+      BUILT_IN_PROVIDER_MODEL_CATALOG[provider].filter(model => provider !== "qwen" || DEFAULT_MODEL_COSTS[`qwen:${model}`] === undefined).map((model) => [
         provider,
         model,
       ] as const)
@@ -411,6 +407,25 @@ describe("cost helpers", () => {
         .toMatchObject({ known: false });
     },
   );
+
+  test.each([
+    ["qwen3.8-27b", 0.0005, 0.003, 0.0001],
+    ["qwen3.8-2.4t-a95b", 0.002, 0.006, 0.00025],
+    ["qwen3.8-omni-flash", 0.00015, 0.00047, 0.000016],
+  ] as const)("prices Qwen PAYG %s without assigning rates to Token Plan", (model, input, output, cached) => {
+    expect(resolveModelCostEntry({ provider: "qwen", model }, DEFAULT_MODEL_COSTS)?.entry)
+      .toMatchObject({ inputUsdPer1K: input, outputUsdPer1K: output, cachedInputUsdPer1K: cached });
+    // The Token Plan is a flat subscription: never the PAYG rate, a known $0 per call.
+    expect(resolveModelCostEntry({ provider: "qwen-token-plan", model }, DEFAULT_MODEL_COSTS)?.entry)
+      .toMatchObject({ inputUsdPer1K: 0, outputUsdPer1K: 0, label: "plan", localZeroCost: true });
+  });
+
+  test.each(BUILT_IN_PROVIDER_MODEL_CATALOG["qwen-token-plan"])("prices Token Plan model %s as included in the plan", (model) => {
+    expect(computeUsdCostWithResolution({
+      provider: "qwen-token-plan", model, inputTokens: 1_000, outputTokens: 500, cachedInputTokens: 0,
+      cacheCreationInputTokens: 0, reasoningOutputTokens: 0, webSearchRequests: 0, totalTokens: 1_500, turns: 1,
+    }, DEFAULT_MODEL_COSTS)).toMatchObject({ known: true, costUsd: 0 });
+  });
 
   test("uses the current official Cerebras token rates", () => {
     expect(DEFAULT_MODEL_COSTS["cerebras:gpt-oss-120b"]).toMatchObject({
@@ -458,9 +473,9 @@ describe("cost helpers", () => {
         },
       },
     });
-    expect(codingPlan.hasUnknownModelCost()).toBe(true);
-    expect(codingPlan.getUnknownCostModels())
-      .toContain("zai-coding-plan:glm-5.3");
+    // The GLM Coding Plan is a flat subscription: calls are included, never unknown.
+    expect(codingPlan.hasUnknownModelCost()).toBe(false);
+    expect(codingPlan.getTotalCostUsd()).toBe(0);
   });
 
   test("uses the official Moonshot global Kimi token rates", () => {
@@ -750,6 +765,29 @@ describe("CostSidecar", () => {
     expect(sidecar.formatTotalCost()).toContain("2 web search");
   });
 
+  test("adds Anthropic reasoning on top of completion in the budget", () => {
+    const tracker = new BudgetTracker();
+    const sidecar = new CostSidecar({
+      defaultProvider: "anthropic",
+      defaultModel: "claude-sonnet-4-5",
+      budgetTracker: tracker,
+    });
+    sidecar.onEvent({
+      id: "1",
+      seq: 1,
+      msg: {
+        type: "token_count",
+        payload: {
+          promptTokens: 1000,
+          completionTokens: 500,
+          reasoningOutputTokens: 25,
+          totalTokens: 1525,
+        },
+      },
+    });
+    expect(tracker.emitted).toBe(525);
+  });
+
   test("tracks current-session API-without-retry and tool durations", async () => {
     const sidecar = new CostSidecar();
     sidecar.addToTotalApiDuration(23);
@@ -766,7 +804,11 @@ describe("CostSidecar", () => {
         },
       },
     });
-    await new Promise((resolve) => setTimeout(resolve, 2));
+    // A timer callback does not prove that two monotonic milliseconds elapsed.
+    const toolStartedAt = monotonicMs();
+    while (monotonicMs() - toolStartedAt < 2) {
+      await new Promise((resolve) => setTimeout(resolve, 2));
+    }
     sidecar.onEvent({
       id: "tool-end",
       seq: 2,
@@ -1005,4 +1047,19 @@ describe("CostSidecar", () => {
     dispose();
     expect(handlers).toHaveLength(0);
   });
+});
+
+test("Haiku 5.5 session cost keeps per-request tiers and one-hour writes across multiple turns", () => {
+  const sidecar = new CostSidecar({ defaultProvider: "anthropic", defaultModel: "claude-haiku-5-5" });
+  for (const [seq, promptTokens] of [60_000, 60_001, 60_000].entries()) {
+    sidecar.onEvent({ id: String(seq), seq, msg: { type: "token_count", payload: {
+      model: "claude-haiku-5-5", provider: "anthropic", promptTokens, completionTokens: 1000,
+      cachedInputTokens: 20_000, cacheCreationInputTokens: 20_000, cacheCreation1hInputTokens: 10_000,
+      totalTokens: promptTokens + 41_000,
+    } } });
+  }
+  const short = (60_000 * 0.1 + 1000 * 0.5 + 20_000 * 0.01 + 10_000 * 0.125 + 10_000 * 0.2) / 1e6;
+  const long = (60_001 * 0.5 + 1000 * 2.5 + 20_000 * 0.05 + 10_000 * 0.625 + 10_000 * 1) / 1e6;
+  expect(sidecar.getTotalCostUsd()).toBeCloseTo(2 * short + long, 10);
+  expect(sidecar.getPerModelUsage()[0]?.cacheCreation1hInputTokens).toBe(30_000);
 });

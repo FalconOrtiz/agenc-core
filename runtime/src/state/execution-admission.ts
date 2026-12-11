@@ -9,9 +9,10 @@ import type {
   AdmissionReconcileInput,
   AdmissionReconcileResult,
   AdmissionRecoveryReport,
+  AdmissionToolCharges,
   AdmissionUsage,
   AdmissionUsageSummary,
-  AdmissionUsageTotals,
+  AdmissionUsageSnapshot,
   PersistedAdmissionRecord,
   PersistedAdmissionStatus,
   RuntimeAdmissionRequest,
@@ -19,6 +20,8 @@ import type {
 import {
   admissionPeriodScopeKey,
   admissionRecordKey,
+  isToolModelCallStep,
+  TOOL_MODEL_CALL_PURPOSES,
 } from "../budget/admission-types.js";
 import type { BudgetReservation } from "../contracts/run-contracts.js";
 import {
@@ -28,14 +31,17 @@ import {
   materializeCancellationSet,
   materializedCancellationRunIds,
   withCancellationOperation,
-  type CancellationAncestorDenialReason,
+  type CancellationAncestorDenial,
   type CancellationOperation,
 } from "./run-cancellation.js";
 import { sqlPlaceholders } from "./sql.js";
-import type { StateSqliteDriver } from "./sqlite-driver.js";
+import type { StateSqliteDriver, SqliteStatement } from "./sqlite-driver.js";
+import { AdmissionUsageProjection, captureMaterializedUsage, type UsageReservation } from "./admission-usage-snapshot.js";
 
 export const NANO_USD_PER_USD = 1_000_000_000;
 const MAX_LIST_LIMIT = 1_000;
+const MAX_USAGE_PROJECTION_RESERVATIONS = 10_000;
+const MAX_USAGE_PROJECTIONS = 128;
 const MAX_ALLOCATION_ANCESTOR_WALK = 64;
 
 const FINAL_RESERVATION_STATUSES = new Set([
@@ -100,6 +106,12 @@ export interface ClaimAdmissionOptions {
   readonly attached?: boolean;
   readonly now?: string;
 }
+
+/**
+ * What a dispatched plan call keeps in its job row until usage arrives. The
+ * usage summary reads it as billing details without usage (display only).
+ */
+const PLAN_ROUTE_RESULT_JSON = '{"billingMode":"plan"}';
 
 export interface MarkAdmissionDispatchedOptions {
   readonly dispatchedAt?: string;
@@ -190,6 +202,7 @@ export interface PersistedAdmissionAllocation {
   readonly ownerRunId: string;
   readonly parentKey?: string;
   readonly maxTokens?: number;
+  readonly maxModelCalls?: number;
   readonly maxCostUsd?: number;
   readonly usedTokens: number;
   readonly usedCostUsd: number;
@@ -272,48 +285,6 @@ interface ReservationRow {
   readonly updated_at: string;
 }
 
-interface UsageAggregateRow {
-  readonly run_id: string;
-  readonly kind: string;
-  readonly model: string | null;
-  readonly provider: string | null;
-  readonly input_tokens: number;
-  readonly output_tokens: number;
-  readonly total_tokens: number;
-  readonly cost_nanos: number;
-  readonly held_cost_nanos: number;
-  readonly model_calls: number;
-  readonly unknown_count: number;
-}
-
-function sumUsageRows(rows: readonly UsageAggregateRow[]): AdmissionUsageTotals {
-  let costNanos = 0;
-  let heldCostNanos = 0;
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let totalTokens = 0;
-  let modelCalls = 0;
-  let hasUnknownCost = false;
-  for (const row of rows) {
-    costNanos += row.cost_nanos;
-    heldCostNanos += row.held_cost_nanos;
-    inputTokens += row.input_tokens;
-    outputTokens += row.output_tokens;
-    totalTokens += row.total_tokens;
-    modelCalls += row.model_calls;
-    hasUnknownCost ||= row.unknown_count > 0;
-  }
-  return {
-    costUsd: nanosToUsd(costNanos),
-    heldCostUsd: nanosToUsd(heldCostNanos),
-    inputTokens,
-    outputTokens,
-    totalTokens,
-    modelCalls,
-    hasUnknownCost,
-  };
-}
-
 interface CancellationJobPreStateRow {
   readonly id: string;
   readonly admission_queue_sequence: number;
@@ -326,6 +297,7 @@ interface AllocationRow {
   readonly owner_run_id: string;
   readonly parent_scope_key: string | null;
   readonly max_tokens: number | null;
+  readonly max_model_calls: number | null;
   readonly max_cost_nanos: number | null;
   readonly used_tokens: number;
   readonly used_cost_nanos: number;
@@ -397,6 +369,18 @@ const JOB_COLUMNS = `
   admission_reason, admission_reservation_id
 `;
 
+/** Actual uncapped decisions captured by the live kernel before dispatch.
+ * The final batch persists those decisions; it does not admit work again.
+ */
+export interface CapturedUncappedAdmission {
+  readonly request: RuntimeAdmissionRequest;
+  readonly jobId: string;
+  readonly reservation: BudgetReservation;
+  readonly admittedAt: string;
+  dispatch?: MarkAdmissionDispatchedOptions;
+  settlement?: { readonly input: AdmissionReconcileInput; readonly at: string };
+}
+
 /**
  * SQLite repository for M3 execution admission.
  *
@@ -410,6 +394,161 @@ export class ExecutionAdmissionRepository {
   readonly #id: () => string;
   readonly #ownerId: string;
   readonly #ownerPid: number;
+  /**
+   * Journal events appended inside the open outermost write transaction, and
+   * those this connection has committed but the publisher has not taken yet.
+   * They let the kernel publish its own commits without reading them back.
+   */
+  #openJournal: AdmissionJournalEvent[] = [];
+  #committedJournal: AdmissionJournalEvent[] = [];
+  /** False once a journal row may have been written or committed outside these buffers. */
+  #journalBufferExact = true;
+  #writeDepth = 0;
+  #writeRevision = 0;
+  #policyRevisionStatement?: SqliteStatement<[], { data_version: number; changes: number }>;
+  #uncappedPolicyMemo?: { runId: string; budgetIdentity: string; day: string; revision: string };
+  #capturedAdmission: CapturedUncappedAdmission | undefined;
+  #capturedTimestamp: string | undefined;
+  readonly #capturedProofs = new WeakSet<CapturedUncappedAdmission>();
+
+  /** SQLite read snapshot is the initial uncapped policy decision's linearization point.
+   * Retained period allocations, children, deadlines and existing steps use
+   * ordinary atomic admission. No speculative claim is allowed under a cap.
+   * Later steps can reuse that policy only across unchanged live revisions;
+   * the fresh step lookup and revision comparison linearize each reuse.
+   */
+  captureUncappedModel(raw: RuntimeAdmissionRequest): CapturedUncappedAdmission | undefined {
+    const request = normalizeAdmissionRequest(raw);
+    if (request.kind !== "model_turn" || request.step.parentRunId !== undefined ||
+        request.deadlineAt !== undefined || request.denialReason !== undefined ||
+        request.approvalRequired || request.budgetScopes?.length !== 1) return;
+    const scope = request.budgetScopes[0]!;
+    if (scope.key !== `run:${request.step.runId}` || scope.parentKey !== undefined ||
+        scope.maxCostUsd !== undefined || scope.maxTokens !== undefined || scope.maxModelCalls !== undefined) return;
+    const admittedAt = this.#timestamp();
+    const day = admittedAt.slice(0, 10);
+    const budgetIdentity = budgetIdentityForRequest(request);
+    // Never publish/reuse a memo inside a caller's transaction: a rollback
+    // does not increment total_changes and could otherwise retain uncommitted
+    // policy after that transaction ends.
+    const revision = this.#driver.state.inTransaction ? undefined : this.uncappedPolicyRevision;
+    const memo = this.#uncappedPolicyMemo;
+    if (revision !== undefined && memo?.revision === revision &&
+        memo.runId === request.step.runId && memo.budgetIdentity === budgetIdentity && memo.day === day) {
+      const existing = this.#jobByStepLocked(request.step.runId, request.step.stepId);
+      if (revision === this.uncappedPolicyRevision) {
+        return existing ? undefined : this.#createCapturedGrant(request, admittedAt);
+      }
+    }
+    this.#uncappedPolicyMemo = undefined;
+    const captured = this.#driver.transaction(() => {
+      if (this.#jobByStepLocked(request.step.runId, request.step.stepId) || this.#ancestorDenial(request)) return;
+      const scopes = this.#effectiveBudgetScopesLocked(request, admittedAt);
+      if (scopes.length !== 1) return;
+      const allocation = this.#allocationLocked(scope.key);
+      if (allocation && (allocation.parent_scope_key !== null || allocation.max_tokens !== null ||
+          allocation.max_cost_nanos !== null || allocation.max_model_calls !== null || allocation.blocked_by_provider_overrun)) return;
+      return this.#createCapturedGrant(request, admittedAt);
+    });
+    if (captured && revision !== undefined && revision === this.uncappedPolicyRevision) {
+      this.#uncappedPolicyMemo = { runId: request.step.runId, budgetIdentity, day, revision };
+    }
+    return captured;
+  }
+
+  #createCapturedGrant(request: RuntimeAdmissionRequest, admittedAt: string): CapturedUncappedAdmission {
+    const record: CapturedUncappedAdmission = { request, jobId: this.#id(), admittedAt,
+      reservation: { reservationId: this.#id(), step: request.step, reservedAt: admittedAt,
+        reservedCostUsd: request.estimate.maxCostUsd ?? 0,
+        reservedTokens: checkedTokenSum(request.estimate.maxInputTokens, request.estimate.maxOutputTokens) } };
+    // The lease exposes this grant to its caller. Keep its captured identity
+    // and policy immutable until final persistence, just as durable rows
+    // cannot be rewritten by mutating an ordinary returned lease.
+    Object.freeze(request.step);
+    Object.freeze(request.estimate);
+    for (const budget of request.budgetScopes ?? []) Object.freeze(budget);
+    if (request.budgetScopes) Object.freeze(request.budgetScopes);
+    Object.freeze(request);
+    Object.freeze(record.reservation);
+    this.#capturedProofs.add(record);
+    return record;
+  }
+
+  get uncappedPolicyRevision(): string {
+    // data_version sees other connections, but not writes made by another
+    // repository sharing this connection. total_changes covers those writes
+    // (including rolled-back writes, which conservatively force promotion).
+    // Use the raw connection so checking freshness does not itself drain the
+    // captured batch through the canonical-reader barrier.
+    const statement = this.#policyRevisionStatement ??= this.#driver.state.prepare<[], { data_version: number; changes: number }>(
+      "SELECT data_version, total_changes() AS changes FROM pragma_data_version",
+    );
+    const row = statement.get()!;
+    return `${row.data_version}:${row.changes}:${this.#writeRevision}`;
+  }
+
+  /** Validate settlement identically before the live slot can be released. */
+  normalizeCapturedUsage(usage: AdmissionUsage): AdmissionUsage {
+    return { ...normalizeUsage(usage), ...(usage.costEstimated ? { costEstimated: true } : {}) };
+  }
+
+  normalizeCapturedDispatch(evidence: MarkAdmissionDispatchedOptions): MarkAdmissionDispatchedOptions {
+    const dispatchedAt = normalizeTimestamp(evidence.dispatchedAt ?? this.#timestamp(), "dispatchedAt");
+    const providerRequestId = evidence.providerRequestId === undefined ? undefined
+      : requireNonEmpty(evidence.providerRequestId, "providerRequestId");
+    // Validate what the eventual journal must serialize before crossing wire.
+    const details = evidence.details === undefined ? undefined : JSON.parse(JSON.stringify(evidence.details));
+    return { dispatchedAt, ...(providerRequestId !== undefined ? { providerRequestId } : {}),
+      ...(details !== undefined ? { details } : {}) };
+  }
+
+  persistCapturedUncapped(records: readonly CapturedUncappedAdmission[]): void {
+    if (this.#capturedAdmission) throw new Error("nested captured admission batch");
+    try {
+      this.#writeTransaction(() => {
+        for (const record of records) {
+          if (!this.#capturedProofs.has(record)) throw new Error("unowned captured admission");
+          this.#capturedAdmission = record;
+          this.#capturedTimestamp = record.admittedAt;
+          const attempt = this.enqueue(record.request, { ownerId: this.#ownerId, ownerPid: this.#ownerPid, attached: true });
+          if (attempt.record.jobId !== record.jobId) throw new Error("captured admission step identity conflict");
+          const claimed = this.claim({ key: attempt.record.key, ownerId: this.#ownerId, ownerPid: this.#ownerPid, attached: true, now: record.admittedAt });
+          if (claimed.kind !== "claimed" || claimed.lease.reservation.reservationId !== record.reservation.reservationId) {
+            throw new Error("captured admission reservation identity conflict");
+          }
+          if (record.dispatch) {
+            this.#capturedTimestamp = record.dispatch.dispatchedAt;
+            this.markDispatched(record.reservation.reservationId, record.dispatch);
+          }
+          if (record.settlement) {
+            this.#capturedTimestamp = record.settlement.at;
+            this.reconcile(record.reservation.reservationId, record.settlement.input, { at: record.settlement.at });
+          }
+        }
+      });
+    } finally { this.#capturedAdmission = undefined; this.#capturedTimestamp = undefined; }
+  }
+
+  /**
+   * Incremental usage views, one per (run, allocation scope). A view holds the
+   * scope's reservation rows; `dirty` names rows to read again before use.
+   * Every change to a reservation row or its scope links is written together
+   * with an admission journal row naming the reservation (the journal is the
+   * canonical record of admission), so a view stays exact by re-reading the
+   * reservations named in journal rows it has not yet applied, from whichever
+   * connection committed them. A write on this connection outside a tracked
+   * write transaction, a journal row that disappeared, or a backlog larger than
+   * a rebuild discards the views instead.
+   */
+  readonly #usageViews = new Map<string, {
+    readonly projection: AdmissionUsageProjection;
+    readonly dirty: Set<string>;
+  }>();
+  /** This connection's total_changes() when the views were last brought up to date. */
+  #usageLocalChanges: number | undefined;
+  /** Journal sequence through which the views have applied every journal row. */
+  #usageJournalCursor: number | undefined;
+  #usageLocalChangesStatement?: SqliteStatement<[], { count: number }>;
 
   constructor(
     driver: StateSqliteDriver,
@@ -452,6 +591,16 @@ export class ExecutionAdmissionRepository {
     );
   }
 
+  /** Read-only eligibility probe; observations have no usage or durable job. */
+  observationDenial(request: RuntimeAdmissionRequest): string | undefined {
+    const deadlineAt = request.deadlineAt === undefined
+      ? undefined
+      : normalizeTimestamp(request.deadlineAt, "request.deadlineAt");
+    return this.#ancestorDenial(request)?.reason ??
+      (deadlineAt !== undefined && deadlineAt <= this.#timestamp()
+        ? "deadline_expired" : undefined);
+  }
+
   isRunCancellationLocked(runId: string): boolean {
     requireNonEmpty(runId, "isRunCancellationLocked.runId");
     return (
@@ -476,7 +625,7 @@ export class ExecutionAdmissionRepository {
         ? undefined
         : normalizeTimestamp(proposed, "bindRunDeadline.proposed");
     const at = this.#timestamp();
-    return this.#driver.transactionImmediate(() => {
+    return this.#writeTransaction(() => {
       const existing = this.#driver
         .prepareState<[string], { readonly deadline_at: string | null }>(
           `SELECT deadline_at FROM execution_admission_run_limits
@@ -517,14 +666,25 @@ export class ExecutionAdmissionRepository {
     ownerRunId: string,
     scope: AdmissionBudgetScope,
   ): number | undefined {
-    requireNonEmpty(ownerRunId, "bindRunCostLimit.ownerRunId");
-    const key = requireNonEmpty(scope.key, "bindRunCostLimit.scope.key");
+    return this.bindRunBudgetLimits(ownerRunId, scope).maxCostUsd;
+  }
+
+  /** Bind durable caps without resetting charges. Rebinding can only tighten. */
+  bindRunBudgetLimits(
+    ownerRunId: string,
+    scope: AdmissionBudgetScope,
+  ): Pick<AdmissionBudgetScope, "maxCostUsd" | "maxTokens" | "maxModelCalls"> {
+    requireNonEmpty(ownerRunId, "bindRunBudgetLimits.ownerRunId");
+    const key = requireNonEmpty(scope.key, "bindRunBudgetLimits.scope.key");
     const proposed =
       scope.maxCostUsd === undefined ? undefined : usdToNanos(scope.maxCostUsd);
+    const proposedTokens = scope.maxTokens === undefined ? undefined
+      : normalizeNonNegativeInteger(scope.maxTokens, `${key}.maxTokens`);
+    const proposedCalls = scope.maxModelCalls === undefined ? undefined
+      : normalizeNonNegativeInteger(scope.maxModelCalls, `${key}.maxModelCalls`);
     const now = this.#timestamp();
-    return this.#driver.transactionImmediate(() => {
+    return this.#writeTransaction(() => {
       const existing = this.#allocationLocked(key);
-      if (existing === undefined && proposed === undefined) return undefined;
       if (
         existing !== undefined &&
         proposed !== undefined &&
@@ -537,7 +697,22 @@ export class ExecutionAdmissionRepository {
           )
           .run(proposed, now, key);
       }
+      if (existing !== undefined && proposedTokens !== undefined &&
+          (existing.max_tokens === null || proposedTokens < existing.max_tokens)) {
+        this.#driver.prepareState(
+          `UPDATE execution_admission_allocations
+           SET max_tokens = ?, updated_at = ? WHERE scope_key = ?`,
+        ).run(proposedTokens, now, key);
+      }
+      if (existing !== undefined && proposedCalls !== undefined &&
+          (existing.max_model_calls === null || proposedCalls < existing.max_model_calls)) {
+        this.#driver.prepareState(
+          "UPDATE execution_admission_allocations SET max_model_calls = ?, updated_at = ? WHERE scope_key = ?",
+        ).run(proposedCalls, now, key);
+      }
+      const persistedCalls = this.#allocationLocked(key)?.max_model_calls ?? proposedCalls;
       const persisted = this.#allocationLocked(key)?.max_cost_nanos ?? proposed;
+      const persistedTokens = this.#allocationLocked(key)?.max_tokens ?? proposedTokens;
       const allocation = this.#ensureAllocationLocked(
         ownerRunId,
         {
@@ -545,12 +720,45 @@ export class ExecutionAdmissionRepository {
           ...(persisted !== undefined
             ? { maxCostUsd: nanosToUsd(persisted) }
             : {}),
+          ...(persistedTokens !== undefined ? { maxTokens: persistedTokens } : {}),
+          ...(persistedCalls !== undefined ? { maxModelCalls: persistedCalls } : {}),
         },
         now,
       );
-      return allocation.max_cost_nanos === null
-        ? undefined
-        : nanosToUsd(allocation.max_cost_nanos);
+      return {
+        ...(allocation.max_cost_nanos !== null ? { maxCostUsd: nanosToUsd(allocation.max_cost_nanos) } : {}),
+        ...(allocation.max_tokens !== null ? { maxTokens: allocation.max_tokens } : {}),
+        ...(allocation.max_model_calls !== null ? { maxModelCalls: allocation.max_model_calls } : {}),
+      };
+    });
+  }
+
+  /** Explicit host/operator update. Spend, holds, call caps and effect state survive. */
+  setRootTaskTokenBudget(ownerRunId: string, key: string, tokens: number | undefined): void {
+    if (tokens !== undefined) normalizeNonNegativeInteger(tokens, "task token allowance");
+    this.#writeTransaction(() => {
+      const allocation = this.#requireAllocationLocked(key);
+      if (allocation.owner_run_id !== ownerRunId || allocation.parent_scope_key !== null) {
+        throw new ExecutionAdmissionStateError("Only the root operator can change its task allowance");
+      }
+      this.#driver.prepareState("UPDATE execution_admission_allocations SET max_tokens = ?, updated_at = ? WHERE scope_key = ?")
+        .run(tokens ?? null, this.#timestamp(), key);
+      // Queued work has no effect yet. Refresh only this shared token scope,
+      // preserving estimates, approvals, deadlines and every other cap.
+      const queued = this.#driver.prepareState<[], { id: string; input_json: string }>(
+        "SELECT id, input_json FROM agent_jobs WHERE status IN ('queued', 'approval_required') AND admission_run_id IS NOT NULL",
+      ).all();
+      for (const job of queued) {
+        const request = parseRequest(job.input_json);
+        if (!request.budgetScopes?.some(scope => scope.key === key)) continue;
+        const scopes = request.budgetScopes.map(scope => {
+          if (scope.key !== key) return scope;
+          const { maxTokens: _oldTokens, ...rest } = scope;
+          return { ...rest, ...(tokens !== undefined ? { maxTokens: tokens } : {}) };
+        });
+        this.#driver.prepareState("UPDATE agent_jobs SET input_json = ? WHERE id = ?")
+          .run(JSON.stringify({ ...request, budgetScopes: scopes }), job.id);
+      }
     });
   }
 
@@ -581,7 +789,7 @@ export class ExecutionAdmissionRepository {
     const ownerPid = normalizeOwnerPid(options.ownerPid ?? this.#ownerPid);
     const attached = options.attached === true;
 
-    return this.#driver.transactionImmediate(() => {
+    return this.#writeTransaction(() => {
       const existing = this.#jobByStepLocked(
         request.step.runId,
         request.step.stepId,
@@ -599,7 +807,7 @@ export class ExecutionAdmissionRepository {
       let status: PersistedAdmissionStatus = "queued";
       let event: AdmissionJournalEvent["event"] = "queued";
       let reason: string | undefined;
-      const ancestorDenial = this.#ancestorDenialReason(request);
+      const ancestorDenial = this.#capturedAdmission ? undefined : this.#ancestorDenial(request)?.reason;
       if (ancestorDenial !== undefined) {
         status = "denied";
         event = "denied";
@@ -621,7 +829,7 @@ export class ExecutionAdmissionRepository {
         reason = "approval_required";
       }
 
-      const jobId = this.#id();
+      const jobId = this.#capturedAdmission?.jobId ?? this.#id();
       const maxCostNanos =
         request.estimate.maxCostUsd === null
           ? null
@@ -705,7 +913,7 @@ export class ExecutionAdmissionRepository {
     const ownerPid = normalizeOwnerPid(options.ownerPid ?? this.#ownerPid);
     const attached = options.attached === true;
 
-    return this.#driver.transactionImmediate(() => {
+    return this.#writeTransaction(() => {
       const row =
         options.key === undefined
           ? this.#nextQueuedJobLocked(now)
@@ -741,7 +949,7 @@ export class ExecutionAdmissionRepository {
       }
 
       const request = parseRequest(row.input_json);
-      const ancestorDenial = this.#ancestorDenialReason(request);
+      const ancestorDenial = this.#capturedAdmission ? undefined : this.#ancestorDenial(request)?.reason;
       if (ancestorDenial !== undefined) {
         const denied = this.#finishUnclaimedJobLocked(
           row,
@@ -788,17 +996,18 @@ export class ExecutionAdmissionRepository {
           row,
           request,
           "denied",
-          allocationResult,
+          allocationResult.reason,
           now,
+          allocationResult.details,
         );
         return {
           kind: "not_claimed",
-          reason: allocationResult,
+          reason: allocationResult.reason,
           record: denied,
         };
       }
 
-      const reservationId = this.#id();
+      const reservationId = this.#capturedAdmission?.reservation.reservationId ?? this.#id();
       const attempt = row.admission_attempts + 1;
       const persistedCostNanos = reservedCostNanos ?? 0;
       this.#driver
@@ -910,7 +1119,7 @@ export class ExecutionAdmissionRepository {
         ? undefined
         : normalizeTimestamp(options.dispatchedAt, "dispatchedAt");
     return withCancellationOperation(this.#driver, (operation) =>
-      this.#driver.transactionImmediate(() => {
+      this.#writeTransaction(() => {
         // Sample the repository clock only after BEGIN IMMEDIATE has acquired the
         // writer lock. Time spent waiting behind another writer cannot become a
         // loophole that dispatches work after its deadline.
@@ -924,7 +1133,7 @@ export class ExecutionAdmissionRepository {
         const job = this.#requireJobByIdLocked(reservation.job_id);
         const request = parseRequest(job.input_json);
         if (reservation.status === "reserved") {
-          const ancestorDenial = this.#ancestorDenialReason(request);
+          const ancestorDenial = this.#capturedAdmission ? undefined : this.#ancestorDenial(request)?.reason;
           const stopReason =
             ancestorDenial ??
             (request.deadlineAt !== undefined &&
@@ -953,13 +1162,16 @@ export class ExecutionAdmissionRepository {
              WHERE reservation_id = ? AND status = 'reserved'`,
             )
             .run(at, at, options.providerRequestId ?? null, reservationId);
+          // A call on a subscription plan (ChatGPT sign-in) records its
+          // billing route here, so a failure or cancellation that never
+          // reports usage is still known not to cost money. Display only.
           this.#driver
             .prepareState(
               `UPDATE agent_jobs
-             SET admission_dispatched_at = ?, updated_at = ?
+             SET admission_dispatched_at = ?, updated_at = ?, result_json = COALESCE(?, result_json)
              WHERE id = ? AND admission_reservation_id = ?`,
             )
-            .run(at, at, job.id, reservationId);
+            .run(at, at, options.details?.billingMode === "plan" ? PLAN_ROUTE_RESULT_JSON : null, job.id, reservationId);
           this.#appendJournalLocked({
             timestamp: at,
             jobId: job.id,
@@ -1021,7 +1233,7 @@ export class ExecutionAdmissionRepository {
       "reconcile.at",
     );
     return withCancellationOperation(this.#driver, (operation) =>
-      this.#driver.transactionImmediate(() =>
+      this.#writeTransaction(() =>
         this.#resolveReservationLocked(reservationId, input, at, operation),
       ),
     );
@@ -1093,7 +1305,7 @@ export class ExecutionAdmissionRepository {
       "cancel.cancelledAt",
     );
     return withCancellationOperation(this.#driver, (operation) =>
-      this.#driver.transactionImmediate(() =>
+      this.#writeTransaction(() =>
         this.#cancelRunLocked(runId, options.reason, at, operation),
       ),
     );
@@ -1150,7 +1362,7 @@ export class ExecutionAdmissionRepository {
       options.cancelledAt ?? this.#timestamp(),
       "cancelStep.cancelledAt",
     );
-    return this.#driver.transactionImmediate(() => {
+    return this.#writeTransaction(() => {
       const row = this.#jobByKeyLocked(key);
       if (row === undefined) return undefined;
       this.#cancelJobLocked(row, options.reason, at);
@@ -1168,7 +1380,7 @@ export class ExecutionAdmissionRepository {
       options.at ?? this.#timestamp(),
       "recordFallback.at",
     );
-    return this.#driver.transactionImmediate(() => {
+    return this.#writeTransaction(() => {
       const row = this.#jobByKeyLocked(key);
       if (row === undefined) return undefined;
       const request = parseRequest(row.input_json);
@@ -1207,7 +1419,7 @@ export class ExecutionAdmissionRepository {
     );
     const activeOwners = options.activeOwnerIds ?? new Set<string>();
     return withCancellationOperation(this.#driver, (operation) =>
-      this.#driver.transactionImmediate(() => {
+      this.#writeTransaction(() => {
         const requeuedJobIds: string[] = [];
         const heldUnknownReservationIds: string[] = [];
         const cancelledExpiredJobIds: string[] = [];
@@ -1406,7 +1618,7 @@ export class ExecutionAdmissionRepository {
 
   get(key: string): PersistedAdmissionRecord | undefined {
     requireNonEmpty(key, "admission key");
-    return this.#driver.transactionImmediate(() => {
+    return this.#writeTransaction(() => {
       const row = this.#jobByKeyLocked(key);
       return row === undefined ? undefined : this.#recordFromRowLocked(row);
     });
@@ -1466,7 +1678,7 @@ export class ExecutionAdmissionRepository {
     reservationId: string,
   ): PersistedAdmissionReservation | undefined {
     requireNonEmpty(reservationId, "reservationId");
-    return this.#driver.transactionImmediate(() => {
+    return this.#writeTransaction(() => {
       const row = this.#reservationLocked(reservationId);
       return row === undefined ? undefined : reservationFromRow(row);
     });
@@ -1558,7 +1770,61 @@ export class ExecutionAdmissionRepository {
     };
   }
 
-  getUsageSummary(runId: string, allocationKey: string): AdmissionUsageSummary {
+  /** Kept separate from reported billing usage: unknown outcomes consume the reservation. */
+  getTaskBudgetUsage(allocationKey: string): { tokens: number; calls: number } {
+    return this.#driver.transaction(() => {
+      const ancestors = this.#allocationClosureLocked([{ key: allocationKey }]);
+      const root = ancestors.find((row) => row.parent_scope_key === null);
+      if (!root) return { tokens: 0, calls: 0 };
+      return this.#driver.prepareState<[string], { tokens: number; calls: number }>(
+        `SELECT COALESCE(SUM(CASE WHEN reservation.status = 'held_unknown' THEN MAX(COALESCE(reservation.actual_tokens, 0), reservation.reserved_tokens) ELSE COALESCE(reservation.actual_tokens, reservation.reserved_tokens) END), 0) AS tokens,
+           COUNT(*) AS calls FROM execution_admission_reservations AS reservation
+         JOIN execution_admission_reservation_allocations AS allocation
+           ON allocation.reservation_id = reservation.reservation_id
+         WHERE allocation.scope_key = ? AND reservation.kind = 'model_turn'
+           AND reservation.status IN ('dispatched', 'held_unknown', 'reconciled', 'provider_overrun')`,
+      ).get(root.scope_key)!;
+    });
+  }
+
+  /**
+   * What `runId`'s own tool calls were charged (AdmissionToolCharges) within
+   * the allocation `allocationKey`: the settled cost of its tool_exec
+   * reservations plus the model calls its tools made (isToolModelCallStep),
+   * whichever of the run's clients admitted them, so a run's total includes
+   * its task-bound clients' calls and a task's total only its own. Each
+   * reservation counts once. Delegated runs, unsettled reservations and
+   * charges without a price add nothing.
+   */
+  getToolCharges(runId: string, allocationKey: string): AdmissionToolCharges {
+    requireNonEmpty(runId, "runId");
+    requireNonEmpty(allocationKey, "allocationKey");
+    return this.#driver.transaction(() => {
+      const settled = `FROM execution_admission_reservations AS reservation
+         JOIN execution_admission_reservation_allocations AS allocation
+           ON allocation.reservation_id = reservation.reservation_id AND allocation.scope_key = ?
+         WHERE reservation.run_id = ? AND reservation.status IN ('reconciled', 'provider_overrun')
+           AND reservation.actual_cost_nanos IS NOT NULL`;
+      const tools = this.#driver.prepareState<[string, string], { cost_nanos: number }>(
+        `SELECT COALESCE(SUM(reservation.actual_cost_nanos), 0) AS cost_nanos ${settled}
+           AND reservation.kind = 'tool_exec'`,
+      ).get(allocationKey, runId)?.cost_nanos ?? 0;
+      // Narrowed by the purposes' text here; isToolModelCallStep decides.
+      const purposes = TOOL_MODEL_CALL_PURPOSES.map((purpose) => `${purpose}:`);
+      const candidates = this.#driver.prepareState<string[], { step_id: string; cost_nanos: number }>(
+        `SELECT reservation.step_id AS step_id, reservation.actual_cost_nanos AS cost_nanos ${settled}
+           AND reservation.kind = 'model_turn'
+           AND (${purposes.map(() => "instr(reservation.step_id, ?) > 0").join(" OR ")})`,
+      ).all(allocationKey, runId, ...purposes);
+      const models = candidates.reduce(
+        (sum, row) => isToolModelCallStep(row.step_id) ? sum + row.cost_nanos : sum,
+        0,
+      );
+      return { costUsd: nanosToUsd(tools + models) };
+    });
+  }
+
+  getUsageSummary(runId: string, allocationKey: string, directOnly = false): AdmissionUsageSummary {
     requireNonEmpty(runId, "runId");
     requireNonEmpty(allocationKey, "allocationKey");
     return this.#driver.transaction(() => {
@@ -1567,63 +1833,154 @@ export class ExecutionAdmissionRepository {
           "SELECT COALESCE(MAX(sequence), 0) AS sequence FROM execution_admission_journal",
         )
         .get()?.sequence ?? 0;
-      const rows = this.#driver
-        .prepareState<[string], UsageAggregateRow>(
-          `SELECT reservation.run_id, reservation.kind, reservation.model, reservation.provider,
-             COALESCE(SUM(CASE WHEN reservation.status IN ('reconciled', 'provider_overrun', 'held_unknown')
-               THEN COALESCE(reservation.actual_input_tokens, 0) ELSE 0 END), 0) AS input_tokens,
-             COALESCE(SUM(CASE WHEN reservation.status IN ('reconciled', 'provider_overrun', 'held_unknown')
-               THEN COALESCE(reservation.actual_output_tokens, 0) ELSE 0 END), 0) AS output_tokens,
-             COALESCE(SUM(CASE WHEN reservation.status IN ('reconciled', 'provider_overrun', 'held_unknown')
-               THEN COALESCE(reservation.actual_tokens, 0) ELSE 0 END), 0) AS total_tokens,
-             COALESCE(SUM(CASE WHEN reservation.status IN ('reconciled', 'provider_overrun')
-               THEN COALESCE(reservation.actual_cost_nanos, 0) ELSE 0 END), 0) AS cost_nanos,
-             COALESCE(SUM(CASE WHEN reservation.status IN ('reserved', 'dispatched', 'held_unknown') OR
-               (reservation.status = 'provider_overrun' AND reservation.actual_cost_nanos IS NULL)
-               THEN reservation.reserved_cost_nanos ELSE 0 END), 0) AS held_cost_nanos,
-             SUM(CASE WHEN reservation.kind = 'model_turn'
-               AND reservation.status IN ('reconciled', 'provider_overrun', 'held_unknown')
-               AND reservation.actual_tokens IS NOT NULL THEN 1 ELSE 0 END) AS model_calls,
-             SUM(CASE WHEN reservation.status = 'held_unknown' OR
-               (reservation.status IN ('reconciled', 'provider_overrun') AND reservation.actual_cost_nanos IS NULL)
-               THEN 1 ELSE 0 END) AS unknown_count
-           FROM execution_admission_reservations AS reservation
-           JOIN execution_admission_reservation_allocations AS allocation
-             ON allocation.reservation_id = reservation.reservation_id AND allocation.scope_key = ?
-           WHERE reservation.status != 'voided'
-           GROUP BY reservation.run_id, reservation.kind, reservation.model, reservation.provider
-           ORDER BY reservation.run_id, reservation.kind, reservation.model, reservation.provider`,
-        )
-        .all(allocationKey);
-      const modelRows = new Map<string, UsageAggregateRow[]>();
-      const agentRows = new Map<string, UsageAggregateRow[]>();
-      for (const row of rows) {
-        if (row.kind === "model_turn") {
-          const key = JSON.stringify([row.provider, row.model]);
-          const group = modelRows.get(key) ?? [];
-          group.push(row);
-          modelRows.set(key, group);
+      const projection = new AdmissionUsageProjection();
+      const rows = this.#driver.prepareState<string[], UsageReservation>(
+        `SELECT reservation.*, job.result_json AS usage_details_json
+         FROM execution_admission_reservations AS reservation
+         JOIN execution_admission_reservation_allocations AS allocation
+           ON allocation.reservation_id = reservation.reservation_id AND allocation.scope_key = ?
+         LEFT JOIN agent_jobs AS job ON job.id = reservation.job_id
+         WHERE reservation.status != 'voided'
+           ${directOnly ? "AND reservation.run_id = ?" : ""}`,
+      ).iterate(...(directOnly ? [allocationKey, runId] : [allocationKey]));
+      for (const row of rows) projection.append(row);
+      return projection.capture(runId, sequence).read();
+    });
+  }
+
+  /** Capture numeric usage state now; build the observation at its FIFO slot. */
+  captureUsageSummary(runId: string, allocationKey: string): AdmissionUsageSnapshot {
+    requireNonEmpty(runId, "runId");
+    requireNonEmpty(allocationKey, "allocationKey");
+    // Inside a caller's transaction the rows read may never commit, and a
+    // journal sequence read there may be reused after a rollback. Answer from
+    // the table without letting that state into the views.
+    if (this.#driver.state.inTransaction) {
+      return captureMaterializedUsage(this.getUsageSummary(runId, allocationKey));
+    }
+    return this.#driver.transaction(() => {
+      const sequence = this.#driver.prepareState<[], { sequence: number }>(
+        "SELECT COALESCE(MAX(sequence), 0) AS sequence FROM execution_admission_journal",
+      ).get()?.sequence ?? 0;
+      this.#catchUpUsageViews(sequence);
+      const key = JSON.stringify([runId, allocationKey]);
+      let view = this.#usageViews.get(key);
+      const select = `SELECT reservation.*, job.result_json AS usage_details_json FROM execution_admission_reservations AS reservation
+        LEFT JOIN agent_jobs AS job ON job.id = reservation.job_id
+        JOIN execution_admission_reservation_allocations AS allocation
+        ON allocation.reservation_id = reservation.reservation_id
+        WHERE allocation.scope_key = ? AND reservation.status != 'voided'`;
+      if (view === undefined) {
+        view = { projection: new AdmissionUsageProjection(), dirty: new Set() };
+        const rows = this.#driver.prepareState<[string], UsageReservation>(`${select} LIMIT ${MAX_USAGE_PROJECTION_RESERVATIONS + 1}`).all(allocationKey);
+        if (rows.length > MAX_USAGE_PROJECTION_RESERVATIONS) return captureMaterializedUsage(this.getUsageSummary(runId, allocationKey));
+        for (const row of rows) {
+          view.projection.update(row.reservation_id, row);
         }
-        if (row.run_id !== runId) {
-          const group = agentRows.get(row.run_id) ?? [];
-          group.push(row);
-          agentRows.set(row.run_id, group);
+        if (this.#usageViews.size >= MAX_USAGE_PROJECTIONS) this.#usageViews.delete(this.#usageViews.keys().next().value!);
+        this.#usageViews.set(key, view);
+      } else {
+        for (const id of view.dirty) {
+          const row = this.#driver.prepareState<[string, string], UsageReservation>(`${select} AND reservation.reservation_id = ?`).get(allocationKey, id);
+          view.projection.update(id, row);
+        }
+        view.dirty.clear();
+        if (view.projection.size > MAX_USAGE_PROJECTION_RESERVATIONS) {
+          this.#usageViews.delete(key);
+          return captureMaterializedUsage(this.getUsageSummary(runId, allocationKey));
         }
       }
-      return {
-        runId,
-        sequence,
-        ...sumUsageRows(rows),
-        models: [...modelRows.values()].map((group) => ({
-          model: group[0]!.model ?? "unknown",
-          ...(group[0]!.provider !== null ? { provider: group[0]!.provider! } : {}),
-          ...sumUsageRows(group),
-        })),
-        agents: [...agentRows].map(([agentRunId, group]) => ({
-          runId: agentRunId,
-          ...sumUsageRows(group),
-        })),
-      };
+      return view.projection.capture(runId, sequence);
+    });
+  }
+
+  releaseUsageSnapshot(runId: string, allocationKey: string): void {
+    this.#usageViews.delete(JSON.stringify([runId, allocationKey]));
+  }
+
+  /**
+   * Bring every view up to `sequence`, the journal maximum of this read
+   * snapshot: mark the reservations named by journal rows since the cursor
+   * dirty, from any connection. Commits by other connections that do not
+   * touch admission (the session's rollout projection, durability rows) leave
+   * the journal unchanged and so cost nothing here.
+   */
+  #catchUpUsageViews(sequence: number): void {
+    const local = this.#usageLocalChanges;
+    const cursor = this.#usageJournalCursor;
+    this.#usageLocalChanges = this.#usageLocalVersion();
+    this.#usageJournalCursor = sequence;
+    if (this.#usageViews.size === 0) return;
+    if (
+      this.#usageLocalChanges !== local ||
+      cursor === undefined ||
+      sequence < cursor ||
+      sequence - cursor > MAX_USAGE_PROJECTION_RESERVATIONS
+    ) {
+      this.#usageViews.clear();
+      return;
+    }
+    if (sequence === cursor) return;
+    const rows = this.#driver
+      .prepareState<[number, number], { readonly reservation_id: string | null }>(
+        `SELECT reservation_id FROM execution_admission_journal
+         WHERE sequence > ? AND sequence <= ? ORDER BY sequence`,
+      )
+      .all(cursor, sequence);
+    // Sequences are AUTOINCREMENT and never reused, so a missing one is a
+    // removed row whose change is unknown.
+    if (rows.length !== sequence - cursor) {
+      this.#usageViews.clear();
+      return;
+    }
+    for (const view of this.#usageViews.values()) {
+      for (const row of rows) {
+        if (row.reservation_id !== null) view.dirty.add(row.reservation_id);
+      }
+    }
+  }
+
+  /** Rows changed by this connection, including writes outside admission. */
+  #usageLocalVersion(): number {
+    // Connection metadata, read on the raw connection (no write-behind barrier).
+    const statement = this.#usageLocalChangesStatement ??= this.#driver.state.prepare<[], { count: number }>(
+      "SELECT total_changes() AS count",
+    );
+    return statement.get()!.count;
+  }
+
+  /** Read a consistent budget snapshot without creating or reserving a scope. */
+  getRemainingCostUsd(scopes: readonly AdmissionBudgetScope[]): number | undefined {
+    return this.#driver.transaction(() => {
+      const proposed = new Map(scopes.map(scope => [scope.key, scope]));
+      const queue = scopes.map(scope => scope.key);
+      const seen = new Set<string>();
+      let remainingNanos: number | undefined;
+      for (let hops = 0; queue.length > 0; hops += 1) {
+        if (hops >= MAX_ALLOCATION_ANCESTOR_WALK * Math.max(1, scopes.length)) {
+          throw new ExecutionAdmissionStateError("admission allocation hierarchy exceeds cycle/depth bound");
+        }
+        const key = queue.shift()!;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        const row = this.#allocationLocked(key);
+        const scope = proposed.get(key);
+        if (row === undefined && scope === undefined) {
+          throw new ExecutionAdmissionStateError(`admission allocation parent does not exist: ${key}`);
+        }
+        if (row?.blocked_by_provider_overrun === 1) return 0;
+        const configuredCap = scope?.maxCostUsd === undefined ? undefined : usdToNanos(scope.maxCostUsd);
+        const durableCap = row?.max_cost_nanos ?? undefined;
+        const cap = configuredCap === undefined ? durableCap : durableCap === undefined
+          ? configuredCap : Math.min(configuredCap, durableCap);
+        if (cap !== undefined) {
+          const consumed = checkedNanoSum(row?.used_cost_nanos ?? 0, row?.held_cost_nanos ?? 0);
+          const available = Math.max(0, cap - consumed);
+          remainingNanos = remainingNanos === undefined ? available : Math.min(remainingNanos, available);
+        }
+        if (row?.parent_scope_key !== undefined && row.parent_scope_key !== null) queue.push(row.parent_scope_key);
+      }
+      return remainingNanos === undefined ? undefined : nanosToUsd(remainingNanos);
     });
   }
 
@@ -1651,6 +2008,117 @@ export class ExecutionAdmissionRepository {
               .all(options.ownerRunId, limit);
       return rows.map(allocationFromRow);
     });
+  }
+
+  /** Last event only: an earlier denial followed by work is not a terminal cause. */
+  getLatestJournalEvent(runId: string): AdmissionJournalEvent | undefined {
+    const row = this.#driver.prepareState<[string], JournalRow>(
+      `SELECT * FROM execution_admission_journal
+       WHERE run_id = ? ORDER BY sequence DESC LIMIT 1`,
+    ).get(runId);
+    return row === undefined ? undefined : journalFromRow(row);
+  }
+
+  /**
+   * Count of write transactions this repository committed as the outermost
+   * transaction. Usage can change between two publications only if it moved.
+   */
+  get writeRevision(): number {
+    return this.#writeRevision;
+  }
+
+  /**
+   * Journal events after `afterSequence`, served from this connection's own
+   * commits when they are exactly the rows the table holds after that
+   * sequence: contiguous from `afterSequence + 1` to the table's maximum.
+   * Returns undefined when that cannot be shown (another writer, a bulk
+   * insert, a rollback or nesting this repository cannot observe); the caller
+   * then reads the table, which remains the authority. Taking always clears
+   * the buffer, so a failed projection falls back to the table on its retry.
+   */
+  takeCommittedJournal(
+    afterSequence: number,
+  ): readonly AdmissionJournalEvent[] | undefined {
+    const committed = this.#committedJournal;
+    const exact = this.#journalBufferExact && this.#writeDepth === 0 &&
+      this.#openJournal.length === 0 && !this.#driver.state.inTransaction;
+    this.#committedJournal = [];
+    this.#journalBufferExact = true;
+    if (!exact) return undefined;
+    let expected = afterSequence;
+    const events: AdmissionJournalEvent[] = [];
+    for (const event of committed) {
+      if (event.sequence <= afterSequence) continue;
+      if (event.sequence !== expected + 1) return undefined;
+      expected = event.sequence;
+      events.push(event);
+    }
+    // A single autocommit read of the primary-key maximum; no write lock.
+    const maximum = this.#driver
+      .prepareState<[], { readonly sequence: number }>(
+        "SELECT COALESCE(MAX(sequence), 0) AS sequence FROM execution_admission_journal",
+      )
+      .get()?.sequence ?? 0;
+    return maximum === expected ? events : undefined;
+  }
+
+  /**
+   * Run a caller's composite write transaction (the `*InCancellationOperation`
+   * seams). On this repository's own connection the journal rows appended
+   * inside are tracked like any other write of this repository; any other
+   * connection runs exactly as `driver.transactionImmediate`.
+   */
+  runWriteTransaction<T>(driver: StateSqliteDriver, operation: () => T): T {
+    return driver === this.#driver
+      ? this.#writeTransaction(operation)
+      : driver.transactionImmediate(operation);
+  }
+
+  #writeTransaction<T>(operation: () => T): T {
+    const outermost = this.#writeDepth === 0;
+    // Nested inside a transaction this repository did not open: whether its
+    // rows commit is not observable here, so the buffer cannot be trusted.
+    if (outermost && this.#driver.state.inTransaction) this.#journalBufferExact = false;
+    const mark = this.#openJournal.length;
+    this.#writeDepth += 1;
+    let result: T;
+    try {
+      result = this.#driver.transactionImmediate(() => {
+        // Another write on this connection since the views were last brought
+        // up to date changed rows they cannot name.
+        if (
+          outermost &&
+          this.#usageViews.size > 0 &&
+          this.#usageLocalVersion() !== this.#usageLocalChanges
+        ) {
+          this.#usageViews.clear();
+        }
+        return operation();
+      });
+    } catch (error) {
+      // The transaction or savepoint rolled back with these rows.
+      this.#openJournal.length = mark;
+      this.#usageViews.clear();
+      throw error;
+    } finally {
+      this.#writeDepth -= 1;
+    }
+    if (outermost) {
+      this.#writeRevision += 1;
+      if (!this.#journalBufferExact || this.#driver.state.inTransaction) this.#usageViews.clear();
+      for (const view of this.#usageViews.values()) {
+        for (const event of this.#openJournal) {
+          if (event.reservationId !== undefined) view.dirty.add(event.reservationId);
+        }
+      }
+      // This connection's own rows are now named above. Other connections'
+      // journal rows, including any committed right after this write released
+      // its lock, are caught up from the journal at the next capture.
+      if (this.#usageViews.size > 0) this.#usageLocalChanges = this.#usageLocalVersion();
+      for (const event of this.#openJournal) this.#committedJournal.push(event);
+      this.#openJournal = [];
+    }
+    return result;
   }
 
   listJournal(
@@ -1687,7 +2155,7 @@ export class ExecutionAdmissionRepository {
   }
 
   #timestamp(): string {
-    return this.#now().toISOString();
+    return this.#capturedTimestamp ?? this.#now().toISOString();
   }
 
   #jobByStepLocked(runId: string, stepId: string): AgentJobRow | undefined {
@@ -1772,6 +2240,18 @@ export class ExecutionAdmissionRepository {
         ? undefined
         : this.#reservationLocked(row.admission_reservation_id);
     const status = normalizePersistedStatus(row.status);
+    const ancestorDenial = row.admission_reason === "parent_cancel_locked"
+      ? this.#ancestorDenial(request)
+      : undefined;
+    const parentLockCause = ancestorDenial?.reason !== "parent_cancel_locked"
+      ? undefined
+      : ancestorDenial.parentStatus === "unknown_outcome" ||
+          ancestorDenial.lockReason === "unknown_outcome"
+        ? "unknown_outcome"
+        : ancestorDenial.parentStatus === "provider_overrun" ||
+            ancestorDenial.lockReason === "provider_overrun"
+          ? "provider_overrun"
+          : "cancellation";
     return {
       jobId: row.id,
       key: admissionRecordKey(request.step),
@@ -1796,6 +2276,7 @@ export class ExecutionAdmissionRepository {
       ...(row.admission_reason !== null
         ? { reason: row.admission_reason }
         : {}),
+      ...(parentLockCause !== undefined ? { parentLockCause } : {}),
       ...(reservation?.actual_tokens !== null &&
       reservation?.actual_tokens !== undefined
         ? { actualTokens: reservation.actual_tokens }
@@ -1816,6 +2297,7 @@ export class ExecutionAdmissionRepository {
     status: "denied" | "cancelled",
     reason: string,
     at: string,
+    details?: Readonly<Record<string, unknown>>,
   ): PersistedAdmissionRecord {
     this.#driver
       .prepareState(
@@ -1833,6 +2315,7 @@ export class ExecutionAdmissionRepository {
       request,
       event: status === "denied" ? "denied" : "cancelled",
       reason,
+      ...(details !== undefined ? { details } : {}),
     });
     return this.#recordFromRowLocked(this.#requireJobByIdLocked(row.id));
   }
@@ -1843,18 +2326,32 @@ export class ExecutionAdmissionRepository {
     reservedTokens: number,
     reservedCostNanos: number | null,
     now: string,
-  ):
-    | "budget_exceeded"
-    | "unpriced_under_hard_cap"
-    | "allocation_blocked"
-    | null {
+  ): {
+    readonly reason: "budget_exceeded" | "model_call_budget_exceeded" | "unpriced_under_hard_cap" | "allocation_blocked";
+    readonly details?: Readonly<Record<string, unknown>>;
+  } | null {
     for (const scope of scopes) {
       this.#ensureAllocationLocked(request.step.runId, scope, now);
     }
     const closure = this.#allocationClosureLocked(scopes);
+    if (this.#capturedAdmission) return null;
     for (const allocation of closure) {
       if (allocation.blocked_by_provider_overrun === 1) {
-        return "allocation_blocked";
+        return { reason: "allocation_blocked" };
+      }
+      if (request.kind === "model_turn" && allocation.max_model_calls !== null) {
+        const calls = this.#driver.prepareState<[string], { calls: number }>(
+          `SELECT COUNT(*) AS calls FROM execution_admission_reservations AS reservation
+           JOIN execution_admission_reservation_allocations AS allocation
+             ON allocation.reservation_id = reservation.reservation_id
+           WHERE allocation.scope_key = ? AND reservation.kind = 'model_turn'
+             AND reservation.status != 'voided'`,
+        ).get(allocation.scope_key)!.calls;
+        if (calls >= allocation.max_model_calls) {
+          return { reason: "model_call_budget_exceeded", details: {
+            allocationKey: allocation.scope_key, calls, maxModelCalls: allocation.max_model_calls,
+          } };
+        }
       }
       if (
         allocation.max_tokens !== null &&
@@ -1864,10 +2361,17 @@ export class ExecutionAdmissionRepository {
           reservedTokens,
         ) > allocation.max_tokens
       ) {
-        return "budget_exceeded";
+        return { reason: "budget_exceeded", details: {
+          budgetDimension: "tokens",
+          allocationKey: allocation.scope_key,
+          usedTokens: allocation.used_tokens,
+          heldTokens: allocation.held_tokens,
+          requestedTokens: reservedTokens,
+          maxTokens: allocation.max_tokens,
+        } };
       }
       if (allocation.max_cost_nanos !== null) {
-        if (reservedCostNanos === null) return "unpriced_under_hard_cap";
+        if (reservedCostNanos === null) return { reason: "unpriced_under_hard_cap" };
         if (
           checkedNanoSum(
             allocation.used_cost_nanos,
@@ -1875,7 +2379,14 @@ export class ExecutionAdmissionRepository {
             reservedCostNanos,
           ) > allocation.max_cost_nanos
         ) {
-          return "budget_exceeded";
+          return { reason: "budget_exceeded", details: {
+            budgetDimension: "cost",
+            allocationKey: allocation.scope_key,
+            usedCostNanos: allocation.used_cost_nanos,
+            heldCostNanos: allocation.held_cost_nanos,
+            requestedCostNanos: reservedCostNanos,
+            maxCostNanos: allocation.max_cost_nanos,
+          } };
         }
       }
     }
@@ -1892,6 +2403,7 @@ export class ExecutionAdmissionRepository {
     now: string,
   ): readonly AdmissionBudgetScope[] {
     const scopes = [...(request.budgetScopes ?? [])];
+    if (this.#capturedAdmission) return scopes;
     const seen = new Set(scopes.map((scope) => scope.key));
     const day = now.slice(0, 10);
     const month = day.slice(0, 7);
@@ -1925,6 +2437,8 @@ export class ExecutionAdmissionRepository {
       scope.maxTokens === undefined
         ? undefined
         : normalizeNonNegativeInteger(scope.maxTokens, `${key}.maxTokens`);
+    const maxModelCalls = scope.maxModelCalls === undefined ? undefined
+      : normalizeNonNegativeInteger(scope.maxModelCalls, `${key}.maxModelCalls`);
     const maxCostNanos =
       scope.maxCostUsd === undefined ? undefined : usdToNanos(scope.maxCostUsd);
     const existing = this.#allocationLocked(key);
@@ -1933,8 +2447,8 @@ export class ExecutionAdmissionRepository {
         .prepareState(
           `INSERT INTO execution_admission_allocations (
             scope_key, owner_run_id, parent_scope_key, max_tokens,
-            max_cost_nanos, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            max_cost_nanos, created_at, updated_at, max_model_calls
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           key,
@@ -1944,13 +2458,17 @@ export class ExecutionAdmissionRepository {
           maxCostNanos ?? null,
           now,
           now,
+          maxModelCalls ?? null,
         );
       return this.#requireAllocationLocked(key);
     }
     if (parentKey !== undefined && existing.parent_scope_key !== parentKey) {
       throw new AdmissionAllocationConflictError(key, "parentKey");
     }
-    if (maxTokens !== undefined && existing.max_tokens !== maxTokens) {
+    if (maxModelCalls !== undefined && (existing.max_model_calls === null || maxModelCalls < existing.max_model_calls)) {
+      throw new AdmissionAllocationConflictError(key, "maxModelCalls");
+    }
+    if (maxTokens !== undefined && (existing.max_tokens === null || maxTokens < existing.max_tokens)) {
       throw new AdmissionAllocationConflictError(key, "maxTokens");
     }
     if (
@@ -2097,7 +2615,7 @@ export class ExecutionAdmissionRepository {
       // Reservations estimate provider usage even when budgets are disabled.
       // Only an explicitly capped allocation makes that estimate a hard limit.
       // Read the durable links, including inherited and retained period caps.
-      const hasHardBudgetCap = this.#driver
+      const hasHardBudgetCap = !this.#capturedAdmission && this.#driver
         .prepareState<[string], { readonly capped: number }>(
           `SELECT 1 AS capped
            FROM execution_admission_reservation_allocations AS link
@@ -2108,18 +2626,29 @@ export class ExecutionAdmissionRepository {
            LIMIT 1`,
         )
         .get(reservationId) !== undefined;
-      overrun =
-        input.kind === "provider_overrun" ||
-        (hasHardBudgetCap &&
-          (actualTokens > reservation.reserved_tokens ||
-            (actualCostNanos !== null &&
-              actualCostNanos > reservation.reserved_cost_nanos)));
+      const hasHardCostCap = !this.#capturedAdmission && this.#driver
+        .prepareState<[string], { readonly capped: number }>(
+          `SELECT 1 AS capped FROM execution_admission_reservation_allocations AS link
+           JOIN execution_admission_allocations AS allocation ON allocation.scope_key = link.scope_key
+           WHERE link.reservation_id = ? AND allocation.max_cost_nanos IS NOT NULL LIMIT 1`,
+        ).get(reservationId) !== undefined;
+      // A model token reservation is an estimate, not an additional task cap.
+      // Charge known actual usage atomically and release the hold even when the
+      // estimate was low. Future admission checks the shared allocation total;
+      // the task loop drains admitted tools and reports a normal budget stop.
+      // Explicit overruns, tool contracts and monetary caps keep their existing
+      // fail-closed behavior. Unknown monetary usage retains its full cost hold.
+      const reconcileModelEstimate = request.kind === "model_turn";
+      overrun = input.kind === "provider_overrun" ||
+        (hasHardBudgetCap && !reconcileModelEstimate && actualTokens > reservation.reserved_tokens) ||
+        ((reconcileModelEstimate ? hasHardCostCap : hasHardBudgetCap) &&
+          actualCostNanos !== null && actualCostNanos > reservation.reserved_cost_nanos);
       if (actualCostNanos === null && !overrun) {
         finalStatus = "held_unknown";
         event = "held_unknown";
         reason = input.reason ?? "reported_usage_cost_unknown";
         charge = {
-          tokens: reservation.reserved_tokens,
+          tokens: Math.max(reservation.reserved_tokens, actualTokens),
           costNanos: reservation.reserved_cost_nanos,
           blockByProviderOverrun: false,
         };
@@ -2127,7 +2656,7 @@ export class ExecutionAdmissionRepository {
         finalStatus = overrun ? "provider_overrun" : "reconciled";
         event = overrun ? "provider_overrun" : "reconciled";
         reason =
-          input.reason ?? (overrun ? "provider_reported_overrun" : undefined);
+          input.reason ?? (input.usage.costEstimated ? "estimated_model_price" : overrun ? "provider_reported_overrun" : undefined);
         charge = {
           tokens: actualTokens,
           // Unknown provider cost is never treated as free. An explicit or
@@ -2138,7 +2667,12 @@ export class ExecutionAdmissionRepository {
       }
     }
 
-    if (resolvesHeldUnknown && finalStatus === "held_unknown") {
+    // A late report may identify tokens even while price remains unknown.
+    // Preserve a token high-water mark until fully priced settlement arrives;
+    // repeated reports must not charge twice or lower the conservative hold.
+    if (resolvesHeldUnknown && finalStatus === "held_unknown" &&
+        (actualTokens === null || (reservation.actual_tokens !== null &&
+          actualTokens <= reservation.actual_tokens))) {
       return {
         applied: false,
         outcome: "duplicate",
@@ -2184,8 +2718,9 @@ export class ExecutionAdmissionRepository {
       .run(
         finalStatus,
         actualTokens === null
-          ? null
+          ? (job.result_json === PLAN_ROUTE_RESULT_JSON ? PLAN_ROUTE_RESULT_JSON : null)
           : JSON.stringify({
+              ...((input.kind === "reported" || input.kind === "provider_overrun") ? normalizeUsage(input.usage).billingDetails : {}),
               inputTokens: actualInputTokens,
               outputTokens: actualOutputTokens,
               totalTokens: actualTokens,
@@ -2210,9 +2745,9 @@ export class ExecutionAdmissionRepository {
       reservedCostNanos: reservation.reserved_cost_nanos,
       ...(actualTokens !== null ? { actualTokens } : {}),
       ...(actualCostNanos !== null ? { actualCostNanos } : {}),
-      ...(providerRequestId !== undefined
-        ? { details: { providerRequestId } }
-        : {}),
+      details: { ...(providerRequestId !== undefined ? { providerRequestId } : {}),
+        ...((input.kind === "reported" || input.kind === "provider_overrun") && input.usage.costEstimated ? { costEstimated: true } : {}),
+      },
     });
 
     if (overrun) {
@@ -2312,8 +2847,9 @@ export class ExecutionAdmissionRepository {
       .all(reservation.reservation_id);
     for (const link of links) {
       const allocation = this.#requireAllocationLocked(link.scope_key);
+      const previousTokens = Math.max(link.reserved_tokens, reservation.actual_tokens ?? 0);
       if (
-        allocation.used_tokens < link.reserved_tokens ||
+        allocation.used_tokens < previousTokens ||
         allocation.used_cost_nanos < link.reserved_cost_nanos
       ) {
         throw new ExecutionAdmissionStateError(
@@ -2321,7 +2857,7 @@ export class ExecutionAdmissionRepository {
         );
       }
       checkedTokenSum(
-        allocation.used_tokens - link.reserved_tokens,
+        allocation.used_tokens - previousTokens,
         charge.tokens,
       );
       checkedNanoSum(
@@ -2340,7 +2876,7 @@ export class ExecutionAdmissionRepository {
            WHERE scope_key = ?`,
         )
         .run(
-          link.reserved_tokens,
+          previousTokens,
           charge.tokens,
           link.reserved_cost_nanos,
           charge.costNanos,
@@ -2456,7 +2992,7 @@ export class ExecutionAdmissionRepository {
                  WHEN 'dispatched' THEN 'held_unknown'
                  ELSE 'cancelled'
                END,
-               result_json = NULL,
+               result_json = CASE WHEN job.result_json = '${PLAN_ROUTE_RESULT_JSON}' THEN job.result_json ELSE NULL END,
                error = CASE (
                  SELECT reservation.status
                  FROM execution_admission_reservations AS reservation
@@ -2651,6 +3187,8 @@ export class ExecutionAdmissionRepository {
     at: string,
   ): void {
     const membership = cancellationSetMembershipSql("job.admission_run_id");
+    // These rows are inserted by SQL, not #appendJournalLocked.
+    this.#journalBufferExact = false;
     this.#driver
       .prepareState<unknown[]>(
         `WITH target_jobs AS (
@@ -2757,9 +3295,9 @@ export class ExecutionAdmissionRepository {
     return true;
   }
 
-  #ancestorDenialReason(
+  #ancestorDenial(
     request: RuntimeAdmissionRequest,
-  ): CancellationAncestorDenialReason | undefined {
+  ): CancellationAncestorDenial | undefined {
     return inspectCancellationAncestors(this.#driver, {
       startRunId: request.step.runId,
       graphKind: ADMISSION_CANCELLATION_GRAPH,
@@ -2769,7 +3307,7 @@ export class ExecutionAdmissionRepository {
       // A request without a declared/durable parent is itself a root. A
       // declared parent must resolve to durable identity before admission.
       allowUnpersistedStartRoot: request.step.parentRunId === undefined,
-    })?.reason;
+    });
   }
 
   #rebuildAllocationsLocked(at: string): readonly string[] {
@@ -2842,7 +3380,7 @@ export class ExecutionAdmissionRepository {
       } else if (link.status === "held_unknown") {
         total.usedTokens = checkedTokenSum(
           total.usedTokens,
-          link.reserved_tokens,
+          Math.max(link.reserved_tokens, link.actual_tokens ?? 0),
         );
         total.usedCostNanos = checkedNanoSum(
           total.usedCostNanos,
@@ -2892,6 +3430,7 @@ export class ExecutionAdmissionRepository {
 
   #appendJournalLocked(input: JournalInsert): AdmissionJournalEvent {
     const eventId = this.#id();
+    const detailsJson = JSON.stringify({ ...(input.request.costEstimated ? { costEstimated: true } : {}), ...input.details });
     const result = this.#driver
       .prepareState(
         `INSERT INTO execution_admission_journal (
@@ -2916,19 +3455,25 @@ export class ExecutionAdmissionRepository {
         input.reservedCostNanos ?? null,
         input.actualTokens ?? null,
         input.actualCostNanos ?? null,
-        JSON.stringify(input.details ?? {}),
+        detailsJson,
       );
     const sequence = Number(result.lastInsertRowid);
-    const row = this.#driver
-      .prepareState<[number], JournalRow>(
-        `SELECT * FROM execution_admission_journal WHERE sequence = ?`,
-      )
-      .get(sequence);
+    // The row SQLite stored is exactly the bound values when every value is a
+    // string, null or safe integer; otherwise read the stored row back.
+    const row = insertedJournalRow(sequence, eventId, input, detailsJson) ??
+      this.#driver
+        .prepareState<[number], JournalRow>(
+          `SELECT * FROM execution_admission_journal WHERE sequence = ?`,
+        )
+        .get(sequence);
     if (row === undefined) {
       throw new ExecutionAdmissionStateError(
         `admission journal event could not be read back: ${eventId}`,
       );
     }
+    if (this.#writeDepth === 0) this.#journalBufferExact = false;
+    // A separate object for the publisher: callers own the returned one.
+    this.#openJournal.push(journalFromRow(row));
     return journalFromRow(row);
   }
 }
@@ -3130,6 +3675,7 @@ function normalizeAdmissionRequest(
     sessionId,
     ...(budgetIdentity !== undefined ? { budgetIdentity } : {}),
     autonomous: request.autonomous,
+    ...(request.costEstimated === true ? { costEstimated: true } : {}),
     ...(parentScopeId !== undefined ? { parentScopeId } : {}),
     ...(deadlineAt !== undefined ? { deadlineAt } : {}),
     ...(budgetScopes !== undefined ? { budgetScopes } : {}),
@@ -3298,6 +3844,7 @@ function allocationFromRow(row: AllocationRow): PersistedAdmissionAllocation {
       ? { parentKey: row.parent_scope_key }
       : {}),
     ...(row.max_tokens !== null ? { maxTokens: row.max_tokens } : {}),
+    ...(row.max_model_calls !== null ? { maxModelCalls: row.max_model_calls } : {}),
     ...(row.max_cost_nanos !== null
       ? { maxCostUsd: nanosToUsd(row.max_cost_nanos) }
       : {}),
@@ -3331,6 +3878,56 @@ function journalFromRow(row: JournalRow): AdmissionJournalEvent {
       : {}),
     ...(row.actual_tokens !== null ? { actualTokens: row.actual_tokens } : {}),
     ...(Object.keys(details).length > 0 ? { details } : {}),
+  };
+}
+
+/**
+ * The row an INSERT of these values stores, or undefined when SQLite type
+ * affinity could store something else (a non-integer number in an INTEGER
+ * column, or a non-string in a TEXT column).
+ */
+function insertedJournalRow(
+  sequence: number,
+  eventId: string,
+  input: JournalInsert,
+  detailsJson: string,
+): JournalRow | undefined {
+  const integer = (value: unknown): boolean =>
+    value === undefined || value === null || Number.isSafeInteger(value);
+  const text = (value: unknown): boolean => typeof value === "string";
+  const optionalText = (value: unknown): boolean =>
+    value === undefined || value === null || typeof value === "string";
+  if (
+    !Number.isSafeInteger(sequence) || sequence <= 0 ||
+    !text(eventId) || !text(input.timestamp) || !text(detailsJson) ||
+    !text(input.request.step.runId) || !text(input.request.step.stepId) ||
+    !text(input.request.kind) || !text(input.event) ||
+    !optionalText(input.jobId) || !optionalText(input.reservationId) ||
+    !optionalText(input.reason) || !optionalText(input.request.model) ||
+    !optionalText(input.request.provider) ||
+    !integer(input.reservedTokens) || !integer(input.reservedCostNanos) ||
+    !integer(input.actualTokens) || !integer(input.actualCostNanos)
+  ) {
+    return undefined;
+  }
+  return {
+    sequence,
+    event_id: eventId,
+    timestamp: input.timestamp,
+    job_id: input.jobId ?? null,
+    reservation_id: input.reservationId ?? null,
+    run_id: input.request.step.runId,
+    step_id: input.request.step.stepId,
+    kind: input.request.kind,
+    event: input.event,
+    reason: input.reason ?? null,
+    model: input.request.model ?? null,
+    provider: input.request.provider ?? null,
+    reserved_tokens: input.reservedTokens ?? null,
+    reserved_cost_nanos: input.reservedCostNanos ?? null,
+    actual_tokens: input.actualTokens ?? null,
+    actual_cost_nanos: input.actualCostNanos ?? null,
+    details_json: detailsJson,
   };
 }
 
@@ -3448,7 +4045,17 @@ function normalizeUsage(usage: AdmissionUsage): AdmissionUsage {
   checkedTokenSum(inputTokens, outputTokens);
   const costUsd =
     usage.costUsd === null ? null : nanosToUsd(usdToNanos(usage.costUsd));
-  return { inputTokens, outputTokens, costUsd };
+  const details = usage.billingDetails;
+  return { inputTokens, outputTokens, costUsd,
+    ...(details === undefined ? {} : { billingDetails: {
+      billingMode: details.billingMode === "plan" ? "plan" as const : "metered" as const,
+      ...(details.apiEquivalentUnknown === true ? { apiEquivalentUnknown: true } : {}),
+      ...(details.cachedInputTokens === undefined ? {} : { cachedInputTokens:
+        Math.min(inputTokens, normalizeNonNegativeInteger(details.cachedInputTokens, "usage.cachedInputTokens")) }),
+      ...(details.apiEquivalentUsd === undefined ? {} : { apiEquivalentUsd: nanosToUsd(usdToNanos(details.apiEquivalentUsd)) }),
+      ...(details.offPeakEligibleCostUsd === undefined ? {} : { offPeakEligibleCostUsd: nanosToUsd(usdToNanos(details.offPeakEligibleCostUsd)) }),
+    } }),
+  };
 }
 
 function requireNonEmpty(value: string, field: string): string {

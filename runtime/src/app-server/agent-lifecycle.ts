@@ -1,3 +1,5 @@
+import { hasRuntimeHistoryWrapper, userFacingHistoryText } from "../session/user-facing-history-text.js";
+import { promoteOneShotRun, selectRelaxedOneShot } from "../durability/one-shot-durability.js";
 /**
  * In-memory daemon lifecycle for user-started background agents.
  *
@@ -41,7 +43,12 @@ import {
 } from "../state/runtime-settings-snapshot.js";
 
 import { AsyncLock } from "../utils/async-lock.js";
-import { captureRecoverableCommandEnvironment } from "./client-env-snapshot.js";
+import { canonicalRolloutHoldsNoInput } from "../session/rollout-input.js";
+import { UNUSED_TUI_PREWARM_STOP_REASON } from "./agent-stop-reasons.js";
+import {
+  captureRecoverableCommandEnvironment,
+  captureRecoverableSessionEnvironment,
+} from "./client-env-snapshot.js";
 import { withTimeout } from "../utils/sleep.js";
 import {
   DaemonOperationScope,
@@ -52,9 +59,15 @@ import { openStateDatabases } from "../state/sqlite-driver.js";
 import {
   createOperatorAttestationEvidence,
   createOperatorEffectReviewResolution,
+  EffectReviewStaleError,
   resolveDurableEffectReview,
+  type ResolveDurableEffectReviewResult,
 } from "../state/effect-review.js";
 import { StateRunDurabilityRepository } from "../state/run-durability.js";
+import {
+  RECOVERABLE_AGENT_RUN_STATUSES,
+  type AgentRunRecoveryStatus,
+} from "../state/recovery.js";
 import {
   listUnresolvedUnknownOutcomeEffects,
   resolveUnknownOutcomeEffect,
@@ -89,12 +102,15 @@ import type {
   AgentStatus,
   AgentSummary,
   AgentToolOutputLog,
+  ElicitationPendingParams,
+  ElicitationPendingResult,
   ElicitationRespondParams,
   ElicitationRespondResult,
   ExitPlanApprovalPayload,
   JsonObject,
   JsonValue,
   MessageContent,
+  MessageSkillInvocation,
   PermissionListParams,
   PermissionListResult,
   RunCancelParams,
@@ -144,6 +160,7 @@ import type {
   SessionShellExecuteResult,
   SessionStatusLineExecuteParams,
   SessionStatusLineExecuteResult,
+  SessionSetProviderKeyParams,
   SessionSetModelParams,
   SessionSetModelResult,
   SessionSetPermissionModeParams,
@@ -199,6 +216,17 @@ import {
 } from "../permissions/permission-audit-log.js";
 import { DEFAULT_UNATTENDED_ALLOWLIST } from "../permissions/unattended-policy.js";
 import {
+  TOOL_POLICY_METADATA_KEY,
+  TOOL_POLICY_MODE_CEILING_METADATA_KEY,
+  frozenPermissionModeMessage,
+  isWiderPermissionMode,
+  retainedToolPolicyModeCeiling,
+  sameSessionToolPolicy,
+  sessionToolPolicyFromMetadata,
+  type SessionToolPolicy,
+} from "../permissions/session-tool-policy.js";
+import { isPermissionMode, type PermissionMode } from "../permissions/types.js";
+import {
   consumeExitPlanModeApproval,
   recordExitPlanModeApproval,
   type ExitPlanModeApproval,
@@ -242,7 +270,8 @@ export type AgenCDaemonAgentLifecycleErrorCode =
   | "TURN_IN_PROGRESS"
   | "CLIENT_MESSAGE_ID_CONFLICT"
   | "PROMPT_BLOCKED"
-  | "SESSION_HISTORY_BLOCKED";
+  | "SESSION_HISTORY_BLOCKED"
+  | "EFFECT_REVIEW_STALE";
 
 export class AgenCDaemonAgentLifecycleError extends Error {
   readonly code: AgenCDaemonAgentLifecycleErrorCode;
@@ -368,6 +397,13 @@ export interface AgenCDaemonAgentManagerOptions {
     ids: readonly string[],
     signal?: AbortSignal,
   ) => Promise<void> | undefined;
+  /**
+   * Mode for a new agent whose `runtimeOptions` leave `lightMode` unset: the
+   * daemon's config.toml `light_mode`, then Light. The value is recorded with
+   * the session, so a restart or resume never re-reads it. Resumed agents
+   * keep their recorded mode. Without it an unset mode stays standard.
+   */
+  readonly defaultLightMode?: () => boolean;
 }
 
 export interface AgenCDaemonAgentToolOutputReadParams {
@@ -599,6 +635,7 @@ export class AgenCDaemonAgentManager {
         signal?: AbortSignal,
       ) => Promise<void> | undefined)
     | undefined;
+  readonly #defaultLightMode: (() => boolean) | undefined;
   #shuttingDown = false;
   #shutdownDisposition: "cancel" | "suspend_idle" = "cancel";
   #activeCreates = 0;
@@ -656,6 +693,7 @@ export class AgenCDaemonAgentManager {
     this.#cancelRunTreeDurable = options.cancelRunTreeDurable;
     this.#voidBudgetHoldsForAgents = options.voidBudgetHoldsForAgents;
     this.#waitForStartupRestore = options.waitForStartupRestore;
+    this.#defaultLightMode = options.defaultLightMode;
   }
 
   createAgent(
@@ -789,6 +827,7 @@ export class AgenCDaemonAgentManager {
           params.initialContent !== undefined ||
           params.deferInitialTurn !== undefined ||
           params.initialDisplayUserMessage !== undefined ||
+          params.initialUserPromptText !== undefined ||
           params.metadata !== undefined ||
           params.unattendedAllow !== undefined ||
           params.unattendedDeny !== undefined)
@@ -983,6 +1022,17 @@ export class AgenCDaemonAgentManager {
         (canonicalRuntimeSettings === undefined
           ? metadataString(retainedMetadata, "profile")
           : (canonicalRuntimeSettings.profile ?? undefined));
+      const taskBudget: { taskTokenBudget?: number; taskMaxCalls?: number } = {};
+      for (const key of ["taskTokenBudget", "taskMaxCalls"] as const) {
+        const value = params[key] ?? retainedMetadata?.[key];
+        if (value === undefined) continue;
+        if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+          throw new AgenCDaemonAgentLifecycleError(
+            "INVALID_ARGUMENT", `agent.create ${key} must be a non-negative safe integer`,
+          );
+        }
+        taskBudget[key] = value;
+      }
       const configPath = params.configPath ?? retainedConfigPath;
       if (configPath !== undefined && !isAbsolute(configPath)) {
         throw new AgenCDaemonAgentLifecycleError(
@@ -1003,16 +1053,63 @@ export class AgenCDaemonAgentManager {
         params.unattendedDeny,
         metadataStringList(retainedMetadata, "unattendedDeny") ?? [],
       );
-      const requestedRuntimeOptions = validateAgentRuntimeOptions(
+      const toolPolicy = resolveCreateToolPolicy(
+        params.toolPolicy,
+        retainedMetadata,
+      );
+      const validatedRuntimeOptions = validateAgentRuntimeOptions(
         params.runtimeOptions,
       );
+      // A new agent whose creator chose no mode starts in the daemon default.
+      // The settled value is recorded below like an explicit one. A resume
+      // passes its request through: the retained mode decides it.
+      const requestedRuntimeOptions =
+        resumeSessionId === undefined &&
+        validatedRuntimeOptions.lightMode === undefined &&
+        this.#defaultLightMode !== undefined
+          ? Object.freeze({
+              ...validatedRuntimeOptions,
+              lightMode: this.#defaultLightMode(),
+            })
+          : validatedRuntimeOptions;
       const retainedRuntimeOptions =
-        resumeSessionId !== undefined &&
-        retainedMetadata?.runtimeOptions !== undefined
-          ? validateAgentRuntimeOptions(retainedMetadata.runtimeOptions)
-          : undefined;
+        resumeSessionId === undefined
+          ? undefined
+          : this.#retainedRuntimeOptions(
+              resumeSessionId,
+              retainedMetadata,
+              resumeRolloutPath!,
+            );
+      // Cleanly stopped interactive roots are not startup-recovered agents.
+      // Their profile still lives in the exact durable run row for this thread.
+      const retainedLightMode = resumeSessionId === undefined
+        ? undefined
+        : retainedRuntimeOptions?.lightMode ??
+          resumeProof?.lightMode ??
+          this.#threadStore?.readThreadLightMode?.(
+            resumeSessionId,
+            // assertAuthoritativeResumeSource already bound this canonical
+            // projects/<project>/sessions/<id>/rollout file to the caller.
+            dirname(dirname(dirname(resumeRolloutPath!))),
+          ) ??
+          (resumeProof?.reviewedRollbackBranch
+            ? requestedRuntimeOptions.lightMode
+            : (requestedRuntimeOptions.lightMode !== undefined ? false : undefined));
       const runtimeOptions = Object.freeze({
         ...requestedRuntimeOptions,
+        ...(requestedRuntimeOptions.relaxedOneShot !== undefined ? { relaxedOneShot: selectRelaxedOneShot({
+          requested: requestedRuntimeOptions.relaxedOneShot,
+          nonInteractive: requestedRuntimeOptions.nonInteractive,
+          source: params.metadata?.source, mode: params.metadata?.mode,
+          resumed: resumeSessionId !== undefined,
+          routine: requestedRuntimeOptions.routineRun === true || params.metadata?.routineRunId !== undefined,
+          goal: params.metadata?.goalRun === true,
+        }) } : {}),
+        // A cold resume restores its presentation profile. A new caller's
+        // default must not silently turn a Light conversation into Normal.
+        ...(retainedLightMode !== undefined
+          ? { lightMode: retainedLightMode }
+          : {}),
         // A cold attach may supply fresh shell/temp/plugin inputs, but it must
         // not silently drop the original session's explicit sandbox escape.
         // Omitting the new field in historical metadata normalizes to false.
@@ -1036,16 +1133,29 @@ export class AgenCDaemonAgentManager {
           : profile !== undefined
             ? { profile }
             : {}),
+        ...taskBudget,
         ...(configPath !== undefined ? { configPath } : {}),
         ...(addDirs !== undefined ? { addDirs: [...addDirs] } : {}),
         ...(permissionMode !== undefined ? { permissionMode } : {}),
         unattendedAllow,
         unattendedDeny,
+        // Part of the durable run identity: a restore reads it back from here.
+        ...(toolPolicy !== undefined
+          ? { [TOOL_POLICY_METADATA_KEY]: toolPolicyToMetadata(toolPolicy) }
+          : {}),
         commandEnvironment: captureRecoverableCommandEnvironment(params.envOverrides),
+        // The rest of the client snapshot a restart must reproduce: endpoint
+        // and setting values, plus only the names of credentials, which are
+        // never written to disk.
+        sessionEnvironment: recordedSessionEnvironment(params.envOverrides),
         // Session operator inputs are part of the durable run identity. A
         // daemon restart must restore the exact values captured at create
         // time, never reinterpret the daemon's current process environment.
         runtimeOptions,
+        ...(runtimeOptions.lightMode !== undefined ||
+            Object.hasOwn(retainedMetadata ?? params.metadata ?? {}, "lightMode")
+          ? { lightMode: runtimeOptions.lightMode === true }
+          : {}),
       };
       const resumeRestoreAttemptId =
         resumeSessionId === undefined ? undefined : randomUUID();
@@ -1059,6 +1169,7 @@ export class AgenCDaemonAgentManager {
               ...(model !== undefined ? { model } : {}),
               ...(provider !== undefined ? { provider } : {}),
               ...(profile !== undefined ? { profile } : {}),
+              ...taskBudget,
               ...(configPath !== undefined ? { configPath } : {}),
               ...(addDirs !== undefined ? { addDirs } : {}),
               ...(params.initialContent !== undefined
@@ -1066,6 +1177,9 @@ export class AgenCDaemonAgentManager {
                 : {}),
               ...(params.deferInitialTurn !== undefined
                 ? { deferInitialTurn: params.deferInitialTurn }
+                : {}),
+              ...(params.initialUserPromptText !== undefined
+                ? { initialUserPromptText: params.initialUserPromptText }
                 : {}),
               ...(params.initialDisplayUserMessage !== undefined
                 ? {
@@ -1075,6 +1189,7 @@ export class AgenCDaemonAgentManager {
               metadata,
               unattendedAllow,
               unattendedDeny,
+              ...(toolPolicy !== undefined ? { toolPolicy } : {}),
               runtimeOptions,
               ...(permissionMode !== undefined ? { permissionMode } : {}),
               ...(params.envOverrides !== undefined
@@ -1102,6 +1217,7 @@ export class AgenCDaemonAgentManager {
               ...(model !== undefined ? { model } : {}),
               ...(provider !== undefined ? { provider } : {}),
               ...(profile !== undefined ? { profile } : {}),
+              ...taskBudget,
               ...(configPath !== undefined ? { configPath } : {}),
               ...(addDirs !== undefined ? { addDirs } : {}),
               ...(permissionMode !== undefined ? { permissionMode } : {}),
@@ -1154,6 +1270,9 @@ export class AgenCDaemonAgentManager {
                 runtimeRestore: "available",
               },
             }
+          : {}),
+        ...(started.toolPolicyModeCeiling !== undefined
+          ? { [TOOL_POLICY_MODE_CEILING_METADATA_KEY]: started.toolPolicyModeCeiling }
           : {}),
         ...(started.rolloutPath !== undefined
           ? { canonicalRolloutPath: started.rolloutPath }
@@ -1245,14 +1364,13 @@ export class AgenCDaemonAgentManager {
           undefined,
           snapshotRouteForAgent(agent),
         );
-        if (this.#sessionManager !== undefined) {
-          for (const sessionId of agent.sessionIds) {
-            signal.throwIfAborted();
-            await this.#runner.attachAgentSessionEvents?.(agent.agentId, {
-              sessionId,
-              emit: (event) => this.#broadcastSessionEvent?.(sessionId, event),
-            });
-          }
+        const eventSessionId = agentEventSessionId(agent);
+        if (this.#sessionManager !== undefined && eventSessionId !== undefined) {
+          signal.throwIfAborted();
+          await this.#runner.attachAgentSessionEvents?.(agent.agentId, {
+            sessionId: eventSessionId,
+            emit: (event) => this.#broadcastSessionEvent?.(eventSessionId, event),
+          });
         }
 
         const { result, pendingTermination } = await this.#state.with(
@@ -1381,6 +1499,42 @@ export class AgenCDaemonAgentManager {
     }
   }
 
+  /**
+   * The runtime options a resumed session keeps: those of the agent in this
+   * daemon that carries it, or else the ones its run recorded when it was
+   * created (`agent_runs.metadata_json`), read from the project its validated
+   * canonical rollout is bound to, as the Light profile is. Undefined when
+   * there is no record, or one this runtime cannot validate (an older
+   * build's): the resume then takes the request's options, as before.
+   */
+  #retainedRuntimeOptions(
+    sessionId: string,
+    retainedMetadata: JsonObject | undefined,
+    rolloutPath: string,
+  ): AgentRuntimeOptions | undefined {
+    if (retainedMetadata?.runtimeOptions !== undefined) {
+      return validateAgentRuntimeOptions(retainedMetadata.runtimeOptions);
+    }
+    // No agent in this daemon carries the session's options: a run startup
+    // did not restore (an interactive chat's run reads "completed" between
+    // turns, so after a crash it is not restored). Its durable record still
+    // does; startup restore reads the same record. Without it the resume lost
+    // the session's sandbox choice, and on Windows, which has no sandbox,
+    // Core refused to reopen the chat.
+    const recorded = this.#threadStore?.readThreadRuntimeOptions?.(
+      sessionId,
+      // assertAuthoritativeResumeSource already bound this canonical
+      // projects/<project>/sessions/<id>/rollout file to the caller.
+      dirname(dirname(dirname(rolloutPath))),
+    );
+    if (recorded === undefined) return undefined;
+    try {
+      return validateAgentRuntimeOptions(recorded);
+    } catch {
+      return undefined;
+    }
+  }
+
   async #resumeTerminalAgent(params: {
     readonly signal: AbortSignal;
     readonly agentId: string;
@@ -1401,6 +1555,8 @@ export class AgenCDaemonAgentManager {
     readonly provider?: string;
     readonly profile?: string;
     readonly configPath?: string;
+    readonly taskTokenBudget?: number;
+    readonly taskMaxCalls?: number;
     readonly addDirs?: readonly string[];
     readonly permissionMode?:
       | "default"
@@ -1456,6 +1612,12 @@ export class AgenCDaemonAgentManager {
       ...(params.model !== undefined ? { model: params.model } : {}),
       ...(params.provider !== undefined ? { provider: params.provider } : {}),
       ...(params.profile !== undefined ? { profile: params.profile } : {}),
+      ...(params.taskTokenBudget !== undefined
+        ? { taskTokenBudget: params.taskTokenBudget }
+        : {}),
+      ...(params.taskMaxCalls !== undefined
+        ? { taskMaxCalls: params.taskMaxCalls }
+        : {}),
       ...(params.configPath !== undefined
         ? { configPath: params.configPath }
         : {}),
@@ -1540,10 +1702,11 @@ export class AgenCDaemonAgentManager {
     });
     if (inserted?.runtimeAvailable === true) {
       try {
-        for (const sessionId of inserted.sessionIds) {
+        const eventSessionId = agentEventSessionId(inserted);
+        if (eventSessionId !== undefined) {
           await this.#runner?.attachAgentSessionEvents?.(inserted.agentId, {
-            sessionId,
-            emit: (event) => this.#broadcastSessionEvent?.(sessionId, event),
+            sessionId: eventSessionId,
+            emit: (event) => this.#broadcastSessionEvent?.(eventSessionId, event),
           });
         }
       } catch (error) {
@@ -1711,6 +1874,12 @@ export class AgenCDaemonAgentManager {
         "INVALID_ARGUMENT",
         `daemon session ${session.sessionId} has no valid runtime-options authority`,
       );
+    }
+    if (params.oneShotOutput !== true) {
+      promoteOneShotRun(target.agentId);
+      if (runtimeOptions.relaxedOneShot !== undefined) {
+        runtimeOptions = Object.freeze({ ...runtimeOptions, relaxedOneShot: false });
+      }
     }
     // A daemon restart restores the records of a run whose runtime it could
     // not bring back, for example a provider whose credential only the client
@@ -1929,7 +2098,9 @@ export class AgenCDaemonAgentManager {
     const reason = normalizeNonEmpty(params.reason) ?? "agent.stop";
     const pending = this.#agentStopTasks.get(agentId);
     if (pending !== undefined) return pending.result;
-    const task = this.#stopAgentOnce(agentId, reason);
+    const task = reason === UNUSED_TUI_PREWARM_STOP_REASON
+      ? this.#stopUnusedTuiPrewarm(agentId, reason)
+      : this.#stopAgentOnce(agentId, reason);
     const operation = { result: task };
     this.#agentStopTasks.set(agentId, operation);
     try {
@@ -1939,6 +2110,60 @@ export class AgenCDaemonAgentManager {
         this.#agentStopTasks.delete(agentId);
       }
     }
+  }
+
+  /**
+   * Stop a session the TUI created while its user typed and then never used,
+   * and archive its canonical thread when the thread holds no input: an
+   * untouched TUI leaves no session to list, resume or continue. A daemon
+   * that restarted without restoring the agent still archives the thread.
+   */
+  async #stopUnusedTuiPrewarm(
+    agentId: string,
+    reason: string,
+  ): Promise<AgentStopResult> {
+    let stopped: AgentStopResult | undefined;
+    let notFound: unknown;
+    try {
+      stopped = await this.#stopAgentOnce(agentId, reason);
+    } catch (error) {
+      if (
+        !(error instanceof AgenCDaemonAgentLifecycleError) ||
+        error.code !== "AGENT_NOT_FOUND"
+      ) {
+        throw error;
+      }
+      notFound = error;
+    }
+    const archived = this.#archiveUntouchedThread(agentId);
+    if (stopped !== undefined) return stopped;
+    if (archived) return { agentId, stopped: false };
+    throw notFound;
+  }
+
+  /** Archive a root thread whose canonical rollout records no input. */
+  #archiveUntouchedThread(threadId: string): boolean {
+    const store = this.#threadStore;
+    if (store === undefined) return false;
+    let thread: StoredThread;
+    try {
+      thread = store.readThread({
+        threadId,
+        includeArchived: false,
+        includeHistory: false,
+      });
+    } catch (error) {
+      if (error instanceof ThreadNotFoundError) return false;
+      throw error;
+    }
+    if (
+      thread.rolloutPath === undefined ||
+      !canonicalRolloutHoldsNoInput(thread.rolloutPath)
+    ) {
+      return false;
+    }
+    store.archiveThread({ threadId });
+    return true;
   }
 
   async #stopAgentOnce(agentId: string, reason: string): Promise<AgentStopResult> {
@@ -2436,6 +2661,9 @@ export class AgenCDaemonAgentManager {
         agentId: agent.agentId,
         sessionIds: [...agent.sessionIds],
         route: snapshotRouteForAgent(agent),
+        retainedRunStatus: isRecoveredRuntimeUnavailable(agent)
+          ? recoveredRunStatus(agent)
+          : undefined,
       }));
     });
     const failures: Array<{
@@ -2456,8 +2684,20 @@ export class AgenCDaemonAgentManager {
       const suspendRunner =
         this.#runner?.suspendIdleAgentForDaemonShutdown?.bind(this.#runner);
       let stopFailed = false;
-      let runStatus: "suspended" | undefined;
+      let runStatus: RecoverableRunStatus | undefined;
       if (
+        options.disposition === "suspend_idle" &&
+        target.retainedRunStatus !== undefined
+      ) {
+        // Restored at startup without a runtime and never resumed since:
+        // nothing ran in this daemon and the journal still holds what
+        // recovery found, so the run keeps that status. Recording it as
+        // stopped kept the next start from restoring it, and a later explicit
+        // resume then lacked the session's recorded runtime options. On
+        // Windows that dropped the sandbox choice, and the chat could not be
+        // reopened.
+        runStatus = target.retainedRunStatus;
+      } else if (
         options.disposition === "suspend_idle" &&
         suspendRunner !== undefined
       ) {
@@ -2673,6 +2913,14 @@ export class AgenCDaemonAgentManager {
       throw new AgenCDaemonAgentLifecycleError(
         "INVALID_ARGUMENT",
         "allowAllToolsForSession requires session approval scope",
+      );
+    }
+    // "Allow all tools" is a switch to bypassPermissions; a frozen session
+    // never gets one, however the approval arrives.
+    if (allowAllToolsForSession && this.#frozenSessionMode(agentId) !== undefined) {
+      throw new AgenCDaemonAgentLifecycleError(
+        "INVALID_ARGUMENT",
+        "allowAllToolsForSession is refused: this session's permission mode is frozen by its toolPolicy",
       );
     }
     if (
@@ -2936,28 +3184,41 @@ export class AgenCDaemonAgentManager {
         `AgenC daemon session has no working directory: ${params.sessionId}`,
       );
     }
-    // Clients address the daemon session (`session_...`), but the durable
-    // effect rows and the live runtime session belong to the agent's
-    // conversation (`conv-...`). The live runner resolves only its own
-    // conversation, so review against that id. Injected runners without a
-    // live journal keep the legacy daemon-session keying.
-    const reviewSessionId =
-      this.#runner?.resolveLiveEffectReview !== undefined
-        ? session.agentId
-        : params.sessionId;
+    // The attached daemon session authorizes its canonical conversation and
+    // durable spawn descendants. Never infer authority from a supplied id.
+    const reviewSessionIds = this.#runner?.effectReviewSessionIds?.(session.agentId) ?? [
+      this.#runner?.resolveLiveEffectReview !== undefined ? session.agentId : params.sessionId,
+    ];
+    if (params.effectSessionId !== undefined && !reviewSessionIds.includes(params.effectSessionId)) {
+      throw new AgenCDaemonAgentLifecycleError("INVALID_ARGUMENT",
+        `Session ${params.effectSessionId} is not owned by parent ${params.sessionId}; attach to its owning session to review it`);
+    }
+    const selectedIds = params.effectSessionId === undefined ? reviewSessionIds : [params.effectSessionId];
     const driver = openStateDatabases({ cwd: session.cwd, agencHome: this.#agencHome });
     try {
-      const candidates =
-        params.toolCallId !== undefined
-          ? [
-              {
-                sessionId: reviewSessionId,
-                toolCallId: params.toolCallId,
-                toolName: "",
-                startedAt: "",
-              },
-            ]
-          : [...listUnresolvedUnknownOutcomeEffects(driver, reviewSessionId)];
+      const durableEffects = new StateRunDurabilityRepository(driver);
+      const pending = selectedIds.flatMap(id => [...listUnresolvedUnknownOutcomeEffects(driver, id)]);
+      const candidates = params.toolCallId === undefined ? pending : selectedIds.flatMap(id => {
+        const effect = durableEffects.getEffectBySessionCall(id, params.toolCallId!);
+        if (params.attempt !== undefined && effect?.runId !== params.attempt.runId) return [];
+        const legacy = pending.find(candidate => candidate.sessionId === id && candidate.toolCallId === params.toolCallId);
+        return effect === undefined && legacy === undefined ? [] : [{ sessionId: id,
+          toolCallId: params.toolCallId!, toolName: effect?.toolName ?? legacy?.toolName ?? "", startedAt: effect?.intentAt ?? legacy?.startedAt ?? "" }];
+      });
+      if (params.toolCallId !== undefined && candidates.length > 1) {
+        throw new AgenCDaemonAgentLifecycleError("INVALID_ARGUMENT",
+          `Tool call ${params.toolCallId} has multiple owning sessions. Review one at a time from this parent: ` +
+          candidates.map(effect => `/resolve ${effect.toolCallId} <confirmed_committed|confirmed_no_effect|remains_unknown> --session ${effect.sessionId}`).join("; "));
+      }
+      // Keep exact-attempt stale checks on the canonical owner even if the
+      // requested record disappeared. They must not silently turn into no-ops.
+      if (params.toolCallId !== undefined && candidates.length === 0) {
+        candidates.push({ sessionId: params.effectSessionId ?? reviewSessionIds[0]!,
+          toolCallId: params.toolCallId, toolName: "", startedAt: "" });
+      }
+      const reviewSessionId = candidates[0]?.sessionId ?? reviewSessionIds[0]!;
+      const remainingCount = () => reviewSessionIds.reduce((count, id) =>
+        count + listUnresolvedUnknownOutcomeEffects(driver, id).length, 0);
       const resolved: SessionResolveToolCallResult["resolved"][number][] = [];
 
       if (!isEvidenceToolCallResolution(params)) {
@@ -2968,7 +3229,7 @@ export class AgenCDaemonAgentManager {
           // v1/v2 effect stays pending until an evidence-bearing request arrives.
           if (
             durableEffects.getEffectBySessionCall(
-              reviewSessionId,
+              effect.sessionId,
               effect.toolCallId,
             ) !== undefined
           ) {
@@ -2976,7 +3237,7 @@ export class AgenCDaemonAgentManager {
           }
           if (
             resolveUnknownOutcomeEffect(driver, {
-              sessionId: reviewSessionId,
+              sessionId: effect.sessionId,
               toolCallId: effect.toolCallId,
             })
           ) {
@@ -2989,16 +3250,13 @@ export class AgenCDaemonAgentManager {
         return {
           sessionId: params.sessionId,
           resolved,
-          remaining: listUnresolvedUnknownOutcomeEffects(
-            driver,
-            reviewSessionId,
-          ).length,
+          remaining: remainingCount(),
         };
       }
 
       const reviewedAt = new Date().toISOString();
       const reviewedBy = params.reviewer?.trim() || "tui_operator";
-      const resolution = createOperatorEffectReviewResolution({
+      const operatorResolution = createOperatorEffectReviewResolution({
         disposition: params.disposition,
         actorId: reviewedBy,
         ...(isOperatorAttestation(params)
@@ -3015,19 +3273,52 @@ export class AgenCDaemonAgentManager {
             }),
         reviewedAt,
       });
+      // A live conversation's "keep blocked" choice is a pending review.
+      // Job-level abandonment retains its existing terminal semantics.
+      const { domainAction: _domainAction, ...pendingResolution } = operatorResolution;
+      const resolution = params.disposition === "remains_unknown"
+        ? { ...pendingResolution, workflowStatus: "pending" as const }
+        : operatorResolution;
       for (const effect of candidates) {
         const reviewOptions = {
           sessionId: reviewSessionId,
           toolCallId: effect.toolCallId,
           resolution,
+          ...(params.attempt !== undefined
+            ? {
+                expectedAttempt: {
+                  runId: params.attempt.runId,
+                  stepId: params.attempt.stepId,
+                  unknownEventId: params.attempt.unknownEventId,
+                  unknownSequence: params.attempt.unknownSequence,
+                },
+              }
+            : {}),
         } as const;
-        const outcome =
-          this.#runner?.resolveLiveEffectReview !== undefined
-            ? await this.#runner.resolveLiveEffectReview(
-                session.agentId,
-                reviewOptions,
-              )
-            : resolveDurableEffectReview(driver, reviewOptions);
+        let outcome: ResolveDurableEffectReviewResult;
+        try {
+          outcome =
+            this.#runner?.resolveLiveEffectReview !== undefined
+              ? await this.#runner.resolveLiveEffectReview(
+                  session.agentId,
+                  reviewOptions,
+                )
+              : resolveDurableEffectReview(driver, reviewOptions);
+        } catch (error) {
+          // The request was made for a record that no longer matches:
+          // a newer attempt shares the call id, or the attempt already
+          // carries a different review. Nothing was appended.
+          if (
+            error instanceof EffectReviewStaleError ||
+            (error instanceof Error && error.name === "EffectReviewStaleError")
+          ) {
+            throw new AgenCDaemonAgentLifecycleError(
+              "EFFECT_REVIEW_STALE",
+              error.message,
+            );
+          }
+          throw error;
+        }
         if (outcome.kind === "resolved") {
           resolved.push({
             toolCallId: effect.toolCallId,
@@ -3040,10 +3331,7 @@ export class AgenCDaemonAgentManager {
           });
         }
       }
-      const remaining = listUnresolvedUnknownOutcomeEffects(
-        driver,
-        reviewSessionId,
-      ).length;
+      const remaining = remainingCount();
       return { sessionId: params.sessionId, resolved, remaining };
     } finally {
       driver.close();
@@ -3205,6 +3493,7 @@ export class AgenCDaemonAgentManager {
         ? { serverName: params.serverName }
         : {}),
       response: params.response,
+      ...(params.requestEventId !== undefined ? { requestEventId: params.requestEventId } : {}),
     });
     if (!resolved) {
       throw new AgenCDaemonAgentLifecycleError(
@@ -3213,6 +3502,27 @@ export class AgenCDaemonAgentManager {
       );
     }
     return { requestId: params.requestId, resolved };
+  }
+
+  async pendingElicitations(
+    params: ElicitationPendingParams,
+  ): Promise<ElicitationPendingResult> {
+    const agentId = await this.#resolveActiveAgentIdForSession(
+      params.sessionId,
+      { allowElicitationResponse: true },
+    );
+    const snapshot = await this.#runner!.pendingElicitations?.(agentId);
+    if (snapshot === undefined || snapshot === null) {
+      throw new AgenCDaemonAgentLifecycleError(
+        "AGENT_NOT_FOUND",
+        `AgenC daemon session has no live runtime: ${params.sessionId}`,
+      );
+    }
+    return {
+      sessionId: params.sessionId,
+      asOfSequence: snapshot.asOfSequence,
+      pending: snapshot.pending,
+    };
   }
 
   async clearSessionHistory(
@@ -3405,6 +3715,38 @@ export class AgenCDaemonAgentManager {
       { allowMcpDisableServer: true },
     );
     const result = await this.#runner.disableMcpServer(agentId, {
+      sessionId: params.sessionId,
+      serverName: params.serverName,
+    });
+    return {
+      sessionId: params.sessionId,
+      serverName: result.serverName,
+      success: result.success,
+      toolCount: result.toolCount,
+      ...(result.error !== undefined ? { error: result.error } : {}),
+    };
+  }
+
+  async removeMcpServerOnSession(
+    params: SessionMcpServerByNameParams,
+  ): Promise<SessionMcpServerMutationResult> {
+    if (this.#sessionManager === undefined) {
+      throw new AgenCDaemonAgentLifecycleError(
+        "INVALID_ARGUMENT",
+        "session.mcp.removeServer requires a daemon session manager",
+      );
+    }
+    if (this.#runner?.removeMcpServer === undefined) {
+      throw new AgenCDaemonAgentLifecycleError(
+        "BACKGROUND_RUNNER_UNAVAILABLE",
+        "session.mcp.removeServer requires a background runner",
+      );
+    }
+    const agentId = await this.#resolveActiveAgentIdForSession(
+      params.sessionId,
+      { allowMcpRemoveServer: true },
+    );
+    const result = await this.#runner.removeMcpServer(agentId, {
       sessionId: params.sessionId,
       serverName: params.serverName,
     });
@@ -3828,6 +4170,7 @@ export class AgenCDaemonAgentManager {
     return await this.#runner.previewFileRewind(agentId, {
       sessionId: params.sessionId,
       messageOrdinal: params.messageOrdinal,
+      ...(params.userMessageId !== undefined ? { userMessageId: params.userMessageId } : {}),
     });
   }
 
@@ -3853,7 +4196,21 @@ export class AgenCDaemonAgentManager {
     return await this.#runner.rewindFilesToMessage(agentId, {
       sessionId: params.sessionId,
       messageOrdinal: params.messageOrdinal,
+      ...(params.userMessageId !== undefined ? { userMessageId: params.userMessageId } : {}),
     });
+  }
+
+  async setSessionProviderKey(
+    params: SessionSetProviderKeyParams,
+  ): Promise<{ readonly sessionId: string }> {
+    if (this.#runner?.setAgentProviderKey === undefined) {
+      throw new AgenCDaemonAgentLifecycleError(
+        "BACKGROUND_RUNNER_UNAVAILABLE", "Session key replacement is unavailable.",
+      );
+    }
+    const agentId = await this.#resolveActiveAgentIdForSession(params.sessionId, { allowSetProviderKey: true });
+    await this.#runner.setAgentProviderKey(agentId, { provider: params.provider, apiKey: params.apiKey });
+    return { sessionId: params.sessionId };
   }
 
   async setSessionModel(
@@ -3909,6 +4266,17 @@ export class AgenCDaemonAgentManager {
       params.sessionId,
       { allowSetPermissionMode: true },
     );
+    const frozenCeiling = this.#frozenSessionMode(agentId);
+    if (
+      frozenCeiling !== undefined &&
+      isPermissionMode(params.mode) &&
+      isWiderPermissionMode(params.mode, frozenCeiling)
+    ) {
+      throw new AgenCDaemonAgentLifecycleError(
+        "INVALID_ARGUMENT",
+        frozenPermissionModeMessage(params.mode, frozenCeiling),
+      );
+    }
     const result = await this.#runner.setAgentPermissionMode(agentId, {
       sessionId: params.sessionId,
       mode: params.mode,
@@ -3946,6 +4314,16 @@ export class AgenCDaemonAgentManager {
       params.sessionId,
       { allowMutatePermissionRule: true },
     );
+    if (
+      this.#frozenSessionMode(agentId) !== undefined &&
+      !permissionRuleMutationNarrows(params.operation, params.behavior)
+    ) {
+      throw new AgenCDaemonAgentLifecycleError(
+        "INVALID_ARGUMENT",
+        "session.permissions.mutateRule is refused: this session's permission mode is frozen by its toolPolicy, " +
+          "so rules may only narrow access (add deny or ask, remove allow)",
+      );
+    }
     const result = await this.#runner.mutateAgentPermissionRule(agentId, {
       sessionId: params.sessionId,
       operation: params.operation,
@@ -4049,23 +4427,31 @@ export class AgenCDaemonAgentManager {
     );
     const result = await this.#runner.applyAgentConfig(agentId, {
       sessionId: params.sessionId,
+      ...(params.taskBudgetLevel !== undefined ? { taskBudgetLevel: params.taskBudgetLevel } : {}),
+      ...(params.taskTokenBudget !== undefined ? { taskTokenBudget: params.taskTokenBudget } : {}),
       ...(params.reasoningEffort !== undefined ? { reasoningEffort: params.reasoningEffort } : {}),
+      ...(params.modelVerbosity !== undefined ? { modelVerbosity: params.modelVerbosity } : {}),
       ...(params.profile !== undefined ? { profile: params.profile } : {}),
       ...(params.reload !== undefined ? { reload: params.reload } : {}),
     });
     return {
       sessionId: params.sessionId,
       applied: result.applied,
+      ...(result.taskTokenBudget !== undefined ? { taskTokenBudget: result.taskTokenBudget } : {}),
       ...(result.provider === undefined ? {} : { provider: result.provider }),
       ...(result.model === undefined ? {} : { model: result.model }),
       ...(result.runtimeSettingsEventId === undefined
         ? {}
         : { runtimeSettingsEventId: result.runtimeSettingsEventId }),
+      ...(result.modelVerbosity !== undefined ? { modelVerbosity: result.modelVerbosity } : {}),
       summary: result.summary,
     };
   }
 
   async streamAgentMessage(params: {
+    readonly exactOutput?: boolean;
+    /** Settings of the skill the user started this turn with. */
+    readonly skillInvocation?: MessageSkillInvocation;
     readonly sessionId: string;
     readonly content: MessageContent;
     readonly messageId: string;
@@ -4073,6 +4459,7 @@ export class AgenCDaemonAgentManager {
     readonly acceptedAt: string;
     readonly ifBusy?: "reject";
     readonly displayUserMessage?: string | null;
+    readonly userPromptText?: string;
     readonly methodName?: "message.send" | "message.stream";
     /** Set only by authenticated daemon ingress, never by RPC payload metadata. */
     readonly localMcpAccess?: boolean;
@@ -4138,7 +4525,12 @@ export class AgenCDaemonAgentManager {
         sessionId: params.sessionId,
         content: params.content,
         originalContent: params.content,
+        ...(params.exactOutput !== undefined ? { exactOutput: params.exactOutput } : {}),
+        ...(params.skillInvocation !== undefined
+          ? { skillInvocation: params.skillInvocation }
+          : {}),
         ...(params.localMcpAccess !== undefined ? { localMcpAccess: params.localMcpAccess } : {}),
+        ...(params.userPromptText !== undefined ? { userPromptText: params.userPromptText } : {}),
         ...(params.displayUserMessage !== undefined
           ? { displayUserMessage: params.displayUserMessage }
           : {}),
@@ -4281,8 +4673,10 @@ export class AgenCDaemonAgentManager {
       readonly allowMcpReconnectServer?: boolean;
       readonly allowMcpEnableServer?: boolean;
       readonly allowMcpDisableServer?: boolean;
+      readonly allowMcpRemoveServer?: boolean;
       readonly allowSnapshot?: boolean;
       readonly allowProcessControl?: boolean;
+      readonly allowSetProviderKey?: boolean;
       readonly allowSetModel?: boolean;
       readonly allowSetPermissionMode?: boolean;
       readonly allowMutatePermissionRule?: boolean;
@@ -4340,12 +4734,17 @@ export class AgenCDaemonAgentManager {
     const hasMcpDisableServerRunner =
       options.allowMcpDisableServer === true &&
       this.#runner?.disableMcpServer !== undefined;
+    const hasMcpRemoveServerRunner =
+      options.allowMcpRemoveServer === true &&
+      this.#runner?.removeMcpServer !== undefined;
     const hasSnapshotRunner =
       options.allowSnapshot === true &&
       this.#runner?.snapshotAgentSession !== undefined;
     const hasProcessControlRunner = options.allowProcessControl === true &&
       (this.#runner?.listAgentSessionProcesses !== undefined ||
         this.#runner?.stopAgentSessionProcess !== undefined);
+    const hasSetProviderKeyRunner = options.allowSetProviderKey === true &&
+      this.#runner?.setAgentProviderKey !== undefined;
     const hasSetModelRunner =
       options.allowSetModel === true &&
       this.#runner?.setAgentModel !== undefined;
@@ -4392,8 +4791,10 @@ export class AgenCDaemonAgentManager {
       !hasMcpReconnectServerRunner &&
       !hasMcpEnableServerRunner &&
       !hasMcpDisableServerRunner &&
+      !hasMcpRemoveServerRunner &&
       !hasSnapshotRunner &&
       !hasProcessControlRunner &&
+      !hasSetProviderKeyRunner &&
       !hasSetModelRunner &&
       !hasSetPermissionModeRunner &&
       !hasMutatePermissionRuleRunner &&
@@ -4503,6 +4904,55 @@ export class AgenCDaemonAgentManager {
       }
     });
     return agentId;
+  }
+
+  /**
+   * The permission-mode ceiling of an agent whose toolPolicy freezes its mode,
+   * or undefined when its mode is not frozen. A frozen agent with no recorded
+   * ceiling is held to `plan`, the narrowest mode.
+   */
+  #frozenSessionMode(agentId: string): PermissionMode | undefined {
+    const metadata = this.#state.peek((state) => state.agents.get(agentId)?.metadata);
+    if (sessionToolPolicyFromMetadata(metadata)?.frozenPermissionMode !== true) {
+      return undefined;
+    }
+    return retainedToolPolicyModeCeiling(metadata) ?? "plan";
+  }
+
+  /**
+   * The tool policy of the session (or agent) `ownerId` names, if it has one.
+   * Read-only and best effort: an unknown id has no policy to report.
+   */
+  /**
+   * Every session id of the agent that owns `ownerId` (an agent id or one of
+   * its session ids). It only widens where an attachment is looked for; the
+   * attachment itself is the authority.
+   */
+  peekOwnerSessionIds(ownerId: string): readonly string[] {
+    return this.#state.peek((state) => {
+      const agent =
+        state.agents.get(ownerId) ??
+        [...state.agents.values()].find((candidate) => candidate.sessionIds.includes(ownerId));
+      return agent === undefined ? [] : [...agent.sessionIds];
+    });
+  }
+
+  /** The id of the agent that owns `ownerId` (an agent id or one of its session ids). */
+  peekOwnerAgentId(ownerId: string): string | undefined {
+    return this.#state.peek((state) => {
+      if (state.agents.has(ownerId)) return ownerId;
+      for (const [agentId, candidate] of state.agents) if (candidate.sessionIds.includes(ownerId)) return agentId;
+      return undefined;
+    });
+  }
+
+  getSessionToolPolicy(ownerId: string): SessionToolPolicy | undefined {
+    return this.#state.peek((state) => {
+      const agent =
+        state.agents.get(ownerId) ??
+        [...state.agents.values()].find((candidate) => candidate.sessionIds.includes(ownerId));
+      return sessionToolPolicyFromMetadata(agent?.metadata);
+    });
   }
 
   async #resolvePermissionOwner(
@@ -4758,6 +5208,62 @@ function metadataString(
     : undefined;
 }
 
+/**
+ * The policy a created or resumed session runs under. A resume keeps the
+ * policy the session was created with; naming one again must match it exactly
+ * (it cannot swap or widen), and naming one for a session that had none
+ * restricts it from now on. A malformed stored policy refuses the create.
+ */
+/** @internal Exported for hermetic regression coverage of the resume rules. */
+export function resolveCreateToolPolicy(
+  requested: SessionToolPolicy | undefined,
+  retainedMetadata: JsonObject | undefined,
+): SessionToolPolicy | undefined {
+  let retained: SessionToolPolicy | undefined;
+  try {
+    retained = sessionToolPolicyFromMetadata(retainedMetadata);
+  } catch (error) {
+    throw new AgenCDaemonAgentLifecycleError(
+      "INVALID_ARGUMENT",
+      `agent.create retained ${error instanceof Error ? error.message : "toolPolicy is invalid"}`,
+    );
+  }
+  if (requested === undefined) return retained;
+  if (retained !== undefined && !sameSessionToolPolicy(requested, retained)) {
+    throw new AgenCDaemonAgentLifecycleError(
+      "INVALID_ARGUMENT",
+      "agent.create toolPolicy differs from the policy this session was created with",
+    );
+  }
+  return retained ?? requested;
+}
+
+function toolPolicyToMetadata(policy: SessionToolPolicy): JsonObject {
+  return {
+    enabledTools: [...policy.enabledTools],
+    ...(policy.frozenPermissionMode !== undefined
+      ? { frozenPermissionMode: policy.frozenPermissionMode }
+      : {}),
+    ...(policy.deferMcpTools !== undefined
+      ? { deferMcpTools: policy.deferMcpTools }
+      : {}),
+    ...(policy.noFsWriteTools !== undefined
+      ? { noFsWriteTools: [...policy.noFsWriteTools] }
+      : {}),
+  };
+}
+
+/**
+ * Whether a session rule mutation can only keep or narrow access. Adding an
+ * allow rule, or removing a deny or ask rule, may widen it.
+ */
+function permissionRuleMutationNarrows(
+  operation: string,
+  behavior: string,
+): boolean {
+  return operation === "add" ? behavior !== "allow" : behavior === "allow";
+}
+
 function metadataStringList(
   metadata: JsonObject | undefined,
   key: string,
@@ -4808,6 +5314,8 @@ interface ResumeSourceProof {
   readonly runtimeSettings?: RunRuntimeSettingsSnapshot;
   readonly runtimeSettingsEventId?: string;
   readonly legacyPermissionMode?: "plan";
+  readonly lightMode?: boolean;
+  readonly reviewedRollbackBranch?: boolean;
 }
 
 function interactivePermissionModeFromRuntimeSettings(
@@ -5224,11 +5732,14 @@ function assertAuthoritativeResumeSource(params: {
     }
     const explicitlyTopLevel =
       meta.originator === "agenc-cli" && meta.source === "interactive-root";
+    const reviewedRollbackTopLevel =
+      meta.source === "interactive-root-reviewed-rollback" &&
+      /^c2-reviewed-rollback:[a-f0-9]{64}$/u.test(meta.originator);
     const retainedLegacyTopLevel =
       meta.originator === "agenc-cli" &&
       meta.source === undefined &&
       params.allowLegacyRetainedRoot;
-    if (!explicitlyTopLevel && !retainedLegacyTopLevel) {
+    if (!explicitlyTopLevel && !retainedLegacyTopLevel && !reviewedRollbackTopLevel) {
       fail(
         "agent.create resume rollout is not a top-level interactive session",
       );
@@ -5264,6 +5775,8 @@ function assertAuthoritativeResumeSource(params: {
       ...(canonical.terminalStatus !== undefined
         ? { terminalStatus: canonical.terminalStatus }
         : {}),
+      ...(meta.lightMode !== undefined ? { lightMode: meta.lightMode } : {}),
+      ...(reviewedRollbackTopLevel ? { reviewedRollbackBranch: true } : {}),
       ...(meta.model !== undefined ? { model: meta.model } : {}),
       ...(meta.modelProvider !== undefined
         ? { provider: meta.modelProvider }
@@ -5731,7 +6244,7 @@ function inactiveAgentMessage(
   }
   return (
     `AgenC daemon agent ${agentId} is no longer running (status: ${agent.status}). ` +
-    `Its run has ended and cannot accept new input — start a new session to continue. ` +
+    `Its run has ended and cannot accept new input. Start a new session to continue. ` +
     `Run \`agenc run status ${agentId}\` for why it ended.`
   );
 }
@@ -5744,8 +6257,35 @@ export function inactiveAgentMessageForTest(
   return inactiveAgentMessage(agentId, agent as MutableAgent | undefined);
 }
 
+function recordedSessionEnvironment(
+  overrides: Readonly<Record<string, string>> | undefined,
+): JsonObject {
+  const { values, withheldKeys } = captureRecoverableSessionEnvironment(overrides);
+  return { values: { ...values }, withheldKeys: [...withheldKeys] };
+}
+
 function isRecoveredRuntimeUnavailable(agent: MutableAgent): boolean {
   return agent.recovered === true && agent.runtimeAvailable !== true;
+}
+
+type RecoverableRunStatus = AgentRunRecoveryStatus;
+
+/**
+ * The durable run status startup recovery found for an agent it restored
+ * (`metadata.recovery.runStatus`), when it is one recovery restores again.
+ */
+function recoveredRunStatus(
+  agent: MutableAgent,
+): RecoverableRunStatus | undefined {
+  const recovery = agent.metadata?.recovery;
+  if (typeof recovery !== "object" || recovery === null || Array.isArray(recovery)) {
+    return undefined;
+  }
+  const status = (recovery as JsonObject).runStatus;
+  return typeof status === "string" &&
+    (RECOVERABLE_AGENT_RUN_STATUSES as readonly string[]).includes(status)
+    ? (status as RecoverableRunStatus)
+    : undefined;
 }
 
 /**
@@ -5847,9 +6387,22 @@ function threadSourceToJson(source: ThreadSource): JsonValue {
   return typeof source === "string" ? source : (source as JsonObject);
 }
 
+/**
+ * The one session that receives an agent's runtime events. The runner keeps a
+ * single event binding per agent, and the first attachment also takes every
+ * event the runtime buffered before it (a resumed turn can finish before its
+ * session is attached). A resume adds its new session after the ones a restart
+ * restored, so only the newest is bound: binding the others first handed them
+ * the buffered batch, and clients following the newest never saw it.
+ */
+function agentEventSessionId(agent: { readonly sessionIds: readonly string[] }): string | undefined {
+  return agent.sessionIds.at(-1);
+}
+
 function toAgentCreateResult(agent: MutableAgent): AgentCreateResult {
   const summary = toAgentSummary(agent);
-  const sessionId = agent.sessionIds[0];
+  // Clients follow the session agent.create names: the one bound to events.
+  const sessionId = agentEventSessionId(agent);
   return {
     ...summary,
     ...(sessionId !== undefined ? { sessionId } : {}),
@@ -6269,7 +6822,12 @@ function transcriptMessagesFromRolloutItems(
     }
   }
   const messages: { role: string; text: string }[] = [];
-  const push = (role: string, text: string): void => {
+  const push = (role: string, rawText: string): void => {
+    // A user-role history item can be a prompt wrapped in <system-reminder>
+    // or a runtime-written message; show the user's own words only.
+    const text = role === "user" && hasRuntimeHistoryWrapper(rawText)
+      ? userFacingHistoryText(rawText)
+      : rawText;
     if ((role === "user" || role === "assistant") && text.length > 0) {
       messages.push({ role, text });
     }

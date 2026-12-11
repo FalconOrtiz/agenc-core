@@ -1,11 +1,10 @@
+import { defaultModelForProvider } from "../config/resolve-model.js";
+import { assertModelCatalogSelection, openRouterSelectionNotice, retiredModelNotice } from "../llm/model-catalog-selection.js";
 import { resolve as resolvePath } from "node:path";
 
+import { ModelMetadataResolver, type ModelMetadataResolverOptions } from "../llm/model-metadata.js";
+import { veniceDefaultModel } from "../llm/registry/venice-models.js";
 import type { ProviderName } from "../llm/provider.js";
-import {
-  isUserAddressablePermissionMode,
-  USER_ADDRESSABLE_PERMISSION_MODES,
-  type PermissionMode,
-} from "../permissions/types.js";
 import {
   resolveProviderModelLayer,
   resolveProviderSlugOrThrow,
@@ -13,43 +12,19 @@ import {
 import { resolveProfileName } from "../config/env.js";
 import type { AgenCConfig } from "../config/schema.js";
 import { tokenizeCliOptionRegion } from "./cli-option-region.js";
-import { extractFlagValue, extractFlagValues } from "./route.js";
+import { extractFlagValue } from "./route.js";
 import {
   parseDeadlineFlag,
   parseDeadlineReserveFlag,
   resolveDeadlineReserveMs,
 } from "../session/run-deadline.js";
 import {
-  assertNoRetiredStartupFlags,
-  AUTONOMOUS_FLAG,
-  BYPASS_APPROVALS_FLAG,
-  DANGEROUS_BYPASS_FLAG,
-} from "./startup-flags.js";
-import {
   isModelAllowed,
   ModelNotAllowedError,
 } from "../utils/model/modelAllowlist.js";
-import {
-  validateAndDedupeAdditionalWorkingDirectoryInputs,
-} from "../contracts/additional-working-directories.js";
-
-export interface StartupCliFlags {
-  readonly provider?: string;
-  readonly model?: string;
-  readonly profile?: string;
-  readonly configPath?: string;
-  readonly addDirs?: readonly string[];
-  readonly permissionMode?: PermissionMode;
-  readonly dangerouslyBypassApprovalsAndSandbox?: boolean;
-  /**
-   * `--bypass-approvals`: approvals off, sandbox kept. Also sets
-   * `permissionMode` to `bypassPermissions` so every consumer of the startup
-   * mode sees the same thing `--permission-mode bypassPermissions` would give.
-   */
-  readonly bypassApprovals?: boolean;
-  readonly autonomousMode?: boolean;
-  readonly simpleMode?: boolean;
-}
+import { queueTuiStartupNotice } from "../tui/startup-notices.js";
+import type { StartupCliFlags } from "./startup-cli-flags.js";
+export { readStartupCliFlags, type StartupCliFlags } from "./startup-cli-flags.js";
 
 /**
  * `--deadline` / `--deadline-reserve` for a print-mode run (#2503), resolved
@@ -81,80 +56,6 @@ export interface StartupSelection {
   readonly model: string;
 }
 
-export function readStartupCliFlags(
-  argv: readonly string[],
-): StartupCliFlags {
-  const userArgv = argv.slice(2);
-  const { optionArgs } = tokenizeCliOptionRegion(userArgv);
-  assertNoRetiredStartupFlags(optionArgs);
-  const provider = extractFlagValue(optionArgs, "--provider") ?? undefined;
-  const model = extractFlagValue(optionArgs, "--model") ?? undefined;
-  const profile = extractFlagValue(optionArgs, "--profile") ?? undefined;
-  const configPath = extractFlagValue(optionArgs, "--config") ?? undefined;
-  const addDirs = validateAndDedupeAdditionalWorkingDirectoryInputs(
-    extractFlagValues(optionArgs, "--add-dir"),
-    "agenc --add-dir",
-  );
-  const rawPermissionMode =
-    extractFlagValue(optionArgs, "--permission-mode") ?? undefined;
-  // Distinguish "flag absent" from "flag present but invalid". An invalid
-  // value must not be silently coerced to `undefined` (which would boot in
-  // DEFAULT mode — a silent failure toward a LESS restrictive session). Throw
-  // a helpful error mirroring provider validation and `/permissions mode`,
-  // surfacing as a clean error + non-zero exit at the CLI entrypoint.
-  const explicitPermissionMode = resolvePermissionModeOrThrow(rawPermissionMode);
-  const dangerouslyBypassApprovalsAndSandbox =
-    optionArgs.includes(DANGEROUS_BYPASS_FLAG);
-  const bypassApprovals = optionArgs.includes(BYPASS_APPROVALS_FLAG);
-  // `--bypass-approvals` is the approvals-only half of the dangerous flag. It
-  // resolves to the bypassPermissions mode; a different explicit
-  // `--permission-mode` alongside it is a contradiction, not a tie to break
-  // silently toward a less restrictive session.
-  if (
-    bypassApprovals &&
-    explicitPermissionMode !== undefined &&
-    explicitPermissionMode !== "bypassPermissions"
-  ) {
-    throw new Error(
-      `${BYPASS_APPROVALS_FLAG} conflicts with --permission-mode ${explicitPermissionMode}. Pass one of them.`,
-    );
-  }
-  const permissionMode = bypassApprovals
-    ? ("bypassPermissions" as const)
-    : explicitPermissionMode;
-  const autonomousMode = optionArgs.includes(AUTONOMOUS_FLAG);
-  const simpleMode = optionArgs.includes("--bare");
-  return Object.freeze({
-    ...(provider ? { provider } : {}),
-    ...(model ? { model } : {}),
-    ...(profile ? { profile } : {}),
-    ...(configPath ? { configPath } : {}),
-    ...(addDirs.length > 0 ? { addDirs: Object.freeze(addDirs) } : {}),
-    ...(permissionMode ? { permissionMode } : {}),
-    ...(dangerouslyBypassApprovalsAndSandbox
-      ? { dangerouslyBypassApprovalsAndSandbox: true }
-      : {}),
-    ...(bypassApprovals ? { bypassApprovals: true } : {}),
-    ...(autonomousMode ? { autonomousMode: true } : {}),
-    ...(simpleMode ? { simpleMode: true } : {}),
-  });
-}
-
-function resolvePermissionModeOrThrow(
-  raw: string | undefined,
-): PermissionMode | undefined {
-  // Flag absent (or explicitly empty) — keep the default-mode behavior.
-  if (!raw) return undefined;
-  // A user-addressable mode — honor it.
-  if (isUserAddressablePermissionMode(raw)) return raw;
-  // Internal modes and typos are both invalid at the user-facing CLI. Never
-  // recognize a value and then silently discard it: that would boot with a
-  // different permission mode than the operator requested.
-  throw new Error(
-    `unknown permission mode '${raw}'. Expected one of: ${USER_ADDRESSABLE_PERMISSION_MODES.join(", ")}`,
-  );
-}
-
 export interface StartupConfigLayerOptions {
   readonly flagConfigPath?: string;
   readonly profileName?: string;
@@ -171,9 +72,13 @@ export function startupConfigLayerOptions(params: {
   readonly cwd: string;
 }): StartupConfigLayerOptions {
   const hasProviderOrModelOverride =
-    params.cli.provider !== undefined || params.cli.model !== undefined;
+    params.cli.provider !== undefined || params.cli.model !== undefined ||
+    params.cli.taskTokenBudget !== undefined || params.cli.taskMaxCalls !== undefined;
   const cliOverrides = hasProviderOrModelOverride
     ? Object.freeze({
+        ...(params.cli.budgetLevel !== undefined ? { budget_level: params.cli.budgetLevel } : {}),
+        ...(params.cli.taskTokenBudget !== undefined ? { task_token_budget: params.cli.taskTokenBudget } : {}),
+        ...(params.cli.taskMaxCalls !== undefined ? { task_max_calls: params.cli.taskMaxCalls } : {}),
         ...(params.cli.provider !== undefined
           ? { model_provider: params.cli.provider }
           : {}),
@@ -200,6 +105,31 @@ export function resolvedStartupProfileName(
   return cli.profile ?? resolveProfileName(env);
 }
 
+const printedSavedModelNotices = new Set<string>();
+
+/**
+ * Tell the owner of a saved model that its provider has retired it. Startup
+ * resolves the selection more than once in a process (the trust preflight,
+ * then the session), so a notice is given once. It is advice: a catalog row
+ * that cannot be read means no notice, never a start that fails.
+ */
+function noteRetiredSavedModel(provider: ProviderName, model: string, now: Date | undefined): void {
+  let notice: string | undefined;
+  try {
+    notice = retiredModelNotice(provider, model, now);
+  } catch {
+    return;
+  }
+  if (notice === undefined || printedSavedModelNotices.has(notice)) return;
+  printedSavedModelNotices.add(notice);
+  // On stderr of the process that resolves the start. An interactive start
+  // draws the TUI over it, so the TUI is handed the same text to show once
+  // it has mounted. A print run served by a running daemon is resolved in
+  // the daemon: the line goes to the daemon's stderr, not to the caller's.
+  console.warn(notice);
+  queueTuiStartupNotice({ key: `retired-model:${provider}/${model}`, text: notice });
+}
+
 /**
  * Resolve provider/model metadata from an already layered canonical
  * snapshot. Generic provider/model/profile env and CLI selectors are not read
@@ -208,7 +138,15 @@ export function resolvedStartupProfileName(
  */
 export function resolveCanonicalStartupSelection(params: {
   readonly config: AgenCConfig;
+  /** The same scoped provider environment used to create this session. */
+  readonly env: Readonly<Record<string, string | undefined>>;
+  /** Catalog dependencies captured at ingress, never rediscovered from env. */
+  readonly metadata?: Omit<ModelMetadataResolverOptions, "env">;
+  /** A model typed at CLI ingress. Omit for saved, profile, or restored selections. */
+  readonly explicitModel?: string;
   readonly profileName?: string;
+  /** The clock a model's retirement date is read against. Tests pass their own. */
+  readonly now?: Date;
 }): StartupSelection {
   const config = params.config;
   const configuredProvider = config.model_provider?.trim();
@@ -231,6 +169,21 @@ export function resolveCanonicalStartupSelection(params: {
       "canonical startup config must contain a provider/model pair",
     );
   }
+  if (provider === "openrouter" && params.metadata !== undefined) {
+    new ModelMetadataResolver({ ...params.metadata, env: params.env }).readOpenRouterCatalog();
+  }
+  // Saved models may outlive a curated catalog entry or arrive before Core
+  // learns about them. Preserve main's startup behavior for those selections.
+  if (params.explicitModel !== undefined) {
+    assertModelCatalogSelection(config, provider, canonicalModel, params.env, params.now);
+    const note = provider === "openrouter" ? openRouterSelectionNotice(canonicalModel) : undefined;
+    if (note !== undefined) console.warn(note);
+  } else {
+    // A saved model the provider has retired still starts: refusing it here
+    // would leave its owner unable to open AgenC and pick another one. They
+    // are told instead.
+    noteRetiredSavedModel(provider, canonicalModel, params.now);
+  }
   if (!isModelAllowed(provider, canonicalModel, config)) {
     throw new ModelNotAllowedError(canonicalModel);
   }
@@ -251,4 +204,31 @@ export function resolveCanonicalStartupSelection(params: {
     provider,
     model: canonicalModel,
   };
+}
+
+/** Discover only a provider default. Explicit CLI/config model choices stay pinned. */
+export async function resolveDiscoveredStartupDefault(
+  startup: StartupSelection,
+  modelSelectionSource: "explicit" | "provider_default" | undefined,
+  metadata: ModelMetadataResolverOptions,
+): Promise<StartupSelection> {
+  if (startup.provider === "openrouter" && modelSelectionSource === "provider_default" &&
+      !startup.config.providers?.openrouter?.default_model) {
+    const resolver = new ModelMetadataResolver(metadata);
+    resolver.readOpenRouterCatalog();
+    void resolver.discoverOpenRouterModels();
+    const model = defaultModelForProvider("openrouter");
+    if (model !== startup.model) return { ...startup, model, config: { ...startup.config, model } };
+    return startup;
+  }
+  if (startup.provider !== "venice" || startup.config.providers?.venice?.default_model) return startup;
+  if (modelSelectionSource !== "provider_default") return startup;
+  const models = await new ModelMetadataResolver(metadata).discoverVeniceModels(startup.config);
+  const model = veniceDefaultModel(models ?? []);
+  if (!model || model === startup.model) return startup;
+  return resolveCanonicalStartupSelection({
+    config: { ...startup.config, model },
+    env: metadata.env ?? process.env,
+    ...(startup.profileName === undefined ? {} : { profileName: startup.profileName }),
+  });
 }

@@ -15,8 +15,10 @@ import {
   LLMAuthenticationError,
   LLMContextWindowExceededError,
   LLMInvalidResponseError,
+  LLMModelLoadError,
   LLMRequestRebuiltError,
   LLMStreamTruncatedError,
+  LLMStreamRetryDeniedError,
   LLMMessageValidationError,
   LLMManagedAdmissionError,
   LLMManagedUsagePendingError,
@@ -450,6 +452,7 @@ export function isResampleableStreamInterruption(
 
 function isExplicitNonTransientProviderError(err: unknown): boolean {
   return (
+    err instanceof LLMStreamRetryDeniedError ||
     err instanceof LLMFundsError ||
     err instanceof LLMAuthenticationError ||
     err instanceof LLMContextWindowExceededError ||
@@ -458,7 +461,8 @@ function isExplicitNonTransientProviderError(err: unknown): boolean {
     err instanceof LLMManagedUsagePendingError ||
     err instanceof LLMCaptivePortalError ||
     err instanceof LLMCertificateError ||
-    err instanceof LLMInvalidResponseError
+    err instanceof LLMInvalidResponseError ||
+    err instanceof LLMModelLoadError
   );
 }
 
@@ -469,6 +473,7 @@ function isTransientProviderErrorInner(
 ): boolean {
   if (depth > 4) return false;
   if (isExplicitNonTransientProviderError(err)) return false;
+  if (err instanceof Error && isExplicitNonTransientProviderError(err.cause)) return false;
   if (err instanceof LLMStreamTruncatedError) return true;
   if (err instanceof LLMRequestRebuiltError) return true;
   if (err instanceof Error) {

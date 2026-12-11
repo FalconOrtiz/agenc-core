@@ -242,7 +242,7 @@ function printableChar(ch) {
   return ch >= " " && ch !== "\x7f";
 }
 
-export function hasRenderedAssistantReply(rows) {
+export function hasRenderedAssistantReply(rows, { submitted } = {}) {
   const headerRe = /([▮│])\s+AGENC\b/;
   let headerIdx = -1;
   for (let rowIndex = rows.length - 1; rowIndex >= 0; rowIndex -= 1) {
@@ -252,7 +252,7 @@ export function hasRenderedAssistantReply(rows) {
     }
   }
   if (headerIdx === -1) {
-    return hasRenderedCompactAssistantReply(rows);
+    return hasRenderedCompactAssistantReply(rows, submitted);
   }
 
   const headerMatch = headerRe.exec(rows[headerIdx]);
@@ -282,17 +282,31 @@ export function hasRenderedAssistantReply(rows) {
 
 /**
  * The compact transcript deliberately omits a repeated AGENC speaker label.
- * User rows reserve a seven-cell label slot (`❯ ` plus padding); assistant
+ * User rows reserve a seven-cell label slot (`❯ `, blank since 0.19.34, plus padding); assistant
  * rows reserve the same slot and start their content at the identical column.
  * Detect the first real body row at that column without accepting text from
  * the footer or a slash-command overlay.
  */
-function hasRenderedCompactAssistantReply(rows) {
+function findSubmittedPromptRow(rows, promptIdx, submitted) {
+  // Since 0.19.34 a sent prompt shows no ❯: its text sits in the input's
+  // column with an empty two-cell glyph slot before it. Find the row by the
+  // text the harness submitted instead.
+  const needle = String(submitted ?? "").split("\n")[0].trim().slice(0, 24);
+  if (needle.length === 0) return null;
+  const at = rows[promptIdx].indexOf(needle);
+  if (at < 2) return null;
+  return { promptCol: at - 2, contentCol: at };
+}
+
+function hasRenderedCompactAssistantReply(rows, submitted) {
   for (let promptIdx = rows.length - 1; promptIdx >= 0; promptIdx -= 1) {
     const prompt = /❯\s+\S/u.exec(rows[promptIdx]);
-    if (prompt === null) continue;
-    const promptCol = prompt.index;
-    const contentCol = promptCol + /^❯\s+/u.exec(prompt[0])[0].length;
+    const anchor =
+      prompt !== null
+        ? { promptCol: prompt.index, contentCol: prompt.index + /^❯\s+/u.exec(prompt[0])[0].length }
+        : findSubmittedPromptRow(rows, promptIdx, submitted);
+    if (anchor === null) continue;
+    const { promptCol, contentCol } = anchor;
     // The reply normally follows within one or two rows. A small bounded
     // window tolerates wrapped prompts and an optional timestamp row while
     // staying above composer/status chrome on short terminals.
@@ -309,8 +323,41 @@ function hasRenderedCompactAssistantReply(rows) {
   return false;
 }
 
-export function renderPtyRows(raw, { cols = 140, rows = 40 } = {}) {
+/**
+ * Apply one SGR sequence's parameters to the current background color. Only
+ * the background is tracked: "" is the terminal's own, "rgb(r,g,b)" a true
+ * color, "p<n>" a palette entry.
+ */
+function nextSgrBackground(current, params) {
+  let background = current;
+  const list = params.length === 0 ? [0] : params;
+  for (let index = 0; index < list.length; index += 1) {
+    const code = list[index] ?? 0;
+    if (code === 0 || code === 49) background = "";
+    else if ((code >= 40 && code <= 47) || (code >= 100 && code <= 107)) background = `p${code}`;
+    else if (code === 48 && list[index + 1] === 2) {
+      background = `rgb(${list[index + 2] ?? 0},${list[index + 3] ?? 0},${list[index + 4] ?? 0})`;
+      index += 4;
+    } else if (code === 48 && list[index + 1] === 5) {
+      background = `p5;${list[index + 2] ?? 0}`;
+      index += 2;
+    } else if (code === 38 && list[index + 1] === 2) index += 4;
+    else if (code === 38 && list[index + 1] === 5) index += 2;
+  }
+  return background;
+}
+
+/**
+ * Lay the PTY output out on a `rows` by `cols` grid. With `background: true`
+ * the result also carries a non-enumerable `backgrounds` grid: the background
+ * color of every cell, so a check can see a filled band ("" where the
+ * terminal's own background shows).
+ */
+export function renderPtyRows(raw, { cols = 140, rows = 40, background: trackBackground = false } = {}) {
   const grid = emptyGrid(rows, cols);
+  const blankBackgrounds = () => Array.from({ length: cols }, () => "");
+  const backgrounds = Array.from({ length: rows }, blankBackgrounds);
+  let currentBackground = "";
   const autoWraps = [];
   let row = 0;
   let col = 0;
@@ -322,8 +369,10 @@ export function renderPtyRows(raw, { cols = 140, rows = 40 } = {}) {
     for (let idx = 0; idx < count; idx += 1) {
       for (let y = scrollTop; y < scrollBottom; y += 1) {
         grid[y] = grid[y + 1] ?? Array.from({ length: cols }, () => " ");
+        backgrounds[y] = backgrounds[y + 1] ?? blankBackgrounds();
       }
       grid[scrollBottom] = Array.from({ length: cols }, () => " ");
+      backgrounds[scrollBottom] = blankBackgrounds();
     }
   };
 
@@ -331,8 +380,10 @@ export function renderPtyRows(raw, { cols = 140, rows = 40 } = {}) {
     for (let idx = 0; idx < count; idx += 1) {
       for (let y = scrollBottom; y > scrollTop; y -= 1) {
         grid[y] = grid[y - 1] ?? Array.from({ length: cols }, () => " ");
+        backgrounds[y] = backgrounds[y - 1] ?? blankBackgrounds();
       }
       grid[scrollTop] = Array.from({ length: cols }, () => " ");
+      backgrounds[scrollTop] = blankBackgrounds();
     }
   };
 
@@ -346,12 +397,15 @@ export function renderPtyRows(raw, { cols = 140, rows = 40 } = {}) {
 
   const clearLine = (line, from, to) => {
     const target = grid[clamp(line, 0, rows - 1)];
+    const targetBackground = backgrounds[clamp(line, 0, rows - 1)];
     for (
       let idx = clamp(from, 0, cols - 1);
       idx <= clamp(to, 0, cols - 1);
       idx += 1
     ) {
       target[idx] = " ";
+      // Erasing paints the current background, as terminals with BCE do.
+      targetBackground[idx] = currentBackground;
     }
   };
 
@@ -364,6 +418,7 @@ export function renderPtyRows(raw, { cols = 140, rows = 40 } = {}) {
     }
     if (row < 0 || row >= rows || col < 0 || col >= cols) return;
     grid[row][col] = ch;
+    backgrounds[row][col] = currentBackground;
     if (col >= cols - 1) {
       wrapPending = true;
     } else {
@@ -432,6 +487,8 @@ export function renderPtyRows(raw, { cols = 140, rows = 40 } = {}) {
           if (mode === 0) clearLine(row, col, cols - 1);
           else if (mode === 1) clearLine(row, 0, col);
           else if (mode === 2) clearLine(row, 0, cols - 1);
+        } else if (final === "m") {
+          currentBackground = nextSgrBackground(currentBackground, parseCsiParams(sequence));
         } else if (final === "S") {
           scrollUp(first);
         } else if (final === "T") {
@@ -483,6 +540,12 @@ export function renderPtyRows(raw, { cols = 140, rows = 40 } = {}) {
     value: autoWraps,
     enumerable: false,
   });
+  if (trackBackground) {
+    Object.defineProperty(renderedRows, "backgrounds", {
+      value: backgrounds,
+      enumerable: false,
+    });
+  }
   return renderedRows;
 }
 
@@ -501,7 +564,21 @@ export function normalizePtyOutput(raw, opts = {}) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function frameLooksBusy(frame) {
+/**
+ * True when a PTY chunk holds nothing but the terminal background poll: the
+ * OSC 11 query the default "auto" theme repeats every two seconds, with the
+ * DA1 sentinel that follows it. The poll draws nothing, so the idle wait must
+ * not count it as activity; otherwise an idle window of two seconds or more
+ * never completes.
+ */
+export function isBackgroundPollOnly(data) {
+  return (
+    data.length > 0 &&
+    data.replace(/\x1b\]11;\?(?:\x07|\x1b\\)|\x1b\[c/gu, "") === ""
+  );
+}
+
+export function frameLooksBusy(frame) {
   return (
     /\bSynchronizing\b/u.test(frame) || /\besc to interrupt\b/iu.test(frame)
   );
@@ -517,6 +594,7 @@ export class TuiSession {
     gateState,
     useTempHome = false,
     sandboxMode,
+    preTrust = true,
   } = {}) {
     this.args = args;
     this.cols = cols;
@@ -526,6 +604,8 @@ export class TuiSession {
     this.gateState = gateState ?? null;
     this.useTempHome = useTempHome;
     this.sandboxMode = sandboxMode;
+    // Trust scenarios start in a folder that is NOT trusted in advance.
+    this.preTrust = preTrust;
     this.tempHome = null;
     this.ownsTempHome = false;
     this.runtimeEnv = null;
@@ -534,6 +614,8 @@ export class TuiSession {
     this.abortError = null;
     this.cleanupPromise = null;
     this.buffer = "";
+    // Bytes of background poll queries in the buffer; the idle wait skips them.
+    this.backgroundPollBytes = 0;
     this.exited = false;
     this.exitInfo = null;
     // Watermark for waitFor: every successful match advances this past the
@@ -591,7 +673,7 @@ export class TuiSession {
       this.ownsTempHome = true;
       env = tuiGateEnvironment(home, env, this.envOverrides);
     }
-    await ensureProjectTrusted(this.cwd, env);
+    if (this.preTrust) await ensureProjectTrusted(this.cwd, env);
     this.throwIfAborted();
     this.runtimeEnv = env;
     return env;
@@ -735,6 +817,18 @@ export class TuiSession {
     return startTuiGateDaemon(this.gateState, BIN_AGENC);
   }
 
+  /**
+   * Captured stderr of the gate daemon with this pid (bounded). Scenarios use
+   * it to wait for a daemon log line, such as the startup restore summary.
+   */
+  gateDaemonStderr(pid) {
+    const record = this.gateState?.daemonProcesses.get(pid);
+    if (record === undefined) {
+      throw new Error(`no private TUI gate daemon with pid ${pid}`);
+    }
+    return record.stderr;
+  }
+
   async abort(reason = new Error("TUI scenario aborted")) {
     if (this.abortError === null) {
       this.abortError =
@@ -767,7 +861,7 @@ export class TuiSession {
       env,
     });
     this.term.onData((data) => {
-      this.buffer += data;
+      this.recordOutput(data);
       if (data.includes(XTVERSION_QUERY)) {
         this.term.write(XTVERSION_REPLY);
       }
@@ -796,6 +890,9 @@ export class TuiSession {
       this.term.write(ch);
       await sleep(perCharMs);
     }
+    // Remember what was typed, so the reply check can find the sent prompt
+    // by its text (a sent prompt shows no caret since 0.19.34).
+    this.typedSinceSubmit = (this.typedSinceSubmit ?? "") + text;
   }
 
   /**
@@ -805,6 +902,14 @@ export class TuiSession {
   send(bytes) {
     this.throwIfAborted();
     this.term.write(bytes);
+    // An Enter sent as raw bytes submits whatever was typed before it.
+    if (/[\r\n]/u.test(String(bytes))) this.noteSubmitted();
+  }
+
+  /** Record the text typed since the last submit as the submitted prompt. */
+  noteSubmitted() {
+    if (this.typedSinceSubmit) this.lastSubmittedText = this.typedSinceSubmit;
+    this.typedSinceSubmit = "";
   }
 
   /**
@@ -813,6 +918,7 @@ export class TuiSession {
   async submit(text = "") {
     this.throwIfAborted();
     if (text) await this.type(text);
+    this.noteSubmitted();
     await sleep(80);
     this.mark();
     this.term.write("\r");
@@ -847,6 +953,14 @@ export class TuiSession {
     throw new Error(`waitFor(${label ?? re}): timeout after ${timeout}ms`);
   }
 
+  /** Append one PTY chunk to the buffer and count background poll bytes. */
+  recordOutput(data) {
+    this.buffer += data;
+    if (isBackgroundPollOnly(data)) {
+      this.backgroundPollBytes += data.length;
+    }
+  }
+
   /**
    * Wait until the TUI's PTY output stream stops emitting bytes for at
    * least `idleWindow` milliseconds. This is the canonical "TUI is done
@@ -870,11 +984,13 @@ export class TuiSession {
   } = {}) {
     const waitLabel = requireRenderedFrame ? "waitForPrompt" : "waitForIdle";
     const start = Date.now();
-    let lastSize = this.buffer.length;
+    // Output size without the background poll, which draws nothing.
+    const drawnSize = () => this.buffer.length - this.backgroundPollBytes;
+    let lastSize = drawnSize();
     let stableSince = Date.now();
     while (Date.now() - start < timeout) {
       this.throwIfAborted();
-      if (this.buffer.length === lastSize) {
+      if (drawnSize() === lastSize) {
         const frame = this.latestFrame;
         if (
           frameLooksBusy(frame) ||
@@ -886,7 +1002,7 @@ export class TuiSession {
           return;
         }
       } else {
-        lastSize = this.buffer.length;
+        lastSize = drawnSize();
         stableSince = Date.now();
       }
       if (this.exited) {
@@ -1131,6 +1247,7 @@ export class TuiSession {
     this.sendEscape();
     await new Promise((r) => setTimeout(r, 80));
     this.term.write("\r");
+    this.noteSubmitted();
   }
 
   /**
@@ -1154,7 +1271,7 @@ export class TuiSession {
         cols: this.cols,
         rows: this.rows,
       });
-      if (hasRenderedAssistantReply(rows)) {
+      if (hasRenderedAssistantReply(rows, { submitted: this.lastSubmittedText })) {
         this.watermark = this.buffer.length;
         return;
       }

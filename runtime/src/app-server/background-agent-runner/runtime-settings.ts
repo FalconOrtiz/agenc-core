@@ -5,6 +5,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type {
   LocalRuntimeBootstrap,
   PreparedConfiguredExecutionAuthority,
@@ -23,10 +24,16 @@ import {
   canonicalizeBypassPermissionsCwd,
   loadBypassPermissionsConsent,
 } from "../../permissions/bypass-consent-state.js";
-import type { ToolPermissionContext } from "../../permissions/types.js";
+import type { PermissionMode, ToolPermissionContext } from "../../permissions/types.js";
+import {
+  frozenPermissionModeMessage,
+  isWiderPermissionMode,
+  type SessionToolPolicy,
+} from "../../permissions/session-tool-policy.js";
 import {
   readSessionSelection,
   resolveProviderModelSelection,
+  type CatalogValidationOptions,
 } from "../../session/provider-model-selection.js";
 import {
   mergeProviderModelLayer,
@@ -43,6 +50,10 @@ import {
 } from "../../permissions/unattended-policy.js";
 import type { Session } from "../../session/session.js";
 import type { Event } from "../../session/event-log.js";
+import {
+  reasoningEffortForModel,
+  withSessionReasoningEffort,
+} from "../../session/reasoning-effort-for-model.js";
 import { isRecord } from "../../utils/record.js";
 import {
   RUN_RUNTIME_MODEL_VERBOSITIES,
@@ -61,6 +72,7 @@ import {
   applySessionExecutionAuthority,
   executionAuthorityForPermissionContext,
   sandboxExecutionBrokerAuthorityFromSessionAuthority,
+  sessionExecutionAuthorityFromConfiguration,
 } from "../../session/configuration.js";
 import { SandboxExecutionBroker } from "../../sandbox/execution-broker.js";
 import {
@@ -229,6 +241,20 @@ function installDaemonPermissionAuthorityCoordinator(
       let preparedMcpAuthorityRefreshStarted = false;
       let authorityTransitionCompleted = false;
       try {
+        if (
+          stagedConfiguredAuthority === undefined &&
+          preparedConfigReload === undefined &&
+          preparedMcpAuthorityRefresh === undefined &&
+          runtimeSettingsCommitMetadata(metadata)?.reason === "permission_mode_changed" &&
+          isDeepStrictEqual(authority, sessionExecutionAuthorityFromConfiguration(session.sessionConfiguration))
+        ) {
+          // Ordinary permission choices govern future tool admission. When
+          // execution authority is unchanged, publishing that choice must not
+          // drain the broker and terminate already-approved running commands.
+          await publication.commit();
+          authorityTransitionCompleted = true;
+          return;
+        }
         await transitionSandboxExecutionBrokerAuthority(
           broker,
           sandboxExecutionBrokerAuthorityFromSessionAuthority(
@@ -576,13 +602,21 @@ function captureRuntimeSettings(
       readonly sessionConfiguration?: Session["sessionConfiguration"];
     }
   ).sessionConfiguration;
-  const reasoningEffort = normalizeRuntimeSetting(
-    configuration?.collaborationMode.reasoningEffort,
-    RUN_RUNTIME_REASONING_EFFORTS,
-    "reasoning effort",
-  );
+  // While a switch is staged, the run carries what its next turn runs: the
+  // live level judged against the staged model.
+  const liveSelection = readSessionSelection(session);
+  const liveEffort = liveRuntimeReasoningEffort(session);
+  const reasoningEffort =
+    liveSelection.provider !== selection.provider ||
+    liveSelection.model !== selection.model
+      ? reasoningEffortForStagedModel(
+          bootstrap.configStore.current(),
+          selection,
+          liveEffort,
+        ).reasoningEffort
+      : liveEffort;
   const modelVerbosity = normalizeRuntimeSetting(
-    configuration?.modelVerbosity,
+    configuration?.modelVerbosityOverride,
     RUN_RUNTIME_MODEL_VERBOSITIES,
     "model verbosity",
   );
@@ -613,6 +647,46 @@ function captureRuntimeSettings(
     serviceTier,
     hooksDisabled: session.services?.hooksRuntime?.isDisabled() === true,
   });
+}
+
+/** The session's live reasoning effort, in journal vocabulary. */
+function liveRuntimeReasoningEffort(
+  session: LocalRuntimeBootstrap["session"],
+): RunRuntimeSettingsSnapshot["reasoningEffort"] {
+  const configuration = (
+    session as Session & {
+      readonly sessionConfiguration?: Session["sessionConfiguration"];
+    }
+  ).sessionConfiguration;
+  return normalizeRuntimeSetting(
+    configuration?.collaborationMode.reasoningEffort,
+    RUN_RUNTIME_REASONING_EFFORTS,
+    "reasoning effort",
+  );
+}
+
+/**
+ * The effort a run carries once a staged model switch applies: the same level
+ * when the new model accepts it, otherwise none, so the new model runs at its
+ * own default. Session.publishPreparedProviderSwitch applies the same rule.
+ */
+function reasoningEffortForStagedModel(
+  config: AgenCConfig,
+  selection: { readonly provider: string; readonly model: string },
+  reasoningEffort: RunRuntimeSettingsSnapshot["reasoningEffort"],
+): {
+  readonly reasoningEffort: RunRuntimeSettingsSnapshot["reasoningEffort"];
+  readonly dropped?: string;
+} {
+  const effort = reasoningEffortForModel({
+    provider: selection.provider,
+    model: selection.model,
+    reasoningEffort: reasoningEffort ?? undefined,
+    config,
+  });
+  return effort.dropped === undefined
+    ? { reasoningEffort }
+    : { reasoningEffort: null, dropped: effort.dropped };
 }
 
 function normalizeRuntimeSetting<const T extends readonly string[]>(
@@ -957,17 +1031,16 @@ async function applyRestoredRuntimeSettings(
   }
   await session.state.with((state) => {
     const configuration = state.sessionConfiguration;
+    const inheritedModelVerbosity = configuration.modelVerbosityOverride === undefined
+      ? configuration.modelVerbosity
+      : configuration.inheritedModelVerbosity;
+    // A journaled null is a session without a level (seeding gives every
+    // other session one), so it keeps following the model default.
     state.sessionConfiguration = {
-      ...configuration,
-      collaborationMode: {
-        ...configuration.collaborationMode,
-        ...(settings.reasoningEffort !== null
-          ? { reasoningEffort: settings.reasoningEffort }
-          : { reasoningEffort: undefined }),
-      } as typeof configuration.collaborationMode,
-      ...(settings.modelVerbosity !== null
-        ? { modelVerbosity: settings.modelVerbosity }
-        : { modelVerbosity: undefined }),
+      ...withSessionReasoningEffort(configuration, settings.reasoningEffort),
+      modelVerbosityOverride: settings.modelVerbosity,
+      inheritedModelVerbosity,
+      modelVerbosity: settings.modelVerbosity ?? inheritedModelVerbosity,
       ...(settings.serviceTier !== null
         ? { serviceTier: settings.serviceTier }
         : { serviceTier: undefined }),
@@ -1323,6 +1396,8 @@ function restoreBootstrapSelection(params: AgenCBackgroundAgentRestoreParams): {
   readonly model?: string;
   readonly profile?: string;
   readonly configPath?: string;
+  readonly taskTokenBudget?: number;
+  readonly taskMaxCalls?: number;
   readonly addDirs?: readonly string[];
   readonly permissionMode?:
     | "default"
@@ -1338,6 +1413,12 @@ function restoreBootstrapSelection(params: AgenCBackgroundAgentRestoreParams): {
     provider: canonical.provider,
     model: canonical.model,
     ...(canonical.profile !== null ? { profile: canonical.profile } : {}),
+    ...(params.taskTokenBudget !== undefined
+      ? { taskTokenBudget: params.taskTokenBudget }
+      : {}),
+    ...(params.taskMaxCalls !== undefined
+      ? { taskMaxCalls: params.taskMaxCalls }
+      : {}),
     ...(params.configPath !== undefined
       ? { configPath: params.configPath }
       : {}),
@@ -1350,6 +1431,9 @@ function runtimeSettingsWithRestoreOverrides(
   params: AgenCBackgroundAgentRestoreParams,
   workspaceRoot: string,
   config: AgenCConfig,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  /** Reads the provider's live list cached in the restored session's home. */
+  readCachedLiveList?: CatalogValidationOptions["readCachedLiveList"],
 ): RunRuntimeSettingsSnapshot {
   const permissionMode = params.permissionMode ?? canonical.permissionMode;
   const permissionChanged = permissionMode !== canonical.permissionMode;
@@ -1371,7 +1455,28 @@ function runtimeSettingsWithRestoreOverrides(
         : {}),
       ...(params.model !== undefined ? { model: params.model } : {}),
     },
+    env,
+    // Automatic daemon restore repeats the saved pair. Only a new model
+    // override is an admission request; catalog drift cannot block replay.
+    {
+      validateCatalog: params.model !== undefined && (
+        params.model !== canonical.model ||
+        (params.provider !== undefined && params.provider !== canonical.provider)
+      ),
+      ...(readCachedLiveList !== undefined ? { readCachedLiveList } : {}),
+    },
   );
+  // Resuming on another model is a model switch: the effort stays only when
+  // that model accepts it.
+  const reasoningEffort =
+    resolvedSelection.provider !== canonical.provider ||
+    resolvedSelection.model !== canonical.model
+      ? reasoningEffortForStagedModel(
+          config,
+          resolvedSelection,
+          canonical.reasoningEffort,
+        ).reasoningEffort
+      : canonical.reasoningEffort;
   return {
     ...canonical,
     permissionMode,
@@ -1386,6 +1491,7 @@ function runtimeSettingsWithRestoreOverrides(
     model: resolvedSelection.model,
     provider: resolvedSelection.provider,
     profile: params.profile ?? canonical.profile,
+    reasoningEffort,
   };
 }
 
@@ -1395,6 +1501,8 @@ function buildBootstrapArgv(
     readonly model?: string;
     readonly profile?: string;
     readonly configPath?: string;
+    readonly taskTokenBudget?: number;
+    readonly taskMaxCalls?: number;
     readonly addDirs?: readonly string[];
     readonly permissionMode?:
       | "default"
@@ -1435,11 +1543,13 @@ async function installUnattendedPermissionPolicy(
   allow: readonly string[] | undefined,
   deny: readonly string[] | undefined,
   routine?: { readonly workspaceRoot: string },
+  toolPolicy?: SessionToolPolicy,
 ): Promise<void> {
   if (
     normalizeUnattendedToolList(allow).length === 0 &&
     normalizeUnattendedToolList(deny).length === 0 &&
-    routine === undefined
+    routine === undefined &&
+    toolPolicy === undefined
   ) {
     return;
   }
@@ -1449,6 +1559,8 @@ async function installUnattendedPermissionPolicy(
   const next = applyUnattendedPermissionPolicyToContext(current, {
     ...(allow !== undefined ? { allowlist: allow } : {}),
     ...(deny !== undefined ? { denylist: deny } : {}),
+    // A session tool policy rides the same bypass-immune floor as the denylist.
+    ...(toolPolicy !== undefined ? { enabledTools: toolPolicy.enabledTools } : {}),
     // Both default off, so every caller that is not a routine is byte-identical.
     ...(routine === undefined
       ? {}
@@ -1457,6 +1569,29 @@ async function installUnattendedPermissionPolicy(
         : { readOnly: true }),
   });
   await registry.update(next);
+}
+
+/**
+ * Freeze a session's permission mode at its ceiling when its tool policy asks
+ * for it, and return that ceiling so the caller can persist it. The ceiling is
+ * the mode the session has now, or, on restore, the one recorded when it was
+ * created: a session narrowed to `plan` before a restart may return to its
+ * original mode, never past it. A restored session already wider than its
+ * recorded ceiling is refused instead of silently capped.
+ */
+function freezeSessionPermissionMode(
+  registry: PermissionModeRegistry,
+  toolPolicy: SessionToolPolicy | undefined,
+  retainedCeiling: PermissionMode | undefined,
+): PermissionMode | undefined {
+  if (toolPolicy?.frozenPermissionMode !== true) return undefined;
+  const current = registry.current().mode;
+  const ceiling = retainedCeiling ?? current;
+  if (isWiderPermissionMode(current, ceiling)) {
+    throw new Error(frozenPermissionModeMessage(current, ceiling));
+  }
+  registry.freezeModeCeiling(ceiling);
+  return ceiling;
 }
 
 /**
@@ -1502,6 +1637,8 @@ export {
   prepareMcpAuthorityRefresh,
   captureRuntimeSettings,
   normalizeRuntimeSetting,
+  reasoningEffortForStagedModel,
+  liveRuntimeReasoningEffort,
   installRuntimeSettingsPreCommit,
   withRuntimeSettingsMutation,
   ensureInitialRuntimeSettings,
@@ -1515,6 +1652,7 @@ export {
   runtimeSettingsWithRestoreOverrides,
   buildBootstrapArgv,
   installUnattendedPermissionPolicy,
+  freezeSessionPermissionMode,
   assertRoutineRunAuthority,
 };
 export type { PreparedRuntimeSettingsChange };

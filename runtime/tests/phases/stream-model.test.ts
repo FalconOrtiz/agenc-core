@@ -1,3 +1,4 @@
+import { readCompactionQueryPrefix } from "../../src/services/compact/query-prefix.js";
 import { describe, expect, test, vi } from "vitest";
 import { EventLog, type Event } from "../session/event-log.js";
 import { CostSidecar } from "../session/cost.js";
@@ -19,6 +20,7 @@ import type {
 import type { ToolRegistry, ToolDispatchResult } from "../tool-registry.js";
 import type { Tool } from "../tools/types.js";
 import { parseAnthropicMessagesResponse } from "../llm/wire/messages-anthropic.js";
+import { requestUsageFromGemini } from "../llm/providers/gemini/usage.js";
 import type {
   AdmissionAcquireInput,
   ExecutionAdmissionClient,
@@ -26,12 +28,18 @@ import type {
 import type { AdmissionLease } from "../budget/admission-types.js";
 import { WorkflowHandoffSpool } from "../agents/workflow-handoff-spool.js";
 import { defaultConfig } from "../config/schema.js";
-import { STREAM_IDLE_ABORT_REASON } from "../llm/stream-watchdog.js";
+import {
+  STREAM_IDLE_ABORT_REASON,
+  STREAM_IDLE_WARNING_REASON,
+  STREAM_QUIET_WARNING_MS,
+} from "../llm/stream-watchdog.js";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isRetryableStreamError } from "../session/run-turn.js";
 import { OpenAIProvider } from "../llm/providers/openai/adapter.js";
+import { promptCacheScopeKeyForHome } from "../llm/prompt-cache-key.js";
+import { getAgencHomeDir } from "../session/session-store.js";
 
 const streamedDispatchCalls: string[] = [];
 
@@ -101,6 +109,7 @@ vi.mock("./execute-tools.js", () => ({
 
 import {
   streamModel,
+  buildProviderOptions,
   type StreamModelRequestContract,
   StreamModelError,
 } from "./stream-model.js";
@@ -278,6 +287,32 @@ function mkRegistry(tools: Tool[]): ToolRegistry {
 }
 
 describe("streamModel — live assistant text sanitization", () => {
+  test.each([false, true])("records a successful prefix before callbacks mutate source history and ignores failed requests, App tools=%s", async appTools => {
+    const ctx = mkCtx();
+    const state = mkState(ctx);
+    let fail = false;
+    const provider = { ...mkProvider(async (messages, onChunk) => {
+      if (fail) throw new Error("offline failure");
+      state.messages[0]!.content = "changed after dispatch";
+      onChunk({ content: "done", done: true });
+      return { content: "done", toolCalls: [], usage: { promptTokens: 10, completionTokens: 1, totalTokens: 11 },
+        model: "test-model", finishReason: "stop" };
+    }), name: "deepseek" };
+    const { session } = mkSession(provider);
+    const messages: LLMMessage[] = [{ role: "user", content: "hello" }];
+    await streamModel(state, ctx, session, { ...mkRequest(messages), baseInstructions: "Stable policy", deepSeekAppTools: appTools });
+    const prefix = readCompactionQueryPrefix(session)!;
+    expect(prefix.source[0]!.content).toBe("hello");
+    expect(prefix.messages).toEqual(messages);
+    expect(prefix.options.systemPrompt).toBe("Stable policy");
+    expect(prefix.options).toEqual(expect.objectContaining(appTools ? { deepSeekAppTools: true } : {}));
+    messages[0]!.content = "edited later";
+    expect(prefix.messages[0]!.content).toBe("hello");
+    fail = true;
+    await expect(streamModel(mkState(ctx), ctx, session, mkRequest(messages))).rejects.toThrow();
+    expect(readCompactionQueryPrefix(session)).toBe(prefix);
+  });
+
   test("captures the immutable prepared tool catalog before provider callbacks", async () => {
     const ctx = mkCtx();
     const state = mkState(ctx);
@@ -311,6 +346,7 @@ describe("streamModel — live assistant text sanitization", () => {
     const dispatch = vi.fn(async () => ({
       content: "ok",
       toolCalls: [],
+      usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
       model,
       finishReason: "stop" as const,
     }));
@@ -535,6 +571,19 @@ describe("streamModel — live assistant text sanitization", () => {
     });
   });
 
+  test("forwards the captured distinction between default and explicitly disabled summaries", () => {
+    const ctx = mkCtx("chat");
+    const { session } = mkSession(mkProvider(async () => ({
+      content: "ok", toolCalls: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+      model: "test-model", finishReason: "stop",
+    })));
+    const request = mkRequest([{ role: "user", content: "hello" }]);
+    const signal = new AbortController().signal;
+    expect(buildProviderOptions(request, ctx, signal, session).reasoningSummaryIsDefault).toBeUndefined();
+    (ctx as TurnContext & { reasoningSummaryIsDefault?: true }).reasoningSummaryIsDefault = true;
+    expect(buildProviderOptions(request, ctx, signal, session).reasoningSummaryIsDefault).toBe(true);
+  });
+
   test("routes every provider request with the session conversation id as the prompt cache key", async () => {
     // xAI prefix caching is routed by `prompt_cache_key`; without it 77 of
     // 220 calls in the reviewed desktop session lost part of the cached
@@ -581,7 +630,86 @@ describe("streamModel — live assistant text sanitization", () => {
       .toEqual(["child-luna-session", "child-luna-session"]);
   });
 
-  test("the default ten-minute stream watchdog aborts a stalled provider with a retryable stream_idle", async () => {
+  test("Luna sessions of one AgenC home share one cache scope, another home gets its own, and the tail leads", async () => {
+    // oa Luna race: with a key per conversation no first request read the
+    // prefix the previous session had just written, and the tail trailing
+    // the input was never cached.
+    const home = mkdtempSync(join(tmpdir(), "agenc-cache-scope-"));
+    const otherHome = mkdtempSync(join(tmpdir(), "agenc-cache-scope-"));
+    const bodies: Array<Record<string, unknown>> = [];
+    const fetchImpl = (async (_url: string | URL | Request, init?: RequestInit) => {
+      bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+      return openAiSseResponse([
+        `event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: {
+          id: `resp_${bodies.length}`, status: "completed", model: "gpt-6-luna",
+          output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] }],
+          usage: { input_tokens: 5, output_tokens: 1, total_tokens: 6 },
+        } })}\n\n`,
+      ]);
+    }) as typeof fetch;
+    try {
+      for (const [conversationId, sessionHome] of [
+        ["conv-first", home], ["conv-second", home], ["conv-other-home", otherHome],
+      ] as const) {
+        const provider = new OpenAIProvider({ apiKey: "sk-test", model: "gpt-6-luna", fetchImpl });
+        const { session } = mkSession(provider);
+        Object.assign(session, { conversationId });
+        (session.services as { configStore?: unknown }).configStore = {
+          current: () => ({}),
+          homeContext: { path: sessionHome },
+        };
+        const ctx = mkCtx("chat");
+        await streamModel(mkState(ctx), ctx, session, {
+          ...mkRequest([{ role: "user", content: "hello" }]),
+          baseInstructions: "STATIC_HEAD\n\n<!-- dynamic-boundary -->\n\nWorkspace: /workspace",
+        });
+      }
+      expect(bodies).toHaveLength(3);
+      const scope = promptCacheScopeKeyForHome(getAgencHomeDir(home));
+      const otherScope = promptCacheScopeKeyForHome(getAgencHomeDir(otherHome));
+      expect(scope).toMatch(/^agenc-[0-9a-f]{32}$/u);
+      expect(otherScope).not.toBe(scope);
+      expect(bodies.map((body) => body.prompt_cache_key)).toEqual([scope, scope, otherScope]);
+      for (const body of bodies) {
+        expect(body.instructions).toBe("STATIC_HEAD");
+        const input = body.input as Array<Record<string, unknown>>;
+        expect(input[0]).toEqual({
+          type: "message",
+          role: "system",
+          content: [{ type: "input_text", text: "Workspace: /workspace" }],
+        });
+        expect(input.at(-1)).toMatchObject({ type: "message", role: "user" });
+      }
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+      rmSync(otherHome, { recursive: true, force: true });
+    }
+  });
+
+  test("only OpenAI sessions carry the prompt cache scope", () => {
+    const home = mkdtempSync(join(tmpdir(), "agenc-cache-scope-"));
+    try {
+      const scopes = ["openai", "grok", "deepseek"].map((name) => {
+        const { session } = mkSession({ ...mkProvider(async () => ({
+          content: "ok", toolCalls: [], usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
+          model: "test-model", finishReason: "stop",
+        })), name });
+        (session.services as { configStore?: unknown }).configStore = {
+          current: () => ({}),
+          homeContext: { path: home },
+        };
+        const options = buildProviderOptions(mkRequest([{ role: "user", content: "hello" }]), mkCtx("chat"),
+          new AbortController().signal, session);
+        expect(options.promptCacheKey).toBe("conv-stream");
+        return options.promptCacheScopeKey;
+      });
+      expect(scopes).toEqual([promptCacheScopeKeyForHome(getAgencHomeDir(home)), undefined, undefined]);
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("the default twenty-minute stream watchdog aborts a stalled provider with a retryable stream_idle", async () => {
     vi.useFakeTimers();
     try {
       const ctx = mkCtx("chat");
@@ -614,7 +742,7 @@ describe("streamModel — live assistant text sanitization", () => {
         (error: unknown) => error,
       );
 
-      await vi.advanceTimersByTimeAsync(600_000 - 1);
+      await vi.advanceTimersByTimeAsync(1_200_000 - 1);
       expect(events.some((event) => event.msg.type === "stream_error")).toBe(
         false,
       );
@@ -630,9 +758,112 @@ describe("streamModel — live assistant text sanitization", () => {
         }),
       );
       expect(error).toBeInstanceOf(StreamModelError);
-      expect((error as Error).message).toMatch(/^stream_idle: no data for 600000ms/);
+      expect((error as Error).message).toMatch(/^stream_idle: no bytes for 1200000ms/);
       expect(isRetryableStreamError(error)).toBe(true);
     } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a stream warns despite byte heartbeats and remains alive until cancellation", async () => {
+    vi.useFakeTimers();
+    const monotonicClock = vi.spyOn(performance, "now").mockImplementation(() => Date.now());
+    const external = new AbortController();
+    try {
+      const ctx = mkCtx("chat");
+      let providerSignal: AbortSignal | undefined;
+      const provider = mkProvider(
+        (_messages, onChunk, options) =>
+          new Promise<LLMResponse>((_resolve, reject) => {
+            providerSignal = options?.signal;
+            onChunk({ content: "hi", done: false });
+            const heartbeat = setInterval(() => onChunk({ content: "", done: false }), 10);
+            options?.signal?.addEventListener(
+              "abort",
+              () => {
+                clearInterval(heartbeat);
+                reject(new Error(String(options.signal?.reason)));
+              },
+              { once: true },
+            );
+          }),
+      );
+      const { session, events } = mkSession(provider);
+      (session.services as { configStore?: unknown }).configStore = {
+        current: () => ({ stream_watchdog_timeout_ms: 100, stream_quiet_warning_ms: 50 }),
+      };
+
+      const outcome = streamModel(
+        mkState(ctx),
+        ctx,
+        session,
+        mkRequest([{ role: "user", content: "hello" }]),
+        external.signal,
+      ).then(
+        () => "resolved" as const,
+        (error: unknown) => error,
+      );
+
+      await vi.advanceTimersByTimeAsync(51);
+      expect(
+        events.some(
+          (event) =>
+            event.msg.type === "warning" &&
+            (event.msg.payload as { cause?: string }).cause ===
+              STREAM_IDLE_WARNING_REASON,
+        ),
+      ).toBe(true);
+      expect(providerSignal?.aborted).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(200);
+      expect(providerSignal?.aborted).toBe(false);
+      expect(events.some(event => event.msg.type === "stream_error")).toBe(false);
+      external.abort("user stop");
+      await outcome;
+      expect(providerSignal?.reason).toBe("user stop");
+    } finally {
+      monotonicClock.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  test("quiet observation warns with abort disabled and stops on cancellation", async () => {
+    vi.useFakeTimers();
+    const monotonicClock = vi.spyOn(performance, "now").mockImplementation(() => Date.now());
+    const external = new AbortController();
+    try {
+      const ctx = mkCtx("chat");
+      let providerSignal: AbortSignal | undefined;
+      const provider = mkProvider((_messages, onChunk, options) =>
+        new Promise<LLMResponse>((_resolve, reject) => {
+          providerSignal = options?.signal;
+          const heartbeat = setInterval(() => onChunk({ content: "", done: false }), 10_000);
+          options?.signal?.addEventListener("abort", () => {
+            clearInterval(heartbeat);
+            reject(new Error(String(options.signal?.reason)));
+          }, { once: true });
+        }),
+      );
+      const { session, events } = mkSession(provider);
+      (session.services as { configStore?: unknown }).configStore = {
+        current: () => ({ stream_watchdog_timeout_ms: 0 }),
+      };
+      const outcome = streamModel(mkState(ctx), ctx, session,
+        mkRequest([{ role: "user", content: "hello" }]), external.signal).catch(error => error);
+      await vi.advanceTimersByTimeAsync(STREAM_QUIET_WARNING_MS + 1);
+      const warnings = () => events.filter(event => event.msg.type === "warning" &&
+        (event.msg.payload as { cause?: string }).cause === STREAM_IDLE_WARNING_REASON);
+      expect(warnings()).toHaveLength(1);
+      expect(providerSignal?.aborted).toBe(false);
+      external.abort("user stop");
+      await outcome;
+      expect(providerSignal?.aborted).toBe(true);
+      await vi.advanceTimersByTimeAsync(STREAM_QUIET_WARNING_MS * 2);
+      expect(warnings()).toHaveLength(1);
+      expect(events.some(event => event.msg.type === "stream_error")).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      monotonicClock.mockRestore();
       vi.useRealTimers();
     }
   });
@@ -777,7 +1008,7 @@ describe("streamModel — live assistant text sanitization", () => {
   });
 
   test("a configured watchdog that matches the default value is honoured by provenance", async () => {
-    // The value alone cannot separate "operator wrote 600000" from "nobody
+    // The value alone cannot separate "operator wrote 1200000" from "nobody
     // wrote anything"; the config store's provenance can, and names the layer.
     // A key attributed to a real layer is an operator choice and applies even
     // inside a session that owns its own deadline.
@@ -1052,7 +1283,7 @@ describe("streamModel — live assistant text sanitization", () => {
     }
   });
 
-  test("requires a tool choice in plan mode when tools are available", async () => {
+  test("allows a direct answer in plan mode when tools are available", async () => {
     const ctx = mkCtx("plan");
     const state = mkState(ctx);
     const registry = mkRegistry([
@@ -1092,7 +1323,7 @@ describe("streamModel — live assistant text sanitization", () => {
       },
     );
 
-    expect(seenOptions[0]?.toolChoice).toBe("required");
+    expect(seenOptions[0]?.toolChoice).toBeUndefined();
   });
 
   test("does not require tool choice outside plan mode", async () => {
@@ -1293,6 +1524,7 @@ describe("streamModel — live assistant text sanitization", () => {
       undefined,
     );
 
+    expect(state.pendingTextToolCallCorrection).toEqual({ toolName: "FileRead", reason: "invalid_arguments" });
     expect(streamedDispatchCalls).toEqual([]);
     expect(state.toolUseBlocks).toEqual([]);
     expect(
@@ -1309,6 +1541,30 @@ describe("streamModel — live assistant text sanitization", () => {
           event.msg.payload.cause === "malformed_tool_call",
       ),
     ).toBe(true);
+  });
+
+  test.each(["streamed", "buffered"])("a truncated %s spawn argument produces a retryable error and never dispatches", async (mode) => {
+    const ctx = mkCtx("chat");
+    const state = mkState(ctx);
+    streamedDispatchCalls.length = 0;
+    const provider = mkProvider(async (_messages, onChunk) => {
+      if (mode === "streamed") onChunk({ done: false, toolInputBlockStart: { callId: "spawn-cut", index: 0,
+        contentBlock: { type: "tool_use", id: "spawn-cut", name: "spawn_agent", input: {} } } });
+      onChunk({ done: false, toolInputDelta: { callId: "spawn-cut", index: 0,
+        partialJson: '{"task_name":"child","message":"' + "long task ".repeat(5_000) } });
+      return { content: "", toolCalls: [], model: "test-model", finishReason: "length",
+        ...(mode === "buffered" ? { incompleteToolCalls: [{ id: "spawn-cut", name: "spawn_agent" }] } : {}),
+        usage: { promptTokens: 20_000, completionTokens: 4096, totalTokens: 24096 } };
+    });
+    const { session, events } = mkSession(provider);
+    await streamModel(state, ctx, session, mkRequest([{ role: "user", content: "Delegate this" }]));
+    expect(streamedDispatchCalls).toEqual([]);
+    expect(state.truncatedToolCallNames).toEqual(["spawn_agent"]);
+    const completion = events.find(event => event.msg.type === "tool_call_completed");
+    expect(completion?.msg.payload).toMatchObject({ callId: "spawn-cut", isError: true });
+    expect(JSON.parse((completion?.msg.payload as { result: string }).result)).toMatchObject({
+      code: "tool_arguments_truncated", retryable: true, executed: false,
+    });
   });
 
   test("marks length responses for max-output recovery and drops tool calls", async () => {
@@ -1766,6 +2022,66 @@ describe("streamModel — SessionState.totalTokenUsage accumulator", () => {
     expect(sidecar.getTotalCostUsd()).toBeGreaterThan(0.02);
   });
 
+  test("counts Anthropic thinking tokens once in the session token budget", async () => {
+    // output_tokens 348 already includes thinking_tokens 312. The session
+    // budget must add 348, not 348 + 312.
+    const ctx = mkCtx("chat");
+    const provider = mkProvider(async () =>
+      parseAnthropicMessagesResponse(
+        "claude-sonnet-4-5",
+        {
+          model: "claude-sonnet-4-5",
+          content: [{ type: "text", text: "ok" }],
+          stop_reason: "end_turn",
+          usage: {
+            input_tokens: 120,
+            output_tokens: 348,
+            output_tokens_details: { thinking_tokens: 312 },
+          },
+        },
+        {
+          model: "claude-sonnet-4-5",
+          messages: [{ role: "user", content: "think" }],
+          tools: [],
+        },
+      ),
+    );
+    const tracker = new BudgetTracker();
+    const { session } = mkSession(provider);
+    const sidecar = new CostSidecar({
+      defaultProvider: "anthropic",
+      defaultModel: "claude-sonnet-4-5",
+      budgetTracker: tracker,
+    });
+    session.eventLog.subscribe((event) => sidecar.onEvent(event));
+
+    await streamModel(
+      mkState(ctx),
+      ctx,
+      session,
+      mkRequest([{ role: "user", content: "think" }]),
+    );
+
+    expect(tracker.emitted).toBe(348);
+  });
+
+  test("Haiku 5.5 one-hour cache usage reaches event accounting and tiered session cost", async () => {
+    const ctx = mkCtx("chat");
+    const model = "claude-haiku-5-5";
+    const provider = mkProvider(async () => parseAnthropicMessagesResponse(model, {
+      model, content: [{ type: "text", text: "ok" }], stop_reason: "end_turn",
+      usage: { input_tokens: 60_001, output_tokens: 1000, cache_read_input_tokens: 20_000,
+        cache_creation_input_tokens: 20_000, cache_creation: { ephemeral_1h_input_tokens: 10_000 } },
+    }, { model, messages: [{ role: "user", content: "hello" }], tools: [] }));
+    const { session, events } = mkSession(provider);
+    const sidecar = new CostSidecar();
+    session.eventLog.subscribe(event => sidecar.onEvent(event));
+    await streamModel(mkState(ctx), ctx, session, mkRequest([{ role: "user", content: "hello" }]));
+    const event = events.find(event => event.msg.type === "token_count");
+    expect(event?.msg).toMatchObject({ payload: { cacheCreation1hInputTokens: 10_000 } });
+    expect(sidecar.getTotalCostUsd()).toBeCloseTo((60_001 * 0.5 + 1000 * 2.5 + 20_000 * 0.05 + 10_000 * 0.625 + 10_000) / 1e6, 10);
+  });
+
   test("a fast-served Anthropic turn reaches CostSidecar at fast-mode rates", async () => {
     // 1M input tokens on Opus 5.5: $4 standard, $8 in fast mode. A turn that
     // asked for fast but was served standard carries speed "standard".
@@ -1811,6 +2127,54 @@ describe("streamModel — SessionState.totalTokenUsage accumulator", () => {
       }
       expect(sidecar.getTotalCostUsd(), servedSpeed).toBeCloseTo(expectedUsd, 6);
     }
+  });
+
+  test("Gemini thinking tokens reach the budget once through token_count", async () => {
+    const usage = requestUsageFromGemini({
+      promptTokenCount: 4,
+      candidatesTokenCount: 2,
+      thoughtsTokenCount: 1,
+      totalTokenCount: 7,
+    });
+    const ctx = mkCtx("chat");
+    const provider = mkProvider(async () => ({
+      content: "ok",
+      toolCalls: [],
+      usage,
+      model: "gemini-2.5-pro",
+      finishReason: "stop",
+    }));
+    const tracker = new BudgetTracker();
+    const { session, events } = mkSession(provider);
+    const sidecar = new CostSidecar({
+      defaultProvider: "gemini",
+      defaultModel: "gemini-2.5-pro",
+      budgetTracker: tracker,
+    });
+    session.eventLog.subscribe((event) => sidecar.onEvent(event));
+
+    await streamModel(
+      mkState(ctx),
+      ctx,
+      session,
+      mkRequest([{ role: "user", content: "think" }]),
+    );
+
+    expect(
+      events.find((event) => event.msg.type === "token_count")?.msg,
+    ).toEqual({
+      type: "token_count",
+      payload: {
+        promptTokens: 4,
+        completionTokens: 3,
+        totalTokens: 7,
+        model: "gemini-2.5-pro",
+        provider: "stub-provider",
+        reasoningOutputTokens: 1,
+        reasoningIncludedInCompletion: true,
+      },
+    });
+    expect(tracker.emitted).toBe(3);
   });
 
   test("survives a non-compacting turn — a third call keeps adding onto the prior two", async () => {
@@ -2142,4 +2506,65 @@ describe("streamModel — execution admission identity", () => {
     });
     expect(state.pendingAdmissionFallback).toBeUndefined();
   });
+});
+
+
+describe("startup diagnostic drain at actual provider outcomes", () => {
+  test.each(["chunk", "empty", "failure"])("drains once for %s after provider invocation", async outcome => {
+    const ctx = mkCtx();
+    const state = mkState(ctx);
+    const flush = vi.fn();
+    const provider = mkProvider(async (_messages, onChunk) => {
+      expect(flush).not.toHaveBeenCalled();
+      if (outcome === "failure") throw new Error("provider failed before chunks");
+      if (outcome === "chunk") {
+        onChunk({ content: "hello", done: false });
+        expect(flush).toHaveBeenCalledOnce();
+        onChunk({ content: " world", done: true });
+      }
+      return { content: "", toolCalls: [], model: "test-model", finishReason: "stop" };
+    });
+    const { session } = mkSession(provider);
+    Object.assign(session.services, { flushStartupLogIndex: flush });
+    const result = streamModel(state, ctx, session, mkRequest([{ role: "user", content: "hello" }]));
+    if (outcome === "failure") await expect(result).rejects.toThrow("provider failed before chunks");
+    else await result;
+    expect(flush).toHaveBeenCalledOnce();
+  });
+
+  test("drains before a tool-only first chunk enters early dispatch", async () => {
+    const ctx = mkCtx(); const state = mkState(ctx);
+    streamedDispatchCalls.length = 0;
+    const flush = vi.fn(() => expect(streamedDispatchCalls).toEqual([]));
+    const registry = mkRegistry([{ name: "FileRead", description: "reads", inputSchema: { type: "object" },
+      concurrencyClass: { kind: "shared_read" }, execute: async () => ({ content: "read" }) }]);
+    const toolCalls = [{ id: "startup-tool", name: "FileRead", arguments: "{}" }];
+    const provider = mkProvider(async (_messages, onChunk) => {
+      expect(flush).not.toHaveBeenCalled();
+      onChunk({ content: "", done: false, toolCalls });
+      expect(flush).toHaveBeenCalledOnce();
+      expect(streamedDispatchCalls).toEqual(["startup-tool"]);
+      return { content: "", toolCalls, model: "test-model", finishReason: "tool_calls" };
+    });
+    const { session } = mkSession(provider, null, registry);
+    Object.assign(session.services, { flushStartupLogIndex: flush });
+    await streamModel(state, ctx, session, { ...mkRequest([{ role: "user", content: "hello" }]), tools: registry.toLLMTools() });
+    expect(flush).toHaveBeenCalledOnce();
+  });
+});
+
+
+test("drains startup diagnostics if admission refuses before provider invocation", async () => {
+  const ctx = mkCtx(); const state = mkState(ctx);
+  const flush = vi.fn();
+  const chatStream = vi.fn(async () => ({ content: "", toolCalls: [], model: "test-model", finishReason: "stop" as const }));
+  const { session } = mkSession(mkProvider(chatStream));
+  const acquire = vi.fn(async () => { throw new Error("startup admission denied"); });
+  Object.assign(session.services, { flushStartupLogIndex: flush, admissionRequired: true,
+    executionAdmission: { scope: { runId: "run", workspaceId: "workspace", sessionId: "conv-stream", autonomous: false },
+      acquire, recordFallback: vi.fn(), subscribe: vi.fn(() => () => {}) } });
+  await expect(streamModel(state, ctx, session, mkRequest([{ role: "user", content: "hello" }])))
+    .rejects.toThrow("startup admission denied");
+  expect(acquire).toHaveBeenCalledOnce(); expect(chatStream).not.toHaveBeenCalled();
+  expect(flush).toHaveBeenCalledOnce();
 });

@@ -1,3 +1,5 @@
+import { sessionProcessBoundaries } from "./session-process-boundary.js";
+import { attachProtectedCreateMonitor, startProtectedCreateMonitor } from "../sandbox/linux-launcher/protected-create-monitor.js";
 import {
   execFileSync,
   spawn,
@@ -5,7 +7,7 @@ import {
   type ChildProcess,
   type ChildProcessWithoutNullStreams,
 } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   accessSync,
   chmodSync,
@@ -16,6 +18,8 @@ import {
   mkdtempSync,
   readdirSync,
   readFileSync,
+  readlinkSync,
+  realpathSync,
   rmSync,
   rmdirSync,
   statSync,
@@ -23,10 +27,14 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve, win32 } from "node:path";
-import type { Readable, Writable } from "node:stream";
+import type { Duplex, Readable, Writable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { serializeProcessBrokerPayload } from "./process-broker-protocol.js";
+import { ProcessBrokerV3StatusDecoder, PROCESS_BROKER_V3_CAPABILITY, type ProcessBrokerV3Outcome } from "./process-broker-protocol-v3.js";
+import { PROCESS_BROKER_V2_CAPABILITY } from "./process-broker-protocol-v2.js";
+import { consumeDirectBwrapPlan, type PreparedDirectBwrap, type DirectBwrapHandoff } from "./direct-bwrap-handoff.js";
 import { isSignalablePid } from "./child-signal.js";
+import { preferLaunchedProcessAsOomVictim } from "./oom-preference.js";
 
 import {
   resolveTrustedWindowsSystemExecutable,
@@ -93,6 +101,13 @@ export interface SupervisedProcessOptions {
   readonly settleBackstopMs?: number;
   /** Select the Linux containment backend explicitly for deterministic tests. */
   readonly linuxContainment?: "auto" | "subreaper";
+  /** Trusted pipe-shell optimization. Evaluated only AFTER backend selection. */
+  readonly directBwrap?: {
+    readonly protocol?: "v3";
+    readonly prepare: () => PreparedDirectBwrap | undefined;
+    readonly validateAdmission: () => void;
+    readonly signal: AbortSignal;
+  };
   /**
    * Test-only settlement that replaces real process cleanup. Production
    * callers must omit this; prepared-spawn authority tests use it to enter
@@ -110,6 +125,7 @@ export interface SupervisedProcessOptions {
 }
 
 export interface SupervisedProcessResult {
+  readonly commandOutcome?: ProcessBrokerV3Outcome;
   readonly exitCode: number | null;
   readonly signal: NodeJS.Signals | null;
   readonly stdout: Buffer;
@@ -134,6 +150,15 @@ export interface SupervisedProcessResult {
 const DEFAULT_TERMINATE_GRACE_MS = 500;
 const DEFAULT_SETTLE_BACKSTOP_MS = 1_000;
 const PROCESS_TREE_POLL_INTERVAL_MS = 20;
+/**
+ * A tree wait polls every PROCESS_TREE_POLL_INTERVAL_MS for this long, then
+ * every PROCESS_TREE_SLOW_POLL_INTERVAL_MS. On Darwin every poll runs `ps`
+ * synchronously (about 20-40 ms), so a wait of several seconds at the fast
+ * rate would keep the event loop busy for most of it. Waits up to the default
+ * backstop never reach the slow rate.
+ */
+const PROCESS_TREE_FAST_POLL_WINDOW_MS = 1_000;
+const PROCESS_TREE_SLOW_POLL_INTERVAL_MS = 250;
 /**
  * How long a Linux-cgroup member still visible when the leader closes is given
  * to finish exiting before it counts as residue.
@@ -228,7 +253,10 @@ const POSIX_OWNER_WATCHDOG_SCRIPT = String.raw`
 const fs = require('node:fs');
 const { spawnSync } = require('node:child_process');
 
-process.title = 'agenc-process-owner-watchdog';
+// Never rewrite Darwin argv: process-list readers can scan into environ.
+if (process.platform === 'linux') {
+  process.title = 'agenc-process-owner-watchdog';
+}
 const encoded = process.env.AGENC_PROCESS_WATCHDOG_CONFIG;
 delete process.env.AGENC_PROCESS_WATCHDOG_CONFIG;
 if (!encoded) process.exit(125);
@@ -247,10 +275,12 @@ function alive(pid) {
   }
 }
 
-function snapshot() {
+function snapshot(rootOnly) {
   const result = spawnSync(
     '/bin/ps',
-    ['-axo', 'pid=,ppid=,state=,lstart='],
+    rootOnly
+      ? ['-o', 'pid=,ppid=,state=,lstart=', '-p', String(config.rootPid)]
+      : ['-axo', 'pid=,ppid=,state=,lstart='],
     { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, timeout: 2000 }
   );
   if (result.error || result.signal || result.status !== 0) return null;
@@ -271,9 +301,9 @@ function snapshot() {
   return records;
 }
 
-function extendTracked() {
+function extendTracked(rootOnly) {
   if (config.cgroupPath) return;
-  const records = snapshot();
+  const records = snapshot(rootOnly);
   if (!records) return;
   const root = records.get(config.rootPid);
   if (root && tracked.size === 0) tracked.set(root.identity, root);
@@ -337,24 +367,54 @@ function stop() {
   process.exit(0);
 }
 
+function watch() {
+  timer = setInterval(() => {
+    extendTracked();
+    if (
+      process.ppid !== config.ownerPid ||
+      !alive(config.ownerPid) ||
+      !alive(config.rootPid)
+    ) stop();
+  }, 25);
+}
+
 process.on('SIGTERM', stop);
 process.on('SIGINT', stop);
 process.on('SIGHUP', stop);
-extendTracked();
-try {
-  fs.writeSync(3, 'ready\n');
-  fs.closeSync(3);
-} catch {
-  stop();
+// Readiness gates the command: the root is still blocked on its handoff and
+// has no children, so the first snapshot needs only the root's own identity.
+// Querying that one pid is far cheaper than a whole-table ps.
+extendTracked(true);
+if (config.awaitRelease === true) {
+  // A prepared launch: no command has been chosen for the root yet. It is
+  // blocked on its handoff and can start nothing, so there is nothing to
+  // poll for. The owner writes one line here just before it hands the root a
+  // command; until then this channel is the ownership lease, and its end
+  // (the owner exited or dropped the launch) stops the root.
+  let channel;
+  try {
+    channel = new (require('node:net').Socket)({ fd: 3, readable: true, writable: true });
+  } catch {
+    stop();
+  }
+  channel.on('error', stop);
+  channel.on('end', stop);
+  channel.once('data', () => {
+    channel.removeAllListeners();
+    channel.on('error', () => {});
+    channel.destroy();
+    watch();
+  });
+  channel.write('ready\n');
+} else {
+  try {
+    fs.writeSync(3, 'ready\n');
+    fs.closeSync(3);
+  } catch {
+    stop();
+  }
+  watch();
 }
-timer = setInterval(() => {
-  extendTracked();
-  if (
-    process.ppid !== config.ownerPid ||
-    !alive(config.ownerPid) ||
-    !alive(config.rootPid)
-  ) stop();
-}, 25);
 `;
 
 export const POSIX_PROCESS_GATE_SCRIPT = String.raw`
@@ -500,6 +560,50 @@ type LinuxCgroupBoundary = {
 const linuxCgroupBoundaries = new WeakMap<object, LinuxCgroupBoundary>();
 const windowsJobBoundaries = new WeakSet<object>();
 const posixOwnerWatchdogs = new WeakMap<object, ChildProcess>();
+/**
+ * Contained launches that were abandoned before the command started: the
+ * gate was killed while it still held the command because its owner
+ * watchdog never confirmed. The supervisor reports these as spawn errors
+ * with this reason, not as a command that ran and was killed with no output.
+ */
+const containedLaunchFailures = new WeakMap<object, Error>();
+
+/**
+ * How long a contained command waits for its owner watchdog before the
+ * launch is abandoned. The command has not started while it waits, so a
+ * longer wait costs only time. On macOS the watchdog is a fresh Node process
+ * that snapshots the whole process table before it reports ready; on a busy
+ * or swapping machine that took more than the old 2 s, and every command
+ * launched then was killed before it ran (a Goal's worktree step reported
+ * its base commit as missing).
+ */
+const CONTAINED_WATCHDOG_READY_TIMEOUT_MS = 15_000;
+let containedWatchdogReadyTimeoutMs = CONTAINED_WATCHDOG_READY_TIMEOUT_MS;
+
+/** Tests only: shorten the watchdog readiness deadline. Returns a restore function. */
+export function setContainedWatchdogReadyTimeoutForTesting(ms: number): () => void {
+  const previous = containedWatchdogReadyTimeoutMs;
+  containedWatchdogReadyTimeoutMs = ms;
+  return () => {
+    containedWatchdogReadyTimeoutMs = previous;
+  };
+}
+
+/**
+ * Arm a readiness deadline that cannot beat a readiness reply that already
+ * arrived. libuv runs expired timers before it polls for I/O, so after this
+ * event loop was blocked past the deadline, a plain timer fired first and
+ * abandoned a launch whose watchdog had long since answered. Deciding one
+ * turn later lets the poll phase deliver that reply first; `onExpired` must
+ * do nothing once the launch was released.
+ */
+function armReadinessDeadline(onExpired: () => void): ReturnType<typeof setTimeout> {
+  const timer = setTimeout(() => {
+    setImmediate(onExpired);
+  }, containedWatchdogReadyTimeoutMs);
+  timer.unref?.();
+  return timer;
+}
 
 type LinuxSubreaperControlSignal = "SIGTERM" | "SIGUSR2";
 
@@ -514,9 +618,99 @@ type LinuxSubreaperBoundary = {
   verified: boolean;
   pendingSignal?: LinuxSubreaperControlSignal;
   protocolError?: Error;
+  readonly outcomeDecoder?: ProcessBrokerV3StatusDecoder;
+  commandOutcome?: ProcessBrokerV3Outcome;
 };
 
 const linuxSubreaperBoundaries = new WeakMap<object, LinuxSubreaperBoundary>();
+
+/** Available only after transport EOF AND independently proven tree cleanup. */
+export function containedProcessCommandOutcome(child: ProcessTreeChild): ProcessBrokerV3Outcome | undefined {
+  const session = sessionProcessBoundaries.get(child);
+  if (session) return session.outcome();
+  const boundary = linuxSubreaperBoundaries.get(child);
+  return boundary?.closed && boundary.verified && boundary.protocolError === undefined
+    ? boundary.commandOutcome : undefined;
+}
+
+/**
+ * Allow an exited child's native cleanup proof to drain before verification.
+ * A complete subreaper proof ends the wait immediately. A child with no native
+ * boundary (the POSIX gate, as on Darwin) ends it once every stdio stream has
+ * closed and its process group is empty: the window lets exiting group members
+ * finish, and none remain. Missing proof, a group that still has a member, and
+ * the other containment backends retain the bounded settlement window.
+ * Resolution is only a scheduling signal, never cleanup authority: callers
+ * must still run terminateProcessTreeAndReport and handle its failure.
+ */
+export function waitForContainedProcessSettlement(
+  child: ChildProcessWithoutNullStreams,
+): Promise<void> {
+  const session = sessionProcessBoundaries.get(child);
+  if (session) return session.settled;
+  const boundary = linuxSubreaperBoundaries.get(child);
+  const groupOnly =
+    boundary === undefined &&
+    process.platform !== "win32" &&
+    !linuxCgroupBoundaries.has(child) &&
+    !windowsJobBoundaries.has(child);
+  return new Promise((resolve) => {
+    const finish = (): void => {
+      clearTimeout(timer);
+      child.removeListener("close", onClose);
+      resolve();
+    };
+    const onClose = (): void => {
+      if (
+        boundary?.closed === true &&
+        boundary.ready &&
+        boundary.verified &&
+        boundary.protocolError === undefined
+      ) {
+        finish();
+        return;
+      }
+      if (groupOnly && processGroupIsEmpty(child)) finish();
+    };
+    const timer = setTimeout(finish, 20);
+    timer.unref?.();
+    if (boundary !== undefined) {
+      // spawnContainedProcess registered its close listener first, so all
+      // status bytes and boundary flags are settled before this listener runs.
+      child.once("close", onClose);
+      onClose(); // Also handle a child that closed before subscription.
+    } else if (groupOnly) {
+      // 'close' follows 'exit' once stdout and stderr have ended, so all
+      // output has been delivered.
+      child.once("close", onClose);
+      if (stdioClosed(child)) onClose();
+    }
+  });
+}
+
+/** The leader exited and both output streams have closed: 'close' is due or done. */
+function stdioClosed(child: ChildProcessWithoutNullStreams): boolean {
+  return (
+    leaderReaped(child) &&
+    child.stdout.closed === true &&
+    child.stderr.closed === true
+  );
+}
+
+/**
+ * True only when no process, zombies included, is left in the child's process
+ * group. EPERM means a member exists under another user.
+ */
+function processGroupIsEmpty(child: Pick<ChildProcess, "pid">): boolean {
+  if (!isSignalablePid(child.pid)) return false;
+  try {
+    process.kill(-child.pid, 0);
+    return false;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ESRCH";
+  }
+}
+
 let compiledLinuxSubreaperBroker: string | undefined;
 let compiledLinuxSubreaperBrokerRoot: string | undefined;
 let compiledWindowsJobBroker: string | undefined;
@@ -555,10 +749,25 @@ export interface ContainedProcessSpawnOptions {
   readonly argv0?: string;
   /** Select the deterministic Linux subreaper boundary even when cgroup v2 is available. */
   readonly linuxContainment?: "auto" | "subreaper";
+  /**
+   * Darwin: claim the launch `prepareContainedProcessLaunch` prepared in this
+   * `cwd`, if one is waiting. That child was spawned before this call, so a
+   * caller that opts in must not wait for its 'spawn' event.
+   */
+  readonly usePreparedLaunch?: boolean;
+  /** Trusted pipe-shell optimization. Evaluated only AFTER backend selection. */
+  readonly directBwrap?: {
+    readonly protocol?: "v3";
+    readonly prepare: () => PreparedDirectBwrap | undefined;
+    readonly validateAdmission: () => void;
+    readonly signal: AbortSignal;
+  };
 }
 
 /** What `terminateProcessTreeAndWait` found when it went to stop a tree. */
 export interface TerminateProcessTreeOutcome {
+  readonly commandOutcome?: ProcessBrokerV3Outcome;
+  readonly residualProcessesObserved?: boolean;
   /**
    * True when processes the command had left behind (a shell `&` job, nohup,
    * setsid, or a daemon that forked away from its leader) were stopped:
@@ -646,6 +855,47 @@ export function spawnContainedProcess(
       ? createPrivateLinuxCgroup()
       : null;
   if (process.platform === "linux" && cgroupPath === null) {
+    if (options.directBwrap !== undefined) {
+      const brokerPath = resolveLinuxSubreaperBroker();
+      const brokerContext = describeDirectBroker(brokerPath, options.cwd, options.directBwrap.protocol);
+      if (brokerContext !== undefined) {
+        const plan = options.directBwrap.prepare();
+        if (plan !== undefined) {
+          const handoff = consumeDirectBwrapPlan(plan);
+          let dispatched = false;
+          try {
+            if (directArtifactMatchesBroker(handoff, brokerPath, options.directBwrap.protocol) && handoff.isCurrent() && directBrokerContext(brokerPath, options.cwd) === brokerContext) {
+              options.directBwrap.validateAdmission();
+              options.directBwrap.signal.throwIfAborted();
+              dispatched = true;
+              // Missing protected paths this launch leaves unmounted: watch
+              // them from before the command starts until its owner stops the
+              // monitor after the whole process tree is gone.
+              const monitor = (handoff.protectedCreateTargets === undefined &&
+                (handoff.nestedGitScanRoots === undefined || handoff.nestedGitScanRoots.length === 0))
+                ? undefined
+                : startProtectedCreateMonitor(
+                    handoff.protectedCreateTargets ?? [],
+                    handoff.nestedGitScanRoots ?? [],
+                    handoff.nestedGitBaseline,
+                  );
+              try {
+                const child = spawnLinuxSubreaperContainedProcess(program, args, options, {
+                  ...handoff, brokerPath, brokerContext,
+                });
+                if (monitor !== undefined) attachProtectedCreateMonitor(child, monitor);
+                return child;
+              } catch (error) {
+                monitor?.stop();
+                throw error;
+              }
+            }
+          } finally {
+            if (!dispatched) handoff.dispose();
+          }
+        }
+      }
+    }
     return spawnLinuxSubreaperContainedProcess(program, args, options);
   }
 
@@ -656,6 +906,10 @@ export function spawnContainedProcess(
       args,
       options,
     );
+    if (options.usePreparedLaunch === true && cgroupPath === null) {
+      const prepared = claimPreparedPosixLaunch(options.cwd, gatePayload);
+      if (prepared !== undefined) return prepared;
+    }
     child = spawn(process.execPath, ["-e", POSIX_PROCESS_GATE_SCRIPT], {
       cwd: options.cwd,
       env: trustedPosixBootstrapEnvironment(),
@@ -666,6 +920,8 @@ export function spawnContainedProcess(
     if (child.pid === undefined || child.pid <= 0) {
       throw new Error("contained process did not publish a pid");
     }
+    // Before the gate receives its command: the command inherits the score.
+    preferLaunchedProcessAsOomVictim(child.pid);
     if (cgroupPath !== null) {
       writeFileSync(join(cgroupPath, "cgroup.procs"), `${child.pid}\n`);
       linuxCgroupBoundaries.set(child, {
@@ -708,24 +964,79 @@ export function spawnContainedProcess(
  * subreaper before it starts the command. Orphaned descendants are therefore
  * reparented to that unique broker and cannot escape its forced cleanup.
  */
+const directBrokerCapabilities = new Set<string>();
+function directBrokerContext(broker: string, cwd: string): string | undefined {
+  if (!isTrustedLinuxSubreaperBroker(broker)) return undefined;
+  try {
+    const binary = statSync(broker, { bigint: true });
+    const directory = statSync(cwd, { bigint: true });
+    const context = {
+      program: realpathSync(broker),
+      binary: [binary.dev, binary.ino, binary.size, binary.mode, binary.uid,
+        binary.gid, binary.mtimeNs, binary.ctimeNs].map(String),
+      cwd: [realpathSync(cwd), String(directory.dev), String(directory.ino)],
+      uid: process.getuid?.(), gid: process.getgid?.(), groups: process.getgroups?.(),
+      namespaces: ["user", "mnt", "net", "pid"].map(name => readlinkSync(`/proc/self/ns/${name}`)),
+      mounts: readFileSync("/proc/self/mountinfo", "utf8"),
+    };
+    return createHash("sha256").update(JSON.stringify(context)).digest("hex");
+  } catch { return undefined; }
+}
+function directArtifactMatchesBroker(handoff: DirectBwrapHandoff, broker: string, protocol?: "v3"): boolean {
+  if (protocol !== "v3") return handoff.namespaceInitArtifact === undefined;
+  try {
+    return handoff.namespaceInitArtifact === join(dirname(realpathSync(broker)), "agenc-namespace-init-entry") &&
+      handoff.payload.subarray(0, 4).equals(Buffer.from("AGB3"));
+  } catch { return false; }
+}
+
+function describeDirectBroker(broker: string, cwd: string, protocol?: "v3"): string | undefined {
+  const context = directBrokerContext(broker, cwd);
+  if (context === undefined) return undefined;
+  const cacheKey = `${protocol ?? "v2"}:${context}`;
+  if (directBrokerCapabilities.has(cacheKey)) return context;
+  try {
+    const description = execFileSync(broker, [protocol === "v3" ? "--describe-protocol-v3" : "--describe-protocol"], {
+      cwd, env: trustedPosixBootstrapEnvironment(), encoding: "utf8",
+      timeout: 3_000, maxBuffer: 256, killSignal: "SIGKILL",
+    });
+    if (description !== (protocol === "v3" ? PROCESS_BROKER_V3_CAPABILITY : PROCESS_BROKER_V2_CAPABILITY) + "\n" ||
+        directBrokerContext(broker, cwd) !== context) return undefined;
+    if (directBrokerCapabilities.size >= 64) directBrokerCapabilities.clear();
+    directBrokerCapabilities.add(cacheKey);
+    return context;
+  } catch { return undefined; }
+}
+
 function spawnLinuxSubreaperContainedProcess(
   program: string,
   args: readonly string[],
   options: ContainedProcessSpawnOptions,
+  direct?: DirectBwrapHandoff & { readonly brokerPath: string; readonly brokerContext: string },
 ): ChildProcessWithoutNullStreams {
-  const brokerPath = resolveLinuxSubreaperBroker();
-  const payload = serializeProcessBrokerPayload(program, args, options);
-  const child = spawn(
+  const brokerPath = direct?.brokerPath ?? resolveLinuxSubreaperBroker();
+  const payload = direct?.payload ?? serializeProcessBrokerPayload(program, args, options);
+  let child: ChildProcessWithoutNullStreams;
+  try {
+    child = spawn(
     brokerPath,
-    [],
+    direct === undefined ? [] : [direct.namespaceInitArtifact === undefined ? "--bootstrap-v2" : "--bootstrap-v3"],
     {
       cwd: options.cwd,
       env: trustedPosixBootstrapEnvironment(),
-      stdio: ["pipe", "pipe", "pipe", "pipe", "pipe"],
+      stdio: direct?.sourceFd === undefined
+        ? ["pipe", "pipe", "pipe", "pipe", "pipe"]
+        : ["pipe", "pipe", "pipe", "pipe", "pipe", direct.sourceFd],
       detached: true,
       windowsHide: true,
     },
   ) as ChildProcessWithoutNullStreams;
+  } catch (error) {
+    direct?.dispose();
+    throw error;
+  }
+  let disposalError: Error | undefined;
+  try { direct?.dispose(); } catch (error) { disposalError = toError(error); }
   if (child.pid === undefined || child.pid <= 1) {
     child.on("error", () => {});
     safeKill(child, "SIGKILL");
@@ -733,6 +1044,9 @@ function spawnLinuxSubreaperContainedProcess(
       "Linux process containment broker did not publish a safe pid",
     );
   }
+  // Before the bootstrap payload: the broker forks the command only after it
+  // reads that payload, so the command and its descendants inherit the score.
+  preferLaunchedProcessAsOomVictim(child.pid);
   const status = child.stdio[3];
   if (
     status === undefined ||
@@ -747,6 +1061,14 @@ function spawnLinuxSubreaperContainedProcess(
   }
   const readableStatus = status as Readable;
   const nativeKill = child.kill.bind(child);
+  const bootstrap = child.stdio[4] as Writable | null;
+  let handoffCommitted = false;
+  let frameWithheld = false;
+  const withholdFrame = (): boolean => {
+    frameWithheld = true;
+    bootstrap?.destroy();
+    return nativeKill("SIGKILL");
+  };
   const boundary: LinuxSubreaperBoundary = {
     status: readableStatus,
     nativeKill,
@@ -756,12 +1078,16 @@ function spawnLinuxSubreaperContainedProcess(
     ready: false,
     residual: false,
     verified: false,
+    ...(direct?.namespaceInitArtifact === undefined ? {} : { outcomeDecoder: new ProcessBrokerV3StatusDecoder() }),
   };
   linuxSubreaperBoundaries.set(child, boundary);
   child.kill = ((signal?: NodeJS.Signals | number): boolean => {
     const translated = normalizeLinuxSubreaperControlSignal(signal);
     if (translated === 0) {
       return nativeKill(0);
+    }
+    if (direct !== undefined && !handoffCommitted && linuxSubreaperControlSignalPriority(translated) > 0) {
+      return withholdFrame();
     }
     if (
       !boundary.ready &&
@@ -792,7 +1118,7 @@ function spawnLinuxSubreaperContainedProcess(
   });
   readableStatus.once("end", () => {
     consumeBufferedLinuxSubreaperStatus(boundary);
-    settleLinuxSubreaperStatus(boundary);
+    settleLinuxSubreaperStatus(boundary, true);
   });
   readableStatus.once("close", () => {
     consumeBufferedLinuxSubreaperStatus(boundary);
@@ -802,7 +1128,6 @@ function spawnLinuxSubreaperContainedProcess(
     boundary.processClosed = true;
     boundary.closed = boundary.statusClosed;
   });
-  const bootstrap = child.stdio[4] as Writable | null;
   if (bootstrap === null || typeof bootstrap?.end !== "function") {
     nativeKill("SIGKILL");
     throw new Error("Linux process containment broker bootstrap FD is unavailable");
@@ -815,7 +1140,31 @@ function spawnLinuxSubreaperContainedProcess(
     if (code === "EPIPE" || code === "ECONNRESET") return;
     boundary.protocolError ??= toError(error);
   });
-  bootstrap.end(payload);
+  if (direct === undefined) {
+    bootstrap.end(payload);
+    return child;
+  }
+  const admission = options.directBwrap!;
+  const cancel = (): void => { child.kill("SIGTERM"); };
+  admission.signal.addEventListener("abort", cancel, { once: true });
+  child.once("close", () => admission.signal.removeEventListener("abort", cancel));
+  try {
+    if (disposalError !== undefined) throw disposalError;
+    admission.validateAdmission();
+    admission.signal.throwIfAborted();
+    if (!directArtifactMatchesBroker(direct, brokerPath, options.directBwrap?.protocol) || !direct.isCurrent() || directBrokerContext(brokerPath, options.cwd) !== direct.brokerContext) {
+      throw new Error("direct sandbox identity changed before handoff");
+    }
+    if (frameWithheld) throw new Error("direct sandbox handoff was cancelled");
+    // Publication is irreversible even if end() buffers, partially writes or
+    // throws. Keep the owned child/proof listeners on every committed failure.
+    handoffCommitted = true;
+    bootstrap.end(payload);
+  } catch (error) {
+    boundary.protocolError ??= toError(error);
+    if (!handoffCommitted) withholdFrame();
+    else bootstrap.destroy(toError(error));
+  }
   return child;
 }
 
@@ -823,6 +1172,18 @@ function consumeLinuxSubreaperStatus(
   boundary: LinuxSubreaperBoundary,
   chunk: Buffer,
 ): void {
+  if (boundary.outcomeDecoder !== undefined) {
+    if (boundary.protocolError !== undefined) return;
+    try {
+      if (boundary.outcomeDecoder.push(chunk)) {
+        boundary.ready = true;
+        const pendingSignal = boundary.pendingSignal;
+        boundary.pendingSignal = undefined;
+        if (pendingSignal !== undefined) boundary.nativeKill(pendingSignal);
+      }
+    } catch (error) { boundary.protocolError = toError(error); }
+    return;
+  }
   for (const byte of chunk) {
     if (byte === 0x53) {
       if (boundary.ready || boundary.residual || boundary.verified) {
@@ -916,9 +1277,17 @@ function normalizeLinuxSubreaperControlSignal(
   );
 }
 
-function settleLinuxSubreaperStatus(boundary: LinuxSubreaperBoundary): void {
+function settleLinuxSubreaperStatus(boundary: LinuxSubreaperBoundary, eof = false): void {
   if (boundary.statusClosed) return;
   boundary.statusClosed = true;
+  if (boundary.outcomeDecoder !== undefined && boundary.protocolError === undefined) {
+    try {
+      if (!eof) throw new Error("AGB3 status closed without EOF");
+      const completion = boundary.outcomeDecoder.finish();
+      boundary.verified = completion.cleanupProven;
+      boundary.commandOutcome = completion.outcome;
+    } catch (error) { boundary.protocolError = toError(error); }
+  }
   if (!boundary.ready) {
     boundary.protocolError ??= new Error(
       "Linux process containment broker exited before readiness",
@@ -932,7 +1301,7 @@ function settleLinuxSubreaperStatus(boundary: LinuxSubreaperBoundary): void {
   boundary.closed = boundary.processClosed;
 }
 
-function resolveLinuxSubreaperBroker(): string {
+export function resolveLinuxSubreaperBroker(): string {
   if (compiledLinuxSubreaperBroker !== undefined) {
     return compiledLinuxSubreaperBroker;
   }
@@ -1107,22 +1476,304 @@ function launchPosixOwnerWatchdog(
     watchdog.unref();
     gate.end(gatePayload);
   };
-  const fail = (): void => {
+  const fail = (why: string): void => {
     if (released) return;
     released = true;
     clearTimeout(startupTimer);
     readiness.removeAllListeners();
+    containedLaunchFailures.set(
+      child,
+      new Error(`the command did not start: its process watchdog ${why}`),
+    );
     safeKill(child, "SIGKILL");
     gate.destroy();
   };
-  const startupTimer = setTimeout(fail, 2_000);
-  startupTimer.unref?.();
+  const startupTimer = armReadinessDeadline(() =>
+    fail(`was not ready within ${containedWatchdogReadyTimeoutMs} ms`),
+  );
   readiness.once("data", release);
-  readiness.once("error", fail);
-  watchdog.once("error", fail);
+  readiness.once("error", () => fail("readiness pipe failed"));
+  watchdog.once("error", () => fail("could not be started"));
   watchdog.once("exit", () => {
-    if (!released) fail();
+    if (!released) fail("exited before it was ready");
   });
+}
+
+/**
+ * How long a prepared launch waits for its command before it is dropped. An
+ * agent's next command usually follows within one model turn; until then
+ * the launch holds two idle Node processes.
+ */
+const PREPARED_LAUNCH_IDLE_MS = 60_000;
+let preparedLaunchIdleMs = PREPARED_LAUNCH_IDLE_MS;
+
+type PreparedPosixLaunch = {
+  readonly child: ChildProcessWithoutNullStreams;
+  readonly gate: Writable;
+  readonly watchdog: ChildProcess;
+  readonly channel: Duplex;
+  readonly cwd: string;
+  readonly directory: string;
+  ready: boolean;
+  state: "idle" | "claimed" | "dropped";
+  idleTimer?: ReturnType<typeof setTimeout>;
+  onReady?: () => void;
+};
+
+let preparedPosixLaunch: PreparedPosixLaunch | undefined;
+
+function directoryIdentity(path: string): string {
+  const stats = statSync(path, { bigint: true });
+  if (!stats.isDirectory()) throw new Error(`not a directory: ${path}`);
+  return `${stats.dev}:${stats.ino}`;
+}
+
+/**
+ * Prepare the next contained launch in `cwd` (darwin).
+ *
+ * Every darwin command starts behind a fresh Node gate and waits until a
+ * fresh Node owner watchdog has recorded the gate's identity: two Node
+ * startups and a `ps` on the path of every command. A prepared launch does
+ * that work while nothing waits on it. Its gate is spawned in `cwd` and
+ * blocks on its handoff like any gate. Its watchdog records the gate's
+ * identity, reports ready, and then waits without polling, because a gate
+ * that holds no command can start nothing. A launch that opts in with
+ * `usePreparedLaunch` claims it: the watchdog is told to start watching,
+ * then the gate receives the command's payload, so the command starts behind
+ * the same boundary and after the same readiness as an unprepared launch.
+ *
+ * If this process exits, both prepared processes see their channels end and
+ * stop. An unclaimed launch is dropped after an idle period and keeps
+ * nothing in this process alive.
+ */
+export function prepareContainedProcessLaunch(cwd: string): void {
+  if (process.platform !== "darwin") return;
+  const current = preparedPosixLaunch;
+  if (current !== undefined) {
+    if (current.cwd === cwd) {
+      armPreparedLaunchIdleTimer(current);
+      return;
+    }
+    dropPreparedPosixLaunch(current);
+  }
+  let directory: string;
+  try {
+    directory = directoryIdentity(cwd);
+  } catch {
+    return;
+  }
+  let child: ChildProcessWithoutNullStreams | undefined;
+  let watchdog: ChildProcess | undefined;
+  try {
+    child = spawn(process.execPath, ["-e", POSIX_PROCESS_GATE_SCRIPT], {
+      cwd,
+      env: trustedPosixBootstrapEnvironment(),
+      stdio: ["pipe", "pipe", "pipe", "pipe"],
+      detached: true,
+      windowsHide: true,
+    }) as ChildProcessWithoutNullStreams;
+    // A failed spawn reports on the next tick; with no listener that is an
+    // uncaught exception in the daemon.
+    child.on("error", () => {});
+    const rootPid = child.pid;
+    // The prepared gate waits for its command; that command inherits the score.
+    preferLaunchedProcessAsOomVictim(rootPid);
+    const gate = child.stdio[3];
+    if (
+      rootPid === undefined ||
+      !isSignalablePid(rootPid) ||
+      gate === undefined ||
+      gate === null ||
+      typeof gate === "number" ||
+      !("end" in gate)
+    ) {
+      throw new Error("prepared process gate did not start");
+    }
+    gate.on("error", () => {});
+    watchdog = spawn(process.execPath, ["-e", POSIX_OWNER_WATCHDOG_SCRIPT], {
+      cwd: "/",
+      env: trustedPosixBootstrapEnvironment({
+        AGENC_PROCESS_WATCHDOG_CONFIG: Buffer.from(
+          JSON.stringify({ ownerPid: process.pid, rootPid, awaitRelease: true }),
+          "utf8",
+        ).toString("base64"),
+      }),
+      stdio: ["ignore", "ignore", "ignore", "pipe"],
+      detached: true,
+      windowsHide: true,
+    });
+    watchdog.on("error", () => {});
+    const channel = watchdog.stdio?.[3];
+    if (
+      channel === undefined ||
+      channel === null ||
+      typeof channel === "number" ||
+      !("write" in channel) ||
+      !("once" in channel)
+    ) {
+      throw new Error("prepared process watchdog channel is unavailable");
+    }
+    channel.on("error", () => {});
+    const launch: PreparedPosixLaunch = {
+      child,
+      gate,
+      watchdog,
+      channel: channel as unknown as Duplex,
+      cwd,
+      directory,
+      ready: false,
+      state: "idle",
+    };
+    channel.once("data", () => {
+      launch.ready = true;
+      launch.onReady?.();
+    });
+    child.once("exit", () => dropPreparedPosixLaunch(launch));
+    watchdog.once("exit", () => dropPreparedPosixLaunch(launch));
+    setPreparedLaunchRef(launch, false);
+    armPreparedLaunchIdleTimer(launch);
+    preparedPosixLaunch = launch;
+  } catch {
+    if (child !== undefined) safeKill(child, "SIGKILL");
+    if (watchdog !== undefined) safeKill(watchdog, "SIGKILL");
+  }
+}
+
+/** Drop the prepared launch, if any. Its gate holds no command. */
+export function discardPreparedContainedProcessLaunch(): void {
+  if (preparedPosixLaunch !== undefined) dropPreparedPosixLaunch(preparedPosixLaunch);
+}
+
+/** @internal Test seam: the prepared launch's processes, if one is waiting. */
+export function preparedContainedProcessLaunchForTesting():
+  | { readonly gatePid: number; readonly watchdogPid: number; readonly cwd: string; readonly ready: boolean }
+  | undefined {
+  const launch = preparedPosixLaunch;
+  if (launch === undefined || launch.child.pid === undefined || launch.watchdog.pid === undefined) {
+    return undefined;
+  }
+  return {
+    gatePid: launch.child.pid,
+    watchdogPid: launch.watchdog.pid,
+    cwd: launch.cwd,
+    ready: launch.ready,
+  };
+}
+
+/** Tests only: shorten the idle period. Returns a restore function. */
+export function setPreparedLaunchIdleTimeoutForTesting(ms: number): () => void {
+  const previous = preparedLaunchIdleMs;
+  preparedLaunchIdleMs = ms;
+  return () => {
+    preparedLaunchIdleMs = previous;
+  };
+}
+
+function armPreparedLaunchIdleTimer(launch: PreparedPosixLaunch): void {
+  if (launch.idleTimer !== undefined) clearTimeout(launch.idleTimer);
+  launch.idleTimer = setTimeout(() => dropPreparedPosixLaunch(launch), preparedLaunchIdleMs);
+  launch.idleTimer.unref?.();
+}
+
+/** An idle launch must not keep this process alive; a claimed one must. */
+function setPreparedLaunchRef(launch: PreparedPosixLaunch, ref: boolean): void {
+  const handles: unknown[] = [launch.child, launch.channel, ...launch.child.stdio];
+  if (!ref) handles.push(launch.watchdog);
+  for (const handle of handles) {
+    const target = handle as { ref?: () => void; unref?: () => void } | null | undefined;
+    if (ref) target?.ref?.();
+    else target?.unref?.();
+  }
+}
+
+function dropPreparedPosixLaunch(launch: PreparedPosixLaunch): void {
+  if (launch.state !== "idle") return;
+  launch.state = "dropped";
+  if (preparedPosixLaunch === launch) preparedPosixLaunch = undefined;
+  if (launch.idleTimer !== undefined) clearTimeout(launch.idleTimer);
+  // The gate is blocked on its handoff: nothing else runs in its group.
+  safeKill(launch.child, "SIGKILL");
+  for (const stream of launch.child.stdio) {
+    (stream as { destroy?: () => void } | null | undefined)?.destroy?.();
+  }
+  // Ending the lease stops the watchdog, which finds its root gone and exits.
+  launch.channel.destroy();
+}
+
+/**
+ * Hand a prepared launch the command, when it was prepared in `cwd` and is
+ * still intact. The command starts only after the watchdog has reported
+ * ready, as in an unprepared launch.
+ */
+function claimPreparedPosixLaunch(
+  cwd: string,
+  gatePayload: string,
+): ChildProcessWithoutNullStreams | undefined {
+  const launch = preparedPosixLaunch;
+  if (launch === undefined || launch.state !== "idle" || launch.cwd !== cwd) {
+    return undefined;
+  }
+  const { child, watchdog } = launch;
+  let directory: string | undefined;
+  try {
+    directory = directoryIdentity(cwd);
+  } catch {
+    directory = undefined;
+  }
+  if (
+    directory !== launch.directory ||
+    child.exitCode !== null ||
+    child.signalCode !== null ||
+    watchdog.exitCode !== null ||
+    watchdog.signalCode !== null
+  ) {
+    // The directory was replaced since the gate started in it, or a process
+    // of the launch is gone: launch fresh in the current directory instead.
+    dropPreparedPosixLaunch(launch);
+    return undefined;
+  }
+  launch.state = "claimed";
+  preparedPosixLaunch = undefined;
+  if (launch.idleTimer !== undefined) clearTimeout(launch.idleTimer);
+  setPreparedLaunchRef(launch, true);
+  posixOwnerWatchdogs.set(child, watchdog);
+  let released = false;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  const release = (): void => {
+    if (released) return;
+    released = true;
+    if (deadline !== undefined) clearTimeout(deadline);
+    launch.onReady = undefined;
+    // Start the watchdog's observation, then hand over the command.
+    launch.channel.end("go\n");
+    watchdog.unref();
+    launch.gate.end(gatePayload);
+  };
+  const fail = (why: string): void => {
+    if (released) return;
+    released = true;
+    if (deadline !== undefined) clearTimeout(deadline);
+    launch.onReady = undefined;
+    containedLaunchFailures.set(
+      child,
+      new Error(`the command did not start: its process watchdog ${why}`),
+    );
+    safeKill(child, "SIGKILL");
+    launch.gate.destroy();
+    launch.channel.destroy();
+  };
+  watchdog.once("exit", () => {
+    if (!released) fail("exited before it was ready");
+  });
+  if (launch.ready) {
+    release();
+  } else {
+    launch.onReady = release;
+    deadline = armReadinessDeadline(() =>
+      fail(`was not ready within ${containedWatchdogReadyTimeoutMs} ms`),
+    );
+  }
+  return child;
 }
 
 /**
@@ -1142,16 +1793,15 @@ function launchLinuxCgroupOwnerWatchdog(
 ): void {
   const state = getLinuxCgroupOwnerWatchdog();
   const id = `${process.pid}-${++linuxCgroupWatchdogRegistrationSequence}`;
-  const timer = setTimeout(() => {
+  const timer = armReadinessDeadline(() => {
     failLinuxCgroupWatchdogRegistration(
       state,
       id,
       new Error(
-        `contained process watchdog registration timed out for ${cgroupPath}`,
+        `contained process watchdog registration timed out after ${containedWatchdogReadyTimeoutMs} ms for ${cgroupPath}`,
       ),
     );
-  }, 2_000);
-  timer.unref?.();
+  });
   state.pending.set(id, { child, gate, gatePayload, timer });
   linuxCgroupWatchdogRegistrations.set(child, { state, id });
 
@@ -1274,12 +1924,16 @@ function handleLinuxCgroupWatchdogOutput(
 function failLinuxCgroupWatchdogRegistration(
   state: LinuxCgroupWatchdogState,
   id: string,
-  _error: unknown,
+  error: unknown,
 ): void {
   const pending = state.pending.get(id);
   if (pending === undefined) return;
   state.pending.delete(id);
   clearTimeout(pending.timer);
+  containedLaunchFailures.set(
+    pending.child,
+    new Error(`the command did not start: ${toError(error).message}`),
+  );
   linuxCgroupWatchdogRegistrations.delete(pending.child);
   const boundary = linuxCgroupBoundaries.get(pending.child);
   if (boundary !== undefined) signalLinuxCgroup(boundary, "SIGKILL");
@@ -1721,6 +2375,7 @@ function runSupervisedProcessCommand(
         cwd: command.cwd,
         env: command.env,
         ...(command.argv0 !== undefined ? { argv0: command.argv0 } : {}),
+        ...(options.directBwrap === undefined ? {} : { directBwrap: options.directBwrap }),
         ...(options.linuxContainment !== undefined
           ? { linuxContainment: options.linuxContainment }
           : {}),
@@ -1817,6 +2472,16 @@ function runSupervisedProcessCommand(
         processError ??= brokerBoundary.protocolError;
         processTreeCleanupProven = false;
       }
+      const commandOutcome = containedProcessCommandOutcome(child);
+      if (commandOutcome?.kind === "reported") {
+        exitCode = commandOutcome.result.kind === "exit" ? commandOutcome.result.code : 128 + commandOutcome.result.signal;
+        exitSignal = null;
+      } else if (commandOutcome !== undefined) {
+        exitCode = null;
+        exitSignal = null;
+        if (commandOutcome.kind === "aborted") stopReason ??= "aborted";
+        else processError ??= new Error("Command outcome unavailable after dispatch; cleanup is complete. Do not replay automatically.");
+      }
       const resolveResult = (): void => {
         resolve({
           exitCode,
@@ -1827,6 +2492,7 @@ function runSupervisedProcessCommand(
           forced,
           backstopExpired,
           processTreeCleanupProven,
+          ...(commandOutcome === undefined ? {} : { commandOutcome }),
           ...(processError !== undefined ? { error: processError } : {}),
           ...(processStarted !== undefined ? { processStarted } : {}),
         });
@@ -1930,12 +2596,20 @@ function runSupervisedProcessCommand(
       exitCode = code;
       exitSignal = signal;
       closed = true;
+      // The launch was abandoned before the command started: say so, instead
+      // of reporting a command that ran and was killed with no output.
+      const launchFailure = containedLaunchFailures.get(child);
+      if (launchFailure !== undefined && stopReason === undefined) {
+        processError ??= launchFailure;
+        requestStop("spawn_error");
+      }
       if (stopReason !== undefined) {
         maybeFinish();
         return;
       }
       // An authoritative boundary already decided; no need to observe again.
-      if (linuxSubreaperBoundaries.get(child)?.residual === true) {
+      if (linuxSubreaperBoundaries.get(child)?.residual === true ||
+          containedProcessCommandOutcome(child)?.residual === "observed") {
         stopReason = "residual_process";
         maybeFinish();
         return;
@@ -2024,6 +2698,8 @@ function validateLimits(options: SupervisedProcessOptions): void {
 export function isProcessTreeAlive(
   child: Pick<ChildProcess, "pid" | "exitCode" | "signalCode">,
 ): boolean {
+  const session = sessionProcessBoundaries.get(child);
+  if (session) return session.alive();
   // PID 1 is never a valid child-process ownership root. On POSIX,
   // `kill(-1, signal)` broadcasts to every process the caller may signal, and
   // walking `/proc/1` adopts the whole container/host namespace. Apply the
@@ -2085,6 +2761,7 @@ export function isProcessTreeAlive(
 export function captureProcessTreeDescendants(
   child: Pick<ChildProcess, "pid">,
 ): void {
+  if (sessionProcessBoundaries.has(child)) return;
   const rootPid = child.pid;
   if (
     !isSignalablePid(rootPid) ||
@@ -2094,11 +2771,16 @@ export function captureProcessTreeDescendants(
     return;
   }
 
-  const snapshot = readNativeProcessSnapshot();
   let boundary = ownedProcessBoundaries.get(child);
   // Once the leader has been reaped its pid may belong to another process.
   // Only identities recorded while it was ours can still be matched.
   const reaped = leaderReaped(child);
+  // A reaped leader that was never observed has no identities to match, so a
+  // process-table snapshot cannot extend anything: skip it. On Darwin that
+  // snapshot is a synchronous `ps` of every process (about 20 ms), and the
+  // exec settlement path took two of them after each command exited.
+  if (boundary === undefined && reaped) return;
+  const snapshot = readNativeProcessSnapshot();
   if (snapshot === undefined) {
     boundary ??= {
       rootPid,
@@ -2114,7 +2796,6 @@ export function captureProcessTreeDescendants(
   }
 
   if (boundary === undefined) {
-    if (reaped) return;
     const root = snapshot.records.get(rootPid);
     if (root === undefined && snapshot.complete) return;
     boundary = {
@@ -2153,6 +2834,8 @@ export async function terminateProcessTreeAndReport(
   child: ProcessTreeChild,
   options: TerminateProcessTreeOptions = {},
 ): Promise<TerminateProcessTreeOutcome> {
+  const session = sessionProcessBoundaries.get(child);
+  if (session) return session.terminate();
   // Never pass an invalid synthetic root to taskkill, a Job Object, a cgroup,
   // process-table discovery, or POSIX negative-PID signalling. Such a root is
   // not signalled at all (see safeKill); it only settles if it exits.
@@ -2222,9 +2905,7 @@ export async function terminateProcessTreeAndReport(
     // The subreaper broker stops orphaned descendants on its own when the
     // leader exits and has closed by the time settlement looks, so the tree
     // reads as gone here; its residual flag is the record that it did.
-    return linuxSubreaperBoundaries.get(child)?.residual === true
-      ? RESIDUE_TERMINATED
-      : TREE_ALREADY_GONE;
+    return completedTreeOutcome(child, linuxSubreaperBoundaries.get(child)?.residual === true);
   }
   signalProcessTree(child, "SIGTERM");
   if (
@@ -2235,7 +2916,7 @@ export async function terminateProcessTreeAndReport(
   ) {
     assertObservedBoundarySnapshotUsable(child, options.label ?? "process");
     await releaseLinuxCgroupBoundary(child);
-    return RESIDUE_TERMINATED;
+    return completedTreeOutcome(child, true);
   }
   signalProcessTree(child, "SIGKILL");
   if (
@@ -2246,7 +2927,7 @@ export async function terminateProcessTreeAndReport(
   ) {
     assertObservedBoundarySnapshotUsable(child, options.label ?? "process");
     await releaseLinuxCgroupBoundary(child);
-    return RESIDUE_TERMINATED;
+    return completedTreeOutcome(child, true);
   }
   const survivors = liveOwnedBoundaryPids(child)
     .filter((pid) => pid !== child.pid)
@@ -2258,6 +2939,13 @@ export async function terminateProcessTreeAndReport(
         ? ""
         : `; live descendants: ${survivors.join(", ")}`),
   );
+}
+
+function completedTreeOutcome(child: ProcessTreeChild, legacyTerminated: boolean): TerminateProcessTreeOutcome {
+  const commandOutcome = containedProcessCommandOutcome(child);
+  if (commandOutcome === undefined) return legacyTerminated ? RESIDUE_TERMINATED : TREE_ALREADY_GONE;
+  return { residualProcessesTerminated: false, commandOutcome,
+    ...(commandOutcome.residual === "observed" ? { residualProcessesObserved: true } : {}) };
 }
 
 async function terminateWindowsProcessTree(
@@ -2727,15 +3415,54 @@ export async function waitForProcessTreeExit(
       "process tree wait timeoutMs must be finite and non-negative",
     );
   }
-  const deadline = Date.now() + timeoutMs;
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
   while (isProcessTreeAlive(child)) {
-    const remaining = deadline - Date.now();
+    const now = Date.now();
+    const remaining = deadline - now;
     if (remaining <= 0) return false;
+    const interval = now - startedAt < PROCESS_TREE_FAST_POLL_WINDOW_MS
+      ? PROCESS_TREE_POLL_INTERVAL_MS
+      : PROCESS_TREE_SLOW_POLL_INTERVAL_MS;
     await new Promise<void>((resolve) => {
-      setTimeout(resolve, Math.min(PROCESS_TREE_POLL_INTERVAL_MS, remaining));
+      setTimeout(resolve, Math.min(interval, remaining));
     });
   }
   return true;
+}
+
+/**
+ * Whether `terminateProcessTreeAndReport` may run again on this handle after
+ * it failed, to check later whether the tree is gone. Windows is excluded:
+ * without a Job Object its proof is `taskkill /T` on the leader's pid, which
+ * may belong to another process by then. A session-sandbox child is excluded
+ * because its proof belongs to the sandbox, which reports its own failures.
+ * So is a boundary whose proof can never pass again: a lost or overflowing
+ * process-table record, or a Linux broker that closed without its proof.
+ */
+export function processTreeCleanupRecheckable(
+  child: Pick<ChildProcess, "pid">,
+): boolean {
+  if (process.platform === "win32" || sessionProcessBoundaries.has(child)) return false;
+  const broker = linuxSubreaperBoundaries.get(child);
+  if (
+    broker !== undefined &&
+    (broker.protocolError !== undefined || (broker.closed && !(broker.ready && broker.verified)))
+  ) {
+    return false;
+  }
+  const boundary = ownedProcessBoundaries.get(child);
+  return boundary === undefined || (!boundary.overflowed && boundary.snapshotComplete);
+}
+
+/**
+ * Members other than the leader that the last process-table snapshot of this
+ * handle saw alive. Reads recorded state only; it runs no new snapshot.
+ */
+export function liveProcessTreeDescendants(
+  child: Pick<ChildProcess, "pid">,
+): number[] {
+  return liveOwnedBoundaryPids(child).filter((pid) => pid !== child.pid);
 }
 
 /** `kill(-pgid, 0)` counts zombies; they cannot execute and need no signal. */
@@ -2769,6 +3496,7 @@ export function signalProcessTree(
   child: Pick<ChildProcess, "pid" | "kill">,
   signal: "SIGTERM" | "SIGKILL",
 ): void {
+  if (sessionProcessBoundaries.has(child)) { child.kill(signal); return; }
   // No pid (a spawn that failed), 0, -1, 1 or a non-integer: there is no
   // process of ours to reach, and any signal could hit this process's
   // group, every process of the user, or init.

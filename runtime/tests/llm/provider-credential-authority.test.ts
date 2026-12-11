@@ -27,6 +27,11 @@ function storedData(home: HomeContext): SecureStorageData {
 }
 
 function installSecureStorage(): void {
+  // Cache expiry must read the same isolated store, never the host keychain.
+  vi.doMock("../../src/utils/secureStorage/native.js", async (importOriginal) => ({
+    ...await importOriginal<typeof import("../../src/utils/secureStorage/native.js")>(),
+    readNativeSecureStorage: (home: HomeContext) => storedData(home),
+  }));
   vi.doMock(secureStorageModulePath, () => ({
     getSecureStorage: (home: HomeContext) => ({
       name: "provider-credential-authority-test",
@@ -86,6 +91,7 @@ beforeEach(async () => {
 afterEach(async () => {
   vi.unstubAllGlobals();
   vi.doUnmock(secureStorageModulePath);
+  vi.doUnmock("../../src/utils/secureStorage/native.js");
   vi.doUnmock("../../src/services/xai/oauth.js");
   vi.doUnmock("../../src/utils/model/providers.js");
   vi.clearAllMocks();
@@ -121,7 +127,7 @@ describe("provider credential authority", () => {
     });
     const pending = service.prepareChild({ provider: "grok", model: "grok-4.6" },
       { model: "grok-4.6", credentialHome: home, extra: { fetchImpl: wire } },
-      { signal: stop.signal }, true, undefined,
+      { signal: stop.signal }, true,
       { endpoint: "https://api.x.ai/v1", authProfile: "sign_in", billingSource: "sign_in" });
     await vi.waitFor(() => expect(wire).toHaveBeenCalledOnce());
     stop.abort("child stopped");
@@ -241,7 +247,7 @@ describe("provider credential authority", () => {
     const prepared = await service.prepareChild(
       { provider: "openai", model: "gpt-6-luna" },
       { model: "gpt-6-luna", credentialHome: home, extra: { fetchImpl: wire } },
-      {}, true, undefined,
+      {}, true,
       { endpoint: "https://chatgpt.com/backend-api/codex",
         authProfile: "sign_in", billingSource: "sign_in" },
     );
@@ -290,7 +296,7 @@ describe("provider credential authority", () => {
     expect(approved).toMatchObject({ endpoint: "https://api.openai.com/v1",
       authProfile: "api_key", billingSource: "byok" });
     configuredApiKey = undefined;
-    await expect(service.prepareChild(selection, undefined, {}, true, undefined, approved))
+    await expect(service.prepareChild(selection, undefined, {}, true, approved))
       .rejects.toThrow(/authority differs|new consent/u);
     expect(wire).not.toHaveBeenCalled();
   });
@@ -550,14 +556,21 @@ describe("provider credential authority", () => {
       ...await importOriginal<typeof import("../../src/utils/model/providers.js")>(),
       getSelectedProviderEnvironment: () => ({ AGENC_XAI_STORE: "0" }),
     }));
-    const tokenRefresh = vi.fn(async () => ({
-      accessToken: "new-xai-bearer", refreshToken: "new-xai-refresh",
-      expiresAt: Date.now() + 6 * 60 * 60 * 1000,
-    }));
-    vi.doMock("../../src/services/xai/oauth.js", async (importOriginal) => ({
-      ...await importOriginal<typeof import("../../src/services/xai/oauth.js")>(),
-      refreshXaiOauthTokens: tokenRefresh,
-    }));
+    // Stub the transport so the real refresh path stays hermetic regardless
+    // of which concurrent credential import first loads the OAuth module.
+    const tokenRefresh = vi.fn<typeof fetch>(async (input, init) => {
+      expect(String(input)).toBe("https://auth.x.ai/oauth2/token");
+      expect(init?.method).toBe("POST");
+      expect(init?.redirect).toBe("manual");
+      const body = new URLSearchParams(String(init?.body));
+      expect(body.get("grant_type")).toBe("refresh_token");
+      expect(body.get("refresh_token")).toBe("old-xai-refresh");
+      return Response.json({
+        access_token: "new-xai-bearer", refresh_token: "new-xai-refresh",
+        expires_in: 6 * 60 * 60,
+      });
+    });
+    vi.stubGlobal("fetch", tokenRefresh);
     const { xaiCredentials } = await loadCredentialModules();
     xaiCredentials.saveXaiOauthCredentials(home, {
       accessToken: "old-xai-bearer", refreshToken: "old-xai-refresh",
@@ -664,7 +677,7 @@ describe("provider credential authority", () => {
     });
     const prepared = await service.prepareChild(
       { provider: "grok", model: "grok-4.6" },
-      { model: "grok-4.6", credentialHome: home }, {}, true, undefined,
+      { model: "grok-4.6", credentialHome: home }, {}, true,
       { endpoint: "https://api.x.ai/v1", authProfile: "api_key", billingSource: "byok" },
     );
     expect(prepared.authProfile).toBe("api_key");
@@ -694,7 +707,7 @@ describe("provider credential authority", () => {
     const prepared = await service.prepareChild(
       { provider: "grok", model: "grok-4.6" },
       { model: "grok-4.6", credentialHome: home, extra: { fetchImpl: wire } },
-      {}, true, undefined,
+      {}, true,
       { endpoint: "https://api.x.ai/v1", authProfile: "sign_in", billingSource: "sign_in" },
     );
     xaiCredentials.clearXaiOauthCredentials(home);
@@ -753,6 +766,8 @@ describe("provider credential authority", () => {
   test("preserves per-session auth snapshots when a future session chooses another method", async () => {
     const home = await createHome("frozen-auth");
     const { providerOptions, openAiCredentials } = await loadCredentialModules();
+    const { snapshotProviderEnvironment } = await import("../../src/llm/provider-environment.js");
+    expect(providerOptions.snapshotProviderEnvironment).toBe(snapshotProviderEnvironment);
     openAiCredentials.saveOpenAiOauthCredentials(home, { accessToken: "oauth-token", accountId: "account" });
     const { collectDaemonClientEnvOverrides, mergeDaemonClientEnvironment } = await import("../../src/app-server/client-env-snapshot.js");
     const environment = { OPENAI_AUTH_MODE: "oauth", OPENAI_API_KEY: "byok" };
@@ -1393,6 +1408,41 @@ describe("provider credential authority", () => {
     });
   });
 
+  test("keeps the Responses WebSocket default off when an HTTP proxy applies to the final OpenAI endpoint", async () => {
+    const { providerOptions, openAiCredentials } = await loadCredentialModules();
+    const transport = (
+      provider: "openai" | "deepseek",
+      requested: Record<string, unknown>,
+      env: Record<string, string>,
+    ) => providerOptions.resolveProviderCredentialAuthority(provider, { model: "m", ...requested }, env)
+      .factoryOptions.extra?.responsesTransport;
+    const proxy = { HTTPS_PROXY: "http://proxy.internal:3128" };
+    const key = { apiKey: "sk-test" };
+
+    // Platform API key: the endpoint is api.openai.com.
+    expect(transport("openai", key, {})).toBeUndefined();
+    expect(transport("openai", key, proxy)).toBe("http");
+    expect(transport("openai", key, { ...proxy, NO_PROXY: "api.openai.com" })).toBeUndefined();
+    expect(transport("openai", { ...key, baseURL: "http://127.0.0.1:8080/v1" }, { ...proxy, NO_PROXY: "127.0.0.1" })).toBeUndefined();
+    // A configured transport is the user's choice either way.
+    expect(transport("openai", { ...key, extra: { responsesTransport: "websocket" } }, proxy)).toBe("websocket");
+    expect(transport("deepseek", key, proxy)).toBeUndefined();
+
+    // ChatGPT sign-in moves the endpoint to chatgpt.com after the request was
+    // built: a bypass for api.openai.com does not cover it.
+    const home = await createHome("openai-chatgpt-proxy");
+    expect(
+      openAiCredentials.saveOpenAiOauthCredentials(home, {
+        accessToken: "chatgpt-access-token",
+        accountId: "chatgpt-account",
+      }).success,
+    ).toBe(true);
+    const signedIn = { credentialHome: home };
+    expect(transport("openai", signedIn, {})).toBeUndefined();
+    expect(transport("openai", signedIn, { ...proxy, NO_PROXY: "api.openai.com" })).toBe("http");
+    expect(transport("openai", signedIn, { ...proxy, NO_PROXY: "chatgpt.com" })).toBeUndefined();
+  });
+
   test("recognizes a stored OpenAI platform key", async () => {
     const home = await createHome("openai-platform");
     const { providerOptions, openAiCredentials } =
@@ -1842,7 +1892,7 @@ describe("provider credential authority", () => {
     expect(resolved.credential.status).toBe("missing");
   });
 
-  test("marks managed OpenRouter credentials for lazy vending", async () => {
+  test("never grants OpenRouter credentials from an account", async () => {
     const { providerOptions } = await loadCredentialModules();
     const vendKey = vi.fn(() => {
       throw new Error("managed credentials must remain lazy");
@@ -1871,17 +1921,9 @@ describe("provider credential authority", () => {
     );
 
     expect(vendKey).not.toHaveBeenCalled();
-    expect(resolved.managedCredential).toBe(true);
-    expect(resolved.factoryOptions).toMatchObject({
-      model: "x-ai/grok-4.3",
-      extra: {
-        authBackend,
-        managedCredential: true,
-        maxTokens: 2_048,
-        sessionId: "managed-session",
-        subscriptionTier: "pro",
-      },
-    });
+    expect(resolved.managedCredential).toBe(false);
+    expect(resolved.factoryOptions).toMatchObject({ model: "x-ai/grok-4.3" });
+    expect(resolved.factoryOptions.extra).toBeUndefined();
     expect(resolved.factoryOptions.apiKey).toBeUndefined();
     expect(resolved.factoryOptions.baseURL).toBeUndefined();
   });

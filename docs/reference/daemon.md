@@ -1,12 +1,18 @@
 # Daemon reference
 
-The local **app-server** control plane for AgenC **0.18.0**. One daemon per
-`AGENC_HOME`. Clients (TUI, print CLI, gateway, remote, SDK, background
+The local **app-server** control plane for AgenC **0.19.38**. One daemon per
+`AGENC_HOME`. Clients (TUI, print CLI, gateway, SDK, background
 agents) attach over a local socket and speak JSON-RPC.
 
 Architecture map: [`../ARCHITECTURE.md`](../ARCHITECTURE.md). Embedding API:
 [`../sdk.md`](../sdk.md). Session disk retention:
-[`#session-rollout-retention`](#session-rollout-retention).
+[`#session-rollout-retention`](#session-rollout-retention). Hard-kill
+autostart and the TUI 10 s lost-turn probe:
+[`#recovery-after-a-disappeared-daemon`](#recovery-after-a-disappeared-daemon).
+Max-output-tokens escalate, continuation, and exhaustion:
+[`#max-output-tokens-recovery`](#max-output-tokens-recovery).
+Routine permission-blocked explanations:
+[agents.md](agents.md#permission-blocked-explanation).
 
 ## Connection and session ownership
 
@@ -24,6 +30,24 @@ Use `session.cancelTurn` with `expectedTurnId` to interrupt the observed turn.
 The TUI defers pre-start cancellation until it correlates its own submitted
 message with a daemon turn. Closing an SDK client settles its local prompt
 waiters without issuing turn cancellation.
+
+Reopening with `-c` or `/resume` restores the visible assistant prefix of a
+streaming turn, followed by new deltas. An interrupted answer remains visible
+with an `Interrupted partial answer` label. These partials are display only:
+they are excluded from model history so an unfinished answer cannot be mistaken
+for a completed assistant response on the next turn.
+
+Transcript reconstruction retains at most 64 KiB of UTF-8 text per uncommitted
+segment and marks omitted text explicitly. A later canonical assistant commit
+replaces that prefix with the complete answer. Recovery uses the journal's
+existing sanitized display deltas; it adds no persistence or fsync guarantee
+for in-flight output. Committed-message durability and daemon lifetime rules
+are unchanged. A hard crash can still lose deltas that had not been flushed.
+Retry boundaries discard the failed attempt's partial text. Active snapshots
+carry a display-stream replay watermark even while waiting for fresh output,
+so replay cannot restore the discarded attempt or clear the new prefix.
+Disconnections that exhaust or refuse retries retain the last partial answer;
+only explicit discards or recognized legacy reconnect notices clear it.
 
 Session termination revokes new attachments immediately and awaits resource
 cleanup. Concurrent terminators share cleanup; a later termination request can
@@ -48,8 +72,16 @@ Autostart is **on by default**. Disable with:
 AGENC_DAEMON_AUTOSTART=0
 ```
 
+Autostart replaces a running daemon whose build is older than the client's:
+a lower version, or the same version built earlier. A daemon newer than the
+client, or one whose order cannot be told, keeps running and the client uses
+it. That happens when an `agenc` started before an update meets the daemon the
+update restarted; it prints once that agenc should be started again to use the
+same version, and never starts its own older runtime in place of the newer
+daemon.
+
 If autostart has to replace a running daemon (legacy process with no instance
-identity, or a build-identity skew), it re-enters the start cycle at most
+identity, or an older build), it re-enters the start cycle at most
 **3** times (`AGENC_DAEMON_AUTOSTART_MAX_RESTART_CYCLES` in
 `runtime/src/app-server/daemon-autostart.ts`). The first restart is immediate.
 Further restarts wait 250 ms, then 1 s, then 4 s. After the cap it throws
@@ -89,6 +121,68 @@ The launcher still continues to the requested command after autostart failure.
 AGENC_DAEMON_READY_TIMEOUT_MS=45000
 ```
 
+### Recovery after a disappeared daemon
+
+A daemon that dies without cleanup (SIGKILL, the OOM killer, a power cut)
+leaves `daemon.sock` and `daemon.cookie` on disk. Autostart used to treat
+that leftover inode as proof the replacement was ready: it spawned, looked
+ready before it had taken the lifecycle lock or published an instance
+identity, failed the identity proof, and was terminated as a legacy
+daemon. Every cycle repeated it:
+
+```text
+agenc: daemon autostart failed: AgenC daemon autostart gave up after 3
+restart cycles: the recorded daemon lacked a portable instance identity…
+```
+
+The home stayed unusable until someone deleted `daemon.sock` by hand.
+
+Readiness now requires the control socket to **accept a connection**, not
+merely exist (`isAgenCDaemonPidAndCookieReady` →
+`canConnectToUnixSocket` in `daemon-autostart.ts`). That is the contract
+`agenc daemon start` already used. Recovery of a dead or missing pid makes
+the same check: when no other daemon process is found, a leftover socket
+that accepts no connection is treated as stale and a replacement starts.
+A socket that accepts connections without a proven instance identity still
+stops autostart. A replacement after a hard kill starts on the first try;
+do not delete the socket by hand.
+
+A direct `agenc daemon start` keeps waiting past the readiness budget
+(45 s by default) when the pid is still alive and the startup log is still
+advancing. Startup only reads the ids of saved sessions before the socket
+listens, but a slow disk or a damaged database can still delay it (a
+startup that recovered every run first took 60 s for 877 sessions). Saved
+sessions are restored when a request names them; see
+[startup and restored sessions](#startup-and-restored-sessions). Cancelling
+at the first deadline and spawning another daemon produced a loop in which
+none finished. The wait continues in readiness-budget steps while
+`daemon-spawn-stderr.log` or `daemon.log` was written within the last budget
+window, up to `AGENC_DAEMON_START_MAX_WAIT_MS` (default **600000** ms). A
+quiet log or a dead pid fails the start. stderr prints:
+
+```text
+agenc: daemon process (pid N) is still starting; its startup log
+advanced X s ago, waiting another Y s (i/n)
+```
+
+Launcher and SDK autostart keep their single readiness budget from the
+initial probe through readiness and pass the remaining time to the nested
+start as `AGENC_DAEMON_READY_TIMEOUT_MS`. They do not inherit the 600 s
+hydration ceiling.
+
+A TUI whose daemon disappeared mid-turn used to stay busy forever. A dropped
+socket alone does not prove the turn is over: the daemon owns the turn and
+may still be running it. When the connection drops with a turn in flight,
+the TUI asks with `session.snapshot` and ends the turn locally only when that
+call fails or gets no answer within **10 s**. That bound is the
+`AGENC_DAEMON_LOST_TURN_PROBE_MS` constant in
+`runtime/src/tui/daemon-session.ts`, not an environment variable, and it is
+separate from the client's 30 s RPC timeout. The local abort is
+`turn_aborted` with reason
+`the daemon stopped responding; the turn cannot continue here`. Esc,
+`/exit`, and Ctrl-C then work. A later reconnect resumes the daemon's
+events. Print mode and the SDK have no 10 s lost-turn probe.
+
 Per-request RPC timeout (SDK / connect options; also used by some client paths):
 
 ```bash
@@ -106,11 +200,25 @@ AGENC_DAEMON_MAX_OLD_SPACE_MB=4096   # default 4096
 ```bash
 agenc daemon status
 agenc daemon start                 # detached
-agenc daemon start --foreground    # current process (systemd/launchd/docker)
+agenc daemon start --foreground    # current process (systemd/launchd/docker/WinSW)
 agenc daemon reload                # in-place config reload
 agenc daemon restart
+agenc daemon restart --when-idle   # now if idle, otherwise once idle (--json)
 agenc daemon stop
+agenc daemon install-service       # write WinSW XML; does not install the service
 ```
+
+`agenc daemon restart --when-idle` is the step `agenc update` runs after it
+activates a new runtime. It restarts an idle daemon right away and leaves a
+busy one alone until it is idle, through one waiting process. One such
+restart runs at a time in a home; a second one waits for it and says so on
+stderr. `--downgrade` (passed by `agenc update --pin`) lets it move a newer
+daemon down to this version. How each restart request ended is kept in
+`<AGENC_HOME>/daemon-restart-results.json` (the last 8 plus active follows and
+their successor links, by request id) for a
+TUI that follows the update.
+The idle check, its bounds and the `--json` result are described in
+[Daemon restart after an update](../install.md#daemon-restart-after-an-update).
 
 `agenc daemon status` distinguishes three states. `running (pid N)` with uptime,
 memory and the project state databases on disk (count, total, largest): the daemon is bound and answering. `alive but not yet bound (pid N)`
@@ -123,14 +231,33 @@ a daemon that vanished without any handler running (an OS SIGKILL, for
 instance) leaves that heartbeat, so the last known pid, memory and event-loop
 lag survive the exit.
 
+A stop requested over `daemon.shutdown` writes
+`agenc: daemon stopping at a client's daemon.shutdown request (pid N) at <time>`
+to `daemon.log`. On Windows the detached daemon receives no console signals, so
+that request is its only clean stop. Ending the process there (Task Manager,
+`Stop-Process`, `process.kill`) is a kill: it leaves the heartbeat, and the next
+start logs `the previous daemon (pid N) exited without recording a reason`.
+
 Packaging units under `packaging/` (systemd, launchd, Windows service) run
-`agenc daemon start --foreground`.
+`agenc daemon start --foreground`. On Windows the one-line installer places
+the CLI and writes the generated service definition (`agenc-daemon.xml` in the
+install prefix); it does not install the service. `agenc daemon install-service`
+regenerates that XML. WinSW install/start/stop
+is a separate elevated step and must use that generated file, not the
+example template unchanged. The definition is pinned to WinSW 2.12.0
+(`<domain>` and `<user>`, no password). Name the v2.12.0 binary to match the
+XML basename, run `install` with no `/p`, set the account password in the
+Services Log On tab, and confirm `SERVICE_START_NAME` with
+`sc.exe qc agenc-daemon` before `start`. `start` fails with error 1069 until
+that password is set. The service account is the installing user, and the
+XML sets `AGENC_HOME` to the path the installer resolved (the user-profile
+known folder plus `.agenc`, `%USERPROFILE%\.agenc` unless `AGENC_HOME` is set).
 
 ## Files under `AGENC_HOME` (default `~/.agenc`)
 
 | File                   | Mode / notes                                                                                  |
 | ---------------------- | --------------------------------------------------------------------------------------------- |
-| `daemon.sock`          | Unix domain socket path clients connect to; Windows uses a stable per-home named pipe instead |
+| `daemon.sock`          | Unix socket for short home paths; long paths use the private fallback described below. Windows uses a stable per-home named pipe instead |
 | `daemon.cookie`        | Shared secret; cookie auth for local clients                                                  |
 | `daemon.pid`           | Detached process id                                                                           |
 | `daemon.log`           | Size-capped log sink                                                                          |
@@ -143,13 +270,28 @@ Override home:
 export AGENC_HOME=/var/lib/agenc
 ```
 
+When that home sits under a writable sandbox ancestor (CI `TMPDIR`, a parent
+workspace), sandboxed children see it as reserved read-only. See
+[tools-permissions-sandbox.md](tools-permissions-sandbox.md#agenc-home-under-writable-sandbox-roots).
+
 ## Transports & auth
 
-- **Default local transport:** Unix socket at `$AGENC_HOME/daemon.sock`, or a
+Unix socket paths are limited by UTF-8 byte length: 107 usable bytes on Linux,
+103 on macOS (and the conservative default for other Unix platforms). Longer
+home paths use `/tmp/agenc-<uid>/<sha256-of-canonical-home>.sock`. This fixed
+location lets services and interactive clients agree even when their temporary
+or XDG runtime directories differ. The directory is created with mode `0700`;
+existing symlinks, other owners, and non-private permissions are refused. Socket
+mode remains `0600`, with the existing peer-credential and cookie checks. The
+bound endpoint is published as `socketPath` in `daemon-runtime.json`; older
+sidecars may omit it. Cleanup uses the same resolver as startup and discovery.
+
+- **Default local transport:** Unix socket at `$AGENC_HOME/daemon.sock` (or the
+  private fallback above for long paths), or a
   stable pipe derived from `AGENC_HOME` on Windows.
 - **Auth:** cookie file `$AGENC_HOME/daemon.cookie` (ensured on start; private
   socket owner identity + peer UID checks on supported platforms).
-- **Optional WebSocket transport** (remote control, SSH tunnels, VPS operators)
+- **Optional WebSocket transport** (SSH tunnels, VPS operators)
   defaults to loopback **`ws://127.0.0.1:7766/`** (see
   `AGENC_PORTAL_DEFAULT_LOCAL_DAEMON_ENDPOINT`). Env knobs:
 
@@ -160,8 +302,8 @@ export AGENC_HOME=/var/lib/agenc
   | `AGENC_DAEMON_WEBSOCKET_PATH`              | Path (default `/`)                                                                 |
   | `AGENC_DAEMON_WEBSOCKET_ALLOW_NONLOOPBACK` | Set `1` to allow a non-loopback host; otherwise non-loopback binds are **refused** |
 
-  Prefer the local socket/named pipe for TUI/CLI; WebSocket is what remote/phone
-  and tunnel docs mean by `ws://127.0.0.1:7766`. Implementation:
+  Prefer the local socket/named pipe for TUI/CLI; WebSocket is what tunnel docs
+  mean by `ws://127.0.0.1:7766`. Implementation:
   `runtime/src/app-server/daemon-cli.ts` + `transport/`.
 
 - Config block `[daemon]` has one active setting: `autostart = true` by default.
@@ -177,14 +319,21 @@ const client = await connect(); // socket + cookie under AGENC_HOME
 
 ## Protocol
 
-The daemon's local socket and the MCP stdio server accept at most 16 MiB of
-UTF-8 payload per JSON line, excluding the LF, CRLF, or CR delimiter. A line
-exactly at the limit is valid. An oversized line closes the input before JSON
-parsing or dispatch, including when the terminating newline arrives in the
-chunk that crosses the limit. Multiple bounded lines can share a chunk.
+The daemon's local socket, the MCP stdio server, and the embedding SDK's
+socket and subprocess transports accept at most 16 MiB per JSON line
+(`AGENC_SDK_MAX_FRAME_BYTES`). A line exactly at the limit is valid. An
+oversized line closes the input before JSON parsing or dispatch, including
+when the delimiter arrives in the chunk that crosses the limit. Multiple
+bounded lines can share a chunk. The limit is the frame, not the read chunk:
+an exact-limit frame split across chunks is accepted.
+
+Those paths measure payload bytes excluding the delimiter. LF, CRLF, and a
+lone CR are delimiters. A CR that ends a frame does not count, and a following
+LF is the same delimiter rather than an empty extra frame. The SDK socket and
+subprocess transports share that rule and `AGENC_SDK_MAX_FRAME_BYTES`.
 
 - Envelope: **JSON-RPC 2.0** over newline-delimited messages.
-- Protocol version constant: **`1.16.0`**
+- Protocol version constant: **`1.37.0`**
   (`AGENC_DAEMON_PROTOCOL_VERSION` in `runtime/src/app-server/protocol/index.ts`).
 - Clients send `initialize` with the protocol version. Negotiation compares the
   numeric major and minor versions: the server accepts the same major when the
@@ -227,8 +376,21 @@ chunk that crosses the limit. Multiple bounded lines can share a chunk.
 - Protocol 1.16 adds `project.trustStatus` and `project.trust`. A client that
   negotiates 1.15 or older sees both advertised `false` and gets
   `METHOD_NOT_FOUND`, so it keeps whatever it did before.
+- **Protocol 1.37 removes** the AgenC account methods (`auth.login`,
+  `auth.whoami`, `auth.logout`) and the phone remote pairing methods
+  (`remote.*`) with the retired AgenC account sign-in. As with 1.15, an older
+  client still completes `initialize`; those calls answer `METHOD_NOT_FOUND`.
+  An `initialize` with `remoteControlBridge: true` is refused with
+  `REMOTE_CONTROL_DISABLED`.
 
 ### Public methods (`AGENC_DAEMON_METHODS`)
+
+Resident print (protocol 1.30, local Unix only): `print.invoke`, `print.admit`,
+`print.ack`, `print.cancel`. Negotiate `print.invoke.v1`; the second identity proof
+and one-use admission challenge precede session creation. `print.output` frames
+are acknowledged after client stdout/stderr writes complete. Disconnect cancels
+and joins this invocation. A `fallback` response guarantees no output or session.
+Never retry after admission may have arrived.
 
 | Method                                                                                                      | Purpose                                                                                                            |
 | ----------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
@@ -236,6 +398,7 @@ chunk that crosses the limit. Multiple bounded lines can share a chunk.
 | `request.cancel`                                                                                            | Cancel an in-flight request                                                                                        |
 | `agent.create` / `agent.list` / `agent.attach` / `agent.stop` / `agent.logs`                                | Background agents                                                                                                  |
 | `run.start` / `run.status` / `run.result` / `run.replay` / `run.evidence` / `run.cancel`                    | Start a verified-change run; inspect durable state, journal replay/evidence, terminal result, or tree cancellation |
+| `run.pause` / `run.resume`                                                                               | Pause a verified-change workflow at a safe checkpoint and resume the same run with its original limits (protocol 1.25) |
 | `csvJob.review.list` / `csvJob.review.show` / `csvJob.review.resolve`                                       | Inspect and settle durable CSV batch-review items                                                                  |
 | `session.create` / `session.list` / `session.attach` / `session.detach`                                     | Session lifecycle                                                                                                  |
 | `session.terminate` / `session.clear` / `session.snapshot` / `session.transcript` / `session.transcript.v2` | Session control and identity-bearing history sync                                                                  |
@@ -249,6 +412,7 @@ chunk that crosses the limit. Multiple bounded lines can share a chunk.
 | `thread/realtime/start` / `thread/realtime/appendAudio` / `thread/realtime/appendText` / `thread/realtime/stop` / `thread/realtime/listVoices`                              | Realtime voice/thread. `start` is advertised `false` (fail-closed)                                                 |
 | `tool.approve` / `tool.deny` / `tool.cancel`                                                                | Permission settlement                                                                                              |
 | `elicitation.respond`                                                                                       | User-input / MCP elicitation reply                                                                                 |
+| `elicitation.pending`                                                                                       | List the elicitation requests the session still waits for, and the event sequence the list is current at (protocol 1.36) |
 | `permission.list`                                                                                           | List pending / granted permissions                                                                                 |
 | `project.trustStatus` / `project.trust`                                                                     | Read or record trust for the project root a session started in `cwd` would use. See [Project trust](#project-trust) (protocol 1.16) |
 | `fs.fuzzy_search`                                                                                           | Workspace fuzzy file search                                                                                        |
@@ -257,12 +421,25 @@ chunk that crosses the limit. Multiple bounded lines can share a chunk.
 | `session.statusLine.execute`                                                                                | Render the configured custom status line for the owning live session (protocol 1.11)                               |
 | `session.processes.list` / `session.processes.stop`                                                         | Inspect and acknowledge-stop the session's own background processes (protocol 1.13)                                |
 | `session.goal`                                                                                              | Set, inspect, pause, resume, or clear the session goal. See [goal.md](goal.md) (protocol 1.14)                      |
-| `routine.capabilities` / `routine.list` / `routine.get` / `routine.create` / `routine.update` / `routine.delete` / `routine.run` / `routine.runs` / `routine.cancel`                                                                                                 | Daemon-owned local routines. See [autonomy.md](autonomy.md)                                                        |
+| `routine.capabilities` / `routine.list` / `routine.get` / `routine.create` / `routine.update` / `routine.delete` / `routine.run` / `routine.runs` / `routine.cancel`                                                                                                 | Daemon-owned local routines. See [agents.md](agents.md#routine-runs). Permission-blocked runs store a fixed `run.error`: [agents.md](agents.md#permission-blocked-explanation). |
 | `routine.session.prepare.respond`                                                                           | Answer Core's request to prepare a routine's session before its first turn, so the client can attach its tools (protocol 1.17) |
-| `remote.*` / `telegram.*`                                                                                   | See the [remote and Telegram method contracts](#remote-and-telegram-methods) below                     |
+| `telegram.*`                                                                                                | See the [Telegram method contracts](#telegram-methods) below                                           |
 | `daemon.reload`                                                                                             | Reload configuration. Open sessions take the new `[agents]` cross-provider settings. A session that could not read them again is listed in the result's `crossProviderSettings.failed`, with `timedOut: true` when it ran out of time. Other session settings apply to new sessions |
 | `daemon.shutdown`                                                                                           | Ask the daemon process to exit                                                                                     |
-| `auth.login` / `auth.whoami` / `auth.logout`                                                                | Auth backend                                                                                                       |
+| `daemon.shutdownIfIdle`                                                                                     | Exit only when no work runs; new requests wait while it checks (`agenc daemon restart --when-idle`)                |
+
+`session.snapshot.tokenUsage.costUsd` is the cost of the session's own model
+turns plus the charges of its own tool calls as the admission ledger settled
+them (web search and fetch fees, media generation, and the model calls tools
+make such as `web_fetch` prompt extraction). A tool call without a price adds
+nothing. `costKnown` is also `false` when the ledger cannot be read.
+
+`agenc -p --output-format json` reports `tokenUsage` from the run's ledger
+summary, the same one `/cost` reads: sub-agents recorded in the ledger are
+included in its tokens and `costUsd`, plan calls (ChatGPT sign-in) count at
+zero, and `billedEstimateUsd`, `planCalls` and `apiEquivalentUsd` are added
+when the ledger has them ([cli.md](cli.md)). Only when the run carried no
+ledger summary does it fall back to the snapshot object above.
 
 `session.snapshot` may include `contextBreakdown`, a rough estimate for
 resident, MCP, and deferred tools, readable memory files, history, the system
@@ -276,64 +453,200 @@ reviews are still pending. See
 and
 [provider-aware-token-accounting.md](../design/provider-aware-token-accounting.md#session-context-estimate).
 
-#### Remote and Telegram methods
+#### Session mode (Light)
 
-These are **local management RPCs**, not methods that a paired browser or
-Telegram chat may invoke. Complete the authenticated `initialize` handshake
-first. The dispatcher requires the corresponding service and an initialize
-authenticator, and refuses these methods on connections carrying remote-access
-authority. Check the per-method capabilities from `initialize`; registry
-membership alone does not mean a service is available.
+`agent.create` carries the session mode as `runtimeOptions.lightMode`:
+`true` for Light, `false` for standard. A new agent that omits it starts in
+the daemon default, which is `light_mode` from the daemon's `config.toml`
+(read at start and on `agenc daemon reload`) and otherwise Light. The settled
+value is recorded with the session, so a restart, an attach or a cold resume
+restores it and never applies the default again. A resume keeps the recorded
+mode; a session recorded without one (created before Light became the
+default) stays standard. The CLI always sends an explicit value for a new
+session, resolved from `--light`, `--standard`, its own `light_mode` and the
+default. Telegram and routine sessions use the daemon default.
+
+#### Goal Light mode
+
+`run.start` accepts optional `lightMode: boolean`. When `true`, the Goal and
+its child sessions use Light mode; when `false`, standard mode. When it is
+omitted, a new Goal uses the daemon default described above. The frozen value
+appears at `run.status.workflow.lightMode` and survives recovery.
+Continuations inherit their source Goal's mode unless the new `run.start`
+request explicitly sets it. `initialize.result.capabilities["run.start.lightMode"]`
+advertises support when `run.start` is available.
+
+#### Workflow pause and resume (protocol 1.25)
+
+`run.pause` takes `runId` and a client-generated `requestId`. Retry the same
+request ID after a lost response. The response is a workflow control state,
+not a terminal result. `pause_requested` means the active stage is still
+finishing. Only `paused` confirms a durable safe checkpoint. Inspect
+`run.status.workflow.control` for the current state and `suspensionId`.
+
+`run.resume` takes `runId` and the exact `suspensionId` returned for that pause.
+A stale suspension cannot resume a later pause. Resume keeps the original run,
+worktree, evidence, cumulative cost and token usage, cost and token caps, and
+absolute deadline. Time spent paused does not extend the deadline. Resume may
+accept the same ephemeral provider `envOverrides` as `run.start`; it does not
+accept a replacement goal, model, budget, or deadline.
+
+Controls are advertised in `daemon.methods` only when their backend is wired.
+Clients should hide unavailable controls and distinguish a pending pause from a
+durable pause. `run.pause` is admitted as a stop control when ordinary requests
+are over the connection limit; `run.resume` remains subject to normal limits.
+Pause does not cancel active verification or interrupt a filesystem operation.
+Cancellation remains available through `run.cancel`.
+
+The CLI exposes `agenc run pause <run-id> [--request-id <id>]` and
+`agenc run resume <run-id> [--suspension <id>]`. Without `--suspension`, the CLI
+reads the current paused token from status before resuming. `run start --follow`
+stops when the run is terminal or durably paused.
+
+#### Planner requirement conflicts (protocol 1.28)
+
+A workflow may stop after planning with terminal status `failed` and
+`stopReason: "requirement_conflict"`. Its final message begins
+`The planner found conflicting requirements: ` and contains the planner's
+bounded explanation. This is a reasoned refusal. It is not successful
+completion or independent proof that the goal is impossible.
+
+The planner must emit a complete raw JSON response with kind
+`agenc.goal.plan-blocked.v1`, reason `requirement_conflict`, a nonempty
+`explanation` of at most 2,000 characters, and `conflictingRequirements`
+containing two to eight distinct nonempty strings of at most 1,000 characters
+each. Extra fields, markdown fences, quoted examples, ordinary prose and
+ambiguous requirements do not trigger this control result.
+
+The validated report is committed as `planBlocked` evidence on the planning
+step before the failed terminal is written. A restarted daemon uses the same
+report without another planner or downstream model call. No implementation,
+verification, independent review or finalization runs after that checkpoint.
+Required checks are unchanged and a verifier's PASS label cannot override a
+failing required command. Correcting the requirements requires an explicit
+new Goal; the frozen specification is not modified.
+
+#### Session tool policy (protocol 1.32)
+
+`agent.create` accepts an optional `toolPolicy` that fixes the tools a session
+may use. A client that opens a restricted session, for example a marketplace
+task that may only call a few tools from one MCP server, sends:
+
+```json
+{
+  "toolPolicy": {
+    "enabledTools": ["FileRead", "mcp.desktop.read_file", "mcp.desktop.submit_work"],
+    "frozenPermissionMode": true,
+    "deferMcpTools": false
+  }
+}
+```
+
+- `enabledTools` is required: non-empty, at most 256 exact dispatch names,
+  each matching `[A-Za-z0-9][A-Za-z0-9._:-]*` (at most 128 characters), no
+  duplicates. Built-ins use their dispatch name (`FileRead`); MCP tools use
+  `mcp.<server>.<tool>`. Anything else is a `-32602` invalid-params error. An older daemon
+  rejects the unknown `toolPolicy` param, so a client that needs the
+  restriction fails closed instead of running unrestricted.
+- A tool outside `enabledTools` is never built. It is absent from the
+  model-visible catalog and from `system.searchTools`, and a call to it by name
+  is refused with `tool "<name>" is not enabled for this session`. Role
+  allowlists and `spawn_agent` children start from this filtered set, so they
+  cannot reach a removed tool. MCP servers that connect later are filtered the
+  same way. The permission evaluator also denies every tool outside the list in
+  all modes, including `bypassPermissions`. `toolPolicy` composes with
+  `tools_config` by intersection.
+- Removing `system.searchTools` removes discovery, and with the default
+  deferred MCP catalog the allowlisted MCP tools would then be unreachable. So
+  a policy that defers MCP tools must list `system.searchTools`: `agent.create`
+  answers `-32602` when `deferMcpTools` is `true`, or omitted while `enabledTools`
+  names an `mcp.` tool, and `system.searchTools` is missing. Set
+  `deferMcpTools: false` to advertise the allowlisted MCP tools directly with no
+  search step, which also suits small models and Light mode. A policy that names
+  no MCP tool and leaves `deferMcpTools` omitted needs no search tool.
+- `noFsWriteTools` is optional: MCP tools from `enabledTools`, written
+  `mcp.<server>.<tool>`, that the client vouches write nothing through Core.
+  The sandbox then does not try to infer their filesystem targets, which it
+  otherwise must for an MCP tool before it runs. It applies only to servers
+  attached to this session with `session.mcp.addServer`, never to configured,
+  project or plugin servers, and a server's own config cannot claim it. A name
+  that is not an enabled `mcp.` tool is a `-32602` error. The list is part of
+  the persisted policy, so a restored session keeps exactly the same grant.
+- Bundled skills are skills that ship inside the daemon, such as
+  `browser-automation`. A session with a `toolPolicy` is offered none of them
+  unless `enabledTools` lists the `Skill` tool and names each skill as
+  `Skill:<name>`:
+
+  ```json
+  { "enabledTools": ["FileRead", "Skill", "Skill:browser-automation"] }
+  ```
+
+  A `Skill:<name>` entry without `Skill` is refused at `agent.create`. A skill
+  that is not named is absent from the per-session skill listing and from
+  `/skills`, and `Skill(<name>)` answers `skill "<name>" is not enabled for this
+  session`; the permission check denies it as well. `agenc-marketplace-kit-installer`
+  can never be enabled: it tells the model to download and run an installer, so
+  `Skill:agenc-marketplace-kit-installer` is refused at `agent.create` and the
+  skill is withheld even from a hand-built policy. A policy without the `Skill`
+  tool gets no skill listing at all. Skills that live in the workspace, the
+  user's home or a plugin are not bundled and follow the `Skill` tool as before.
+- The protocol slash commands `/claim`, `/delegate`, `/proof`, `/settle` and
+  `/stake` are unavailable in a session with a `toolPolicy`. They answer
+  `AgenC protocol · <verb>: AgenC protocol commands are not available in a
+  session with a toolPolicy. No command was executed.` before reading config or
+  starting any process, whatever the operator's `[protocol]` block says, so the
+  marketplace CLI adapter behind them never runs in such a session.
+- `frozenPermissionMode: true` pins the session's permission mode at its mode
+  when created: it can narrow (for example to `plan`) and return, never widen.
+  `tool.approve` with `allowAllToolsForSession`, a wider `session.setPermissionMode`
+  (including `bypassPermissions`), and `session.permissions.mutateRule` calls
+  that could widen access (adding `allow`, removing `deny` or `ask`) answer
+  `INVALID_ARGUMENT`. The permission registry also refuses every other path to
+  a wider mode (ExitPlanMode, a restore override), so none can bypass those
+  checks.
+- The policy is stored in the agent's metadata, survives a daemon restart and a
+  resume, and cannot be changed afterwards. A resume that names a different
+  policy is refused; naming one for a session that had none restricts it from
+  then on. Stored policy that cannot be read fails the restore instead of
+  bringing the session back unrestricted.
+- For a session with a `toolPolicy`, `tool.approve`, `elicitation.respond` and
+  `elicitation.pending` must arrive on a connection that holds a client attached to that session,
+  the same rule `session.resolveToolCall` has. Another connection gets
+  `SESSION_NOT_ATTACHED`. `agent.create` does not attach: attach with
+  `agent.attach` or `session.attach` on the connection that will answer
+  prompts. Sessions without a policy, and remote connections (which carry their
+  own grant), are unchanged.
+- `session.shell.execute` runs the session's shell tool, so it answers
+  "not available" unless the policy lists it (`system.bash`, or `PowerShell` on
+  Windows).
+- `metadata.toolPolicy` and `metadata.toolPolicyModeCeiling` are reserved and
+  rejected in `agent.create`.
+
+#### Telegram methods
+
+These are **local management RPCs**, not methods that a Telegram chat may
+invoke. Complete the authenticated `initialize` handshake first. The dispatcher
+requires the Telegram service and an initialize authenticator, and refuses
+these methods on connections carrying remote-access authority. Check the
+per-method capabilities from `initialize`; registry membership alone does not
+mean a service is available.
 
 The tables below use `—` for no method-specific parameters (send `{}`). Result
-names refer to the interfaces in `runtime/src/remote/types.ts` and
-`runtime/src/gateway/owner-telegram-types.ts`; results are returned directly in
-JSON-RPC `result`, not wrapped in a field named after the type.
+names refer to the interfaces in `runtime/src/gateway/owner-telegram-types.ts`;
+results are returned directly in JSON-RPC `result`, not wrapped in a field
+named after the type.
 
-##### Remote browser pairing
-
-Call `remote.start` before `remote.pair.begin`. Starting the local service does
-not sign in, create a pairing, or connect a device. Pair creation requires a
-signed-in AgenC account on the host and a canonical, allowed workspace. The
-explicit session IDs must belong to that workspace; control grants must also
-pass the control-session check. A view grant requires at least one session;
-a control grant may start empty. At most 64 session IDs and eight approved or
-approving devices are accepted, with only one pending pairing at a time.
-`allowFiles` and `allowApprovals` default to false; approvals are only enabled
-for a control grant.
-
-A device claiming the code is **not** approval. Poll `remote.pending` or
-`remote.status`, then approve the claimed `deviceId` locally. Pairing status
-includes the code, URL, QR data URL, expiry, grant, and (once claimed) device
-identity. Treat that pairing material as sensitive. `RemoteStatus` contains
-`enabled`, `state`, `connectedDevices`, `devices`, `pairing`, and a sanitized
-`error` code; it does not expose host secrets or relay tickets.
-
-| Method | Parameters | Result and behavior |
-| --- | --- | --- |
-| `remote.capabilities` | — | `RemoteCapabilities`: contract version 1, browser protocol, supported roles/features, and sign-in/local-approval requirements. |
-| `remote.status` | — | `RemoteStatus`: current service, pairing, and device state. |
-| `remote.start` | — | `RemoteStatus`: enable the service; idempotent when already enabled. |
-| `remote.stop` | — | `RemoteStatus`: disable service, cancel pairing, disconnect and forget all devices; backend revocation is best-effort. |
-| `remote.pair.begin` | `workspacePath`, `sessionIds: string[]`, `role: "view" \| "control"`; optional `allowFiles`, `allowApprovals` booleans | `RemoteStatus` with a new pending pairing; starts polling for a claim. |
-| `remote.pair.refresh` | — | `RemoteStatus`: cancel the pending pairing and create a new one with the same grant; fails if none is pending. |
-| `remote.pair.cancel` | — | `RemoteStatus`: cancel pending/in-flight pairing; leave approved devices alone. |
-| `remote.devices` | — | `{ devices: RemoteDevice[] }`: approved device projections, including scope and connection state. |
-| `remote.pending` | — | `{ pending: RemotePairing[] }`: the claimed pairing awaiting local approval, or an empty array (including while still unclaimed). |
-| `remote.approve` | `deviceId: string` | `RemoteStatus`: require the currently claimed device, approve with the backend, and initiate its relay connection; return does not guarantee a connected browser yet. |
-| `remote.revoke` | `deviceId: string` | `RemoteStatus`: disconnect and forget that approved device, with best-effort backend revocation; an unknown ID is a no-op. |
-
-Validation/lifecycle errors include `REMOTE_NOT_STARTED`,
-`REMOTE_GRANT_INVALID`, `REMOTE_PAIRING_EXISTS`, `REMOTE_PAIRING_MISSING`,
-`REMOTE_DEVICE_LIMIT`, and `REMOTE_DEVICE_NOT_PENDING`. See
-[remote control](../remote-control.md) for the broader remote-control flows;
-these RPC contracts come from `runtime/src/remote/service.ts` and the local
-management gates in `runtime/src/app-server/daemon-dispatcher.ts`.
+Protocol 1.37 removed the browser pairing methods (`remote.*`) and the AgenC
+account methods (`auth.login`, `auth.whoami`, `auth.logout`) with the retired
+AgenC account sign-in. They answer `METHOD_NOT_FOUND`. An `initialize` with
+`remoteControlBridge: true`, sent by a phone connector an older Core left
+running, is refused with `REMOTE_CONTROL_DISABLED`. See
+[the retired sign-in](../agenc-account-model-access.md).
 
 ##### Telegram owner gateway and managed agents
 
 Telegram uses a bot token in native credential storage and private-owner chat
-binding, not the remote browser's AgenC sign-in/pairing flow. Tokens are input
+binding. Tokens are input
 credentials, never status results. Tool approvals stay on the host; a Telegram
 message cannot approve a tool. Workspace paths are canonicalized and validated.
 
@@ -387,6 +700,7 @@ the TUI. Source:
 | Compaction / rewind | `session.partialCompactFromMessage`, `rollbackCompaction`, `extendCompactionRollbackRetention`, `rewindConversationToMessage`, `previewFileRewind`, `rewindFilesToMessage` |
 | Session controls | `session.setModel`, `setPermissionMode`, `applyConfig`, `session.permissions.mutateRule`, `session.shell.execute` |
 | Hooks / MCP | `session.hooks.status`, `session.hooks.setDisabled`, `session.mcp.reconnectServer`, `session.mcp.enableServer`, `session.mcp.disableServer` |
+| Whisper | `audio.whisper.status`, `audio.whisper.install`, `audio.whisper.transcribe`. Host/Desktop only; a remote connection gets JSON-RPC `-32601`. Download idle clock: [whisper-local.md](../whisper-local.md#download-idle-clock) |
 
 `session.partialCompactFromMessage` is the daemon path behind TUI `/compact`
 (`messageOrdinal: 0`, `direction: "from"`). A successful transactional
@@ -450,9 +764,9 @@ operator configuration, read again after `daemon.reload`. Both return `cwd` and
 file, and returns `trusted: true` with `alreadyTrusted`.
 
 Trust widens what every session in the project may do, so both methods use the
-gate `remote.*` and `telegram.*` use: they are advertised and answered only on
-an authenticated local connection (cookie or peer credentials). Remote browser
-and Telegram connections are refused by their `RemoteAccessBoundary` allowlist.
+gate `telegram.*` uses: they are advertised and answered only on
+an authenticated local connection (cookie or peer credentials). Telegram
+connections are refused by their `RemoteAccessBoundary` allowlist.
 
 Bypass consent stays keyed to the exact canonical cwd. A session that starts in
 bypass mode records that consent only when its project is trusted, and the
@@ -499,6 +813,25 @@ legacy FIFO/co-driving behavior is unchanged for 1.0/1.1 clients.
 Hidden-user submissions persist a non-rendering `message_submission` marker
 with a SHA-256 content fingerprint, so their idempotency identity also survives
 a process crash without duplicating the hidden prompt in that marker.
+
+`message.stream` also takes `skillInvocation` (protocol 1.35; `name`, an
+optional `source` such as `userSettings`, `plugin` or `bundled`, plus at least
+one of `model`, `effort` and `allowedTools`): the frontmatter settings of a
+skill the user invoked by name, which the TUI sends with that turn. The daemon checks them against the session before it publishes the
+message (the model against the session provider's catalog, the managed model
+allowlist and the history; the effort against that model; the grants as
+permission rules, withheld under managed-only policy), sizes the prompt for
+the skill's model, and refuses the message with `INVALID_ARGUMENT` when one
+cannot apply. The turn then runs on them, and the next turn on the session's
+own settings. The turn's `turn_context` journal record keeps the skill, so a
+durable resume can rebuild the turn after checking the skill registry and the
+current policy again. A daemon that accepts the field advertises the
+`message.stream.skillInvocation` capability in its `initialize` result, and
+the TUI sends the field only to such a daemon. An older daemon (protocol 1.34,
+AgenC 0.19.25) refuses a newer TUI's protocol version, so the TUI initializes
+again at 1.34, sends skill turns without the field, and shows a one-line
+notice that the skill's model, effort and allowed-tools need a daemon restart.
+See [skills-plugins.md](skills-plugins.md#skill-settings-for-the-turn-you-start).
 
 When `clientMessageId` is omitted, the daemon assigns a collision-resistant
 ID with a random UUID suffix. Concurrent requests remain separate submissions
@@ -709,6 +1042,18 @@ require `toolCallId`, `disposition`, `evidenceRef`, and `evidenceSha256`; an
 earlier-shape request leaves them unchanged in `remaining`. Partial mixtures of
 the two shapes are invalid.
 
+Protocol 1.20 adds an optional `attempt` object to the evidence and attestation
+shapes: `{ runId, stepId, unknownEventId, unknownSequence }`, taken from the
+canonical `effect_unknown_outcome` event the reviewer saw. Several attempts can
+share one tool call id after a confirmed no-effect retry, so the call id alone
+does not name the record. With `attempt`, the daemon settles only that exact
+unknown-outcome record and checks it under the same lock that appends the
+review. A missing or different record, or an attempt that already carries a
+different review, is refused with `EFFECT_REVIEW_STALE` and nothing is
+appended. Requests without `attempt` keep the earlier rule and settle the
+pending attempt for the call id. A daemon older than 1.20 refuses `attempt` as
+an unknown param.
+
 `session.list` is page-bounded: `limit` defaults to 50 and is capped at 100.
 Pass the returned opaque `nextCursor` back with the same `agentId` filter; a
 cursor is scoped to that filter and should not be persisted across daemon
@@ -751,6 +1096,13 @@ Run inspection searches discovered project state databases by `runId`:
   v15 runs do not fabricate it. A `run_terminal_results` record is the
   strongest terminal-status source. An admission-only record stays nonterminal
   because admission state cannot prove that no future step will be created.
+  For workflow runs, the running entry in `workflow.steps` may include
+  `providerWait: { cause, message, retryAt? }`. The cause is
+  `provider_outage_wait` or `provider_rate_limited`; the message matches the
+  plain-language retry warning, and `retryAt` is an ISO timestamp when known.
+  This live field disappears when the retry proceeds or the step ends, and is
+  absent after restart. It is an optional response addition within protocol
+  1.20.0; older clients can ignore it and no new request capability is required.
 - `run.replay` pages the canonical append-only rollout journal through its
   rebuildable `thread_rollout_items` projection. `afterSequence` is exclusive,
   `limit` defaults to 100 and accepts 1 through 200, and every response includes
@@ -848,9 +1200,9 @@ outside ordinary session attachment:
 Generic SDK clients advertise no such capabilities by default. Conversation
 messages and transcripts remain attachment-bound.
 
-`tool.approve`, `tool.deny`, and `elicitation.respond` are preemptive dispatch
-methods: they run outside the ordinary per-connection FIFO so they can unblock
-its head request. They are not overload-exempt. `request.cancel` and other
+`tool.approve`, `tool.deny`, `elicitation.respond`, and `elicitation.pending`
+are preemptive dispatch methods: they run outside the ordinary per-connection
+FIFO so they can unblock its head request. They are not overload-exempt. `request.cancel` and other
 control messages keep their existing overload-control semantics.
 
 `tool.approve` accepts `allowAllToolsForSession: true` only with
@@ -875,38 +1227,153 @@ disable bypass entirely. See
 current Ledger action is documented in
 [`../security/mobile-ledger-transfer.md`](../security/mobile-ledger-transfer.md).
 
+When a user-input or MCP elicitation request stops being pending,
+`event.session_event` carries an `elicitation_closed` event. Its payload names
+the closed request by its occurrence: `requestEventId` is the `eventId` of the
+`event.user_input_request` or `event.mcp_elicitation_request` notification
+that asked. It is an opaque UUID, retained in the journal and unchanged in
+live delivery and replay, and `requestEventSeq` is that notification's
+`sequence` when it has one. The payload also carries the address
+`elicitation.respond` uses (`kind`, `requestId`, and `serverName` for
+`kind: "mcp"`), the `turnId`, and `outcome`: `answered` when a client answered
+it, `withdrawn` when the session stopped waiting first (the MCP server
+cancelled the request, for example on its own timeout, the tool call or turn
+stopped, or the session ended). A client that still shows that request closes
+it and sends no answer: `elicitation.respond` for a closed request fails with
+`INVALID_ARGUMENT` because nothing is pending. A later request that reuses the
+same `requestId`, even in the same turn, is another occurrence and stays open.
+Clients using `elicitation.pending` include `requestEventId` in
+`elicitation.respond`. The daemon validates it while consuming the pending
+resolver, so a delayed answer cannot resolve a replacement at the same address.
+New occurrences receive new UUIDs even if recovery loses the journal tail and
+reuses sequence numbers. Legacy clients can still answer by address.
+
+The event is live only. It is not written to the run journal and carries no
+`sequence` of its own, so `run.replay` never returns it; AgenC 0.19.25 and
+older cannot read a journal that holds an event type they do not know. The
+journal reader already accepts the type, so a later release can start storing
+it. The daemon keeps session events for a later client only while no client
+is attached, so a client that was away while another stayed attached never
+receives the close. `elicitation.pending` covers that case. For
+`{ sessionId }` it returns `{ sessionId, asOfSequence, pending }`: every
+request the session still waits for, as
+`{ eventId, sequence?, kind, requestId, serverName?, turnId }`, and the
+session event sequence the list is current at. A request whose `sequence` is
+at or below `asOfSequence` and is not listed is no longer pending. The TUI
+asks when it attaches, after every reconnect, and after receiving each request
+before showing it. The last check also rejects old unjournaled replays. It
+refreshes after batches of 128 settled occurrences and prunes covered records,
+including unjournaled ones, so a continuously connected client does not retain
+its entire elicitation history. Failed pending queries keep requests behind
+the readiness barrier and retry every 250 ms. Definitive runtime loss
+(`AGENT_NOT_FOUND` or `BACKGROUND_RUNNER_UNAVAILABLE`) clears forms and retained
+answers. It closes a shown form or question that is no longer pending at
+whatever field it shows, never shows a request that is no longer pending, and
+keeps an answer that failed to reach the daemon, sending it again while the
+request is still pending.
+
+Only a client that negotiated protocol 1.36 or newer sees
+`elicitation.pending` advertised and receives `elicitation_closed`. An older
+client sees the method advertised `false`, gets `METHOD_NOT_FOUND`, and never
+receives the event. A TUI attached to a daemon that does not advertise the
+method shows and answers elicitations as AgenC 0.19.25 did, without occurrence
+fields or pending queries. The standard daemon startup compatibility check
+replaces an older incompatible daemon before attaching; it does not send new
+protocol messages to a daemon that cannot negotiate them.
+
 ## Startup and restored sessions
 
-The daemon recovers its state databases and its execution admission state
-before it listens. It then listens, publishes its identity record, and
-restores the sessions that were open at its last shutdown in the background,
-four at a time. A client can connect as soon as the identity record appears.
+Before it listens, the daemon reads the ids of the runs that were open at
+its last shutdown from each project database, read-only, and registers each
+one in a restore gate. It runs no migration, journal scan or retention pass
+and opens no snapshot history at that point. It then listens and publishes
+its identity record. A client can connect as soon as the identity record
+appears. Startup never runs a full database VACUUM; existing incremental
+reclamation remains bounded.
 
-A request that names a session still restoring waits until that restore
-settles, then runs as it would have once startup had finished. The daemon
-knows each such session by its run id, which is also its agent id and its
-durable session id, and by its daemon session id, wherever the id appears in
-the params. A request that waits moves a restore that has not started to the
-front of the queue, so it waits for about one restore plus the ones already
-running. `agent.create` with the `resumeSessionId` of a session still
-restoring waits the same way and never rebuilds it a second time.
+A saved session is restored when a request names it. The first such request
+for a project applies retention to that project's database, validates
+canonical journals, repairs cancellations and classifies stale tools for its
+saved runs, then loads the requested session's snapshot, rebuilds its
+runtime and publishes it.
+Execution admission state is recovered for a project before its first
+admission. Recovery on demand only touches the runs saved at startup, never
+a run created after the daemon became ready. An embedder can pass
+`startupRestoreMode: "background"` to recover everything before listening
+and rebuild every saved session afterwards, four at a time.
+
+A request that names a saved session waits until its restore settles, then
+runs as it would have once startup had finished. The daemon knows each such
+session by its run id, which is also its agent id and its durable session
+id, and by its daemon session id, wherever the id appears in the params.
+`agent.create` with the `resumeSessionId` of a saved session waits the same
+way and never rebuilds it a second time. When that
+session comes back with a live runtime, the create fails with the error data
+code `CANONICAL_SESSION_ALREADY_ACTIVE`, and the client attaches to the
+restored agent instead. `agenc --continue` and `agenc --resume`, headless or
+in the TUI, do this, so they work right after a daemon restart.
+
+While waiting for readiness, the CLI shows `Starting AgenC...` after one
+second. A TUI or print request waiting for a saved session shows
+`Reopening 1 session...` with the number of restores it waits for. That wait has a
+120-second deadline and sends `request.cancel` on timeout. The subsequent
+agent turn keeps its normal execution and cancellation rules. New sessions
+do not wait for the backlog. Progress is written to stderr, preserving print
+mode's stdout, and uses an optional `event.startup_restore` notification with
+`requestId` and `remaining` (zero ends that request's restore wait).
+
+`metadata.recovery.snapshot` contains the snapshot location, timestamp, and
+tool recovery notices. Full conversation, tool state, and MCP state stay in
+the snapshot database and the restored runtime. They are not duplicated in
+list responses or the daemon shutdown summary. Durable tool classifications
+survive a crash before deferred hydration; hydration reapplies and flushes
+them before the session can replay tools or be published.
 
 These answer at once: `health.*`, `daemon.*`, `request.cancel`,
-`session.list`, `agent.list`, and every request that names no session still
-restoring. `session.list` reads the thread store on disk, so a session still
-restoring shows only its durable thread row. `agent.list` returns only
-published agents.
+`session.list`, `agent.list`, and every request that names no saved session
+still waiting for its restore. `session.list` lists a saved session that
+is not restored yet the way a restored one was listed: under the daemon
+session id it had, with the `waiting` status, the run's start time, and the
+workspace and model from its thread row, plus `metadata.recovery.loaded:
+false`. Its durable thread row from the thread store on disk is listed as
+before. Listing never loads a session. `agent.list` returns only published
+agents. Health session counts include only sessions loaded in the daemon.
 
-`health.ready` reports `restoringSessions`, the number of sessions still
-restoring. When they are all settled the daemon logs
-`daemon restored N session(s) open at its last shutdown` with how many came
-back with a live runtime, and, with `TUI_E2E_DEBUG=1`, the startup phase
-`startup session restore complete`.
+`health.ready` reports `restoringSessions`, the number of saved sessions not
+restored yet. It stays above zero until each one is requested. At shutdown
+the daemon logs how many saved sessions it left unopened; they stay on disk
+and reopen when requested. When every saved session has been restored, the
+daemon logs `daemon restored N session(s) open at its last shutdown` with
+how many came back with a live runtime, and, with `TUI_E2E_DEBUG=1`, the
+startup phase `startup session restore complete`.
+
+A restored session gets the session environment its client supplied at
+creation (`envOverrides`), not the daemon's values. The daemon records the non-secret
+values with the run: provider endpoints, model and tool settings, proxies,
+and `PATH`. It never writes a credential value to disk, only the credential's
+name. When the client supplied a credential the session's model provider
+needs (its API key, a custom auth header or token, the mTLS key, or an
+endpoint or proxy URL that embeds a credential), the daemon cannot rebuild
+the same runtime. It publishes the session without one, and the next client
+resume supplies the credential again. A credential the provider does not read,
+such as a web search key, is left out of the rebuilt runtime. A run recorded
+before the daemon kept this record is published without a runtime once.
 
 A session whose runtime cannot be rebuilt is still published without one, as
 before. A session whose publication fails is rolled back and stays
 unpublished, and a client can resume it; the other sessions are not affected.
 If the rollback fails too, the daemon stops with exit code 1 and logs the run.
+
+A session published without a runtime keeps the run status startup found when
+the daemon shuts down, so the next start restores it again. Before, a shutdown
+recorded it as `stopped` when no client had opened it, and later starts
+skipped it.
+
+`agent.create` with a `resumeSessionId` that no agent in the daemon carries (a
+run startup did not restore, such as an interactive session whose last turn
+completed before a crash) keeps the sandbox escape
+(`dangerouslyBypassApprovalsAndSandbox`) the run recorded at creation, as the
+startup restore does. The other runtime options come from the request.
 
 On shutdown the daemon starts no further restores and answers the requests
 waiting for them with the shutdown error. A restore already running may
@@ -918,8 +1385,8 @@ is restored at the next start.
 
 A keep-alive (interactive / desktop) session must stay promptable after
 a capped turn. Bounded stops (`no_progress`, `effect_review_required`,
-`deadline_reached`, `max_turns`, `max_budget_usd`, `compact_failed`,
-and `empty_response`) emit canonical `turn_failed` with the stop reason
+`exec_unavailable`, `deadline_reached`, `max_turns`, `max_budget_usd`,
+`compact_failed`, and `empty_response`) emit canonical `turn_failed` with the stop reason
 as the code and leave the run available. Before an unattended (`agenc -p`)
 turn stops with `empty_response`, the runtime re-samples an empty model
 response up to three times with backoff (`empty_response_retry` warnings);
@@ -1025,6 +1492,55 @@ mapping above. A summarizer that ignores abort for 5 s becomes
 `recovery_interrupted`. There is no env or `config.toml` override.
 Operator contract:
 [CP-0006 wall budget](../design/critical-path/0006-compaction-transaction.md#compaction-transaction-wall-budget).
+
+### Max-output-tokens recovery
+
+When the last assistant message is withheld with
+`apiError: "max_output_tokens"`, the I-10 recovery ladder (priority 3)
+runs `runMaxOutputTokensRecovery` from `phases/post-sample-recovery.ts`.
+Two recovery paths apply; if both are spent the turn fails:
+
+| Path | When | What happens |
+| --- | --- | --- |
+| Escalate | No escalated override is active (`maxOutputTokensOverride` unset), the effective budget is a **capped default** (`capped_default_max_output_tokens` / catalog `maxOutputTokensCappedDefault`), and there is no explicit budget (`max_output_tokens`, `AGENC_MAX_OUTPUT_TOKENS` or `providers.<provider>.max_output_tokens`). Skipped when every truncated tool is `spawn_agent` and the root human turn has usable text. | Sets `maxOutputTokensOverride` to `escalatedMaxOutputTokensForModel`, which is `min(64000, model upper limit)` (`ESCALATED_MAX_OUTPUT_TOKENS`). Transition `max_output_tokens_escalate`. Truncates durable `state.messages` to `messagesAtSampleStart` (the length when this sample was prepared). Does **not** copy `messagesForQuery`. Escalation is not a counted retry. Commit clears the override after each completed iteration, so a later cap in the same turn can escalate again. |
+| Continuation | Escalation is not allowed or its override is still active, and `maxOutputTokensRecoveryCount` plus `reasoningOnlyRecoveryCount` is under 3 (`MAX_OUTPUT_TOKENS_RECOVERY_LIMIT`). | Appends a user meta message, transition `max_output_tokens_recovery`. A reasoning-only retry on native DeepSeek increments `reasoningOnlyRecoveryCount`. Any other retry increments `maxOutputTokensRecoveryCount`. Incomplete streamed tools are not executed. |
+| Exhausted | The counted retries reached 3. | Emits `error` cause `max_output_tokens_exhausted` (`max_output_tokens_recovery_limit (3)`), then the turn ends as `model_error`: `The model repeatedly reached its output limit. Output recovery is exhausted; the task did not complete.` `run-agent` maps that to `stopReason: "error"`. |
+
+The escalate retry drops the truncated assistant batch. `messagesAtSampleStart`
+is recorded by `prepareAgenCTurnContext` on every sampling request. Copying
+the query projection used to put per-request attachments into the durable
+prefix; the next compaction then failed with
+`caller history is not an ordered projection of canonical active history`.
+Without a mark (a state not prepared through that boundary) the retry keeps
+the projection minus attachments, except agent-invocation channels.
+
+Continuation text depends on what was truncated:
+
+- Truncated tool-call arguments: ask for complete JSON, not a string
+  continuation. `spawn_agent` plus a non-empty root human prompt also
+  mentions `message_ref`.
+- Reasoning-only (the capped sample has no text and no tool calls, and the
+  last response reports `reasoningOutputTokens > 0`): ask for one short
+  complete tool call or a concise final answer. The same instruction is
+  added on the escalate retry. The generic "continue from where you left
+  off" line is not used. There is nothing visible to continue.
+
+  On native DeepSeek, the call after a reasoning-only cap is sent with
+  thinking disabled. If it returns a tool call or a final answer,
+  `reasoningOnlyRecoveryCount` resets to 0, so only unproductive
+  reasoning-only retries count. Empty DeepSeek tool-call reasoning is kept
+  and sent back, so the next thinking-on call is accepted.
+- Otherwise: `Continue generating directly from where you left off…`
+
+There is no env or `config.toml` override for the 3-retry limit or the
+64_000 escalate target. Escalation runs only with no explicit budget
+(`max_output_tokens`, `AGENC_MAX_OUTPUT_TOKENS` or
+`providers.<provider>.max_output_tokens`). Distinct from
+`compact_failed`, `prompt_too_long_exhausted`, and streaming-fallback
+retries. Both recovery paths discard the in-flight
+`StreamingToolExecutor` (`executor_discarded` / `max_output_tokens`).
+
+See the [recovery ladder](../ARCHITECTURE.md#max-output-tokens-recovery).
 
 ### Telemetry errors stay session-only
 
@@ -1177,6 +1693,7 @@ See [execution-admission-kernel.md](../design/execution-admission-kernel.md#mode
 | `no longer running (status: error)` right after a hook denial, stop-hook throw, or stream reconnect | Unexpected after the `session_only` projection. Look for a real `event.agent_status`, `run_error`, or failed `run_terminal`. Session `error` events stay visible as `event.session_event` and do not latch the run. See [telemetry errors](#telemetry-errors-stay-session-only). |
 | `no longer running (status: error)` after a compact skip or compact throw | Unexpected on a keep-alive session. Current writers emit a compact warning and canonical `turn_failed` with code `compact_failed`; legacy diagnostic `error` events carry `statusProjection: "session_only"`. The daemon-backed one-shot CLI exits 1, and the compatibility `runAgent` path fails. Autonomous keepalive ticks stop after `compact_failed` by design. |
 | Compact runs ~15 min then `compaction_failed` / `wall_time_exceeded` | The whole-transaction 900 s wall budget fired. History should be unchanged. Manual `/compact` retries; two durable auto failures for the same digest suppress later autos. Distinct from `provider_timeout` and `mid_turn_compact_skipped`. See [compaction transaction wall budget](#compaction-transaction-wall-budget). |
+| `Output recovery is exhausted` / `max_output_tokens_exhausted` | The turn used its three counted retries. Escalation does not count. History should still be an ordered projection of the canonical rollout. The escalate retry truncates to `messagesAtSampleStart`, not `messagesForQuery`. Reasoning-only replies ask for a next step instead of "continue from where you left off". Distinct from `compact_failed` and `prompt_too_long_exhausted`. See [max-output-tokens recovery](#max-output-tokens-recovery). |
 | Follow-up `message.send` after `mid_turn_compact_skipped` | Expected to start a new turn on a keep-alive session. The prior turn closed with `stopReason: "compact_failed"`. |
 | `AdmissionStepConflictError` | The same `(runId, stepId)` was acquired with different normalized admission data. Compare the `stepId`, provider, model, token bounds, and budget identity in `agenc run evidence`. |
 | A crash-resumed nudge or empty-response retry conflicts | Verify the latest turn checkpoint contains the expected sample ordinal and resume-prompt kind. |
@@ -1187,6 +1704,9 @@ See [execution-admission-kernel.md](../design/execution-admission-kernel.md#mode
 | Open reports `resumableState contains unversioned fields` | The checkpoint carries a key outside the versioned slice. New fields need a new checkpoint version and rollout schema. A recovery-journal accept does not prove the resume reader will. See [recovery journal vs checkpoint reader](../design/durable-runs-effects-events.md#recovery-journal-vs-checkpoint-reader). |
 | Post-compact checkpoint reports `compactionHistory requires prefix hash version 3` | The rollout pairs marker-bearing replacement history with checkpoint v2/v3. Preserve the rollout and let the atomic upgrader validate it; do not change checkpoint or hash versions by hand. See [checkpoint prefix items](../design/durable-runs-effects-events.md#checkpoint-prefix-items). |
 | Older binary refuses `rollout schema v5` | Expected. Schema 5 is newer than a schema-4 runtime. Upgrade the runtime; do not rewrite the header by hand. |
+| Autostart loops `gave up after 3 restart cycles` / `lacked a portable instance identity` after SIGKILL or OOM | Unexpected after connectability readiness. Confirm `agenc daemon status` reports `stopped`, or a daemon that is still starting (`control socket not ready`, or `alive but not yet bound` off Linux), then retry. Do not delete `daemon.sock` by hand. See [recovery after a disappeared daemon](#recovery-after-a-disappeared-daemon). |
+| `agenc daemon start` prints `still starting` and waits past 45 s | Expected while the startup log is advancing (large-home hydration). A quiet log or a dead pid should fail instead. Raise `AGENC_DAEMON_START_MAX_WAIT_MS` only for a home that keeps writing past 600 s. Launcher autostart stays on the 45 s budget. |
+| TUI stays busy after the daemon dies; Esc / `/exit` / Ctrl-C refuse | Unexpected after 10 s. The live TUI should emit `turn_aborted` with `the daemon stopped responding; the turn cannot continue here`. A dropped socket alone does not end the turn. Print mode and the SDK do not have this probe. See [recovery after a disappeared daemon](#recovery-after-a-disappeared-daemon). |
 | `daemon rollout retention deleted N session(s)` in `daemon.log` | Expected when `agent.retention.rollout_days` is a positive window (default 30) and a session's newest rollout mtime is past it. The named ids are already gone from `<projectDir>/sessions/`. Set `rollout_days = 0` to keep every session. See [session rollout retention](#session-rollout-retention). |
 | Startup dies on `pending effect review without retained canonical journal evidence` | Unexpected after the quarantine remap. The run should appear in `agenc state recovery quarantine list --state active`. Confirm `reasonCode` is `source_changed` and the source digest is 64 zero hex digits, then abandon with that sha if the journal is gone for good. See [session rollout retention](#session-rollout-retention). |
 | A session you still needed disappeared after ~30 idle days | Expected under the default window. "Idle" is newest rollout **file mtime**, not last prompt metadata. Export or reopen the session before the cutoff, or set `rollout_days = 0`. A pending effect review or unreleased compaction pin keeps the directory. |
@@ -1235,6 +1755,15 @@ spared by newest-rollout mtime and by a live rollout lock.
 
 - The session directory (rollout JSONL, `index.json`, sidecars), renamed
   aside then removed so a half-deleted name is never visible
+- The session's file-history directory,
+  `<projectDir>/file-history/session-<hash>/` (the snapshot index and the
+  file backups that rewind restores from), removed the same way right
+  after the session directory. `<hash>` is the first 16 hex digits of the
+  SHA-256 of the session id. A session without one, such as a subagent
+  session, is not an error. A removal that fails is logged once as
+  `daemon snapshot policy failed` and is not tried again: the session is
+  gone by then, so no later sweep visits its file history. What is left
+  can carry the name `session-<hash>.pruning-<pid>-<time>`
 - `thread_rollout_items` mirror rows for those rollout paths
 - Journal bindings retired with reason `retention` before the files go
 
@@ -1313,8 +1842,6 @@ export a session you still need before the window expires.
   and the [session rollout retention](#session-rollout-retention) sweep.
   Journal quarantine/deferred (schema v18, live DB through v27) is operator
   CLI `agenc state recovery …`, not a daemon RPC. See [cli.md](cli.md).
-- **Auth / key vending** — auth handlers + provider-key vending for managed
-  backends (`provider-key-vending.ts`).
 - **Realtime** — thread realtime RPC + WebSocket connector.
 
 The channel **gateway does not run inside the daemon process**. It is a
@@ -1377,6 +1904,7 @@ agenc budget status    # configured policy only; usage is agenc run status <run-
 | Telemetry `error` projection      | `projectTelemetryErrorAsSessionOnly` in `background-agent-runner.ts`; TUI marker in `tui/daemon-terminal-error.ts` / `transcriptEventFromAgentStatus` |
 | Prompt-hook block emit            | `hooks/user-prompt-ingress.ts` (live refusals are `warning`; legacy `error` uses the telemetry projection) |
 | Compact-skip session survival     | `emitCompactFailureWarning` / `compactFailedTurnComplete` in `session/run-turn.ts`; `phaseEventToProgressEvent` in `background-agent-runner.ts` |
+| Max-output-tokens recovery        | `runMaxOutputTokensRecovery` in `runtime/src/recovery/max-output-tokens.ts`; `onMaxOutputTokens` in `phases/post-sample-recovery.ts`; `messagesAtSampleStart` in `session/run-turn-query-messages.ts` |
 | Diagnostic errors and terminals   | `projectTelemetryErrorAsSessionOnly`, `messageTerminalFromDaemonEvent`, `messageTerminalFromEvent`, and `sessionTranscriptV2FromRollout` in `background-agent-runner.ts`; `transcriptEventFromAgentStatus` and `isTerminalDaemonErrorPayload` in `tui/` |
 | Local socket / Windows named pipe | `runtime/src/app-server/transport/unix-socket.ts`   |
 | Cookie auth                       | `runtime/src/app-server/transport/auth.ts`          |
@@ -1393,4 +1921,7 @@ agenc budget status    # configured policy only; usage is agenc run status <run-
 | In-turn resume gates              | `runtime/src/conversation/thread-manager.ts` (`resumeTurnFromCheckpoint`) |
 | Step uniqueness / conflict        | `runtime/src/state/execution-admission.ts`          |
 | Launcher autostart                | `packages/agenc/src/launcher.mjs`                   |
+| Hard-kill connectability readiness | `isAgenCDaemonPidAndCookieReady` / `canConnectToUnixSocket` in `runtime/src/app-server/daemon-autostart.ts` |
+| Hydrating `daemon start` wait     | `daemonStartupLogAgeMs` / `AGENC_DAEMON_START_MAX_WAIT_MS` in `runtime/src/app-server/daemon-cli.ts` |
+| TUI lost-turn probe               | `AGENC_DAEMON_LOST_TURN_PROBE_MS` / `settleTurnIfDaemonLostIt` in `runtime/src/tui/daemon-session.ts` |
 | SDK connect                       | `packages/agenc-sdk/src/socket.ts`                  |

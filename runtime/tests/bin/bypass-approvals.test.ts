@@ -1,15 +1,30 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
+  createStartupSandboxBypassNoticeWriter,
   resetStartupSandboxBypassNoticeForTests,
   resolveStartupSandboxBypass,
   sandboxUnavailableNotice,
+  sandboxUnavailableTuiNotice,
   writeStartupSandboxBypassNotice,
 } from "../../src/bin/bypass-approvals.js";
 import { classifyCLI, stripRoutingFlags } from "../../src/bin/route.js";
 import type { SandboxExecutionStatus } from "../../src/sandbox/execution-broker.js";
 
 const executable = ["/usr/bin/node", "/opt/agenc/agenc.js"];
+
+it("owns the bypass notice latch per invocation without consuming the process latch", () => {
+  resetStartupSandboxBypassNoticeForTests();
+  const a = createStartupSandboxBypassNoticeWriter(), b = createStartupSandboxBypassNoticeWriter();
+  const first = { write: vi.fn() }, second = { write: vi.fn() }, processOutput = { write: vi.fn() };
+  const resolution = { dangerouslyBypassApprovalsAndSandbox: true, notice: "sandbox unavailable" };
+  a(resolution, first); a(resolution, first); b(resolution, second);
+  writeStartupSandboxBypassNotice(resolution, processOutput);
+  expect(first.write).toHaveBeenCalledExactlyOnceWith("sandbox unavailable\n");
+  expect(second.write).toHaveBeenCalledExactlyOnceWith("sandbox unavailable\n");
+  expect(processOutput.write).toHaveBeenCalledExactlyOnceWith("sandbox unavailable\n");
+  resetStartupSandboxBypassNoticeForTests();
+});
 
 function status(
   kind: SandboxExecutionStatus["kind"],
@@ -106,6 +121,19 @@ describe("resolveStartupSandboxBypass", () => {
     );
     expect(resolution.notice).toContain("--dangerously-bypass-approvals-and-sandbox");
     expect(resolution.notice).not.toContain("\u2014");
+    // The TUI owns the terminal, so the same fact also goes to its footer.
+    expect(resolution.tuiNotice).toBe(
+      "No sandbox on Windows: commands run with your full Windows permissions.",
+    );
+  });
+
+  it("names the reason in the TUI notice on other hosts", () => {
+    const unavailable = status("unavailable", "bubblewrap was not found in a trusted system directory");
+    expect(sandboxUnavailableTuiNotice(unavailable, "linux")).toBe(
+      "No sandbox on this host (bubblewrap was not found in a trusted system directory): " +
+        "commands run with your full permissions. Run agenc doctor to repair it.",
+    );
+    expect(sandboxUnavailableTuiNotice(unavailable, "linux")).not.toContain("\u2014");
   });
 
   it("writes the notice once per process and nothing when there is none", () => {

@@ -1,3 +1,5 @@
+import { drainRolloutWriteBehind } from "../session/write-behind.js";
+import { assertOneShotRecoverable, consumeOneShotSeal } from "./one-shot-durability.js";
 import {
   closeSync,
   constants as fsConstants,
@@ -17,6 +19,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import {
   hasSupportedFileIdentity,
   SessionLock,
+  sessionLockIsLiveInCurrentProcess,
 } from "../session/session-store.js";
 
 export class OfflineRolloutSourceMissingError extends Error {
@@ -72,6 +75,9 @@ export interface PinnedOfflineRolloutReader {
   ): PinnedOfflineRolloutSnapshot;
   /** Prove the retained inode and pathname still match the captured snapshot. */
   assertSnapshot(snapshot: PinnedOfflineRolloutSnapshot): void;
+  /** Optional durability proof for reusing this exact source's projection. */
+  sync?(): void;
+  identity?(): { readonly dev: string; readonly ino: string };
   /**
    * Open the exact pinned inode for append-capable SessionStore adoption.
    * The caller owns the returned descriptor and must close or transfer it.
@@ -92,6 +98,7 @@ export function withPinnedOfflineRolloutReadLease<T>(
   },
   operation: (rollout: PinnedOfflineRolloutReader) => T,
 ): T {
+  drainRolloutWriteBehind(options.sourcePath);
   const scope = offlineRolloutScope(options);
   const pinned = pinOfflineRollout(scope);
   const lockPath = join(
@@ -110,6 +117,7 @@ export function withPinnedOfflineRolloutReadLease<T>(
       fsConstants.O_RDONLY | noFollowFlag(),
     );
     assertOpenSourceIdentity(scope, pinned, fd);
+    assertOneShotRecoverable(scope.sourcePath, fd);
     const sourceFd = fd;
     let appendDescriptorTransferred = false;
     const rollout: PinnedOfflineRolloutReader = {
@@ -144,12 +152,23 @@ export function withPinnedOfflineRolloutReadLease<T>(
       assertSnapshot: (snapshot) => {
         assertDescriptorSnapshot(scope, pinned, sourceFd, snapshot);
       },
+      sync: () => {
+        assertOpenSourceIdentity(scope, pinned, sourceFd);
+        fsyncSync(sourceFd);
+        assertOpenSourceIdentity(scope, pinned, sourceFd);
+      },
+      identity: () => {
+        assertOpenSourceIdentity(scope, pinned, sourceFd);
+        const current = fstatSync(sourceFd, { bigint: true });
+        return { dev: current.dev.toString(10), ino: current.ino.toString(10) };
+      },
       openAppendDescriptor: () => {
         if (appendDescriptorTransferred) {
           throw new Error(
             "offline canonical rollout append descriptor was already transferred",
           );
         }
+        consumeOneShotSeal(scope.sourcePath, sourceFd);
         const appendFd = openPinnedAppendDescriptor(scope, pinned, sourceFd);
         appendDescriptorTransferred = true;
         return appendFd;
@@ -229,6 +248,7 @@ export function withPinnedOfflineRolloutLease<T>(
   },
   operation: (rollout: PinnedOfflineRollout) => T,
 ): T {
+  drainRolloutWriteBehind(options.sourcePath);
   const scope = offlineRolloutScope(options);
   const pinned = pinOfflineRollout(scope);
   const lockPath = join(
@@ -247,8 +267,11 @@ export function withPinnedOfflineRolloutLease<T>(
       fsConstants.O_RDWR | fsConstants.O_APPEND | noFollowFlag(),
     );
     assertOpenSourceIdentity(scope, pinned, fd);
+    assertOneShotRecoverable(scope.sourcePath, fd);
+    consumeOneShotSeal(scope.sourcePath, fd);
     truncateCorruptTailOnDescriptor(fd);
     assertOpenSourceIdentity(scope, pinned, fd);
+    assertOneShotRecoverable(scope.sourcePath, fd);
 
     const sourceFd = fd;
     const rollout: PinnedOfflineRollout = {
@@ -612,28 +635,35 @@ function descriptorOperationPath(
       if (realpathSync(candidate) === canonicalPath) return candidate;
     } catch {
       // Absence of a descriptor alias is not permission to fall back to a
-      // pathname that can be replaced during offline mutation.
+      // pathname that can be replaced during offline mutation; only the
+      // identity proof below is.
     }
   }
-  // darwin: realpathSync("/dev/fd/N") resolves back to "/dev/fd/N" rather than
-  // the target, so the alias comparison above can never match and the daemon
-  // refuses to recover any existing project state. Fall back to the canonical
-  // pathname only after proving through the retained descriptor that it is the
-  // same directory inode, which is the property the alias check was buying.
-  if (process.platform !== "win32") {
-    try {
-      const viaDescriptor = fstatSync(fd);
-      const viaPath = lstatSync(canonicalPath);
-      if (
-        viaPath.isDirectory() &&
-        viaDescriptor.dev === viaPath.dev &&
-        viaDescriptor.ino === viaPath.ino
-      ) {
-        return canonicalPath;
-      }
-    } catch {
-      // Fall through to the unavailable error below.
+  // No alias names the directory on darwin, where realpathSync("/dev/fd/N")
+  // resolves back to "/dev/fd/N", or on Windows, which has no descriptor
+  // filesystem at all. Refusing there meant no offline read could ever pin a
+  // journal, so every daemon start excluded every open run as "pending
+  // operator recovery action" (#1695 on macOS; every chat after any restart
+  // on Windows). Fall back to the canonical pathname only after proving
+  // through the retained descriptor that it is the same directory, which is
+  // the property the alias check was buying. The identities are compared as
+  // bigints: NTFS file ids pass 2^53, where plain numbers round, and two
+  // directories must never compare equal because their ids round alike.
+  try {
+    const viaDescriptor = fstatSync(fd, { bigint: true });
+    const viaPath = lstatSync(canonicalPath, { bigint: true });
+    if (
+      viaDescriptor.isDirectory() &&
+      viaPath.isDirectory() &&
+      !viaPath.isSymbolicLink() &&
+      hasSupportedFileIdentity(viaDescriptor) &&
+      viaDescriptor.dev === viaPath.dev &&
+      viaDescriptor.ino === viaPath.ino
+    ) {
+      return canonicalPath;
     }
+  } catch {
+    // Fall through to the unavailable error below.
   }
   return undefined;
 }
@@ -723,8 +753,10 @@ function assertNotHeldByCurrentProcess(
     }
     const parsed = JSON.parse(readFileSync(lockPath, "utf8")) as {
       readonly pid?: unknown;
+      readonly startNs?: unknown;
+      readonly acquiredAtIso?: unknown;
     };
-    if (parsed.pid === process.pid) {
+    if (sessionLockIsLiveInCurrentProcess(parsed)) {
       throw new Error(
         `canonical journal is live in this process (${lockPath}); stop the session before offline mutation`,
       );

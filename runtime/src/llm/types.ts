@@ -9,6 +9,7 @@
 
 import type { ProviderFallbackLadderOptions } from "./api/fallback-ladder.js";
 import { isRecord } from "../utils/record.js";
+import { isNativeDeepSeekModel } from "./registry/deepseek-models.js";
 import type { SandboxExecutionBrokerLike } from "../sandbox/execution-broker.js";
 import type { ProviderTokenCountCapability } from "./token-accounting.js";
 import type { ToolResultIntegrity } from "../session/tool-result-integrity.js";
@@ -59,6 +60,23 @@ export interface ProviderReasoningProvenance {
   readonly model: string;
 }
 
+/** An explicit empty supported tool-response replay differs from unavailable reasoning. */
+export function isKnownEmptyProviderReasoning(
+  content: unknown,
+  provenance: unknown,
+): boolean {
+  if (content !== "" || !isRecord(provenance) ||
+      typeof provenance.provider !== "string" || typeof provenance.model !== "string") {
+    return false;
+  }
+  const provider = provenance.provider.trim().toLowerCase();
+  return provider === "deepseek"
+    ? isNativeDeepSeekModel(provenance.model)
+    : ["zai", "zai-coding-plan"].includes(provider) &&
+      /(?:^|[/:])glm-(?:5(?:-turbo|\.[123](?:-flashx?)?)?|4\.(?:[67]|5(?:-air)?))$/i
+        .test(provenance.model.trim());
+}
+
 /** Legacy unbound durable replay state; readable but never safe to replay. */
 export interface ProviderReasoningReplayV1 {
   readonly version: 1;
@@ -76,6 +94,22 @@ export interface ProviderReasoningReplayV2 {
 export type ProviderReasoningReplay =
   | ProviderReasoningReplayV1
   | ProviderReasoningReplayV2;
+
+/** A request configuration event, stored on the assistant response it produced. */
+export interface ProviderContextHistory {
+  readonly version: 1;
+  readonly provider: "openai";
+  readonly model: string;
+  /** A fresh prefix after initial use, compaction, or a tool-policy/schema change. */
+  readonly initial?: {
+    readonly tools: readonly Record<string, unknown>[];
+    readonly reasoningEffort?: LLMChatOptions["reasoningEffort"];
+  };
+  readonly tools?: readonly Record<string, unknown>[];
+  readonly reasoningEffort?: LLMChatOptions["reasoningEffort"];
+  /** Hash of the user item immediately following this effort change, when present. */
+  readonly beforeUser?: string;
+}
 
 /**
  * A single message in an LLM conversation.
@@ -95,6 +129,8 @@ export interface LLMMessage {
   providerReasoningContent?: string;
   /** Origin of `providerReasoningContent`; required for provider replay. */
   providerReasoningProvenance?: ProviderReasoningProvenance;
+  /** Provider-bound append-only request configuration, never visible transcript text. */
+  providerContextHistory?: ProviderContextHistory;
   /** Optional local phase metadata for runtime-side replay and completion logic. */
   phase?: LLMAssistantPhase;
   /**
@@ -105,6 +141,10 @@ export interface LLMMessage {
     /** Durable response-item identity retained across compaction replay. */
     readonly responseItemId?: string;
     readonly mergeBoundary?: "user_context";
+    /** Runtime attachment provenance, never inferred from user text. */
+    readonly attachmentKind?: string;
+    /** Exact relevant-memory versions already present in a retained attachment. */
+    readonly relevantMemoryFingerprints?: readonly string[];
     readonly permissionModeReminder?: "plan" | "plan_exit" | "auto" | "auto_exit";
     readonly excludeFromDurableHistory?: true;
     /**
@@ -140,6 +180,8 @@ export interface LLMMessage {
      * preparation must remove it after local history transformations finish.
      */
     readonly toolResultIntegrity?: ToolResultIntegrity;
+    /** Host-reported tool failure, retained for restored transcript rendering. */
+    readonly toolResultIsError?: true;
     /** Durable authority/channel identity for versioned agent invocation input. */
     readonly agentInvocation?: AgentInvocationChannelMetadata;
     /** Commit-authenticated boundary/summary identity; never accepted from wire input. */
@@ -162,6 +204,8 @@ export interface LLMTool {
     name: string;
     description: string;
     parameters: Record<string, unknown>;
+    /** Preserve a lean tool's non-strict declaration on the OpenAI platform route. */
+    strict?: false;
   };
 }
 
@@ -269,6 +313,8 @@ export type LLMUsageProvenance = "provider" | "synthetic";
 
 export interface LLMUsage {
   promptTokens: number;
+  /** Anthropic reports cache reads and writes outside promptTokens. Other wires include them. */
+  readonly cacheInputExcludedFromPrompt?: true;
   completionTokens: number;
   totalTokens: number;
   /**
@@ -284,7 +330,16 @@ export interface LLMUsage {
   readonly provenance?: LLMUsageProvenance;
   cachedInputTokens?: number;
   cacheCreationInputTokens?: number;
+  cacheCreation1hInputTokens?: number;
   reasoningOutputTokens?: number;
+  /**
+   * True when `reasoningOutputTokens` is already inside `completionTokens`.
+   * Anthropic sets this because `thinking_tokens` are a subset of inclusive
+   * `output_tokens`. The session budget then adds completion once. Providers
+   * that leave it unset still have reasoning added on top of completion.
+   */
+  readonly reasoningIncludedInCompletion?: true;
+  /** Billable web units. Native DeepSeek combines text/image queries and fetched pages at their common rate. */
   webSearchRequests?: number;
   /**
    * The wire this usage came from cannot report prompt-cache writes: it has
@@ -302,6 +357,14 @@ export interface LLMUsage {
    * speed that was requested.
    */
   readonly speed?: "fast" | "standard";
+  /**
+   * What the provider says it charged for this call, in USD (OpenRouter's
+   * `usage.cost`). Cost accounting uses it instead of a rate card: routing
+   * can serve the call from an endpoint whose price is not the catalog's.
+   */
+  readonly providerCostUsd?: number;
+  /** Accounting annotation only, recorded after a ChatGPT sign-in response. */
+  readonly billingMode?: "plan";
 }
 
 /**
@@ -404,6 +467,13 @@ export interface LLMProviderExecutionProfile {
   readonly usageReporting: "authoritative" | "unavailable";
   /** Whether request-scoped output-token limits reach the provider wire. */
   readonly supportsMaxOutputTokens: boolean;
+  /**
+   * The model's documented maximum output, declared only by a provider that
+   * cannot take a request-scoped ceiling but whose model cannot answer past
+   * this bound (the ChatGPT sign-in backend). Hard-budget admission reserves
+   * it in place of a wire ceiling.
+   */
+  readonly modelMaximumOutputTokens?: number;
   /**
    * Extra context this provider reserves beyond prompt and output before it
    * will accept a request. Preflight and admission must reserve the same room
@@ -662,6 +732,8 @@ export type LLMToolChoice =
  * Optional provider call options.
  */
 export interface LLMChatOptions {
+  /** Native DeepSeek Flash server web tools, explicitly enabled by the session. */
+  readonly deepSeekAppTools?: boolean;
   /**
    * @internal UUID of one immutable sampling request, preserved across
    * session reconnects. Only AgenC-managed adapters use it, as a transport
@@ -692,6 +764,13 @@ export interface LLMChatOptions {
    */
   readonly singleWireAttempt?: boolean;
   /**
+   * The call belongs to the main loop of a Light session on the `openai`
+   * provider, whose streamed Responses calls travel over the session's
+   * WebSocket unless a transport is configured. Never set for another
+   * provider.
+   */
+  readonly lightSession?: boolean;
+  /**
    * @internal Opaque handle returned by `getExecutionProfile(options)`. It
    * prevents a managed provider from resolving a different route between
    * budget reservation and the single admitted wire attempt.
@@ -710,6 +789,8 @@ export interface LLMChatOptions {
    * field instead of injecting a mid-conversation system message.
    */
   readonly systemPrompt?: string;
+  /** Keep the supplied system text together without interpreting cache markers. */
+  readonly systemPromptLayout?: "single";
   /** Effective input context window for this request. */
   readonly contextWindowTokens?: number;
   /** Positive output-token budget for this request. */
@@ -725,6 +806,16 @@ export interface LLMChatOptions {
    * conversation state is implied.
    */
   readonly promptCacheKey?: string;
+  /** Native Kimi K3 implicit cache TTL. Hits renew the original entry's TTL. */
+  readonly promptCacheTtl?: "5m" | "1h";
+  /**
+   * Stable prompt-cache scope of the local user (the same for every session
+   * of one AgenC home). Wires whose provider keys the cache by scope rather
+   * than by conversation (OpenAI GPT-5.6 and later on the platform API) send
+   * it instead of `promptCacheKey`, so a new session reads the prefix the
+   * previous one wrote. Pure optimization, like `promptCacheKey`.
+   */
+  readonly promptCacheScopeKey?: string;
   /**
    * For fire-and-forget fork turns, avoid writing the fork's tail into
    * provider prompt cache while preserving cache reads from the shared prefix.
@@ -744,10 +835,16 @@ export interface LLMChatOptions {
   readonly maxTurns?: number;
   /** Provider-native reasoning depth override. */
   readonly reasoningEffort?: LLMReasoningEffort;
+  /** Disable thinking for one reasoning-only output-cap recovery sample, on supported routes only. */
+  readonly disableThinkingForRecovery?: true;
   /** Provider-facing reasoning-summary hint for APIs that expose it. */
   readonly reasoningSummary?: LLMReasoningSummary;
+  /** The summary hint came from model metadata, rather than an explicit user choice. */
+  readonly reasoningSummaryIsDefault?: true;
   /** Provider-facing output verbosity hint for APIs that expose it. */
   readonly modelVerbosity?: LLMModelVerbosity;
+  /** Effective session response detail, used only for prompt fallback routes. */
+  readonly responseDetailOverride?: LLMModelVerbosity;
   /** Provider-facing service-tier hint for APIs that expose it. */
   readonly serviceTier?: LLMServiceTier;
   readonly trace?: LLMChatTraceOptions;
@@ -815,10 +912,16 @@ export interface LLMStoredResponseDeleteResult {
  * Response from an LLM provider
  */
 export interface LLMResponse {
+  /** Non-executable identities only; argument bytes were cut off by the
+   * provider output limit. Used to report a retryable failure and guide repair. */
+  incompleteToolCalls?: ReadonlyArray<{ readonly id: string; readonly name: string }>;
+
   content: string;
   toolCalls: LLMToolCall[];
   /** Non-executable, bounded provider diagnostic for a fresh admitted correction. */
   readonly toolCallRecovery?: {
+    /** Native calls rejected by provider validation, with no executable payload. */
+    readonly source?: "native";
     readonly reason: "invalid_arguments" | "not_advertised";
     readonly toolName: string;
     readonly message: string;
@@ -853,6 +956,8 @@ export interface LLMResponse {
   providerReasoningContent?: string;
   /** Canonical origin that constrains where opaque reasoning may be replayed. */
   providerReasoningProvenance?: ProviderReasoningProvenance;
+  /** Provider-bound append-only request configuration, never visible transcript text. */
+  providerContextHistory?: ProviderContextHistory;
   finishReason: "stop" | "tool_calls" | "length" | "content_filter" | "error";
   /** Underlying error when finishReason is "error". */
   error?: Error;
@@ -867,6 +972,8 @@ export interface LLMStreamChunk {
   content: string;
   done: boolean;
   toolCalls?: LLMToolCall[];
+  /** New non-whitespace output buffered for validation; carries no displayable text. */
+  bufferedContentProgress?: boolean;
   /**
    * When true, `content` is the full-so-far snapshot of the assistant
    * reply rather than an incremental delta. Downstream consumers MUST
@@ -975,6 +1082,8 @@ export type ToolHandler = (
 export interface LLMProviderStartupPrewarmParams {
   readonly conversationId: string;
   readonly threadId: string;
+  /** Set for a Light session on the `openai` provider (see `lightSession` in the chat options). */
+  readonly lightSession?: boolean;
 }
 
 export interface LLMProviderStartupPrewarmHandle {
@@ -996,6 +1105,10 @@ export interface LLMProviderSessionForkOptions {
  * Core LLM provider interface that all adapters implement
  */
 export interface LLMProvider {
+  /** Provider-issued Responses item identities; no sockets or continuation state. */
+  exportFunctionCallItemIds?(): readonly (readonly [string, string])[];
+  restoreFunctionCallItemIds?(entries: unknown): void;
+  readonly functionCallItemIdsScope?: string;
   readonly name: string;
   /**
    * Optional complete-request preflight counter. Providers expose this only
@@ -1017,6 +1130,14 @@ export interface LLMProvider {
     options?: LLMChatOptions,
   ): Promise<LLMResponse>;
   healthCheck(): Promise<boolean>;
+  /** Validate local request capabilities without authentication or network I/O.
+   * Admission calls this with the pinned execution handle before counting or
+   * reserving work. Use the same feature gates as chat and chatStream.
+   */
+  validateRequest?(
+    messages: readonly LLMMessage[],
+    options: LLMChatOptions,
+  ): void | Promise<void>;
   /** Report and, when supported, pin the profile for these request options. */
   getExecutionProfile?(
     options?: LLMChatOptions,
@@ -1029,7 +1150,12 @@ export interface LLMProvider {
   projectRequestForAccounting?(
     messages: readonly LLMMessage[],
     options: LLMChatOptions,
-  ): { readonly messages: readonly LLMMessage[]; readonly options: LLMChatOptions };
+  ): {
+    readonly messages: readonly LLMMessage[];
+    readonly options: LLMChatOptions;
+    /** Actual attached native tools; an empty array means none are sent. */
+    readonly providerNativeTools?: readonly Readonly<Record<string, unknown>>[];
+  };
   /** Optional startup hook for providers with session/socket prewarm support. */
   prewarmStartup?(
     params: LLMProviderStartupPrewarmParams,
@@ -1087,42 +1213,37 @@ export interface LLMProviderConfig {
 }
 
 /**
- * Decode HTML entities that some LLMs (e.g. Grok) emit in tool call arguments.
+ * Repair HTML-escaped JSON syntax emitted by some LLMs (e.g. Grok).
+ * Only use after JSON parsing fails, and decode one layer so escaped literal
+ * entities survive the repair.
  */
 function decodeHtmlEntities(s: string): string {
-  return s
-    .replace(/&amp;/g, "&")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&quot;/g, '"')
-    .replace(/&#39;/g, "'");
-}
-
-function decodeHtmlEntitiesDeep(value: unknown): unknown {
-  if (typeof value === "string") {
-    return decodeHtmlEntities(value);
-  }
-  if (Array.isArray(value)) {
-    return value.map((entry) => decodeHtmlEntitiesDeep(entry));
-  }
-  if (!value || typeof value !== "object") {
-    return value;
-  }
-  return Object.fromEntries(
-    Object.entries(value as Record<string, unknown>).map(([key, entry]) => [
-      key,
-      decodeHtmlEntitiesDeep(entry),
-    ]),
-  );
+  const entities: Record<string, string> = {
+    "&amp;": "&",
+    "&lt;": "<",
+    "&gt;": ">",
+    "&quot;": '"',
+    "&#39;": "'",
+  };
+  return s.replace(/&(?:amp|lt|gt|quot|#39);/g, (entity) => entities[entity]!);
 }
 
 function normalizeToolArguments(
   toolName: string,
   argumentsRaw: string,
-): { value: unknown } | null {
-  const finalizeParsed = (value: unknown): { value: unknown } => {
+): { value: unknown; arguments?: string } | null {
+  // Handoffs carry exact task text and literal reference delimiters. Never
+  // repair a partial JSON string into an empty object or decode its contents.
+  if (toolName === "spawn_agent") {
+    try { return { value: JSON.parse(argumentsRaw) as unknown, arguments: argumentsRaw }; }
+    catch { return null; }
+  }
+  const finalizeParsed = (
+    value: unknown,
+    original?: string,
+  ): { value: unknown; arguments?: string } => {
     if (isRecord(value)) {
-      return { value };
+      return { value, arguments: original };
     }
     if (typeof value === "string" && !isBlankString(value)) {
       return {
@@ -1132,21 +1253,20 @@ function normalizeToolArguments(
     return { value };
   };
   try {
-    return finalizeParsed(JSON.parse(argumentsRaw) as unknown);
+    return finalizeParsed(JSON.parse(argumentsRaw) as unknown, argumentsRaw);
   } catch {
+    const decoded = decodeHtmlEntities(argumentsRaw);
     try {
-      return finalizeParsed(
-        JSON.parse(decodeHtmlEntities(argumentsRaw)) as unknown,
-      );
+      return finalizeParsed(JSON.parse(decoded) as unknown);
     } catch {
-      const decoded = decodeHtmlEntities(argumentsRaw);
       if (
         isBlankString(decoded) ||
         shouldTreatMalformedArgumentsAsStructuredLiteral(toolName, decoded)
       ) {
         return { value: {} };
       }
-      const wrapped = wrapPlainStringToolArguments(toolName, decoded);
+      // Plain command/path text is not escaped JSON. Preserve its contents.
+      const wrapped = wrapPlainStringToolArguments(toolName, argumentsRaw);
       if (wrapped) {
         return { value: wrapped };
       }
@@ -1159,9 +1279,9 @@ function normalizeToolArguments(
  * Validate/sanitize a raw tool call payload.
  *
  * Ensures `id` and `name` are non-empty strings, and `arguments` is a JSON string.
- * Preserves valid JSON structure first, then decodes HTML entities inside
- * parsed string values. Falls back to decoding the raw JSON text only when the
- * original argument string is not valid JSON.
+ * Preserves valid JSON objects byte-for-byte, including literal HTML entities
+ * in string values. Only repairs HTML-escaped JSON when the original does not
+ * parse. Repaired arguments are shared by execution and history replay.
  */
 export function validateToolCallDetailed(
   raw: unknown,
@@ -1231,15 +1351,11 @@ export function validateToolCallDetailed(
     };
   }
 
-  const normalizedArguments = JSON.stringify(
-    decodeHtmlEntitiesDeep(parsed) as Record<string, unknown>,
-  );
-
   return {
     toolCall: {
       id,
       name,
-      arguments: normalizedArguments,
+      arguments: parsedResult.arguments ?? JSON.stringify(parsed),
     },
   };
 }
