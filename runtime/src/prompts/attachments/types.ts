@@ -146,12 +146,23 @@ export interface CriticalSystemReminderAttachment {
 }
 
 /**
- * Built-in product help that Light keeps out of its fixed head: sent once,
- * before the user message that asks for it (prompts/attachments/product-help.ts).
+ * Built-in product help that the heads keep out of their fixed prefix: sent
+ * once, before the user message that asks for it
+ * (prompts/attachments/product-help.ts).
  */
 export interface ProductHelpAttachment {
   readonly kind: "product_help";
   readonly topic: "undo" | "instructions";
+}
+
+/**
+ * The workspace's file names, sent once with the first message of an interactive DeepSeek Light
+ * session (prompts/attachments/workspace-files.ts). Names only; folders end in "/".
+ */
+export interface WorkspaceFilesAttachment {
+  readonly kind: "workspace_files";
+  readonly entries: readonly string[];
+  readonly truncated: boolean;
 }
 
 /**
@@ -271,6 +282,19 @@ export interface EditedImageFileAttachment {
 }
 
 /**
+ * A read file that a command of the session changed and named: a short notice
+ * in place of its contents (`prompts/attachments/changed-files.ts`). `lines`
+ * and `linesSinceSeen` are absent for an image.
+ */
+export interface OwnShellChangeNoticeAttachment {
+  readonly kind: "own_shell_change_notice";
+  readonly filename: string;
+  readonly bytes: number;
+  readonly lines?: number;
+  readonly linesSinceSeen?: number;
+}
+
+/**
  * `@agent-<type>` mention extracted from user input.
  * Source: upstream attachment donor `attachments.ts:1967-1994`.
  */
@@ -338,6 +362,8 @@ export interface McpResourceAttachment {
 export interface SkillListingAttachment {
   readonly kind: "skill_listing";
   readonly content: string;
+  /** The request that carries the listing lists the Skill tool, so no fallback path is needed. */
+  readonly skillToolListed?: boolean;
 }
 
 /**
@@ -347,6 +373,8 @@ export interface SkillListingAttachment {
 export interface SkillRelevanceAttachment {
   readonly kind: "skill_relevance";
   readonly content: string;
+  /** See {@link SkillListingAttachment.skillToolListed}. */
+  readonly skillToolListed?: boolean;
 }
 
 /**
@@ -389,6 +417,7 @@ export type Attachment =
   | DateChangeAttachment
   | CriticalSystemReminderAttachment
   | ProductHelpAttachment
+  | WorkspaceFilesAttachment
   | MemoryOnRequestAttachment
   | OutputStyleAttachment
   | TokenUsageAttachment
@@ -400,6 +429,7 @@ export type Attachment =
   | McpInstructionsDeltaAttachment
   | EditedTextFileAttachment
   | EditedImageFileAttachment
+  | OwnShellChangeNoticeAttachment
   | AgentMentionAttachment
   | FileMentionContextAttachment
   | ImageMentionContextAttachment

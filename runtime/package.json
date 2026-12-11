@@ -1,6 +1,6 @@
 {
   "name": "@tetsuo-ai/runtime",
-  "version": "0.19.13",
+  "version": "0.19.38",
   "private": true,
   "description": "AgenC lean coding CLI",
   "type": "module",
@@ -30,7 +30,8 @@
     "dist/agenc-process-job-broker.exe",
     "dist/agenc-landlock-run",
     "dist/agenc-secret-service-helper",
-    "dist/agenc-keychain-helper"
+    "dist/agenc-keychain-helper",
+    "dist/agenc-runtime-inventory"
   ],
   "scripts": {
     "postinstall": "node bin/prepare-peer-credentials.mjs",
@@ -40,8 +41,9 @@
     "daemon": "node bin/agenc daemon start --foreground",
     "daemon:status": "node bin/agenc daemon status",
     "start": "node bin/agenc",
-    "typecheck": "tsc --noEmit && npm run typecheck:test-support",
+    "typecheck": "tsc --noEmit && npm run typecheck:test-support && npm run typecheck:tui",
     "typecheck:test-support": "tsc --noEmit --project tsconfig.test-support.json",
+    "typecheck:tui": "tsc --noEmit --project tsconfig.tui.json",
     "check:package-entrypoints": "node scripts/check-package-entrypoints.mjs",
     "check:sdk-generated-types": "node scripts/check-sdk-generated-types.mjs",
     "check:desktop-mcp-delivery": "node scripts/check-desktop-mcp-delivery.mjs",
@@ -171,10 +173,10 @@
     "react": "^19.0.0",
     "react-compiler-runtime": "^1.0.0",
     "react-reconciler": "^0.33.0",
-    "shell-quote": "1.10.0",
+    "shell-quote": "1.11.0",
     "signal-exit": "^4.1.0",
     "strip-ansi": "^7.2.0",
-    "tar": "7.5.19",
+    "tar": "7.5.23",
     "turndown": "^7.2.4",
     "undici": "8.12.3",
     "usehooks-ts": "^3.1.1",

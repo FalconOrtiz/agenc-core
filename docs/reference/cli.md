@@ -9,7 +9,7 @@ Live help: `agenc help` and `agenc help <topic>`. Sources:
 Top-level help is a command index; `agenc help <topic>` contains each
 command's full syntax and options.
 
-Version: **0.19.13**. Default session provider **grok**, fresh-config session model
+Version: **0.19.38**. Default session provider **grok**, fresh-config session model
 **grok-4.6** (see [providers.md](providers.md)).
 
 ---
@@ -83,12 +83,90 @@ keep the mode they started with. The status line shows `standard` for a
 standard session and no label for Light. Swarm teammates are started with the
 leader's mode.
 
+Interactive Light sessions (the TUI) without the task limits (GPT and the other
+models except DeepSeek and QwenCloud Qwen3.8) ask the model to check tool
+versions and git state only when needed, to write the simplest code, and to
+stop without rework once the checks pass; GPT models, which edit with
+apply_patch, split a large change into a few patches. The wording is shorter
+than before, so these prompts are not longer. DeepSeek models and sessions with
+the task limits keep the 0.19.26 guidance. Print-mode runs keep their own
+guidance: environment checks, one patch per change and an acceptance review.
+
+A Light session loads `spawn_agent` through `system.searchTools`, and its
+prompt does not name it. A message that asks for helpers or sub-agents, such
+as "use two helpers" or "spawn a sub-agent", carries one reminder, in the TUI
+and in print mode alike: load `spawn_agent` in a response of its own, spawn the
+helpers and leave their work to them, and say so when no helper ran. A phrase
+like "a helper function" or "worker threads" is code, not a request, and so are
+questions about sub-agents and requests not to use them. The check reads
+English. Other messages are sent as before, and swarm mode (`/swarm`) keeps its
+own routing reminder.
+
+### Status line
+
+The line under the prompt shows the folder, model, effort, permission mode and
+session markers on the left, and the context share, cache share, spend and a
+`ZDR` badge on the right. At a narrow width the line keeps its facts as long as
+it can. Facts first
+take short forms, one at a time: `high effort` becomes `high`, `asks first`
+becomes `asks`, `cache 82%` becomes `c 82%`,
+`price unknown` becomes `no price`, and the folder becomes its
+last name. Then the folder and the model are shortened in the middle. When one
+row still cannot hold everything, the usage figures and the badge move to a
+second row and the prompt area gives up that row. The badge is green when the
+provider and model keep no data, red when data may be kept, and a dim `ZDR?`
+when AgenC cannot tell; `/status` says why
+([providers.md](providers.md#zero-data-retention)).
+
+A swarm on ChatGPT sign-in reads
+`ctx lead 3% · swarm cache 90% · swarm $1.12 billed off-peak · ChatGPT plan`.
+`billed` is an estimate of token and tool charges, not an invoice, and it is
+always shown: a sign-in session with no metered call reads
+`$0.00 billed · ChatGPT plan`. `ChatGPT plan` means the session has calls that
+the subscription covers, with no per-token charge (`subscription plan` for
+another provider's plan). ChatGPT sign-in uses plan accounting; an OpenAI API
+key uses API pricing and shows no plan. `swarm` in front of a figure says it
+includes the lead and its recorded sub-agents, finished ones too. `/cost` has
+the breakdown.
+
+`ctx` is the lead's resident context, never the sum of agent contexts; it
+reads `ctx lead` from the first sub-agent on. `swarm cache` is cached input
+divided by input across the lead and sub-agents; plain `cache` is the lead's
+own. It counts tokens, not calls; input already includes cached tokens.
+`(1 call unknown)` after the share means that many calls reported no cache
+count and are left out of it. Sessions recorded before these ledger details
+keep the plain `cache` figure from the lead's transcript. A missing cache
+count is not treated as a cache miss. These shares say nothing about how much
+space remains in a sub-agent's context.
+
+When this block is too wide for the second row, its money facts (billed
+amount, plan, badges) move to a third row, so a plan or swarm line keeps
+whole words down to about 60 columns.
+
+`off-peak` stays next to billed money. Each call uses its dispatch time and the
+recorded DeepSeek or QwenCloud schedule. DeepSeek web-tool fees keep their full
+price; provider-reported charges are not discounted again. `≥` means unpriced
+calls are excluded; a plan call that failed or was cancelled before it
+reported usage never adds `≥`, because its billing route is recorded when it
+is sent. `price unknown` means fallback pricing was needed.
+`peak est.` means an eligible call lacks its dispatch time. Holidays and other
+unrecorded discounts can still make the estimate differ from the provider's
+charge. Historical calls without a recorded billing route cannot be reclassified
+as plan usage safely.
+
+`AGENC_PLAN_ACCOUNTING=off` disables recording the new accounting annotations for
+new calls. The default is enabled. It is read per session: a client sends it
+to a running daemon with its session environment, and a daemon's own value
+does not apply to clients that did not set it. This switch never changes provider requests.
+Budget reservations and enforcement retain their conservative accounting basis;
+API-equivalent values are not subscription invoices.
+
 ### Print-mode notes
 
 - A print-mode turn that stops with `compact_failed` (compaction could not shrink the context even after the degraded ladder) is re-entered once with a runtime-authored continuation turn on the same session before the run exits 1; `AGENC_ONE_SHOT_COMPACT_RETRIES` sets the count (`0` disables). The exit code is the last turn's outcome.
 - A print-mode turn that stops with `effect_review_required` exits 3. A side-effecting tool call ended with an unknown outcome (the runtime could not prove whether the effect happened), so the live-effect gate refuses every later side-effecting or interactive call until an operator reviews it. Nobody is attached to a print-mode run, so the turn ends at the first refusal instead of retrying blocked tools; a stderr marker names the review command. Review with `agenc state resolve-tool-call <session-id> <call-id> …` (see [`state`](#state) below) or `/resolve` in a live session, then re-run. Interactive sessions end the turn after three consecutive gate refusals, with the same stop reason, so the user can run `/resolve` and prompt again. Exit 1 remains a task failure and exit 2 a denied tool.
 - A print-mode turn that stops with `empty_response` exits 4. The model returned an empty sample and kept doing so through the unattended retry ladder: three re-samples with 2 s, 8 s and 30 s of backoff, each recorded as a `warning` with cause `empty_response_retry`, the second and third with a fresh provider conversation so a stuck server-side continuation is not reused. Retries happen before the turn's commit, so they do not consume `maxTurns`. The run did no wrong work; a harness should retry it rather than grade it. A stderr marker says so. Interactive sessions keep one immediate retry and end the turn with the same stop reason so the user can prompt again.
-- `--deadline` bounds a print-mode run in time; a harness passes its own timeout minus a margin (the Harbor adapter does this by default). The model is told the run is time-bounded, gets the remaining budget at the start of each turn and as `time_remaining_sec` on every tool result, and is asked to keep a verified result on disk and improve on a copy. When the reserve begins (`--deadline-reserve`), it is told once to stop exploring, restore its best verified state, run the final checks and write the final message; new subagents are refused and the completion gate accepts that answer. None of these reminders enters durable history. A turn still running at the deadline is stopped (running tools are interrupted), ends with the bounded stop `deadline_reached`, and the run exits 5 with a stderr marker; the files the run saved are the result. If the daemon has not ended the turn 20 s after the deadline, the client interrupts it and exits 5 anyway. `--deadline` is rejected outside print mode, piped stdin, `--no-tui` and headless continue/resume.
+- `--deadline` bounds a print-mode run in time; a harness passes its own timeout minus a margin (the Harbor adapter passes the instant of its own stop, 2 s before the trial's agent timeout, by default). The model is told the run is time-bounded, gets the remaining budget and the reserve at the start of each turn and `time_remaining_sec` on every tool result. It is asked to put a minimal valid deliverable at the requested path early, improve a separate copy, and replace the deliverable only with a validated candidate (an atomic rename from the same directory). These are instructions to the model, not file snapshots or rollback. When the reserve begins (`--deadline-reserve`), it is told once to stop exploring, restore its best verified state at the requested path, check its format and constraints, run the final checks that fit and write the final message; new subagents are refused and the completion gate accepts that answer. None of these reminders enters durable history. A time-bounded run always uses the standard turn loop, also in Light mode with approvals and sandbox bypassed, so these controls apply from the first request. A turn still running at the deadline is stopped (running tools are interrupted), ends with the bounded stop `deadline_reached`, and the run exits 5 with a stderr marker; the files the run saved are the result. If the daemon has not ended the turn 20 s after the deadline, the client interrupts it and exits 5 anyway. `--deadline` is rejected outside print mode, piped stdin, `--no-tui` and headless continue/resume.
 - `agenc -p "/goal <objective> [flags]"` runs a [goal](goal.md) headless: the goal is set before the first turn, and the run exits 0 only when it is met (1 otherwise, with the final status and the reviewer's reason on stderr). It needs `--bypass-approvals` or allow rules, since print mode denies every approval.
 - `agenc -c -p "<prompt>"` and `agenc --resume <id> -p "<prompt>"` continue a prior session headless: the session is revived from its rollout (or reused when a TUI or the desktop still has it live), the prompt is submitted as a new turn, output streams to stdout, and the exit code is the turn's outcome. A session this run revived is stopped again afterwards; a live one keeps running. Only explicit `--model`, `--provider` and `--profile` overrides travel; otherwise the session keeps the provider and model it was recorded with. No prior session for the project exits 1 with `agenc: no previous session found for this project`.
 
@@ -137,12 +215,60 @@ leader's mode.
   structured output includes the event. `completion_gate.mode = "never"`
   in the config turns that off; see
   [config.md](config.md#built-in-defaults).
+  Verification requests reuse current evidence and ask for at most five grouped
+  evidence lines. They do not require repeated tests or separate items for
+  trivial properties. A narrow literal-file fast path preserves the requested
+  content-only answer: a short, explicit create/write-and-read-back request,
+  exactly one successful literal write and one complete read of the same file,
+  and a matching answer. It recognizes quoted ASCII content or consistent
+  byte-count/hexadecimal content, FileWrite/Write, and a literal `printf` with
+  an optional byte dump. Other wording, commands, extra requirements, partial
+  reads, failures and more involved tasks retain the full gate.
+  `literal_file_verified` records this decision without another model call.
+  The gate permits at most three checklist requests and six additional model
+  samples, including tool continuations and recovery samples. Each gated
+  request reserves at most 8,192 output tokens, or the lower configured limit.
+  The sample allowance is checkpointed. Transport retries retain their own
+  existing limits. If the model keeps working past six samples without a final
+  answer, the run stops with `max_turns` and an unverified-result warning.
+  With `--output-format json` or `stream-json` the caller requires the exact
+  final answer, and the check is skipped by default: `finalMessage` is the
+  model's first final answer. `completion_gate.exact_output = "verify"` in the
+  config runs the same check for structured output as internal work: the
+  answer that drew the first request is held, the checklist rounds appear in
+  the event stream only as ordinary agent messages and tool calls (the gate's
+  decisions are `completion_gate` records in the session rollout), and
+  `finalMessage` is the held answer byte for byte. A verification reply that
+  ends with a line containing only `<final_answer_changed/>` gets one more
+  request for the corrected answer in the task's own form, and that reply
+  becomes `finalMessage`. A structured run whose verification uses up its six
+  samples keeps its held answer and exit 0, with the `completion_gate_exhausted`
+  warning event. No result field or event type is added. With `--deadline`, a
+  verification round that would not finish before the reserve is not started
+  (recorded as `skipped`, reason `deadline_reserve`).
   Clear information requests (such as MCP data queries or explanations) can finish without a workspace checklist when the turn has successful tool results and no commands or recorded workspace writes. Requests mentioning implementation, execution or output artifacts retain verification, as do ambiguous tasks, explicit checklists and verification rounds already in progress. The gate records this applicability decision as `skipped` with reason `answer_only`; it does not certify answer correctness or change tool permissions.
 - `--output-format stream-json` with `--input-format stream-json` is the
   protocol used by the SDK subprocess transport
   (`promptViaSubprocess` in `@tetsuo-ai/agenc-sdk`).
 - `--output-format json` emits a single structured result; `text` is human
-  stdout.
+  stdout. Its `tokenUsage` covers the session's own work: `inputTokens`,
+  `outputTokens` and `totalTokens` count its model turns, and `costUsd` is the
+  cost of those turns plus what its tool calls were charged, from the same
+  ledger as `/cost`: web search and fetch fees (DeepSeek, Ollama Cloud,
+  OpenRouter and Venice), media generation, and the model calls a tool makes
+  (`web_fetch`'s `prompt` extraction, Grok's native web search, `XSearch`).
+  A tool call that reports no price (a local tool, or a configured search
+  endpoint) adds nothing. When the run's ledger records sub-agents, their
+  calls are in these totals too, as in `/cost`. `costUsd` is the accounting
+  total: metered calls at peak rates, with plan calls (ChatGPT sign-in) at
+  zero. Next to it, when the ledger has them: `billedEstimateUsd` is the
+  figure the status line shows as `billed` (recorded off-peak hours
+  applied), `planCalls` counts the calls a subscription covers, and
+  `apiEquivalentUsd` is what those plan calls would cost at API rates
+  (reference only, not billed; `apiEquivalentUnknown` marks a plan call
+  without a known price). `costKnown` is `false` when the model part is
+  incomplete (for example after a resume) or the tool charges could not be
+  read.
 
 ### Examples
 
@@ -221,8 +347,8 @@ active turn.
 agenc help [command]
 ```
 
-Topics include (among others): `agent`, `init`, `login` / `logout` / `whoami`,
-`daemon`, `remote`, `mcp`, `doctor`, `onboard`, `security`, `update`, `gateway`,
+Topics include (among others): `agent`, `init`, `openai-login`, `grok-login`,
+`daemon`, `mcp`, `doctor`, `onboard`, `security`, `update`, `gateway`,
 `budget`, `run`, `permissions`, `plugin` / `plugins`, `providers`, `config`, `state`,
 `trajectories`. Unknown topics error with a pointer to `agenc help`.
 
@@ -312,16 +438,24 @@ agenc update --pin <x.y.z>
 | --- | --- |
 | `--check` | Report whether an update is available; no downloads or writes |
 | `--json` | Machine-readable result on stdout |
-| `--pin <x.y.z>` | Install a private-Node release (`0.11.2` or newer) instead of latest |
+| `--pin <x.y.z>` | Install a private-Node release (`0.11.2` or newer) instead of latest; a running daemon moves to exactly that version, even from a newer one |
 | `--repo <owner/name>` | Release repository override |
 | `--manifest-url <url>` | Manifest override (`file://` allowed for testing) |
 | `--wrapper <path>` | Explicit wrapper script to repoint |
+| `--no-restart` | Leave a running daemon on its current version |
 
 Installer-style installs extract the new runtime under
 `<AGENC_HOME>/runtime/<version>/<platform>-<arch>-<libc-or-native>-node-abi-<abi>-sha256-<digest>/`
 after compatibility, byte-count, sha256, and archive-safety checks, then
-atomically repoint the `agenc` wrapper. A running daemon keeps the old version
-until `agenc daemon restart`.
+atomically repoint the `agenc` wrapper. Then a running daemon moves onto the
+new version: right away when it is idle, once it is idle when it is busy. When
+`agenc update` finds nothing newer, a daemon still on an older version moves the
+same way. Only a daemon on 0.19.25 or newer can be moved this way, so the first
+automatic restart happens when updating from 0.19.25; an older daemon keeps
+running and the update prints the `agenc daemon restart` hint.
+`--no-restart` leaves it on its version until `agenc daemon restart`.
+`--json` reports the result in `daemonRestart`. Details:
+[Daemon restart after an update](../install.md#daemon-restart-after-an-update).
 
 npm-launcher installs update with:
 
@@ -524,60 +658,13 @@ owners still fail with `RUN_ID_AMBIGUOUS`; changing cwd does not select an owner
 
 ---
 
-## `remote`
+## Retired: `login`, `logout`, `whoami`, `account-access`, `remote`
 
-The owner must edit `[remote_control] enabled = true` in
-`$AGENC_HOME/config.toml` outside the agent, then restart the daemon. The default
-is false; managed policy wins. Flags, project config and environment variables
-cannot enable this capability. Disabled starts refuse before connector imports,
-account checks or network access. Local `status` and `off` remain available;
-`/remote` is hidden from TUI help and completion. After owner enablement,
-`--full-control` (or `AGENC_REMOTE_FULL_CONTROL=1`) supplies the existing per-run
-consent, followed by the account check.
-
-```text
-agenc remote on --full-control
-agenc remote status
-agenc remote off
-```
-
-Pair this machine with the AgenC phone app via the signed relay.
-
-| Subcommand | Meaning |
-| --- | --- |
-| `on` | Pair (first run shows a code) then keep the host reachable |
-| `status` | Whether this host is linked to a phone |
-| `off` | Forget this host's pairing locally |
-
-| Environment | Default |
-| --- | --- |
-| `AGENC_BACKEND_URL` | `https://id.agenc.ag` |
-| `AGENC_DAEMON_URL` | `ws://127.0.0.1:7766` |
-
-Requires a signed-in remote auth session for pairing. Guide:
-[`../remote-control.md`](../remote-control.md).
-
----
-
-## Auth: `login` | `logout` | `whoami`
-
-```text
-agenc login
-agenc logout
-agenc whoami
-```
-
-| Command | Meaning |
-| --- | --- |
-| `login` | Sign in using the configured AgenC auth backend |
-| `logout` | Clear the current AgenC auth session |
-| `whoami` | Show the current AgenC auth identity |
-
-```bash
-AGENC_AUTH_BACKEND=remote agenc login
-```
-
-No extra arguments on these commands.
+The AgenC account sign-in is retired, and phone remote control with it. These
+words stay reserved so they never become a prompt for the model: each one
+prints a short notice and exits with status 1. Sign in with a provider instead
+(`openai-login`, `grok-login`) or add a provider key with `agenc onboard`. See
+[the retired sign-in](../agenc-account-model-access.md).
 
 ---
 
@@ -856,8 +943,14 @@ Without a target, `list` reads the current workspace's persisted rules. With
 `--session` or `--agent`, it also lists the target's live pending requests,
 separately from granted permissions. JSON responses add `pendingRequests`;
 each entry includes the request ID, approval owner run, requesting session,
-tool, and available input or review details. Plain output includes once-only
-approval and denial commands. A pending request is not a grant.
+tool, available input or review details, and a `permissions` list naming what
+the request asks for (`tool.use`, plus `run_without_sandbox`, `mcp_no_fs_writes`
+or `single_call` when they apply). Plain output adds a `permissions [...]` line
+and a `session grant covers ...` line that says what approving for the session
+would cover (every call of an MCP tool, this file, this exact action, or this
+call only for a safety check); `agenc run` prints the same for a run's pending
+requests. Scripts that parse this text may need an update. A pending request is
+not a grant.
 
 `--scope once` approves only that request. Broader scopes require an explicit
 operator choice. Use the listed owner run ID for `--session` when approving or
@@ -1062,7 +1155,7 @@ agenc agent start --unattended-allow read,grep "audit imports"
 ## `mcp`
 
 ```text
-agenc mcp serve [--transport <stdio|sse>]
+agenc mcp serve [--transport <stdio|sse>] [--print-token]
 agenc mcp add <name> <command-or-url> [args...]
 agenc mcp list
 agenc mcp get <name>
@@ -1092,6 +1185,7 @@ agenc mcp xaa setup|login|show|clear
 | Option (selected) | Meaning |
 | --- | --- |
 | `serve --transport <stdio\|sse>` | Transport for serve |
+| `serve --print-token` | Print the SSE bearer token for this AgenC home on stdout and exit without serving |
 | `add -t, --transport <stdio\|sse\|http>` | Transport for add |
 | `-s, --scope <scope>` | Config scope for add/remove/import (default user for add/add-json) |
 | `-e, --env <KEY=value>` | Environment variable for stdio add |
@@ -1111,6 +1205,17 @@ closed with `ADMISSION_IDENTITY_REQUIRED`; environment flags cannot authorize
 execution. Prompts and resources remain workspace-scoped. Daemon SSE autostart
 additionally requires an absolute `mcp.server.workspace`; foreground serve uses
 its working directory.
+
+`serve --transport sse` answers only requests that carry
+`Authorization: Bearer <token>`; anything else gets `401`. It prints the token
+once at start, on stderr after the URL line. A daemon-autostarted server never
+prints it: run `agenc mcp serve --print-token` for the same AgenC home.
+`AGENC_MCP_SERVER_TOKEN` (at least 16 characters) supplies the token instead
+of the one kept in the native secure storage. A request with an `Origin`
+header gets `403` unless the origin is listed in
+`mcp.server.allowed_origins`. Upgrade note: existing SSE clients must now send
+the header. Details:
+[mcp.md](mcp.md#sse-bearer-token-and-origins).
 
 ---
 
@@ -1140,3 +1245,8 @@ This includes loss of complete JSONL rows: uncertain effects are never silently
 replayed as new work. A killed process can therefore require review even when
 its page-cache bytes survived. A verified clean run can be continued with full
 syncing.
+
+Local built-in slash commands such as `/cost`, `/stats`, `/status`, and `/model`
+are only available in the TUI. Print mode rejects them with an explanatory
+stderr message and exit status 1, including `--continue` and stream-json input.
+They are never submitted to the model. `/goal` keeps its supported print route.

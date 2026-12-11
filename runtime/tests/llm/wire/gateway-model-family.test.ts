@@ -40,7 +40,7 @@ describe("gateway hints follow the model family", () => {
       promptCacheKeyFields: ["prompt_cache_key"], promptCacheKeyScope: "prefix",
       reasoningEffortEnvelope: "openrouter", reportsUsageCost: true,
     });
-    expect(hints.replaysReasoningDetails).toBeUndefined();
+    expect(hints.replaysReasoningDetails).toBe(true);
   });
 
   test("OpenRouter GPT: reasoning_details replayed, the session's prompt_cache_key", () => {
@@ -50,13 +50,14 @@ describe("gateway hints follow the model family", () => {
       promptCacheKeyFields: ["prompt_cache_key"],
     });
     expect(hints.promptCacheKeyScope).toBeUndefined();
-    expect(hints.acceptsParallelToolCalls).toBeUndefined();
+    expect(hints.acceptsParallelToolCalls).toBe(false);
     expect(hints.sharesPromptPrefixAcrossSessions).toBeUndefined();
   });
 
-  test("OpenRouter models of other families only gain the reasoning display", () => {
+  test("OpenRouter models of other families also replay gateway reasoning", () => {
     const hints = chatCompletionsCapabilityHintsForProvider("openrouter", "z-ai/glm-5.3");
-    expect(hints.replaysReasoningContent).toBeUndefined();
+    expect(hints.replaysReasoningContent).toBe(true);
+    expect(hints.replaysReasoningDetails).toBe(true);
     expect(hints.reasoningContentField).toBe("reasoning");
     expect(hints.promptCacheKeyFields).toBeUndefined();
   });
@@ -198,7 +199,41 @@ describe("gateway request shape", () => {
     expect(assistant.reasoning).toBeUndefined();
     expect(body.session_id).toBeUndefined();
     expect(body.prompt_cache_key).toBe("conv-abc");
-    expect(body.parallel_tool_calls).toBe(true);
+    expect(body).not.toHaveProperty("parallel_tool_calls");
+  });
+
+  describe("OpenRouter prompt caching for models that cache only on request", () => {
+    const conversation: LLMMessage[] = [
+      { role: "user", content: "read a.txt" },
+      { role: "assistant", content: "", toolCalls: [{ id: "c1", name: "FileRead", arguments: "{\"path\":\"a.txt\"}" }] },
+      { role: "tool", toolCallId: "c1", toolName: "FileRead", content: "hello" },
+    ];
+    const build = (model: string) => buildChatCompletionsRequest({
+      model, messages: conversation, tools: TOOLS,
+      providerCapabilityHints: chatCompletionsCapabilityHintsForProvider("openrouter", model),
+      options: { systemPrompt: "SYSTEM_HEAD" },
+    });
+
+    test("Claude gets one top-level marker that follows the conversation", () => {
+      const body = build("anthropic/claude-sonnet-5.5");
+      expect(body.cache_control).toEqual({ type: "ephemeral" });
+      expect(JSON.stringify(body.messages)).not.toContain("cache_control");
+    });
+
+    test("Gemini gets one marker, on the system prompt", () => {
+      const body = build("google/gemini-3.8-flash");
+      expect(body.cache_control).toBeUndefined();
+      const messages = body.messages as Array<Record<string, unknown>>;
+      expect(messages[0]).toEqual({ role: "system",
+        content: [{ type: "text", text: "SYSTEM_HEAD", cache_control: { type: "ephemeral" } }] });
+      expect(JSON.stringify(messages.slice(1))).not.toContain("cache_control");
+    });
+
+    test("models that cache on their own get no marker", () => {
+      for (const model of ["qwen/qwen3-coder-next", "z-ai/glm-5.3", "openai/gpt-6-luna", "deepseek/deepseek-v4-flash"]) {
+        expect(JSON.stringify(build(model))).not.toContain("cache_control");
+      }
+    });
   });
 
   test("reasoning items from another model are not replayed", () => {
@@ -236,6 +271,25 @@ describe("gateway request shape", () => {
     }, { model, messages: [], tools: [], providerCapabilityHints: hints });
     expect(reply.usage.providerCostUsd).toBeCloseTo(0.000288, 9);
     expect(reply.providerReasoningContent).toBe("think");
+  });
+
+  test.each([
+    "x-ai/grok-build-0.1",
+    "qwen/qwen3-coder",
+    "anthropic/claude-sonnet-5.5",
+    "google/gemini-3.8-flash",
+    "z-ai/glm-5.3",
+  ])("OpenRouter %s gets no parallel_tool_calls: the upstream default allows parallel calls", (model) => {
+    // Core asks for serial calls whenever OpenRouter's parameter list omits the
+    // field; sending that false made these models read files one at a time.
+    for (const parallelToolCalls of [false, true]) {
+      const body = buildChatCompletionsRequest({
+        model, messages: [{ role: "user", content: "read a.txt and b.txt" }], tools: TOOLS,
+        providerCapabilityHints: chatCompletionsCapabilityHintsForProvider("openrouter", model),
+        options: { parallelToolCalls },
+      });
+      expect(body.parallel_tool_calls).toBeUndefined();
+    }
   });
 });
 

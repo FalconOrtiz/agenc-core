@@ -142,6 +142,7 @@ const expectedMethods = [
   "tool.deny",
   "tool.cancel",
   "elicitation.respond",
+  "elicitation.pending",
   "permission.list",
   "project.trustStatus",
   "project.trust",
@@ -155,6 +156,7 @@ const expectedMethods = [
   "health.stats",
   "daemon.reload",
   "daemon.shutdown",
+  "daemon.shutdownIfIdle",
   "auth.login",
   "auth.whoami",
   "auth.logout",
@@ -247,7 +249,7 @@ function compileDefinitionValidator(
 
 describe("AgenC daemon protocol surface", () => {
   it("defines the current live attach-settings contract", () => {
-    expect(AGENC_DAEMON_PROTOCOL_VERSION).toBe("1.34.0");
+    expect(AGENC_DAEMON_PROTOCOL_VERSION).toBe("1.36.0");
 
     const status: AgenCDaemonInternalResultByMethod["session.hooks.status"] = {
       sessionId: "session-bare",
@@ -1272,6 +1274,12 @@ describe("AgenC daemon protocol surface", () => {
         jsonrpc: JSON_RPC_VERSION,
         id: "daemon-shutdown",
         method: "daemon.shutdown",
+        params: { instanceId: "daemon-instance-1" },
+      },
+      {
+        jsonrpc: JSON_RPC_VERSION,
+        id: "daemon-shutdown-if-idle",
+        method: "daemon.shutdownIfIdle",
         params: { instanceId: "daemon-instance-1" },
       },
       {

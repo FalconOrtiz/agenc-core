@@ -133,6 +133,16 @@ import {
 
 export const I4_FSYNC_RETRY_MS = 100;
 
+/** What a rollout mirror learns about one committed append. */
+export interface RolloutCommitNotice {
+  /**
+   * The append was written while a turn of this journal is open (turn-scoped
+   * durability). A mirror may then catch up later in the turn instead of at
+   * once; outside a turn every commit is mirrored when it happens.
+   */
+  readonly withinTurn: boolean;
+}
+
 /**
  * Durable events that keep their fsync inside a turn (turn-scoped
  * durability). A turn's end is the turn boundary. The others are records
@@ -755,7 +765,7 @@ export class SchemaMismatchError extends Error {
     public readonly runtimeVersion: number,
   ) {
     super(
-      `rollout schema v${rolloutVersion} is newer than runtime v${runtimeVersion} — ` +
+      `rollout schema v${rolloutVersion} is newer than runtime v${runtimeVersion}: ` +
         `please use /fork to migrate or upgrade @tetsuo-ai/runtime`,
     );
     this.name = "SchemaMismatchError";
@@ -1858,6 +1868,16 @@ export interface AppendOptions {
   readonly turnId?: string;
 }
 
+/**
+ * What became of an item offered with `SessionStore.offerRollout`. When the
+ * append failed, `taken` says whether the store still has the item: offering a
+ * taken item again would write it twice, and an item that was not taken is
+ * still the caller's to write.
+ */
+export type RolloutOffer =
+  | { readonly appended: true }
+  | { readonly appended: false; readonly taken: boolean; readonly error: unknown };
+
 export interface CompactionIndexSnapshot {
   readonly toolResultBytesByTurn: ReadonlyMap<string, number>;
   readonly tokenEstimateByTurn?: ReadonlyMap<string, number>;
@@ -1935,7 +1955,9 @@ export class SessionStore {
   private flushDepth = 0;
   private readonly deferredFlushDiagnostics: SessionStoreDiagnostic[] = [];
   /** Best-effort mirror notification after rollout bytes are appended. */
-  private onRolloutCommitted?: (rolloutPath: string) => void;
+  private onRolloutCommitted?: (rolloutPath: string, commit: RolloutCommitNotice) => void;
+  /** An in-turn commit was announced and no out-of-turn notice followed it yet. */
+  private inTurnCommitsUnannounced = false;
   /**
    * I-38 async fsync retries currently in flight. Tracked so `close()`
    * can wait for them to settle (or so tests can await completion).
@@ -2396,7 +2418,7 @@ export class SessionStore {
   }
 
   setOnRolloutCommitted(
-    listener: ((rolloutPath: string) => void) | undefined,
+    listener: ((rolloutPath: string, commit: RolloutCommitNotice) => void) | undefined,
   ): void {
     this.onRolloutCommitted = listener;
   }
@@ -2562,6 +2584,34 @@ export class SessionStore {
    * batched and eventually flushed.
    */
   appendRollout(item: RolloutItem, opts: AppendOptions = {}): void {
+    this.appendRolloutItem(item, opts, undefined);
+  }
+
+  /**
+   * appendRollout for an item its caller keeps until this store has taken it,
+   * returning a failure instead of throwing it. The store has taken an item
+   * once it waits in a batch or in the write-behind queue, even when its write
+   * then fails: a durable write whose fsync fails has already appended its
+   * bytes, and one that meets a full disk waits in the degraded buffer. An item
+   * the store refused (a failed write-behind queue, a durable item for a closed
+   * store) or dropped unwritten with a write error that does not enter degraded
+   * mode was not taken.
+   */
+  offerRollout(item: RolloutItem, opts: AppendOptions = {}): RolloutOffer {
+    const custody = { taken: false };
+    try {
+      this.appendRolloutItem(item, opts, custody);
+      return { appended: true };
+    } catch (error) {
+      return { appended: false, taken: custody.taken, error };
+    }
+  }
+
+  private appendRolloutItem(
+    item: RolloutItem,
+    opts: AppendOptions,
+    custody: { taken: boolean } | undefined,
+  ): void {
     if (this.oneShotFastMode) item = structuredClone(item);
     this.writeBehind.assertHealthy();
     if (this.writeBehind.deferring) {
@@ -2571,6 +2621,7 @@ export class SessionStore {
         withOneShotWriteScope(dirname(dirname(this.sessionDir)), this.sessionId,
           () => this.appendRollout(captured, options));
       });
+      if (custody !== undefined) custody.taken = true;
       return;
     }
     const durable =
@@ -2586,7 +2637,18 @@ export class SessionStore {
       this.batchOpenedAtMs = monotonicMs();
     }
     this.pending.push(item);
-    if (durable && !this.flushBatch(true)) {
+    if (custody !== undefined) custody.taken = true;
+    if (!durable) return;
+    let committed: boolean;
+    try {
+      committed = this.flushBatch(true);
+    } catch (error) {
+      // A write error that does not enter degraded mode drops the batch
+      // (flushBatchUntimed); an item still waiting in it stays taken.
+      if (custody !== undefined) custody.taken = this.pending.includes(item);
+      throw error;
+    }
+    if (!committed) {
       throw new Error("durable rollout item was not fsync-committed");
     }
   }
@@ -2710,8 +2772,8 @@ export class SessionStore {
               level: "error",
               cause: "rollout_degraded",
               message: requeue
-                ? `${(err as { code?: string }).code ?? "unknown"} during append — ${toWrite.length} events queued in degraded ring buffer`
-                : `${(err as { code?: string }).code ?? "unknown"} during fsync — ${toWrite.length} events already on disk, entering degraded mode without re-queue`,
+                ? `${(err as { code?: string }).code ?? "unknown"} during append: ${toWrite.length} events queued in degraded ring buffer`
+                : `${(err as { code?: string }).code ?? "unknown"} during fsync: ${toWrite.length} events already on disk, entering degraded mode without re-queue`,
             });
           }
           return true;
@@ -2743,8 +2805,10 @@ export class SessionStore {
         this.fileSize += Buffer.byteLength(lines, "utf8");
         this.trajectoryExport.writeItems(toWrite);
         try {
+          const commit: RolloutCommitNotice = { withinTurn: this.turnSyncDeferrals > 0 };
+          this.inTurnCommitsUnannounced = commit.withinTurn;
           withOneShotWriteScope(dirname(dirname(this.sessionDir)), this.sessionId,
-            () => this.onRolloutCommitted?.(this.rolloutPath));
+            () => this.onRolloutCommitted?.(this.rolloutPath, commit));
         } catch {
           // The rollout is already appended. A mirror callback cannot make this
           // canonical flush fail or cause its items to be re-queued.
@@ -2818,9 +2882,26 @@ export class SessionStore {
       if (this.turnSyncDeferrals === 0) {
         if (mode === "sync") this.syncDeferredWrites();
         else this.armDeferredSync();
+        this.announceTurnBoundary();
       }
       releaseScope();
     };
+  }
+
+  /**
+   * The last turn scope closed: a mirror that batches in-turn commits
+   * catches up now, so it is current at every turn boundary, as when each
+   * commit was mirrored at once.
+   */
+  private announceTurnBoundary(): void {
+    if (!this.inTurnCommitsUnannounced || this.closed) return;
+    this.inTurnCommitsUnannounced = false;
+    try {
+      withOneShotWriteScope(dirname(dirname(this.sessionDir)), this.sessionId,
+        () => this.onRolloutCommitted?.(this.rolloutPath, { withinTurn: false }));
+    } catch {
+      // As for a commit's notice: the mirror cannot fail the journal.
+    }
   }
 
   /**
@@ -4126,6 +4207,17 @@ export class SessionStore {
     return this.degraded.isDegraded;
   }
 
+  /**
+   * Whether rows handed to this store may still be missing from the file: a
+   * degraded ring buffer waiting for the disk, an fsync still being retried, or
+   * a one-shot run that writes only when it closes. A reader of the file does
+   * not see them yet, and they reach it later in their own order.
+   */
+  get hasUnsettledRows(): boolean {
+    return this.degraded.isDegraded || this.degraded.size > 0 ||
+      this.pendingFsyncRetries.size > 0 || (this.oneShotFastMode && !this.closed);
+  }
+
   /** Current canonical inode identity under the lifetime writer lease. */
   canonicalSourceIdentity(): {
     readonly rolloutPath: string;
@@ -4373,8 +4465,8 @@ export class SessionStore {
     // I-12/I-38 failure but the 30s retry tick has not yet fired, those
     // buffered durable events (turn_complete, error, context_compacted,
     // response_item) would otherwise be silently dropped on shutdown.
-    // Drain + one synchronous append; on persistent failure accept the
-    // loss (the disk is genuinely still unavailable).
+    // Drain + one synchronous append; persistent failure is reported after
+    // canonical resources are released, so shutdown cannot claim durability.
     capture(() => {
       if (this.degraded.isDegraded) {
         const remaining = this.degraded.drain();
@@ -4389,8 +4481,9 @@ export class SessionStore {
               at: Date.now(),
               level: "error",
               cause: "rollout_degraded",
-              message: `${(err as { code?: string }).code ?? "unknown"} during close drain — ${remaining.length} buffered events lost`,
+              message: `${(err as { code?: string }).code ?? "unknown"} during close drain: ${remaining.length} buffered events lost`,
             });
+            throw err;
           }
         }
       }

@@ -200,7 +200,7 @@ export class MaxDepthExceededError extends Error {
 
 class SpawnRaceAbortedError extends Error {
   constructor(public readonly parentPath: AgentPath) {
-    super(`spawn aborted — parent ${parentPath} interrupted mid-spawn`);
+    super(`spawn aborted: parent ${parentPath} interrupted mid-spawn`);
     this.name = "SpawnRaceAbortedError";
   }
 }
@@ -1753,7 +1753,6 @@ export class AgentControl {
           metadata.executionPlan.destination,
         );
         const prepared = await planParentSession.providerService.prepareChild(selection, undefined, {}, true,
-          metadata.executionPlan.route.provider === "agenc" ? metadata.executionPlan.destination : undefined,
           metadata.executionPlan.destination);
         try {
           if (metadata.executionPlan !== undefined)

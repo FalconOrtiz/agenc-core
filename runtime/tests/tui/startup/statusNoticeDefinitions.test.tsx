@@ -91,7 +91,7 @@ vi.mock("../../utils/jetbrains.js", () => ({
 
 function baseContext(): StatusNoticeContext {
   return {
-    config: { autoInstallIdeExtension: true } as StatusNoticeContext["config"],
+    config: { ideConnector: { autoInstallExtension: true } } as StatusNoticeContext["config"],
     homeContext: TEST_REMOTE_AUTH_SESSION_CONTEXT.home,
     providerAuthContext: TEST_REMOTE_AUTH_SESSION_CONTEXT,
     memoryDiagnostics: [],
@@ -126,7 +126,18 @@ describe("startup status notice definitions", () => {
     mocks.pluginInstalled = true;
   });
 
-  it("uses an AgenC account notice id for subscriber token conflicts", async () => {
+  it.each([false, true, undefined])("honors canonical IDE auto-install setting %s", async (autoInstallExtension) => {
+    mocks.supportedIde = true;
+    mocks.terminalIdeType = "IntelliJ IDEA";
+    mocks.pluginInstalled = false;
+    const { getActiveNotices } = await import("./statusNoticeDefinitions.js");
+    const context = baseContext();
+    context.config = { ideConnector: { autoInstallExtension } } as StatusNoticeContext["config"];
+    expect(getActiveNotices(context).some(notice => notice.id === "jetbrains-plugin-install"))
+      .toBe(autoInstallExtension !== false);
+  });
+
+  it("does not show an AgenC account model notice for subscribers", async () => {
     mocks.subscriber = true;
     mocks.authTokenSource = {
       source: "ANTHROPIC_AUTH_TOKEN",
@@ -136,10 +147,8 @@ describe("startup status notice definitions", () => {
     const { getActiveNotices } = await import("./statusNoticeDefinitions.js");
     const ids = getActiveNotices(baseContext()).map((notice) => notice.id);
 
-    expect(ids).toContain("agenc-account-external-token");
-    expect(ids.filter((id) => id.endsWith("-external-token"))).toEqual([
-      "agenc-account-external-token",
-    ]);
+    expect(ids).not.toContain("agenc-account-external-token");
+    expect(ids.filter((id) => id.endsWith("-external-token"))).toEqual([]);
     expect(mocks.credentialHomes).toEqual([]);
     expect(mocks.providerAuthContexts.length).toBeGreaterThan(0);
     expect(

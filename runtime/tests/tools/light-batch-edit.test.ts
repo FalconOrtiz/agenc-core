@@ -10,11 +10,11 @@ function owner(provider = "deepseek") {
   Object.assign(session.services, { provider: { name: provider } });
   return session;
 }
-test("DeepSeek Light advertises native batch Edit without another initial tool", () => {
+test("DeepSeek Light advertises native batch Edit with stable process companions", () => {
   const session = owner();
   const registry = buildToolRegistry({ workspaceRoot: "/tmp", lightMode: true, getSession: () => session });
   const tools = registry.toLLMTools();
-  expect(tools.map(t => t.function.name).sort()).toEqual(["Edit", "FileRead", "Write", "exec_command", "system.searchTools"]);
+  expect(tools.map(t => t.function.name).sort()).toEqual(["Edit", "FileRead", "Write", "exec_command", "kill_process", "system.searchTools", "write_stdin"]);
   const edit = tools.find(t => t.function.name === "Edit")!;
   expect(edit.function.parameters.required).toEqual(["path", "edits"]);
   expect(edit.function.description).toContain("All match the original");
@@ -70,10 +70,12 @@ function gatewayOwner(provider: string, model: string) {
   return session;
 }
 test.each([
+  ["abliteration", "abliterated-model-large-v2"],
   ["openrouter", "deepseek/deepseek-v4.1-flash-1017"],
   ["ollama-cloud", "deepseek-v4.1-flash:1017"],
   ["venice", "deepseek-v4-1-flash-1017"],
-])("a DeepSeek model through %s gets the batch Edit DeepSeek's own API gets", (provider, model) => {
+  ["abliteration", "abliterated-model-large-flash"],
+])("%s %s gets the batch Edit DeepSeek's own API gets", (provider, model) => {
   const session = gatewayOwner(provider, model);
   const registry = buildToolRegistry({ workspaceRoot: "/tmp", lightMode: true, getSession: () => session });
   const tools = registry.toLLMTools();
@@ -89,9 +91,12 @@ test.each([
   expect(registry.toLLMTools().map(t => t.function.name).sort()).toEqual(["FileRead", "apply_patch", "exec_command", "system.searchTools"]);
 });
 test.each([
+  ["zai", "abliterated-model-large-v2"],
   ["openrouter", "z-ai/glm-5.3"],
   ["ollama-cloud", "gpt-oss:120b"],
   ["venice", "zai-org-glm-5-2"],
+  ["abliteration", "abliterated-model-large"],
+  ["abliteration", "abliterated-model"],
 ])("other gateway models keep the canonical Light editors: %s %s", (provider, model) => {
   const session = gatewayOwner(provider, model);
   const registry = buildToolRegistry({ workspaceRoot: "/tmp", lightMode: true, getSession: () => session });
@@ -107,12 +112,23 @@ test("a model switch on the same gateway rebuilds the presented editor", () => {
   expect(registry.toLLMTools().find(t => t.function.name === "Edit")?.function.parameters.required).toEqual(["path", "edits"]);
 });
 
+test("Large V2 batch Edit is Light-only and follows same-provider model switches", () => {
+  const session = gatewayOwner("abliteration", "abliterated-model-large-v2");
+  const standard = buildToolRegistry({ workspaceRoot: "/tmp", getSession: () => session });
+  expect(standard.tools.find(t => t.name === "Edit")?.inputSchema.required).toEqual(["file_path", "old_string", "new_string"]);
+  const light = buildToolRegistry({ workspaceRoot: "/tmp", lightMode: true, getSession: () => session });
+  expect(light.tools.find(t => t.name === "Edit")?.inputSchema.required).toEqual(["path", "edits"]);
+  Object.assign(session.services, { providerService: { current: () => ({ provider: "abliteration", model: "abliterated-model-large" }) } });
+  expect(light.toLLMTools().find(t => t.function.name === "Edit")?.function.parameters.required).toEqual(["file_path", "old_string", "new_string"]);
+  expect(light.tools.find(t => t.name === "Edit")?.inputSchema.required).toEqual(["file_path", "old_string", "new_string"]);
+});
+
 // The native Flash route uses the existing multi-file editor; gateways and Pro
 // retain the measured batch surface until they have their own quality evidence.
 test("native Flash batches a change with apply_patch and retains discoverable editors", () => {
   const session = gatewayOwner("deepseek", "deepseek-flash");
   const registry = buildToolRegistry({ workspaceRoot: "/tmp", lightMode: true, getSession: () => session });
-  expect(registry.toLLMTools().map(t => t.function.name).sort()).toEqual(["FileRead", "apply_patch", "exec_command", "system.searchTools"]);
+  expect(registry.toLLMTools().map(t => t.function.name).sort()).toEqual(["FileRead", "Write", "apply_patch", "exec_command", "kill_process", "system.searchTools", "write_stdin"]);
   registry.discoverToolNames?.(["Edit", "Write"]);
   expect(registry.toLLMTools().map(t => t.function.name)).toEqual(expect.arrayContaining(["apply_patch", "Edit", "Write"]));
   expect(registry.toLLMTools().find(t => t.function.name === "Edit")?.function.parameters.required).toEqual(["path", "edits"]);

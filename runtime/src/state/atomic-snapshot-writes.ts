@@ -15,6 +15,8 @@ import { createHash } from "node:crypto";
 import { basename, join } from "node:path";
 import type { SqliteDatabase, StateSqliteDriver } from "./sqlite-driver.js";
 
+import { isUnsupportedDirectorySync } from "../utils/durable-atomic-file.js";
+
 const PENDING_SNAPSHOT_DIR = "session_state_snapshots.pending";
 const SNAPSHOT_WRITE_FORMAT = "agenc.session_state_snapshot_write";
 const SNAPSHOT_WRITE_SCHEMA_VERSION = 1;
@@ -409,8 +411,9 @@ function fsyncDirectory(directory: string): void {
     fd = openSync(directory, "r");
     fsyncSync(fd);
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code !== "EINVAL" && code !== "EPERM") throw error;
+    // Snapshot writes historically tolerate EPERM on POSIX filesystems too.
+    if (!isUnsupportedDirectorySync(error) &&
+        (error as NodeJS.ErrnoException).code !== "EPERM") throw error;
   } finally {
     if (fd !== undefined) closeSync(fd);
   }

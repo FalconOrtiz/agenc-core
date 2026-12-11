@@ -1,11 +1,17 @@
 # AgenC Core
 
 ![status](https://img.shields.io/badge/status-stable-brightgreen)
-![version](https://img.shields.io/badge/version-0.19.13-blue)
+![version](https://img.shields.io/badge/version-0.19.38-blue)
 ![node](https://img.shields.io/badge/node-26.x-339933?logo=node.js&logoColor=white)
 ![TypeScript](https://img.shields.io/badge/TypeScript-strict%20%E2%80%A2%200%20%40ts--nocheck-3178C6?logo=typescript&logoColor=white)
 
-An open source AI coding agent for your terminal. It works with any model
+Our goal is to multiply model capability per dollar of inference. AgenC is an
+open source framework that improves how any model plans, uses tools and checks
+its work.
+
+AgenC won the [Pump.fun Build in Public Solana Hackathon](https://agenc.ag/news/build-in-public-hackathon).
+
+AgenC Core is a coding agent for your terminal. It works with any model
 provider.
 
 <p align="center">
@@ -20,7 +26,7 @@ Then run `agenc onboard`. Windows and npm installs are on
 [get.agenc.ag](https://get.agenc.ag), and you can
 [verify the download](https://get.agenc.ag/verify/).
 
-- With DeepSeek V4.1 Flash it scored 76.2% on Terminal-Bench 2.1 for $34. Every
+- With DeepSeek V4.1 Flash it scored 84.5% on Terminal-Bench 2.1 for $27. Every
   entry on the Harbor Hub leaderboard spent at least $134.
   [Full results](https://get.agenc.ag/terminal-bench/).
 - Bring any model: OpenAI, Anthropic, Grok, Gemini, DeepSeek, OpenRouter and
@@ -29,18 +35,18 @@ Then run `agenc onboard`. Windows and npm installs are on
   start background agents and follow them from your phone.
 
 <p align="center">
-  <a href="https://get.agenc.ag/terminal-bench/"><img src="docs/media/terminal-bench-2-1-cost.png" width="720" alt="Chart of score against cost on Terminal-Bench 2.1. AgenC Core with DeepSeek V4.1 Flash sits at the top, 76.2% for $34. The leaderboard entries all cost $134 or more."></a>
+  <a href="https://get.agenc.ag/terminal-bench/"><img src="docs/media/terminal-bench-2-1-cost.png" width="720" alt="Chart of score against cost on Terminal-Bench 2.1. AgenC Core with DeepSeek V4.1 Flash sits at the top, 84.5% for $27. The leaderboard entries all cost $134 or more."></a>
 </p>
 
 **AgenC Core** is the implementation repository for the `agenc` CLI. A local
 daemon owns agent/session lifecycle, permissions, provider calls, and command
 execution. The interactive TUI, headless `--print` / `--no-tui` CLI, background
-agents, channel gateway, and remote phone bridge are all clients of that daemon.
+agents, and channel gateway are all clients of that daemon.
 
 | Package | Path | Role |
 | --- | --- | --- |
-| `@tetsuo-ai/agenc` `0.19.13` | `packages/agenc/` | Public launcher binary |
-| `@tetsuo-ai/runtime` `0.19.13` | `runtime/` | Daemon, TUI, tools, providers, tests |
+| `@tetsuo-ai/agenc` `0.19.38` | `packages/agenc/` | Public launcher binary |
+| `@tetsuo-ai/runtime` `0.19.38` | `runtime/` | Daemon, TUI, tools, providers, tests |
 | `@tetsuo-ai/agenc-sdk` `0.3.0` | `packages/agenc-sdk/` | Typed embedding SDK (daemon protocol) |
 
 Documentation map: [`docs/INDEX.md`](docs/INDEX.md). Architecture:
@@ -78,16 +84,10 @@ Documentation map: [`docs/INDEX.md`](docs/INDEX.md). Architecture:
 - **Durable scheduled prompts** — require Linux directory descriptors and a
   local OS-account home for protected locks. Stop older scheduler/gateway
   processes before upgrading; see [storage and platform requirements](docs/durable-cron-storage.md).
-- **Guided onboarding** — `agenc onboard` includes AgenC account sign-in,
-  X / xAI sign-in for Grok, provider API keys, and local providers without
+- **Guided onboarding**: `agenc onboard` includes X / xAI sign-in for Grok,
+  provider API keys, and local providers without
   requiring slash commands; follow-on acts: `identity`, `channel`, `autonomy`,
   `recap` (personas, channels, budget/heartbeat/webhooks).
-- **Remote control** — pair iOS or Android with `agenc remote on|off|status`;
-  co-drive chats, receive background completion/attention events, and settle
-  permissions from the phone. Android can route an explicit, physically
-  approved `@ledger` SOL transfer to a Ledger Flex. See
-  [`docs/remote-control.md`](docs/remote-control.md) and the
-  [Ledger security contract](docs/security/mobile-ledger-transfer.md).
 - **Ledger Wallet CLI** — Ledger hardware-wallet requests route through a
   bundled skill and a read-only CLI status tool. If the official
   `wallet-cli` is missing, AgenC asks before downloading anything; an approved
@@ -102,7 +102,9 @@ Documentation map: [`docs/INDEX.md`](docs/INDEX.md). Architecture:
   private/loopback/metadata addresses by default; dedicated profile, never your
   real one.
 - **MCP** — outbound MCP client and MCP server (`agenc mcp serve|…`), including
-  enterprise XAA (SEP-990).
+  enterprise XAA (SEP-990). The server's SSE transport answers only requests
+  that carry its bearer token
+  ([docs](docs/reference/mcp.md#sse-bearer-token-and-origins)).
 - **Layered safety** — permission modes, opt-in OS sandbox (bubblewrap/Landlock
   on Linux, Seatbelt on macOS), `agenc security audit [--fix]`.
 - **17 built-in providers** — default provider **grok**; fresh-config session
@@ -127,8 +129,8 @@ Documentation map: [`docs/INDEX.md`](docs/INDEX.md). Architecture:
 
 ## Project status
 
-**Current version in tree: 0.19.13.** Runtime and launcher are versioned
-`0.19.13`; the embedding SDK package is `0.3.0`. The public launcher is
+**Current version in tree: 0.19.38.** Runtime and launcher are versioned
+`0.19.38`; the embedding SDK package is `0.3.0`. The public launcher is
 [`@tetsuo-ai/agenc`](https://www.npmjs.com/package/@tetsuo-ai/agenc). The root
 workspace is non-publishable (`"private": true`); the GitHub source repository
 is public so npm can issue verifiable provenance. Type-clean: **0**
@@ -153,7 +155,7 @@ Ledger verification, and the independently versioned SDK.
   artifacts already include that broker.
 - **A provider** before real model calls. Default: **xAI** via `XAI_API_KEY`
   (also accepts `GROK_API_KEY`); default model `grok-4.6` (`AGENC_MODEL`
-  overrides). Inspect with `agenc providers`, `agenc login`, `agenc config`.
+  overrides). Inspect with `agenc providers` and `agenc config`.
 
 ## Quick start
 
@@ -221,8 +223,7 @@ agenc gateway status [--json]
 agenc gateway pairing list [--json] | pairing revoke <channel> <peerId>
 agenc gateway install-service
 agenc budget status [--json]
-agenc remote on|off|status
-agenc login | logout | whoami
+agenc openai-login | grok-login
 agenc providers [--json] [--no-local-check]
 agenc config <show|get|set|unset|validate|edit|path>
 agenc plugin|plugins <command>
@@ -281,16 +282,17 @@ agenc budget status
 agenc onboard autonomy
 ```
 
-### Auth and remote
+### Provider sign-in
 
-Remote account login uses `https://id.agenc.ag`:
+AgenC runs on your own provider: an API key, your sign-in with OpenAI
+(ChatGPT) or X / xAI (Grok), or a local server. There is no AgenC account.
 
 ```bash
-AGENC_AUTH_BACKEND=remote agenc login
-agenc remote on
+agenc openai-login
+agenc grok-login
 ```
 
-Managed OpenRouter models: [`docs/managed-openrouter.md`](docs/managed-openrouter.md).
+OpenRouter setup: [`docs/managed-openrouter.md`](docs/managed-openrouter.md).
 VPS deploy: [`docs/deploy/vps.md`](docs/deploy/vps.md).
 
 ## Configuration
@@ -307,7 +309,6 @@ shared NFS/SMB/multi-host container volumes are rejected for runtime locks.
 | `XAI_API_KEY` / `GROK_API_KEY` | Default provider credentials |
 | `MODEL_API_KEY` | Meta Model API credentials (`AGENC_PROVIDER=meta`) |
 | `AGENC_MODEL` | Override default model (`grok-4.6`) |
-| `AGENC_AUTH_BACKEND` | `local` or `remote` |
 | `AGENC_DAEMON_AUTOSTART=0` | Disable launcher daemon autostart |
 | `AGENC_DAEMON_READY_TIMEOUT_MS` | Launcher daemon-ready timeout |
 | `AGENC_TRAJECTORY_EXPORT_DIR` / `_PATH` | Opt-in local trajectory JSONL |
@@ -327,7 +328,7 @@ after the primary session log is durable.
 | `packaging/` | systemd / launchd / Windows service templates, installer site, Docker, Homebrew |
 
 Process model: **launcher** → **daemon** → **clients** (TUI, print, agents,
-gateway, remote connector, SDK consumers). Full map:
+gateway, SDK consumers). Full map:
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ## Development

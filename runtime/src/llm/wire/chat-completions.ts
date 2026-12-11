@@ -1,3 +1,8 @@
+import { supportsDeepSeekAppTools } from "../providers/deepseek/app-tools.js";
+import {
+  decodeDeepSeekWebReplay, encodeDeepSeekWebReplay, deepSeekWebUsage,
+  deepSeekWebEvidence, renderDeepSeekWebResponse,
+} from "./deepseek-web-tools.js";
 import { oneShotFastModeActive } from "../../one-shot-fast-mode.js";
 /**
  * Chat Completions wire shim.
@@ -5,7 +10,7 @@ import { oneShotFastModeActive } from "../../one-shot-fast-mode.js";
  * @module
  */
 
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { isKnownEmptyProviderReasoning } from "../types.js";
 import { withResponseDetailSystemPrompt } from "../../prompts/response-detail.js";
 import type {
@@ -69,6 +74,7 @@ import { applyQwenKimiImageInputContract } from "./qwen-contract.js";
 import {
   applyKimiImageInputContract,
   assertKimiRequestPayloadSize,
+  kimiCacheWriteUsage,
 } from "./kimi-contract.js";
 import {
   LLMContextWindowExceededError,
@@ -144,7 +150,8 @@ function systemPromptParts(
 ): readonly string[] {
   const parts: string[] = [];
   const optionPrompt = (optionPromptOverride ?? options?.systemPrompt)?.trim();
-  if (optionPrompt) parts.push(withoutVolatileBoundary(optionPrompt));
+  if (optionPrompt) parts.push(options?.systemPromptLayout === "single"
+    ? optionPrompt : withoutVolatileBoundary(optionPrompt));
   for (const message of messages) {
     if (message.role !== "system" && message.role !== "developer") continue;
     const text = messageTextContent(message.content).trim();
@@ -412,6 +419,9 @@ function toChatCompletionsMessages(
     reasoning: string | undefined,
   ): Record<string, unknown> => {
     if (reasoning === undefined) return {};
+    const webReplay = reasoningContentProvenance?.provider === "deepseek"
+      ? decodeDeepSeekWebReplay(reasoning) : undefined;
+    if (webReplay !== undefined) return { ...webReplay };
     const details = replaysReasoningDetails ? decodeReasoningDetailsReplay(reasoning) : undefined;
     if (details !== undefined) return { reasoning_details: details };
     return usesThinkingContentBlocks ? {} : { [reasoningContentField]: reasoning };
@@ -632,10 +642,12 @@ export function buildChatCompletionsRequest(
         ]
       : []),
   ].filter((value): value is string => value !== undefined).join("\n");
+  // A recovery toggle changes the next generation, not the historical
+  // reasoning. Dropping and then restoring it rewrites the cached prefix.
   const preparedMessages = prepareMessagesForWire(
     input.messages,
     input.options,
-    input.tools.length > 0 && input.options?.disableThinkingForRecovery !== true &&
+    input.tools.length > 0 &&
       input.providerCapabilityHints?.replaysReasoningContent === true &&
       input.providerCapabilityHints.preservesReasoningOnlyMessages === true
       ? { preserveReasoningOnlyFor: input.providerCapabilityHints.reasoningContentProvenance }
@@ -694,7 +706,7 @@ export function buildChatCompletionsRequest(
       input.providerCapabilityHints?.imageInputContract,
       input.providerCapabilityHints?.acceptsDirectImageInput,
       input.providerCapabilityHints?.sharesPromptPrefixAcrossSessions === true &&
-        input.sharedPrefixTail !== false,
+        input.sharedPrefixTail !== false && promptOptions?.systemPromptLayout !== "single",
       input.providerCapabilityHints?.usesThinkingContentBlocks === true,
       input.providerCapabilityHints?.replaysReasoningDetails === true,
     ),
@@ -714,6 +726,12 @@ export function buildChatCompletionsRequest(
   }
 
   const requestedToolChoice = input.options?.toolChoice;
+  if (input.providerCapabilityHints?.acceptsImplicitCacheTtl && input.options?.promptCacheTtl) {
+    if (!["5m", "1h"].includes(input.options.promptCacheTtl)) {
+      throw new RangeError("Kimi prompt cache TTL must be 5m or 1h");
+    }
+    body.prompt_cache_options = { mode: "implicit", ttl: input.options.promptCacheTtl };
+  }
   const disablesThinkingForForcedToolChoice =
     input.providerCapabilityHints?.disablesThinkingForForcedToolChoice === true &&
     requestedToolChoice !== undefined &&
@@ -844,10 +862,13 @@ export function buildChatCompletionsRequest(
   // adapter-populated; an undefined `acceptsX` flag preserves the
   // pre-hint behavior of "include if caller supplied a value", so
   // unmigrated callers don't regress.
-  const reasoningEffort = input.options?.reasoningEffort ??
+  const requestedReasoningEffort = input.options?.reasoningEffort ??
     (input.options?.disableThinkingForRecovery === true
       ? undefined
       : input.providerCapabilityHints?.defaultReasoningEffort);
+  const reasoningEffort = requestedReasoningEffort === undefined
+    ? undefined
+    : input.providerCapabilityHints?.reasoningEffortAliases?.[requestedReasoningEffort] ?? requestedReasoningEffort;
   if (
     reasoningEffort !== undefined &&
     !disablesThinkingForForcedToolChoice &&
@@ -892,6 +913,25 @@ export function buildChatCompletionsRequest(
       };
     }
   }
+  if (input.options?.deepSeekAppTools === true && supportsDeepSeekAppTools(
+    input.providerCapabilityHints?.reasoningContentProvenance?.provider, input.model,
+  )) {
+    if (body.response_format !== undefined) throw new TypeError("DeepSeek App tools require text output; disable structured output or App tools.");
+    if (tools.length > 0 && (body.thinking as { type?: string } | undefined)?.type === "disabled") {
+      throw new TypeError("DeepSeek App tools with local function tools require thinking mode.");
+    }
+    if (typeof requestedToolChoice === "object" &&
+        ["deepseek_web_search", "deepseek_read_url"].includes(requestedToolChoice.name)) {
+      throw new TypeError("DeepSeek server web tools cannot be forced by name.");
+    }
+    body.tools = [...tools, { type: "deepseek_web_search" }, { type: "deepseek_read_url" }];
+    if (requestedToolChoice !== undefined) body.tool_choice = requestedToolChoice === "required"
+      ? "auto" : parseOpenAIToolChoice(requestedToolChoice);
+    // The App service owns these controls. Do not imply they still apply.
+    for (const key of ["preserve_thinking", "parallel_tool_calls", "temperature", "top_p",
+      "frequency_penalty", "presence_penalty", "stop", "seed", "n"]) delete body[key];
+  }
+  applyPromptCacheControl(body, input.providerCapabilityHints?.promptCacheControl);
   if (input.providerCapabilityHints?.imageInputContract === "cerebras_v2") {
     assertCerebrasRequestPayloadSize(body);
   } else if (
@@ -900,6 +940,47 @@ export function buildChatCompletionsRequest(
     assertKimiRequestPayloadSize(body);
   }
   return body;
+}
+
+/**
+ * Mark the request for prompt caching where the provider caches only on
+ * request. A top-level marker follows the conversation on its own; otherwise
+ * the leading system prompt gets the one marker. `rolling` also marks the
+ * newest message, so the next call reads this call's whole prefix.
+ */
+function applyPromptCacheControl(
+  body: Record<string, unknown>,
+  mode: ChatCompletionsCapabilityHints["promptCacheControl"],
+): void {
+  if (mode === "top_level") {
+    body.cache_control = { type: "ephemeral" };
+    return;
+  }
+  if ((mode !== "system_prompt" && mode !== "rolling") || !Array.isArray(body.messages)) return;
+  const messages = body.messages as Array<Record<string, unknown>>;
+  const first = messages[0];
+  if (first?.role === "system") markLastTextPartForCache(first);
+  const last = messages[messages.length - 1];
+  if (mode === "rolling" && last !== undefined && last !== first) markLastTextPartForCache(last);
+}
+
+function markLastTextPartForCache(message: Record<string, unknown>): void {
+  const marker = { type: "ephemeral" };
+  if (typeof message.content === "string") {
+    if (message.content.length > 0) {
+      message.content = [{ type: "text", text: message.content, cache_control: marker }];
+    }
+    return;
+  }
+  if (!Array.isArray(message.content)) return;
+  const parts = message.content as unknown[];
+  for (let index = parts.length - 1; index >= 0; index -= 1) {
+    const part = parts[index];
+    if (part !== null && typeof part === "object" && (part as { type?: unknown }).type === "text") {
+      parts[index] = { ...(part as Record<string, unknown>), cache_control: marker };
+      return;
+    }
+  }
 }
 
 /**
@@ -984,15 +1065,57 @@ function topLevelChargedUsd(cost: unknown): number | undefined {
   return parts.length > 0 ? parts.reduce((sum, value) => sum + value, 0) : undefined;
 }
 
+/**
+ * Tool-call ids the conversation already holds. Some providers number calls
+ * per response (Venice's Kimi returns "FileRead:0", "FileRead:1" every time),
+ * so a later response repeats an id that is already in history.
+ */
+function historyToolCallIds(messages: readonly LLMMessage[]): ReadonlySet<string> {
+  const ids = new Set<string>();
+  for (const message of messages) {
+    for (const call of message.toolCalls ?? []) ids.add(call.id);
+    if (message.toolCallId !== undefined) ids.add(message.toolCallId);
+  }
+  return ids;
+}
+
+/** Kimi-style ids that count calls within one response ("FileRead:0", "functions.FileRead:1"). */
+const PER_RESPONSE_TOOL_CALL_ID = /^(?:functions\.)?[A-Za-z0-9_.-]+:\d+$/u;
+
+/**
+ * Give a call an id of its own when its id is one the conversation may already
+ * hold: an id the request history contains, or a per-response counter, which
+ * repeats on every later response (compaction can drop the earlier one from the
+ * request while the session still remembers it). The durable tool-pair store
+ * refuses a repeated id, and a session that hits it can take no more turns.
+ * Every other id is kept as the provider sent it.
+ */
+function renameRepeatedToolCallId(
+  id: string,
+  used: ReadonlySet<string>,
+  responseNonce: () => string,
+): string {
+  if (!used.has(id) && !PER_RESPONSE_TOOL_CALL_ID.test(id)) return id;
+  return "call_" + createHash("sha256")
+    .update(responseNonce()).update("\0").update(id)
+    .digest("hex").slice(0, 32);
+}
+
 export function parseChatCompletionsResponse(
   model: string,
   response: Record<string, unknown>,
   request: ChatCompletionsRequestOptions,
   reconstruction?: {
-    readonly discardedReasoningContent: boolean;
-    readonly conflictingReasoningModel: boolean;
+    readonly discardedReasoningContent?: boolean;
+    readonly conflictingReasoningModel?: boolean;
+    readonly responseHeaders?: Headers;
   },
 ): LLMResponse {
+  let historyIds: ReadonlySet<string> | undefined;
+  const usedToolCallIds = (): ReadonlySet<string> =>
+    (historyIds ??= historyToolCallIds(request.messages));
+  let nonce: string | undefined;
+  const responseNonce = (): string => (nonce ??= randomUUID());
   // Keep hashed aliases request-scoped. Meta's auto-only compatibility
   // contract strips the complete tool catalog when callers select `none`;
   // using the unfiltered input catalog here would let an unadvertised hashed
@@ -1032,7 +1155,11 @@ export function parseChatCompletionsResponse(
       "The model reported model_context_window_exceeded",
     );
   }
-  const finishReason = normalizeFinishReason(choice.finish_reason);
+  const appError = request.options?.deepSeekAppTools === true && supportsDeepSeekAppTools(
+    request.providerCapabilityHints?.reasoningContentProvenance?.provider, model,
+  ) && response.error !== null && typeof response.error === "object"
+    ? new Error("DeepSeek App tools failed to generate a complete response.") : undefined;
+  const finishReason = appError !== undefined ? "error" : normalizeFinishReason(choice.finish_reason);
   if (
     request.providerCapabilityHints?.requiresToolCallsFinishReason === true &&
     Array.isArray(message.tool_calls) &&
@@ -1070,7 +1197,7 @@ export function parseChatCompletionsResponse(
         ? decodeMcpToolNameFromWire(call.function.name, advertisedToolNames) : "";
       if (!name || name.length > 256) return [];
       const rawId = typeof call.id === "string" && call.id.length > 0 ? call.id : `incomplete-${index}`;
-      const id = request.toolCallIdNamespace === undefined ? rawId
+      const id = request.toolCallIdNamespace === undefined ? renameRepeatedToolCallId(rawId, usedToolCallIds(), responseNonce)
         : "call_" + createHash("sha256").update(request.toolCallIdNamespace).update("\0").update(rawId).digest("hex").slice(0, 32);
       return [{ id, name }];
     }) : [];
@@ -1117,8 +1244,13 @@ export function parseChatCompletionsResponse(
   // Some routed providers restart at call_0 for every response. Keep canonical
   // history globally unique while preserving IDs across retries of one attempt.
   // Validate the original response first so duplicate IDs within it still fail.
-  const toolCalls = request.toolCallIdNamespace === undefined ? wireToolCalls :
-    wireToolCalls.map(call => ({...call,id:"call_" + createHash("sha256")
+  // Other providers keep their ids unless one repeats an id the history holds.
+  const toolCalls = request.toolCallIdNamespace === undefined
+    ? wireToolCalls.map(call => {
+      const id = renameRepeatedToolCallId(call.id, usedToolCallIds(), responseNonce);
+      return id === call.id ? call : { ...call, id };
+    })
+    : wireToolCalls.map(call => ({...call,id:"call_" + createHash("sha256")
       .update(request.toolCallIdNamespace!).update("\0").update(call.id)
       .digest("hex").slice(0,32)}));
   const reasoningContentField =
@@ -1155,7 +1287,14 @@ export function parseChatCompletionsResponse(
     request.providerCapabilityHints?.replaysReasoningDetails === true
       ? encodeReasoningDetailsReplay(message.reasoning_details)
       : undefined;
-  const replayedProviderReasoning = reasoningDetailsReplay ?? providerReasoningContent;
+  const nativeAppResponse = supportsDeepSeekAppTools(
+    request.providerCapabilityHints?.reasoningContentProvenance?.provider, model,
+  ) && (request.options?.deepSeekAppTools === true || Array.isArray(message.server_tool_calls));
+  const webReplay = nativeAppResponse ? encodeDeepSeekWebReplay({ ...message,
+    ...(providerReasoningContent !== undefined ? { reasoning_content: providerReasoningContent } : {}),
+    ...(finishReason === "content_filter" ? { content: "", reasoning_content: "", annotations: [] } : {}),
+  }) : undefined;
+  const replayedProviderReasoning = webReplay ?? reasoningDetailsReplay ?? providerReasoningContent;
   const rawContent =
     typeof message.content === "string"
       ? message.content
@@ -1192,6 +1331,9 @@ export function parseChatCompletionsResponse(
   const isKimiResponse =
     request.providerCapabilityHints?.reasoningContentProvenance?.provider ===
       "kimi";
+  const cacheWrites = isKimiResponse
+    ? kimiCacheWriteUsage(promptDetails.cache_write_tokens, reconstruction?.responseHeaders)
+    : {};
   // Diagnostics rebuild and serialize the request. The short loop consumes
   // them at its terminal boundary; keep an immutable message-list snapshot.
   const metricsRequest = oneShotFastModeActive()
@@ -1199,7 +1341,7 @@ export function parseChatCompletionsResponse(
   let metrics: LLMResponse["requestMetrics"];
   const requestMetrics = (): NonNullable<LLMResponse["requestMetrics"]> => metrics ??= withEndpointMarkers(
     withSerializedMetrics(collectRequestMetrics(prepareMessagesForWire(metricsRequest.messages, metricsRequest.options,
-      metricsRequest.tools.length > 0 && metricsRequest.options?.disableThinkingForRecovery !== true &&
+      metricsRequest.tools.length > 0 &&
         metricsRequest.providerCapabilityHints?.preservesReasoningOnlyMessages === true &&
         metricsRequest.providerCapabilityHints.replaysReasoningContent === true
         ? { preserveReasoningOnlyFor: metricsRequest.providerCapabilityHints.reasoningContentProvenance }
@@ -1214,9 +1356,17 @@ export function parseChatCompletionsResponse(
   // structured-output parsing when the generation completed normally.
   const generationCompleted = finishReason === "stop";
 
+  const webMessage = decodeDeepSeekWebReplay(webReplay);
+  const webUsage = nativeAppResponse ? deepSeekWebUsage(usageRecord) : undefined;
   return {
-    content,
-    ...((providerReasoningContent?.length ?? 0) > 0 || inlineThinking.length > 0
+    content: webMessage !== undefined
+      ? [renderDeepSeekWebResponse(webMessage), ...(finishReason === "content_filter"
+        ? ["The model declined to answer this request (stop reason: refusal)."] : [])].filter(Boolean).join("\n\n")
+      : content,
+    ...(appError !== undefined ? { error: appError } : {}),
+    ...(webMessage !== undefined ? { providerEvidence: deepSeekWebEvidence(webMessage, usageRecord) } : {}),
+    ...(!(nativeAppResponse && finishReason === "content_filter") &&
+      ((providerReasoningContent?.length ?? 0) > 0 || inlineThinking.length > 0)
       ? {
           thinking: Object.freeze([
             Object.freeze({
@@ -1251,13 +1401,11 @@ export function parseChatCompletionsResponse(
         promptDetails.cached_tokens ??
         (isKimiResponse ? usageRecord.cached_tokens : undefined),
       reasoningOutputTokens: completionDetails.reasoning_tokens,
-      // Unlike Responses' input_tokens_details.cache_write_tokens, Chat
-      // Completions has no field for prompt-cache writes: a real cache write
-      // is folded into prompt_tokens with no way to tell it apart from
-      // ordinary input. Flag it so budget reconciliation
-      // (admitted-model-call.ts) does not under-price it as ordinary input on
-      // models that bill cache writes above the input rate.
-      cacheWritesUnreported: true,
+      ...(webUsage !== undefined ? { webSearchRequests: webUsage.count } : {}),
+      // Moonshot reports writes separately inside total prompt tokens. Older
+      // responses and other Chat endpoints may still omit this breakdown.
+      ...cacheWrites,
+      cacheWritesUnreported: cacheWrites.cacheCreationInputTokens === undefined,
       // Only providers documented to take service_tier report the tier that
       // served the request; Fast mode bills at its own rates.
       ...(request.providerCapabilityHints?.acceptsServiceTier === true
