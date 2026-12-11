@@ -33,8 +33,16 @@ import {
   withEndpointMarkers,
   withSerializedMetrics,
 } from "./shared.js";
+import { planOpenAIContext } from "./responses-openai-context.js";
+import {
+  customToolCallItemIdKey,
+  freeformCallInput,
+  freeformResponsesTool,
+  functionCallsFromCustomToolCalls,
+  isFreeformToolName,
+} from "./responses-openai-freeform.js";
 import { toOpenAIResponsesTools } from "./tools.js";
-import { getResponseDetailSection, withResponseDetailSystemPrompt } from "../../prompts/response-detail.js";
+import { withResponseDetailSystemPrompt } from "../../prompts/response-detail.js";
 import {
   decodeMcpToolNameFromWire,
   encodeMcpToolNameForWire,
@@ -42,11 +50,14 @@ import {
 import {
   openAiAcceptsSamplingTemperature,
   openAiModelDefaultsToNoReasoning,
+  openAiModelScopesPromptCacheByKey,
 } from "../registry/openai-reasoning-models.js";
 import { resolveRegisteredModelCatalogEntry } from "../registry/model-catalog.js";
 
 export interface OpenAIResponsesRequestOptions {
   readonly model: string;
+  /** Platform OpenAI only; other Responses providers keep their wire contract. */
+  readonly appendOnlyContext?: boolean;
   readonly messages: readonly LLMMessage[];
   readonly tools: readonly LLMTool[];
   readonly options?: LLMChatOptions;
@@ -89,6 +100,67 @@ export interface OpenAIResponsesRequestOptions {
   readonly assistantCommentaryPhase?: boolean;
   /** Reasoning effort values the destination accepts; others are omitted. */
   readonly reasoningEffortAllowedValues?: ReadonlySet<string>;
+  /**
+   * Send `strict: false` on each function tool whose parameters strict mode
+   * would change (see `isStrictCompatibleToolSchema`). OpenAI's platform
+   * Responses API converts a tool sent without `strict` to strict mode
+   * whenever it can, and strict mode requires every property.
+   */
+  readonly declareNonStrictTools?: boolean;
+  /**
+   * Declare apply_patch as an OpenAI freeform (custom) tool with its Lark
+   * grammar, and carry its calls in history as `custom_tool_call` items
+   * (see `responses-openai-freeform.ts`). The `openai` provider only.
+   */
+  readonly freeformApplyPatch?: boolean;
+}
+
+const NESTED_SCHEMA_LISTS = ["anyOf", "oneOf", "allOf", "prefixItems"] as const;
+const NESTED_SCHEMA_MAPS = ["$defs", "definitions"] as const;
+
+/**
+ * Whether strict function calling accepts `schema` unchanged: every object
+ * in it lists all of its properties as required and allows no others.
+ *
+ * A Responses tool sent without `strict` is converted to strict mode when the
+ * conversion can succeed, and the conversion makes every property required
+ * (live 2026-10-28 on gpt-6.1-terra, gpt-6.1-sol, gpt-6-luna and gpt-5.5: the
+ * response echoed every property as required with `strict: true`). An
+ * optional field then becomes one the model must fill on every call: each of
+ * those models answered a plain "list the files" with `timeoutMs: 10000` and
+ * `workdir: "."`, Light sessions carried an absolute workdir on every
+ * exec_command, and FileRead got a guessed 200-line window, where the tool's
+ * own defaults apply when the field is left out.
+ */
+export function isStrictCompatibleToolSchema(schema: unknown): boolean {
+  if (Array.isArray(schema)) return schema.every(isStrictCompatibleToolSchema);
+  if (schema === null || typeof schema !== "object") return true;
+  const record = schema as Record<string, unknown>;
+  const properties = record.properties;
+  const typeNames = Array.isArray(record.type) ? record.type : [record.type];
+  if (properties !== undefined || typeNames.includes("object")) {
+    if (properties !== undefined &&
+      (properties === null || typeof properties !== "object" || Array.isArray(properties))) {
+      return false;
+    }
+    if (record.additionalProperties !== false) return false;
+    const required = new Set(Array.isArray(record.required) ? record.required : []);
+    const fields = (properties ?? {}) as Record<string, unknown>;
+    if (Object.keys(fields).some((name) => !required.has(name))) return false;
+    if (!Object.values(fields).every(isStrictCompatibleToolSchema)) return false;
+  }
+  if (record.items !== undefined && !isStrictCompatibleToolSchema(record.items)) return false;
+  for (const key of NESTED_SCHEMA_LISTS) {
+    if (record[key] !== undefined && !isStrictCompatibleToolSchema(record[key])) return false;
+  }
+  for (const key of NESTED_SCHEMA_MAPS) {
+    const definitions = record[key];
+    if (definitions !== null && typeof definitions === "object" &&
+      !isStrictCompatibleToolSchema(Object.values(definitions as Record<string, unknown>))) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -281,17 +353,18 @@ export function closeDanglingFunctionCalls(
 ): void {
   const answered = new Set<string>();
   for (const item of responseInput) {
-    if (item.type === "function_call_output" && typeof item.call_id === "string") {
+    if ((item.type === "function_call_output" || item.type === "custom_tool_call_output") &&
+      typeof item.call_id === "string") {
       answered.add(item.call_id);
     }
   }
   for (let index = responseInput.length - 1; index >= 0; index -= 1) {
     const item = responseInput[index]!;
-    if (item.type !== "function_call") continue;
+    if (item.type !== "function_call" && item.type !== "custom_tool_call") continue;
     const callId = item.call_id;
     if (typeof callId !== "string" || answered.has(callId)) continue;
     responseInput.splice(index + 1, 0, {
-      type: "function_call_output",
+      type: item.type === "custom_tool_call" ? "custom_tool_call_output" : "function_call_output",
       call_id: callId,
       output:
         "[interrupted: this call produced no result. Do not wait on it; proceed fresh.]",
@@ -409,25 +482,86 @@ function resolveResponsesFinishReason(
   return toolCalls.length > 0 ? "tool_calls" : normalizeFinishReason(status);
 }
 
+/**
+ * The `prompt_cache_key` a request carries. GPT-5.6 and later on the platform
+ * API get the user's cache scope, so a session reads what the previous
+ * session of the same user wrote; every other route (older models, the
+ * ChatGPT subscription backend, other Responses destinations) keeps the
+ * conversation key.
+ */
+function responsesPromptCacheKey(
+  input: OpenAIResponsesRequestOptions,
+): string | undefined {
+  const scope = input.options?.promptCacheScopeKey?.trim();
+  if (
+    scope !== undefined && scope.length > 0 &&
+    input.chatgptBackend !== true &&
+    openAiModelScopesPromptCacheByKey(input.model)
+  ) {
+    return scope;
+  }
+  const key = input.options?.promptCacheKey;
+  return key ? key : undefined;
+}
+
+/**
+ * Platform API models that keep their own reasoning summary default under
+ * replay instead of being asked for `summary: "auto"` (see the summary note
+ * in `buildOpenAIResponsesRequest`).
+ */
+const MODELS_KEEPING_SUMMARY_DEFAULT: ReadonlySet<string> = new Set([
+  "gpt-6-luna",
+  "gpt-6.1-terra",
+]);
+
+/**
+ * Tool definitions exactly as sent. A tool whose schema strict mode would
+ * change carries `strict: false` when declared (see `declareNonStrictTools`).
+ * The context plan records and compares these same definitions, so tools
+ * sent later through `additional_tools` keep the declaration too.
+ */
+function responsesRequestTools(input: OpenAIResponsesRequestOptions): Record<string, unknown>[] {
+  return toOpenAIResponsesTools(omitsToolsForChoice(input) ? [] : input.tools).map((tool, index) => {
+    const declared = input.declareNonStrictTools === true &&
+      (input.tools[index]?.function.strict === false || !isStrictCompatibleToolSchema(tool.parameters))
+      ? { ...tool, strict: false }
+      : tool;
+    return input.freeformApplyPatch === true ? freeformResponsesTool(declared) : declared;
+  });
+}
+
+function openAIContextPlan(input: OpenAIResponsesRequestOptions, messages = prepareMessagesForWire(input.messages)) {
+  return planOpenAIContext({
+    enabled: input.appendOnlyContext === true && input.chatgptBackend !== true,
+    model: input.model, messages,
+    tools: responsesRequestTools(input),
+    reasoningEffort: acceptedReasoningEffort(input),
+  });
+}
+
 export function buildOpenAIResponsesRequest(
   input: OpenAIResponsesRequestOptions,
 ): Record<string, unknown> {
   const messages = prepareMessagesForWire(input.messages);
   const catalogEntry = resolveRegisteredModelCatalogEntry({ provider: "openai", model: input.model });
-  const nativeVerbosity = input.chatgptBackend !== true &&
+  // Native `text.verbosity` on the platform API and the ChatGPT backend alike,
+  // for models whose catalog entry supports it. It sits outside `instructions`
+  // and `input`, so a level never changes the cached prefix.
+  const nativeVerbosity =
     catalogEntry?.model.toLowerCase() === input.model.trim().toLowerCase() &&
     catalogEntry.supportsVerbosity;
   const fallbackVerbosity = !nativeVerbosity ? input.options?.modelVerbosity : undefined;
-  // Prefix-cache split: only the cross-turn-stable head of the system
-  // prompt goes into `instructions` (part of the cached prefix); the
-  // volatile tail is appended as the LAST input item below so the
-  // request prefix stays byte-identical across turns.
+  // Prefix-cache split: the static head of the system prompt goes into
+  // `instructions`; the session tail (workspace, memory directories,
+  // permission section) becomes the FIRST input item below. Both are the same
+  // on every request of a session, so each request extends the previous one
+  // byte for byte and the provider reads all of it from cache.
   const {
     staticPrefix: staticSystemPrompt,
     sessionSuffix: sessionSystemPrompt,
     dynamicSuffix: dynamicSystemPrompt,
   } = splitSystemPromptOnDynamicBoundary(
-    input.chatgptBackend !== true && fallbackVerbosity !== undefined
+    fallbackVerbosity !== undefined
       ? withResponseDetailSystemPrompt(input.options?.systemPrompt, fallbackVerbosity)
       : input.options?.systemPrompt,
   );
@@ -441,9 +575,10 @@ export function buildOpenAIResponsesRequest(
       )
       .map((message) => messageTextContent(message.content))
       .map((text) => text.trim()),
-    // The ChatGPT subscription backend rejects system-role input items.
-    // Its existing volatile prompt tail stays in instructions; response
-    // detail is appended separately as an accepted user input item below.
+    // The ChatGPT subscription backend rejects system-role input items, so
+    // its volatile prompt tail stays in instructions. A fallback response
+    // detail rides in that tail: fixed for the session, unlike a trailing
+    // input item, which broke the cached prefix on every request.
     ...(input.chatgptBackend === true && dynamicSystemPrompt !== undefined
       ? [dynamicSystemPrompt]
       : []),
@@ -452,8 +587,12 @@ export function buildOpenAIResponsesRequest(
     .join("\n\n");
   const replayProvider = reasoningReplayProvider(input);
   const responseInput: Array<Record<string, unknown>> = [];
+  /** Call ids sent as `custom_tool_call`; their results go back as `custom_tool_call_output`. */
+  const freeformCallIds = new Set<string>();
+  const context = openAIContextPlan(input, messages);
 
-  for (const message of messages) {
+  for (const [index, message] of messages.entries()) {
+    responseInput.push(...(context.before.get(index) ?? []));
     if (message.role === "system" || message.role === "developer") continue;
 
     if (message.role === "assistant") {
@@ -481,6 +620,22 @@ export function buildOpenAIResponsesRequest(
       if (toolCalls.length > 0) responseInput.push(...reasoning);
       for (const toolCall of toolCalls) {
         const callId = normalizeFunctionCallCallId(toolCall.id);
+        const freeformInput = input.freeformApplyPatch === true
+          ? freeformCallInput(toolCall.name, toolCall.arguments)
+          : undefined;
+        if (freeformInput !== undefined) {
+          // The id issued for the custom item, never one issued for a function call.
+          const customItemId = issuedFunctionCallItemId(input, customToolCallItemIdKey((toolCall.id ?? "").trim()));
+          freeformCallIds.add(callId);
+          responseInput.push({
+            type: "custom_tool_call",
+            ...(customItemId !== undefined ? { id: customItemId } : {}),
+            call_id: callId,
+            name: toolCall.name,
+            input: freeformInput,
+          });
+          continue;
+        }
         const itemId = issuedFunctionCallItemId(input, toolCall.id);
         responseInput.push({
           type: "function_call",
@@ -497,9 +652,10 @@ export function buildOpenAIResponsesRequest(
     }
 
     if (message.role === "tool") {
+      const callId = normalizeFunctionCallCallId(message.toolCallId);
       responseInput.push({
-        type: "function_call_output",
-        call_id: normalizeFunctionCallCallId(message.toolCallId),
+        type: freeformCallIds.has(callId) ? "custom_tool_call_output" : "function_call_output",
+        call_id: callId,
         output: toResponsesToolOutput(message.content),
       });
       continue;
@@ -512,6 +668,7 @@ export function buildOpenAIResponsesRequest(
     });
   }
 
+  responseInput.push(...(context.before.get(messages.length) ?? []));
   closeDanglingFunctionCalls(responseInput);
 
   if (responseInput.length === 0) {
@@ -523,17 +680,20 @@ export function buildOpenAIResponsesRequest(
   }
 
   if (dynamicSystemPrompt !== undefined && input.chatgptBackend !== true) {
-    responseInput.push({
+    // The tail leads the input instead of trailing it. As the last item it
+    // moved behind the new history on every request, so the provider never
+    // cached it (GPT-5.6 and later write the cache up to the last user
+    // message or tool output, never through a trailing system item): 283
+    // uncached tokens on every Light call of the oa Luna race. First, it is
+    // part of the cached prefix from the first request on, and the end of a
+    // leading system item is a cache boundary, where the next session of the
+    // same workspace and permission mode starts reading. A changed tail
+    // (another permission mode, reloaded project instructions) changes this
+    // first item, so that one request is written to the cache again.
+    responseInput.unshift({
       type: "message",
       role: "system",
       content: [{ type: "input_text", text: dynamicSystemPrompt }],
-    });
-  }
-  if (input.chatgptBackend === true && fallbackVerbosity !== undefined) {
-    responseInput.push({
-      type: "message",
-      role: "user",
-      content: [{ type: "input_text", text: getResponseDetailSection(fallbackVerbosity) }],
     });
   }
 
@@ -548,7 +708,7 @@ export function buildOpenAIResponsesRequest(
     body.instructions = instructions;
   }
   const omitTools = omitsToolsForChoice(input);
-  const tools = toOpenAIResponsesTools(omitTools ? [] : input.tools);
+  const tools = context.tools;
   if (tools.length > 0) body.tools = tools;
   if (input.options?.toolChoice !== undefined && !omitTools) {
     // Responses uses a flat named choice; Chat Completions nests function.name.
@@ -557,15 +717,18 @@ export function buildOpenAIResponsesRequest(
     body.tool_choice = input.toolChoicePolicy === "auto_only"
       ? "auto"
       : typeof choice === "string" ? choice : {
-        type: "function",
+        type: input.freeformApplyPatch === true && isFreeformToolName(choice.name) &&
+          responsesRequestTools(input).some((tool) => tool.type === "custom" && tool.name === choice.name)
+          ? "custom" : "function",
         name: encodeMcpToolNameForWire(choice.name),
       };
   }
   if (input.options?.parallelToolCalls !== undefined) {
     body.parallel_tool_calls = input.options.parallelToolCalls;
   }
-  if (input.options?.promptCacheKey) {
-    body.prompt_cache_key = normalizePromptCacheKey(input.options.promptCacheKey);
+  const promptCacheKey = responsesPromptCacheKey(input);
+  if (promptCacheKey !== undefined) {
+    body.prompt_cache_key = normalizePromptCacheKey(promptCacheKey);
   }
   if (input.options?.serviceTier !== undefined) {
     body.service_tier = input.options.serviceTier;
@@ -589,7 +752,7 @@ export function buildOpenAIResponsesRequest(
   ) {
     body.include = ["reasoning.encrypted_content"];
   }
-  const reasoningEffort = acceptedReasoningEffort(input);
+  const reasoningEffort = context.reasoningEffort;
   if (reasoningEffort !== undefined) {
     body.reasoning = {
       ...(body.reasoning && typeof body.reasoning === "object"
@@ -598,12 +761,19 @@ export function buildOpenAIResponsesRequest(
       effort: reasoningEffort,
     };
   }
-  // Reasoning replay should retain the provider's summary as well as
-  // its encrypted reasoning. Match stateless reasoning clients that ask for
-  // `auto`, but keep an explicit summary choice (including `none`) authoritative.
+  // Luna's and Terra's APIs spend additional time producing automatic
+  // summaries even for short tool turns. On Terra (2026-10-28) the first
+  // visible output came 0.59 s later with `summary: "auto"` (median of 8 paired
+  // requests), and Light tasks ran 2.4 s and 6 percent cheaper without it.
+  // Their encrypted reasoning replays with an empty summary, so keep the
+  // model's summary default instead of forcing `auto`. Explicit summary
+  // choices, other models and ChatGPT keep their behavior.
+  const preserveSummaryDefault = replayProvider === "openai" &&
+    input.chatgptBackend !== true &&
+    MODELS_KEEPING_SUMMARY_DEFAULT.has(input.model.trim().toLowerCase());
   // An omitted effort can still run reasoning at the model's default tier.
-  // Explicit summary choices and non-reasoning requests stay authoritative.
-  const useReplaySummaryDefault = replayProvider !== undefined &&
+  const useReplaySummaryDefault = !preserveSummaryDefault &&
+    replayProvider !== undefined &&
     reasoningEffort !== "none" &&
     (reasoningEffort !== undefined ||
       !openAiModelDefaultsToNoReasoning(input.model)) &&
@@ -682,8 +852,9 @@ export function parseOpenAIResponsesResponse(
   response: Record<string, unknown>,
   request: OpenAIResponsesRequestOptions,
 ): LLMResponse {
+  // A freeform (custom) tool call is read as the function call AgenC runs.
   const output = Array.isArray(response.output)
-    ? (response.output as Array<Record<string, unknown>>)
+    ? functionCallsFromCustomToolCalls(response.output as Array<Record<string, unknown>>, request.freeformApplyPatch)
     : [];
   const functionCalls = output.filter((item) => item.type === "function_call");
   const initialFinishReason = resolveResponsesFinishReason(response, []);
@@ -736,11 +907,13 @@ export function parseOpenAIResponsesResponse(
   const generationCompleted =
     finishReason === "stop" || finishReason === "tool_calls";
 
+  const contextHistory = openAIContextPlan(request).event;
   return {
     content,
     toolCalls,
     ...(incompleteToolCalls.length > 0 ? { incompleteToolCalls } : {}),
     ...extractOpenAIReasoningReplay(output, request),
+    ...(contextHistory !== undefined ? { providerContextHistory: contextHistory } : {}),
     usage: parseOpenAIResponsesUsage(response),
     model:
       typeof response.model === "string" ? response.model : model,

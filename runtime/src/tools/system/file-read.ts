@@ -1,3 +1,7 @@
+import { deepSeekDocumentMaxCost, DEEPSEEK_DOCUMENT_EXTENSIONS, readFileThroughDeepSeek } from "./file-read-deepseek.js";
+import { observeFileTarget } from "../bound-targets.js";
+import type { ToolCallSession } from "./session-provider-authority.js";
+import { sideEffectFreeTool } from "../side-effect-free.js";
 /**
  * `FileRead` — first-class file reading tool for AgenC.
  *
@@ -8,8 +12,8 @@
  * Key behaviors preserved from AgenC:
  *   - Token-aware text-file size cap (defaults to 25k tokens, matching
  *     the upstream `DEFAULT_MAX_OUTPUT_TOKENS`). When the rough estimate
- *     exceeds the cap, the read is rejected with the exact error
- *     message AgenC emits so model-side recovery copy still works.
+ *     exceeds the cap, range-note mode returns a bounded line prefix.
+ *     Legacy mode retains the existing actionable cap error.
  *   - Image multimodal output: PNG/JPG/JPEG/GIF/WEBP read as bytes,
  *     base64-encoded, and returned via `contentItems` as
  *     `input_image` with a data URL. The text `content` carries a
@@ -39,30 +43,30 @@
  * @module
  */
 
+import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { open, readFile, stat } from "node:fs/promises";
 import { dirname, extname, isAbsolute, resolve } from "node:path";
-import { createInterface } from "node:readline";
 import {
   hasReadOnlyDelegationReadGuard,
   readOnlyDelegationReadPathAllowed,
 } from "../../permissions/readonly-read-guard.js";
 
 import type { Tool, ToolExecutionInjectedArgs, ToolResult } from "../types.js";
+import { readRangeNoteEnabled, readDedupEnabled } from "../read-result-options.js";
 import { plainTextErrorToolResult as errorResult } from "../results.js";
 import type { FunctionCallOutputContentItem } from "../context.js";
 import { addLineNumbers } from "./_deps/line-numbers.js";
 import {
+  getSessionReadSnapshot,
   recordSessionRead,
   resolveSessionId,
   safePathAllowingSessionPlanFile,
   withSignedAllowedRoots,
 } from "./filesystem.js";
-import {
-  FILE_TOOL_PATH_SCHEMA,
-  FILE_TOOL_PATH_USAGE,
-} from "./agent-path-hints.js";
+import { FILE_TOOL_PATH_SCHEMA } from "./agent-path-hints.js";
 import { checkToolPathPermission } from "../../permissions/path-validation.js";
+import { sessionDurableMemoryDirectoriesOf } from "../../services/extractMemories/memory-paths.js";
 import { sessionPlanFileAuthority } from "../../planning/session-plan-authority.js";
 import { roughTokenCountEstimationForFileType } from "../../llm/token-estimation.js";
 import {
@@ -293,22 +297,12 @@ function resultFormatLine(sparse: boolean): string {
     : "Results are returned using cat -n format, with line numbers starting at 1";
 }
 
-const fileReadDescription = (sparse: boolean): string => `Reads a file from the local filesystem. You can access any file directly by using this tool.
-Assume this tool is able to read all files on the machine. If the User provides a path to a file assume that path is valid. It is okay to read a file that does not exist; an error will be returned.
-
-Usage:
-- ${FILE_TOOL_PATH_USAGE}
-- By default, it reads up to ${DEFAULT_LINE_LIMIT} lines starting from the beginning of the file
-- Output is capped at ${DEFAULT_MAX_OUTPUT_TOKENS} tokens; a read that would exceed the cap returns an error instead of content, so for large files pass offset and limit.
-- When you already know which part of the file you need, only read that part. This can be important for larger files.
-- ${resultFormatLine(sparse)}
-- This tool allows AgenC to read images (eg PNG, JPG, etc). When reading an image file the contents are presented visually because AgenC can inspect multimodal inputs.
-- This tool can read PDF files (.pdf). For large PDFs (more than 10 pages), you MUST provide the pages parameter to read specific page ranges (e.g., pages: "1-5"). Reading a large PDF without the pages parameter will fail. Maximum 20 pages per request.
-- This tool can read Jupyter notebook files (.ipynb) and returns cells with their source, text outputs, errors, and embedded visual outputs.
-- This tool can only read files, not directories. To list files in a directory, use the registered shell tool.
-- You will regularly be asked to read screenshots. If the user provides a path to a screenshot, ALWAYS use this tool to view the file at the path. This tool will work with all temporary file paths.
-- If you read a file that exists but has empty contents you will receive a system reminder warning in place of file contents.
-- Do NOT re-read a file you just edited to verify — Edit/Write would have errored if the change failed, and the harness tracks file state for you.`;
+const fileReadDescription = (sparse: boolean): string => `Read a file: text, images (screenshots included, shown visually), PDFs and Jupyter notebooks (cells with their outputs).
+- Reads up to ${DEFAULT_LINE_LIMIT} lines from the start by default; for a large file pass offset and limit and read only the part you need. A read over ${DEFAULT_MAX_OUTPUT_TOKENS} tokens fails instead of returning content.
+- ${resultFormatLine(sparse)}.
+- PDFs over 10 pages need pages (at most 20 per read).
+- Directories cannot be read; list them with the shell tool.
+- A file read whole can then be edited. Edit and Write fail if their change did not land, so do not re-read a file to check an edit.`;
 
 // ─────────────────────────────────────────────────────────────────────
 // Config
@@ -316,6 +310,9 @@ Usage:
 
 /** Tool factory configuration. */
 export interface FileReadToolConfig {
+  /** Explicit opt-in; only extract_text calls may upload. */
+  readonly deepseekExtraction?: boolean;
+  readonly getSession?: () => ToolCallSession | null;
   readonly lightMode?: boolean;
   /**
    * Allowed path prefixes (required — no default). Same shape as the
@@ -385,8 +382,8 @@ function estimateTokens(content: string, fileExtension = ""): number {
  * in the first 8 KB). Same heuristic AgenC uses in
  * `constants/files.ts:isBinaryContent`.
  */
-function isBinaryContent(buffer: Buffer): boolean {
-  const checkSize = Math.min(buffer.length, 8192);
+function isBinaryContent(buffer: Buffer, maxBytes = 8192): boolean {
+  const checkSize = Math.min(buffer.length, maxBytes);
   let nonPrintable = 0;
   for (let i = 0; i < checkSize; i += 1) {
     const byte = buffer[i] ?? 0;
@@ -427,6 +424,7 @@ interface SliceResult {
   readonly startLine: number;
   readonly endLine: number;
   readonly totalLines: number;
+  readonly totalLinesIsLowerBound?: true;
   readonly numLines: number;
   readonly isPartial: boolean;
 }
@@ -437,6 +435,9 @@ function sliceLines(
   limit: number | undefined,
 ): SliceResult {
   const lines = text.length === 0 ? [] : text.split(/\r?\n/);
+  // A terminal delimiter ends the preceding line; it does not create one.
+  // Preserve the legacy switch's existing result bytes.
+  if (readRangeNoteEnabled() && text.endsWith("\n")) lines.pop();
   const totalLines = lines.length;
   const startLine = Math.max(1, offset);
   const effectiveLimit = limit ?? DEFAULT_LINE_LIMIT;
@@ -460,6 +461,30 @@ function sliceLines(
   };
 }
 
+function withRangeNote(numbered: string, sliced: SliceResult): string {
+  if (!readRangeNoteEnabled() || !sliced.isPartial || sliced.numLines === 0) return numbered;
+  const next = sliced.totalLinesIsLowerBound || sliced.endLine < sliced.totalLines ? `; next offset ${sliced.endLine + 1}` : "";
+  return `${numbered}\n[lines ${sliced.startLine}-${sliced.endLine} of ${sliced.totalLinesIsLowerBound ? "at least " : ""}${sliced.totalLines}${next}]`;
+}
+
+/** Keep complete lines. A single oversized line still uses the existing actionable error. */
+function fitTextSlice(sliced: SliceResult, opts: TextReadOpts): SliceResult {
+  if (!readRangeNoteEnabled()) return sliced;
+  const lines = sliced.content.split("\n");
+  let low = 0;
+  let high = lines.length;
+  while (low < high) {
+    const count = Math.ceil((low + high) / 2);
+    const content = lines.slice(0, count).join("\n");
+    if (Buffer.byteLength(content, "utf8") <= opts.maxTextBytes &&
+        estimateTokens(content, extname(opts.displayPath)) <= opts.maxTokens) low = count;
+    else high = count - 1;
+  }
+  if (low === 0 || low === lines.length) return sliced;
+  return { ...sliced, content: lines.slice(0, low).join("\n"),
+    endLine: sliced.startLine + low - 1, numLines: low, isPartial: true };
+}
+
 async function readInitialBytes(
   filePath: string,
   maxBytes: number,
@@ -478,26 +503,80 @@ async function sliceTextFileByLineStream(
   filePath: string,
   offset: number,
   limit: number | undefined,
+  maxBytes = Number.POSITIVE_INFINITY,
+  countAll = false,
 ): Promise<SliceResult> {
   const startLine = Math.max(1, offset);
   const effectiveLimit = limit ?? DEFAULT_LINE_LIMIT;
   const selected: string[] = [];
   let totalLines = 0;
 
-  const input = createReadStream(filePath, { encoding: "utf8" });
-  const reader = createInterface({ input, crlfDelay: Infinity });
-  try {
-    for await (const line of reader) {
-      totalLines += 1;
-      if (totalLines >= startLine && selected.length < effectiveLimit) {
-        selected.push(line);
+  const input = createReadStream(filePath, { encoding: "utf8", highWaterMark: 64 * 1024 });
+  let countedBytes = 0;
+  let totalLinesIsLowerBound: true | undefined;
+  let selectedBytes = 0;
+  let windowFull = false;
+  let line = "";
+  let lineBytes = 0;
+  let hasLineContent = false;
+  let skipLF = false;
+  // Readline buffers an entire line even outside the requested window. Scan
+  // fixed-size chunks instead, retaining only complete lines that fit the cap.
+  // Keep this scanner in sync with the descriptor-bound read_text_window helper.
+  const append = (part: string): void => {
+    hasLineContent ||= part.length > 0;
+    if (totalLines + 1 < startLine || selected.length >= effectiveLimit || windowFull) return;
+    const bytes = Buffer.byteLength(part, "utf8");
+    if (selectedBytes + lineBytes + bytes + (selected.length > 0 ? 1 : 0) > maxBytes) {
+      if (!countAll || selected.length === 0) {
+        throw Object.assign(new Error(
+          `File slice exceeds the text-read limit of ${formatBytes(maxBytes)}. Use a smaller offset and limit window.`,
+        ), { code: "FILE_TOO_LARGE" });
       }
-      if (selected.length >= effectiveLimit) {
+      windowFull = true;
+      line = "";
+      lineBytes = 0;
+      return;
+    }
+    line += part;
+    lineBytes += bytes;
+  };
+  const finishLine = (): void => {
+    totalLines += 1;
+    if (totalLines >= startLine && selected.length < effectiveLimit && !windowFull) {
+      selectedBytes += lineBytes + (selected.length > 0 ? 1 : 0);
+      selected.push(line);
+    }
+    line = "";
+    lineBytes = 0;
+    hasLineContent = false;
+  };
+  try {
+    chunks: for await (const chunk of input) {
+      // Only scan beyond the exact requested window while the counting budget
+      // remains. Fetching another chunk proves the count is a lower bound.
+      if (countAll && countedBytes >= 1024 * 1024 &&
+          (selected.length >= effectiveLimit || windowFull)) {
+        totalLinesIsLowerBound = true;
         break;
       }
+      countedBytes += Buffer.byteLength(chunk, "utf8");
+      let start: number = skipLF && chunk.startsWith("\n") ? 1 : 0;
+      skipLF = false;
+      const breaks = /\r\n|\r|\n/g;
+      breaks.lastIndex = start;
+      let match: RegExpExecArray | null;
+      while ((match = breaks.exec(chunk)) !== null) {
+        append(chunk.slice(start, match.index));
+        finishLine();
+        start = match.index + match[0].length;
+        skipLF = start === chunk.length && match[0] === "\r";
+        if (!countAll && selected.length >= effectiveLimit) break chunks;
+      }
+      append(chunk.slice(start));
     }
+    if (hasLineContent) finishLine();
   } finally {
-    reader.close();
     input.destroy();
   }
 
@@ -513,6 +592,7 @@ async function sliceTextFileByLineStream(
     startLine,
     endLine,
     totalLines,
+    ...(totalLinesIsLowerBound ? { totalLinesIsLowerBound } : {}),
     numLines: selected.length,
     isPartial: true,
   };
@@ -656,6 +736,7 @@ async function readTextFile(
     readonly size: number;
     readonly mtimeMs: number;
   } | null = rawFileStats;
+  const rangeNote = readRangeNoteEnabled();
   const explicitWindow = opts.offset > 1 || opts.limit !== undefined;
   let boundFile: WorkspaceBoundReadFile | undefined;
   let boundWindow:
@@ -668,6 +749,7 @@ async function readTextFile(
           opts.offset,
           opts.limit ?? DEFAULT_LINE_LIMIT,
           opts.maxTextBytes,
+          rangeNote,
         );
       } catch (error) {
         if (error instanceof WorkspaceBoundReadFileTooLargeError) {
@@ -676,30 +758,38 @@ async function readTextFile(
               opts.maxTextBytes,
             )}. Use a smaller offset and limit window.`,
           );
-        }
-        throw error;
+        } else throw error;
       }
       fileStats = boundWindow.stats;
     } else {
       try {
         boundFile = await boundRead.readFile(opts.maxTextBytes);
       } catch (error) {
-        if (error instanceof WorkspaceBoundReadFileTooLargeError) {
+        if (error instanceof WorkspaceBoundReadFileTooLargeError && rangeNote) {
+          try {
+            boundWindow = await boundRead.readTextWindow(opts.offset, opts.limit ?? DEFAULT_LINE_LIMIT, opts.maxTextBytes, true);
+          } catch (windowError) {
+            if (!(windowError instanceof WorkspaceBoundReadFileTooLargeError)) throw windowError;
+            return errorResult(
+              `File slice exceeds the text-read limit of ${formatBytes(opts.maxTextBytes)}. Use a smaller offset and limit window.`,
+            );
+          }
+          fileStats = boundWindow.stats;
+        } else if (error instanceof WorkspaceBoundReadFileTooLargeError) {
           return errorResult(
             `File size ${formatBytes(error.size)} exceeds the text-read limit of ${formatBytes(
               opts.maxTextBytes,
             )}. Use offset and limit to read a slice, or a different tool for large binary blobs.`,
           );
-        }
-        throw error;
+        } else throw error;
       }
-      fileStats = boundFile.stats;
+      fileStats = boundFile?.stats ?? boundWindow?.stats ?? null;
     }
   }
   const authoritativeBytes =
     boundWindow?.stats.size ?? boundFile?.stats.size ?? fileStats?.size ?? 0;
   opts.readGuard?.();
-  if (!explicitWindow && authoritativeBytes > opts.maxTextBytes) {
+  if (!rangeNote && !explicitWindow && authoritativeBytes > opts.maxTextBytes) {
     return errorResult(
       `File size ${formatBytes(authoritativeBytes)} exceeds the text-read limit of ${formatBytes(
         opts.maxTextBytes,
@@ -708,7 +798,7 @@ async function readTextFile(
   }
   const shouldStreamWindow =
     boundRead === undefined &&
-    explicitWindow &&
+    (explicitWindow || rangeNote) &&
     authoritativeBytes > opts.maxTextBytes;
   const binarySample =
     boundWindow?.binarySample ??
@@ -726,15 +816,24 @@ async function readTextFile(
     shouldStreamWindow || boundWindow !== undefined
       ? undefined
       : binarySample.toString("utf-8");
-  const sliced =
+  const sliced = fitTextSlice(
     boundWindow ??
     (shouldStreamWindow
       ? await sliceTextFileByLineStream(
           resolvedPath.canonical,
           opts.offset,
           opts.limit,
+          opts.maxTextBytes,
+          rangeNote,
         )
-      : sliceLines(text ?? "", opts.offset, opts.limit));
+      : sliceLines(text ?? "", opts.offset, opts.limit)), opts);
+  // The header sample cannot vouch for the bounded window we actually return.
+  // Check all selected bytes before recording or exposing this as a text read.
+  if (isBinaryContent(Buffer.from(sliced.content, "utf8"), Infinity)) {
+    return errorResult(
+      "This tool cannot read binary files. The file contains non-text bytes. Use a different tool (e.g. a hex viewer or shell tooling) for binary file analysis.",
+    );
+  }
   const slicedBytes = Buffer.byteLength(sliced.content, "utf8");
   if (slicedBytes > opts.maxTextBytes) {
     return errorResult(
@@ -759,8 +858,9 @@ async function readTextFile(
   // auto-injected processed partial views; AgenC does not populate that
   // path here.
   opts.readGuard?.();
+  const observedContent = !sliced.isPartial && text !== undefined ? text : sliced.content;
   recordSessionRead(sessionId, resolvedPath.canonical, {
-    content: sliced.content,
+    content: observedContent,
     timestamp:
       fileStats !== null &&
       typeof fileStats.mtimeMs === "number" &&
@@ -786,7 +886,7 @@ async function readTextFile(
     });
   }
 
-  if (sliced.content.length === 0) {
+  if (sliced.content.length === 0 && (!rangeNote || sliced.numLines === 0 || sliced.totalLines === 0)) {
     if (sliced.totalLines === 0) {
       return {
         content:
@@ -812,11 +912,25 @@ async function readTextFile(
     };
   }
 
+  const snapshot = readDedupEnabled() ? getSessionReadSnapshot(sessionId, resolvedPath.canonical) : undefined;
+  const observedRange = snapshot?.viewKind === "partial"
+    ? [snapshot.readOffset, snapshot.readLimit ?? null] : [1, null];
   return {
-    content: formatNumbered(sliced.content, sliced.startLine, opts.sparseLineNumbers),
+    content: withRangeNote(sliced.content.length === 0 && sliced.numLines > 0
+      ? `${sliced.startLine}→`
+      : formatNumbered(sliced.content, sliced.startLine, opts.sparseLineNumbers), sliced),
     metadata: {
+      ...(rawFileStats !== null && snapshot?.content === observedContent &&
+          snapshot.timestamp === rawFileStats.mtimeMs ? {
+        readObservationKey: createHash("sha256").update(JSON.stringify([
+          resolvedPath.canonical, rawFileStats.dev, rawFileStats.ino, rawFileStats.size,
+          rawFileStats.mtimeMs, rawFileStats.ctimeMs, opts.offset, opts.limit ?? null,
+          observedRange, snapshot.content,
+        ])).digest("hex"),
+      } : {}),
       filePath: opts.displayPath,
       totalLines: sliced.totalLines,
+      ...(sliced.totalLinesIsLowerBound ? { totalLinesIsLowerBound: true } : {}),
       startLine: sliced.startLine,
       endLine: sliced.endLine,
       numLines: sliced.numLines,
@@ -1121,7 +1235,7 @@ async function readNotebookFile(
     };
   }
 
-  const numbered = formatNumbered(sliced.content, sliced.startLine, opts.sparseLineNumbers);
+  const numbered = withRangeNote(formatNumbered(sliced.content, sliced.startLine, opts.sparseLineNumbers), sliced);
   const selectedImages = rendered.ok.images.filter(
     (image) =>
       image.lineNumber >= sliced.startLine &&
@@ -1504,6 +1618,7 @@ interface FileReadInput extends ToolExecutionInjectedArgs {
   readonly limit?: unknown;
   readonly pages?: unknown;
   readonly dense_line_numbers?: unknown;
+  readonly extract_text?: unknown;
   readonly cwd?: unknown;
   readonly __agencSessionId?: unknown;
 }
@@ -1517,9 +1632,12 @@ export function createFileReadTool(config: FileReadToolConfig): Tool {
     config.maxNotebookBytes ?? DEFAULT_MAX_NOTEBOOK_BYTES;
   const sparseLineNumbers = config.lightMode === true || config.sparseLineNumbers === true;
 
-  return {
+  const extractionEnabled = config.deepseekExtraction === true;
+  const tool: Tool = {
     name: FILE_READ_TOOL_NAME,
-    description: fileReadDescription(sparseLineNumbers),
+    description: fileReadDescription(sparseLineNumbers) + (extractionEnabled
+      ? "\nFor Word, PowerPoint, scanned PDFs, or images needed as text, set extract_text=true to request an approved upload of the entire file to DeepSeek OCR (100 MiB, 1,000 pages). Excel needs local reading or conversion to PDF."
+      : ""),
     metadata: {
       family: "filesystem",
       source: "builtin",
@@ -1530,11 +1648,18 @@ export function createFileReadTool(config: FileReadToolConfig): Tool {
       deferred: false,
     },
     isReadOnly: true,
-    recoveryCategory: "idempotent",
+    recoveryCategory: extractionEnabled ? "side-effecting" : "idempotent",
     requiresApproval: false,
+    ...(extractionEnabled ? {
+      admissionEstimate: (args: Readonly<Record<string, unknown>>) => ({ maxInputTokens: 0, maxOutputTokens: 0,
+        maxCostUsd: args.extract_text === true ? deepSeekDocumentMaxCost() : 0 }),
+      observeTargets: (args: Readonly<Record<string, unknown>>) => args.extract_text === true && typeof args.file_path === "string"
+        ? [observeFileTarget(resolve(typeof args.cwd === "string" ? args.cwd : config.allowedPaths[0] ?? process.cwd(), args.file_path))] : [],
+    } : {}),
     inputSchema: {
       type: "object",
       properties: {
+        ...(extractionEnabled ? { extract_text: { type: "boolean", description: "Request approval to upload the entire file to DeepSeek OCR for text extraction. No page-range upload is supported." } } : {}),
         file_path: {
           type: "string",
           description: FILE_TOOL_PATH_SCHEMA,
@@ -1544,23 +1669,21 @@ export function createFileReadTool(config: FileReadToolConfig): Tool {
             { type: "number" },
             { type: "string", pattern: "^[1-9]\\d*$" },
           ],
-          description:
-            "Optional. Line number to start from (1-indexed). Numeric strings are accepted.",
+          description: "Line to start from, 1-based.",
         },
         limit: {
           anyOf: [
             { type: "number" },
             { type: "string", pattern: "^[1-9]\\d*$" },
           ],
-          description:
-            "Optional. Max number of lines to return. Numeric strings are accepted.",
+          description: "Number of lines to read.",
         },
         ...(config.lightMode === true ? { dense_line_numbers: {
           type: "boolean", description: "Number every line in this read instead of sparse numbering.",
         } } : {}),
         pages: {
           type: "string",
-          description: "Optional. Page range for PDF files (e.g. '1-5').",
+          description: "PDF page range, e.g. '1-5'.",
         },
       },
       required: ["file_path"],
@@ -1575,6 +1698,7 @@ export function createFileReadTool(config: FileReadToolConfig): Tool {
           message: "file_path must be a non-empty string",
         };
       }
+      if (args.extract_text === true && !extractionEnabled) return { behavior: "deny", message: "DeepSeek file extraction is disabled.", decisionReason: { type: "other", reason: "file extraction disabled" } };
       const cwd =
         typeof args.cwd === "string" && args.cwd.length > 0
           ? args.cwd
@@ -1593,8 +1717,18 @@ export function createFileReadTool(config: FileReadToolConfig): Tool {
         // perform anyway, and a print-mode run (which auto-denies requests)
         // could not read the plan file it was told to keep (#2131).
         planFileAuthority: sessionPlanFileAuthority(context.session),
+        // Memory files are the session's own memory directories, the ones
+        // its memory prompt names.
+        durableMemory: sessionDurableMemoryDirectoriesOf(context.session, cwd),
       });
-      if (decision.behavior !== "allow") return decision;
+      if (decision.behavior !== "allow") {
+        if (args.extract_text === true && decision.behavior === "ask") return {
+          ...decision,
+          message: `${decision.message} This also uploads the entire file to DeepSeek OCR ($0.000225 per page, at most 100 MiB and 1,000 pages).`,
+          decisionReason: { type: "safetyCheck", reason: "local file upload to DeepSeek", classifierApprovable: false },
+        };
+        return decision;
+      }
 
       const currentInput =
         decision.updatedInput &&
@@ -1605,6 +1739,13 @@ export function createFileReadTool(config: FileReadToolConfig): Tool {
       const absolutePath = isAbsolute(filePath)
         ? filePath
         : resolve(cwd, filePath);
+      if (args.extract_text === true) return {
+        behavior: "ask",
+        message: `Upload the entire file ${filePath} to DeepSeek OCR for text extraction? Limit: 100 MiB and 1,000 pages. $0.000225 per page; recognition can finish and be billed after cancellation.`,
+        updatedInput: withSignedAllowedRoots(currentInput, [dirname(absolutePath)]),
+        // A blanket FileRead read grant must not silently become an upload grant.
+        decisionReason: { type: "safetyCheck", reason: "local file upload to DeepSeek", classifierApprovable: false },
+      };
       return {
         ...decision,
         updatedInput: withSignedAllowedRoots(currentInput, [
@@ -1614,6 +1755,7 @@ export function createFileReadTool(config: FileReadToolConfig): Tool {
     },
     async execute(rawArgs: Record<string, unknown>): Promise<ToolResult> {
       const args = rawArgs as FileReadInput;
+      if (args.extract_text === true && !extractionEnabled) return errorResult("DeepSeek file extraction is disabled. No file was uploaded.");
       const filePath = typeof args.file_path === "string" ? args.file_path : "";
       if (filePath.trim().length === 0) {
         return errorResult("file_path must be a non-empty string");
@@ -1633,9 +1775,9 @@ export function createFileReadTool(config: FileReadToolConfig): Tool {
       // Pre-flight: any other binary extension is rejected *before* we
       // even resolve the path, so the model gets an actionable error
       // identical to AgenC's `errorCode: 4` branch.
-      if (!isImage && !isPdf && hasBinaryExtension(filePath)) {
+      if (args.extract_text !== true && !isImage && !isPdf && hasBinaryExtension(filePath)) {
         return errorResult(
-          `This tool cannot read binary files. The file appears to be a binary ${ext} file. Use a different tool for binary file analysis.`,
+          `This tool cannot read binary files. The file appears to be a binary ${ext} file. Use a different tool for binary file analysis.${extractionEnabled && DEEPSEEK_DOCUMENT_EXTENSIONS.has(ext) ? " Or request extract_text=true for an approved DeepSeek OCR upload." : ""}`,
         );
       }
 
@@ -1666,6 +1808,14 @@ export function createFileReadTool(config: FileReadToolConfig): Tool {
 
       try {
         readGuard();
+        if (args.extract_text === true) {
+          if (guardedRead) return errorResult("External file extraction is unavailable under delegated read authority.");
+          if (isPdf && (await getPDFPageCount(resolved.canonical, rawArgs) ?? 0) > 1000) {
+            return errorResult("DeepSeek OCR accepts at most 1,000 pages. No file was uploaded.");
+          }
+          return await readFileThroughDeepSeek({ absolute: resolved.absolute, canonical: resolved.canonical, args: rawArgs,
+            getSession: config.getSession ?? (() => null), maxTextBytes, maxTokens, offset, limit, readGuard });
+        }
         if (guardedRead && isPdf) {
           return errorResult(
             "PDF extraction is unavailable under delegated read authority because the external PDF helper cannot use a held file descriptor portably.",
@@ -1760,6 +1910,7 @@ export function createFileReadTool(config: FileReadToolConfig): Tool {
       }
     },
   };
+  return extractionEnabled ? tool : sideEffectFreeTool(tool);
 }
 
 /**

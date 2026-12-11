@@ -555,8 +555,14 @@ describe("Linux sandbox launcher", () => {
   it("maps restricted filesystem policy to writable, readonly, and masked bwrap mounts", () => {
     const root = withTempDir("agenc-linux-launcher-fs-");
     // Own the repository metadata fixture; an ambient ancestor repository
-    // must not decide whether this root has a protected .git path.
-    fs.mkdirSync(path.join(root, ".git"));
+    // must not decide whether this root has a protected .git path. A real
+    // `.git` directory is narrowed: its inert data (refs, objects, ...) is
+    // writable while hooks/config/info/objects-info stay read-only.
+    fs.mkdirSync(path.join(root, ".git", "hooks"), { recursive: true });
+    fs.mkdirSync(path.join(root, ".git", "refs", "heads"), { recursive: true });
+    fs.mkdirSync(path.join(root, ".git", "objects", "info"), { recursive: true });
+    fs.writeFileSync(path.join(root, ".git", "config"), "[core]\n");
+    fs.writeFileSync(path.join(root, ".git", "HEAD"), "ref: refs/heads/main\n");
     const secret = path.join(root, "token.secret");
     const otherSecret = path.join(root, "other.token");
     fs.writeFileSync(secret, "sensitive");
@@ -587,8 +593,75 @@ describe("Linux sandbox launcher", () => {
     expect(args).toContain("--ro-bind");
     expect(args).toContain(secret);
     expect(args).toContain(otherSecret);
-    expect(args).toContain(path.join(root, ".git"));
+    // The whole workspace (including .git) is writable-bound (sliceAfter above
+    // shows the effective `--bind root root`); only the git
+    // execution/redirection surface is read-only, not all of .git.
+    expect(bindModeForDestination(args, path.join(root, ".git", "hooks"))).toBe("--ro-bind");
+    expect(bindModeForDestination(args, path.join(root, ".git", "config"))).toBe("--ro-bind");
+    expect(bindModeForDestination(args, path.join(root, ".git", "objects", "info"))).toBe("--ro-bind");
+    // .git itself and its inert data areas are not read-only mounts; .git is
+    // a writable self-bind anchor so it cannot be renamed and replaced.
+    expect(bindModeForDestination(args, path.join(root, ".git"))).toBe("--bind");
+    expect(bindModeForDestination(args, path.join(root, ".git", "refs"))).toBeUndefined();
     expect(args).toContain("--unshare-net");
+  });
+
+  it("narrows a real .git to a writable repository whose code/pointer surface stays read-only", () => {
+    const root = withTempDir("agenc-linux-git-narrow-");
+    // Populated like a freshly committed repository.
+    fs.mkdirSync(path.join(root, ".git", "hooks"), { recursive: true });
+    fs.mkdirSync(path.join(root, ".git", "refs", "heads"), { recursive: true });
+    fs.mkdirSync(path.join(root, ".git", "logs"), { recursive: true });
+    fs.mkdirSync(path.join(root, ".git", "objects", "info"), { recursive: true });
+    fs.mkdirSync(path.join(root, ".git", "info"), { recursive: true });
+    fs.mkdirSync(path.join(root, ".git", "branches"), { recursive: true });
+    fs.writeFileSync(path.join(root, ".git", "config"), "[core]\n");
+    fs.writeFileSync(path.join(root, ".git", "HEAD"), "ref: refs/heads/main\n");
+    const policy = restrictedFileSystemPolicy([
+      { path: { kind: "path", path: root }, access: "write" },
+    ]);
+    const plan = createBwrapCommandArgs(["/bin/true"], policy, root, root, {
+      mountProc: false,
+      networkMode: "isolated",
+      sessionTempRoot: TEST_SESSION_TEMP_ROOT,
+    });
+    const args = plan.args;
+
+    // Existing execution/redirection paths are read-only bound.
+    for (const name of ["hooks", "config", "info", "branches"]) {
+      expect(bindModeForDestination(args, path.join(root, ".git", name))).toBe("--ro-bind");
+    }
+    expect(bindModeForDestination(args, path.join(root, ".git", "objects", "info"))).toBe("--ro-bind");
+    // Missing execution/redirection paths inside the narrowed .git are watched
+    // by the created-path monitor (detect, remove, fail), never placeholdered -
+    // a mount point at a missing path inside the host-bind-mounted .git would
+    // make bubblewrap create that entry on the real host .git. So nothing is
+    // bound or mounted at them, and the repository is left untouched.
+    for (const name of ["config.worktree", "modules", "worktrees", "remotes", "commondir"]) {
+      const target = path.join(root, ".git", name);
+      expect(plan.protectedCreateTargets).toContain(target);
+      expect(bindModeForDestination(args, target)).toBeUndefined();
+      expect(args.some((v, idx) => v === "--tmpfs" && args[idx + 1] === target)).toBe(false);
+      expect(args.some((v, idx) => v === "--ro-bind" && args[idx + 2] === target)).toBe(false);
+    }
+    // .git and its inert data areas are not read-only.
+    for (const name of ["refs", "logs", "HEAD"]) {
+      expect(bindModeForDestination(args, path.join(root, ".git", name))).toBeUndefined();
+    }
+    // The writable parents of read-only carve-outs (.git, .git/objects) are
+    // self-bound before those carve-outs: a mountpoint cannot be renamed, so a
+    // command cannot move .git (or objects) aside and recreate it with its own
+    // config, hooks or alternates outside the read-only mounts.
+    const mountIndex = (mode: string, destination: string) =>
+      args.findIndex((value, idx) => value === mode && args[idx + 1] === destination && args[idx + 2] === destination);
+    const gitAnchor = mountIndex("--bind", path.join(root, ".git"));
+    const objectsAnchor = mountIndex("--bind", path.join(root, ".git", "objects"));
+    expect(gitAnchor).toBeGreaterThan(mountIndex("--bind", root));
+    expect(objectsAnchor).toBeGreaterThan(gitAnchor);
+    for (const name of ["hooks", "config", "info", "branches"]) {
+      expect(mountIndex("--ro-bind", path.join(root, ".git", name))).toBeGreaterThan(gitAnchor);
+    }
+    expect(mountIndex("--ro-bind", path.join(root, ".git", "objects", "info"))).toBeGreaterThan(objectsAnchor);
   });
 
   it("scaffolds narrow aliases before host mounts without binding their parents", () => {
@@ -987,6 +1060,50 @@ describe("Linux sandbox launcher", () => {
     expect(fs.existsSync(protectedTarget)).toBe(false);
   });
 
+  it.each([
+    { rel: ".git/commondir", removed: ".git/commondir" },
+    { rel: ".git/hooks/pre-commit", removed: ".git/hooks" },
+  ])("removes and fails a launch that creates a missing narrowed .git carve-out: $rel", async ({ rel, removed }) => {
+    // A narrowed .git (real directory) whose execution/redirection surface is
+    // kept read-only. For a carve-out that does not exist yet (here the repo
+    // has no hooks/ or commondir), a command the write-policy classifier cannot
+    // parse (a compiled helper, python) could try to create it; the
+    // created-path monitor must remove it and fail the launch, never leaving it
+    // on the host for a later git to follow. Existing carve-outs are instead
+    // read-only bound by the real sandbox (covered elsewhere).
+    const workspace = withTempDir("agenc-linux-launcher-narrow-create-");
+    fs.mkdirSync(path.join(workspace, ".git"), { recursive: true });
+    fs.writeFileSync(path.join(workspace, ".git", "config"), "[core]\n");
+    fs.writeFileSync(path.join(workspace, ".git", "HEAD"), "ref: refs/heads/main\n");
+    fs.mkdirSync(path.join(workspace, ".git", "objects"), { recursive: true });
+    const bin = path.join(workspace, "bin"); fs.mkdirSync(bin);
+    const fakeBwrap = path.join(bin, "bwrap");
+    const createTarget = path.join(workspace, rel);
+    writeExecutable(
+      fakeBwrap,
+      [
+        "#!/usr/bin/env node",
+        "const fs = require('node:fs');",
+        "const path = require('node:path');",
+        "const t = process.env.AGENC_PROTECTED_TARGET;",
+        "fs.mkdirSync(path.dirname(t), { recursive: true });",
+        "fs.writeFileSync(t, 'x');",
+        "process.exit(0);",
+      ].join("\n") + "\n",
+    );
+    const exitCode = await runLinuxSandboxMain([
+      "--sandbox-policy-cwd", workspace, "--command-cwd", workspace,
+      "--permission-profile", JSON.stringify(workspaceWriteProfile(workspace, "disabled")),
+      "--session-temp-root", bin, "--", "/bin/true",
+    ], {
+      env: { ...process.env, AGENC_PROTECTED_TARGET: createTarget },
+      selfCommand: [process.execPath, path.join(workspace, "inner.js")],
+      preferredLauncher: () => ({ program: fakeBwrap, supportsArgv0: false }),
+    });
+    expect(exitCode).toBe(1);
+    expect(fs.existsSync(path.join(workspace, removed))).toBe(false);
+  });
+
   it("expands unreadable absolute globs from their static root", () => {
     const workspace = withTempDir("agenc-linux-launcher-glob-work-");
     const external = withTempDir("agenc-linux-launcher-glob-external-");
@@ -1171,6 +1288,25 @@ describe("Linux sandbox launcher", () => {
       supportsArgv0: true,
       supportsBindFd: false,
     });
+  });
+
+  it("reads both bubblewrap help capabilities in one process with the session environment", () => {
+    const root = withTempDir("agenc-linux-launcher-help-once-");
+    const cwd = path.join(root, "workspace");
+    fs.mkdirSync(cwd);
+    const trusted = path.join(root, "bin");
+    fs.mkdirSync(trusted);
+    const calls = path.join(root, "calls");
+    writeExecutable(path.join(trusted, "bwrap"), [
+      "#!/bin/sh",
+      'printf "help\\n" >> "$AGENC_HELP_CALLS"',
+      'printf "%s" "--argv0 --ro-bind-fd"',
+    ].join("\n") + "\n");
+    expect(preferredBubblewrapLauncher({
+      searchPath: trusted, cwd, trustedDirectories: [trusted],
+      env: { ...process.env, AGENC_HELP_CALLS: calls },
+    })).toMatchObject({ supportsArgv0: true, supportsBindFd: true });
+    expect(fs.readFileSync(calls, "utf8")).toBe("help\n");
   });
 
   it("does not recover a missing session PATH from the launcher process", () => {

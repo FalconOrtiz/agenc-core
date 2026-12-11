@@ -204,14 +204,14 @@ function dontAskRejectMessage(toolName: string): string {
 }
 
 function autoRejectMessage(toolName: string): string {
-  return `Permission to use ${toolName} was denied — permission prompts are not available in this context.`;
+  return `Permission to use ${toolName} was denied: permission prompts are not available in this context.`;
 }
 
 function buildClassifierUnavailableMessage(
   toolName: string,
   model: string,
 ): string {
-  return `Auto-mode classifier (${model}) is unavailable — ${toolName} requires manual approval.`;
+  return `Auto-mode classifier (${model}) is unavailable: ${toolName} requires manual approval.`;
 }
 
 function buildYoloRejectionMessage(reason: string): string {
@@ -338,6 +338,31 @@ export async function checkRuleBasedPermissions(
     });
   }
 
+  // 1c (run below, or first for 1b). Tool implementation check.
+  const checkTool = async (): Promise<PermissionResult> => {
+    if (typeof tool.checkPermissions !== "function") {
+      return {
+        behavior: "passthrough" as const,
+        message: createPermissionRequestMessage(tool.name),
+      };
+    }
+    try {
+      const maybe = tool.checkPermissions(input, context);
+      return maybe && typeof (maybe as Promise<PermissionResult>).then === "function"
+        ? await (maybe as Promise<PermissionResult>)
+        : (maybe as PermissionResult);
+    } catch (e) {
+      if (isAbortError(e)) throw e;
+      // Any other throw → fall back to passthrough. AgenC logs
+      // these; we surface them via the context's onDecision hook for
+      // now. No crash: permission failures are always recoverable.
+      return {
+        behavior: "passthrough" as const,
+        message: createPermissionRequestMessage(tool.name),
+      };
+    }
+  };
+
   // 1b. Whole-tool ask rule. Bash sandbox fallthrough: when sandboxing
   // is enabled and the Bash input would run inside the sandbox, skip
   // the ask short-circuit so tool.checkPermissions can auto-allow.
@@ -354,6 +379,15 @@ export async function checkRuleBasedPermissions(
       context.shouldUseSandbox(input) === true;
 
     if (!canSandboxAutoAllow) {
+      // The rule asks about every call, but never in place of a stricter
+      // answer from the tool's own check: a deny it reaches (a FileRead deny
+      // on a file the tool reads) stands, and so does a safety-check ask,
+      // whose reason makes a person answer each such call.
+      const checked = await checkTool();
+      if (checked.behavior === "deny") return checked as PermissionDenyDecision;
+      if (checked.behavior === "ask" && checked.decisionReason?.type === "safetyCheck") {
+        return checked as PermissionAskDecision;
+      }
       return Object.freeze({
         behavior: "ask" as const,
         message: createPermissionRequestMessage(tool.name),
@@ -364,28 +398,7 @@ export async function checkRuleBasedPermissions(
   }
 
   // 1c. Tool implementation check.
-  let toolResult: PermissionResult = {
-    behavior: "passthrough" as const,
-    message: createPermissionRequestMessage(tool.name),
-  };
-  if (typeof tool.checkPermissions === "function") {
-    try {
-      const maybe = tool.checkPermissions(input, context);
-      toolResult =
-        maybe && typeof (maybe as Promise<PermissionResult>).then === "function"
-          ? await (maybe as Promise<PermissionResult>)
-          : (maybe as PermissionResult);
-    } catch (e) {
-      if (isAbortError(e)) throw e;
-      // Any other throw → fall back to passthrough. AgenC logs
-      // these; we surface them via the context's onDecision hook for
-      // now. No crash: permission failures are always recoverable.
-      toolResult = {
-        behavior: "passthrough" as const,
-        message: createPermissionRequestMessage(tool.name),
-      };
-    }
-  }
+  const toolResult: PermissionResult = await checkTool();
 
   // 1d. Tool implementation explicit deny.
   if (toolResult.behavior === "deny") {
@@ -1144,10 +1157,15 @@ async function runAutoClassifierPipeline(
     ? context.toolPermissionContext(appState)
     : appState.toolPermissionContext;
 
-  // 5.1 — non-classifier-approvable safetyCheck: immune to auto.
+  // Explicit content asks are user review boundaries, even for allowlisted
+  // reads and writes a classifier would approve. Modes cannot waive them.
+  // Non-classifier-approvable safety checks have the same requirement.
   if (
-    askResult.decisionReason?.type === "safetyCheck" &&
-    askResult.decisionReason.classifierApprovable === false
+    (askResult.decisionReason?.type === "rule" &&
+      askResult.decisionReason.rule.ruleBehavior === "ask" &&
+      askResult.decisionReason.rule.ruleValue.ruleContent !== undefined) ||
+    (askResult.decisionReason?.type === "safetyCheck" &&
+      askResult.decisionReason.classifierApprovable === false)
   ) {
     if (toolCtx.shouldAvoidPermissionPrompts === true) {
       return {
@@ -1156,7 +1174,7 @@ async function runAutoClassifierPipeline(
         decisionReason: {
           type: "asyncAgent" as const,
           reason:
-            "Safety check requires interactive approval and permission prompts are not available in this context",
+            "Permission check requires interactive approval and permission prompts are not available in this context",
         },
       };
     }
@@ -1261,7 +1279,7 @@ function handleClassifierResult(
         decisionReason: {
           type: "other" as const,
           reason:
-            "Auto mode classifier transcript exceeded context window — falling back to manual approval",
+            "Auto mode classifier transcript exceeded context window: falling back to manual approval",
         },
         suggestions: askResult.suggestions,
         blockedPath: askResult.blockedPath,

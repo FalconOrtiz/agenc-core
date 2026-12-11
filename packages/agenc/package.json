@@ -1,7 +1,22 @@
 {
   "name": "@tetsuo-ai/agenc",
-  "version": "0.19.5",
-  "description": "Public AgenC CLI launcher package",
+  "version": "0.19.38",
+  "description": "Open source AI coding agent for your terminal. Works with any model provider, including local models.",
+  "keywords": [
+    "ai",
+    "coding-agent",
+    "ai-coding-assistant",
+    "agent",
+    "cli",
+    "terminal",
+    "llm",
+    "deepseek",
+    "ollama",
+    "openai",
+    "anthropic",
+    "grok",
+    "gemini"
+  ],
   "license": "MIT",
   "type": "module",
   "repository": {
@@ -9,7 +24,7 @@
     "url": "git+https://github.com/tetsuo-ai/agenc-core.git",
     "directory": "packages/agenc"
   },
-  "homepage": "https://github.com/tetsuo-ai/agenc-core#readme",
+  "homepage": "https://get.agenc.ag",
   "bugs": {
     "url": "https://github.com/tetsuo-ai/agenc-core/issues"
   },
@@ -29,6 +44,10 @@
     "lib/runtime-archive.mjs",
     "lib/runtime-compatibility.mjs",
     "lib/runtime-manager.mjs",
+    "lib/runtime-maintenance.d.mts",
+    "lib/runtime-maintenance.mjs",
+    "lib/stable-node.d.mts",
+    "lib/stable-node.mjs",
     "lib/runtime-release-contract.d.mts",
     "lib/runtime-release-contract.mjs",
     "lib/sqlite-lock.d.mts",

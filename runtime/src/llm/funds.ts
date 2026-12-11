@@ -40,14 +40,24 @@ function nestedText(value: unknown): string {
     .filter((part): part is string => typeof part === "string").join(" ");
 }
 
+/**
+ * The Gemini API answers HTTP 402 only when the billing account's Prepay
+ * credit balance is used up; every key on it fails until credits are added
+ * (ai.google.dev/gemini-api/docs/generate-content/api-errors, /docs/billing).
+ */
+const GEMINI_PREPAY_EXHAUSTED_MESSAGE =
+  "Gemini says the Prepay credit balance is used up. Add credits to the billing account or turn on auto-reload, then try again.";
+
 /** Billing messages never include provider response text. */
 export function providerFundsMessage(providerName: string, error: unknown): string | undefined {
   let current: unknown = error;
   let hasCreditEvidence = false;
+  const isGemini = providerName.toLowerCase() === "gemini";
   for (let depth = 0; depth < 5; depth += 1) {
     const item = record(current);
     if (item === undefined) break;
     const status = item.status ?? item.statusCode;
+    if (isGemini && status === 402) return GEMINI_PREPAY_EXHAUSTED_MESSAGE;
     const code = nestedCode(item) ?? nestedCode(item.body);
     const message = `${nestedText(item)} ${nestedText(item.body)}`;
     if (((status === 402 || status === 403) && EXHAUSTED_CREDITS_RE.test(message)) ||
@@ -84,6 +94,20 @@ function geminiLongQuota(value: unknown): boolean {
   });
 }
 
+/**
+ * QwenCloud Token Plan answers an exhausted plan quota with HTTP 429
+ * insufficient_quota ("Your token-plan quota has been exhausted."). Calls stay
+ * blocked until the monthly reset, a quota pack or a plan change, so this is a
+ * funds refusal. Ordinary throttling (429 "Requests rate limit exceeded")
+ * stays retryable. A streamed request may carry the body as one SSE frame, so
+ * the documented sentence counts as evidence too.
+ * https://www.alibabacloud.com/help/en/model-studio/token-plan-faq
+ */
+export function isQwenTokenPlanQuotaRefusal(status: unknown, code: string | undefined, message: string): boolean {
+  return status === 429 &&
+    (code === "insufficient_quota" || /token-plan quota has been exhausted/i.test(message));
+}
+
 export function isProviderFundsFailure(providerName: string, error: unknown): boolean {
   const provider = providerName.toLowerCase();
   let current: unknown = error;
@@ -103,14 +127,27 @@ function isFundsFailureNode(provider: string, item: Record<string, unknown>): bo
   const status = item.status ?? item.statusCode;
   const code = nestedCode(item) ?? nestedCode(item.body);
   const message = `${nestedText(item)} ${nestedText(item.body)}`.toLowerCase();
+  // Moonshot uses 429 for a suspended, unfunded account as well as ordinary
+  // throttling. Require billing evidence so token/rate quotas remain retryable.
+  if (provider === "kimi" && status === 429 &&
+    code === "exceeded_current_quota_error" && /insufficient balance/.test(message)) return true;
+  // Qwen PAYG authenticates this account but refuses inference until paid
+  // access is enabled. Keep ordinary 403 permissions and 429 throttling out.
+  if (provider === "qwen" && status === 403 && code === "AllocationQuota.FreeTierOnly") return true;
+  if (provider === "qwen-token-plan" && isQwenTokenPlanQuotaRefusal(status, code, message)) return true;
   if ((status === 402 || status === 403) &&
     (EXHAUSTED_CREDITS_RE.test(message) ||
       ["insufficient_quota", "insufficient_credits", "credit_balance_exhausted"].includes(code ?? ""))) return true;
   if (status === 402 && (code === "insufficient_credits" || code === "credits_unavailable")) return true;
   // Meta Model API: 402 is a billing failure (balance or payment method).
   // https://dev.meta.ai/docs/error-handling
+  // abliteration.ai: 402 means insufficient credits.
+  // https://docs.abliteration.ai/api/errors
+  // Gemini API: 402 means the Prepay credit balance is depleted.
+  // https://ai.google.dev/gemini-api/docs/generate-content/api-errors
   if ((provider === "deepseek" || provider === "openrouter" || provider === "agenc" ||
-    provider === "meta") && status === 402) return true;
+    provider === "meta" || provider === "abliteration" || provider === "gemini") &&
+    status === 402) return true;
   if (provider === "openai" || provider === "codex" || provider === "chatgpt") {
     if (["insufficient_quota", "credit_balance_exhausted", "organization_usage_limit_exceeded",
       "organization_spend_limit_exceeded", "project_spend_limit_exceeded",

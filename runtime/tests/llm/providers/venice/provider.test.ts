@@ -12,7 +12,7 @@ import { StaticModelsManager } from "../../../../src/llm/models-manager.js";
 import { collectProviderAvailability } from "../../../../src/llm/discovery/provider-discovery.js";
 import { veniceFetch } from "../../../../src/llm/providers/venice/transport.js";
 import { ModelRegistry } from "../../../../src/llm/model-registry.js";
-import { parseVeniceModels, veniceDefaultModel, VENICE_MODELS } from "../../../../src/llm/registry/venice-models.js";
+import { parseVeniceModels, veniceDefaultModel, VENICE_MODELS, VENICE_TOOL_CALLS_NOT_DELIVERED } from "../../../../src/llm/registry/venice-models.js";
 import { AGENC_DAEMON_CLIENT_ENV_KEYS } from "../../../../src/app-server/protocol/index.js";
 import { snapshotProviderEnvironment } from "../../../../src/llm/provider-environment.js";
 import { redactDurableSecrets } from "../../../../src/session/provider-replay-redaction.js";
@@ -43,7 +43,8 @@ async function fakeServer(status = 200, payload = fixture) {
       return;
     }
     if (status !== 200) {
-      res.writeHead(status, { "content-type": "application/json", "x-ratelimit-reset-requests": String(Math.floor(Date.now() / 1000) + 2) });
+      // Venice's live 429 (2026-10-22): reset headers are epoch milliseconds, no Retry-After.
+      res.writeHead(status, { "content-type": "application/json", "x-ratelimit-remaining-requests": "0", "x-ratelimit-reset-requests": String(Date.now() + 2_000), "x-ratelimit-remaining-tokens": "1996448", "x-ratelimit-reset-tokens": String(Date.now() + 2_000) });
       res.end(JSON.stringify({ error: status === 401 ? `Authentication failed: ${key}` : `Rate limit exceeded: ${key}` }));
       return;
     }
@@ -70,13 +71,27 @@ async function fakeServer(status = 200, payload = fixture) {
 }
 
 describe("Venice built-in provider", () => {
-  test("rate-limit reset headers preserve their documented units and standard precedence", async () => {
-    vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+  test("rate-limit reset headers become a short Retry-After for the used-up window", async () => {
+    // Headers of a live Venice 429 captured 2026-10-22: both resets are epoch milliseconds.
+    const nowMs = 1_792_657_891_047;
+    vi.spyOn(Date, "now").mockReturnValue(nowMs);
+    const live = {
+      "x-ratelimit-limit-requests": "100", "x-ratelimit-remaining-requests": "0", "x-ratelimit-reset-requests": "1792657951032",
+      "x-ratelimit-limit-tokens": "2000000", "x-ratelimit-remaining-tokens": "1996448", "x-ratelimit-reset-tokens": "1792657951035",
+    };
+    const nowS = Math.floor(nowMs / 1000);
     for (const [headers, expected] of [
-      [{ "x-ratelimit-reset-requests": "1007", "x-ratelimit-reset-tokens": "12" }, "12"],
-      [{ "x-ratelimit-reset-requests": "1007" }, "7"],
-      [{ "x-ratelimit-reset-requests": "1007", "retry-after": "3" }, "3"],
+      [live, "60"],
+      // Only the token window is used up: its reset decides.
+      [{ ...live, "x-ratelimit-remaining-requests": "57", "x-ratelimit-remaining-tokens": "0", "x-ratelimit-reset-tokens": String(nowMs + 12_000) }, "12"],
+      // No window reported as used up (an overloaded model): wait for the later reset.
+      [{ ...live, "x-ratelimit-remaining-requests": "57" }, "60"],
+      // Seconds-precision timestamps and plain delays are read too.
+      [{ "x-ratelimit-remaining-requests": "0", "x-ratelimit-reset-requests": String(nowS + 7) }, "7"],
+      [{ "x-ratelimit-remaining-tokens": "0", "x-ratelimit-reset-tokens": "12" }, "12"],
+      [{ ...live, "retry-after": "3" }, "3"],
       [{ "x-ratelimit-reset-requests": "invalid" }, null],
+      [{ "x-ratelimit-remaining-requests": "0", "x-ratelimit-reset-requests": String(nowMs - 5_000) }, null],
     ] as const) {
       const fetchImpl = veniceFetch(async () => new Response('{"error":"limited"}', { status: 429, headers }), key);
       expect((await fetchImpl("http://127.0.0.1/api/v1/chat/completions")).headers.get("retry-after")).toBe(expected);
@@ -104,6 +119,27 @@ describe("Venice built-in provider", () => {
     expect(entry.capabilities).toMatchObject({ supportsExtendedThinking: true, supportsToolUse: true });
   });
 
+  test("prices every listed model from model_spec.pricing, including the long-context tier", () => {
+    const models = new Map(parseVeniceModels(fixture).map(model => [model.model, model]));
+    // Every tool-capable model in the 2026-10-15 list publishes a price.
+    expect([...models.values()].every(model => model.cost !== undefined)).toBe(true);
+    expect(models.get("deepseek-v4-flash")?.cost).toEqual({
+      inputUsdPer1K: 0.138 / 1000, outputUsdPer1K: 0.275 / 1000,
+      cachedInputUsdPer1K: 0.028 / 1000, cachedInputIncludedInInputTokens: true,
+    });
+    expect(models.get("qwen3-5-397b-a17b")?.cost).toEqual({ inputUsdPer1K: 0.75 / 1000, outputUsdPer1K: 4.5 / 1000 });
+    // `extended` is the rate above context_token_threshold input tokens.
+    expect(models.get("grok-4-5")?.cost?.longContext).toEqual({
+      aboveInputTokens: 200_000,
+      rates: { inputUsdPer1K: 4.53 / 1000, outputUsdPer1K: 13.6 / 1000, cachedInputUsdPer1K: 0.68 / 1000, cachedInputIncludedInInputTokens: true },
+    });
+    // No prompt caching is requested from Venice, so no cache write is priced.
+    expect(models.get("claude-opus-5-5")?.cost).toEqual({
+      inputUsdPer1K: 4 / 1000, outputUsdPer1K: 20 / 1000,
+      cachedInputUsdPer1K: 0.2 / 1000, cachedInputIncludedInInputTokens: true,
+    });
+  });
+
   test("discovers the default trait instead of pinning the current model", async () => {
     const changed = structuredClone(fixture);
     for (const model of changed.data) model.model_spec.traits = [];
@@ -126,9 +162,10 @@ describe("Venice built-in provider", () => {
       for (const explicit of [false, true]) {
         for (const repeatProviderInEnv of [false, true]) {
         writeFileSync(join(home, "config.toml"), 'config_version = 2\nmodel_provider = "venice"\n' + (explicit ? 'model = "zai-org-glm-5-2"\n' : '') + `[providers.venice]\nbase_url = "${baseURL}"\n`);
-        const store = new ConfigStore({ home, cwd: home, env: { AGENC_HOME: home, ...(repeatProviderInEnv ? { AGENC_PROVIDER: "venice" } : {}) } });
+        const env = { AGENC_HOME: home, ...(repeatProviderInEnv ? { AGENC_PROVIDER: "venice" } : {}) };
+        const store = new ConfigStore({ home, cwd: home, env });
         await store.reload();
-        const startup = resolveCanonicalStartupSelection({ config: store.current() });
+        const startup = resolveCanonicalStartupSelection({ config: store.current(), env });
         const selected = await resolveDiscoveredStartupDefault(startup, store.modelSelectionSource(), { fetchImpl: fetch, env: { VENICE_API_KEY: key } });
         expect(selected.model).toBe(explicit ? "zai-org-glm-5-2" : target.id);
         }
@@ -143,6 +180,14 @@ describe("Venice built-in provider", () => {
     const { baseURL, requests } = await fakeServer();
     const provider = createProvider(providerName, { apiKey: key, baseURL, model: unsupported.id, extra: { fetchImpl: fetch, maxRetries: 0 } });
     await expect(provider.chat([{ role: "user", content: "hello" }])).rejects.toThrow("supports function calling");
+    expect(requests.every(request => request.path.endsWith("/models"))).toBe(true);
+  });
+
+  test("names a mistyped model before inference, now that selection accepts any Venice ID", async () => {
+    const { baseURL, requests } = await fakeServer();
+    const provider = createProvider(providerName, { apiKey: key, baseURL, model: "deepseek-v4-flsh", extra: { fetchImpl: fetch, maxRetries: 0 } });
+    await expect(provider.chat([{ role: "user", content: "hello" }]))
+      .rejects.toThrow("deepseek-v4-flsh is not an online Venice text model that supports function calling.");
     expect(requests.every(request => request.path.endsWith("/models"))).toBe(true);
   });
 
@@ -165,7 +210,8 @@ describe("Venice built-in provider", () => {
     const { baseURL, requests } = await fakeServer();
     const manager = new StaticModelsManager({ config: { model_provider: "venice", providers: { venice: { base_url: baseURL } } }, fallbackProvider: "venice", metadata: { fetchImpl: fetch, env: { VENICE_API_KEY: key } } });
     const models = (await manager.listModels()).filter(model => model.provider === "venice");
-    const eligible = fixture.data.filter((model: any) => model.type === "text" && model.model_spec.capabilities.supportsFunctionCalling && !model.model_spec.offline);
+    const eligible = fixture.data.filter((model: any) => model.type === "text" && model.model_spec.capabilities.supportsFunctionCalling && !model.model_spec.offline &&
+      !VENICE_TOOL_CALLS_NOT_DELIVERED.has(model.id));
     expect(models.map(model => model.slug).sort()).toEqual(eligible.map((model: any) => model.id).sort());
     const info = await manager.getModelInfoForProvider("venice", "zai-org-glm-5-2");
     expect(info).toMatchObject({ contextWindow: 1_000_000, maxOutputTokensUpperLimit: 131_072, supportsToolUse: true, supportedReasoningLevels: ["none", "high", "max"], defaultReasoningLevel: "max" });
@@ -208,6 +254,10 @@ describe("Venice built-in provider", () => {
     expect(error).toBeInstanceOf(ErrorKind);
     expect(String(error)).not.toContain(key);
     expect(JSON.stringify(error)).not.toContain(key);
-    if (error instanceof LLMRateLimitError) expect(error.retryAfterMs).toBeGreaterThan(0);
+    if (error instanceof LLMRateLimitError) {
+      expect(error.retryAfterMs).toBeGreaterThan(0);
+      // The wait is the window's real reset (about 2 s here), not a timestamp read as a delay.
+      expect(error.retryAfterMs).toBeLessThanOrEqual(3_000);
+    }
   });
 });

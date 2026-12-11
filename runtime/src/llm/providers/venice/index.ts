@@ -1,5 +1,6 @@
+import { endpointMetadataForTransport } from "../../endpoint-metadata-cache.js";
 import { veniceFetch } from "./transport.js";
-import { LLMProviderError } from "../../errors.js";
+import { LLMCapabilityError } from "../../errors.js";
 import { OpenAIProvider } from "../openai/adapter.js";
 import type { OpenAIProviderConfig } from "../openai/types.js";
 import type { LLMChatOptions, LLMMessage, StreamProgressCallback } from "../../types.js";
@@ -34,15 +35,33 @@ export class VeniceProvider extends OpenAIProvider {
     });
     this.#model = config.model;
     this.#catalogConfig = { providers: { venice: { base_url: config.baseURL } } };
-    this.#metadata = new ModelMetadataResolver({ fetchImpl, env: { VENICE_API_KEY: config.apiKey } });
+    this.#metadata = new ModelMetadataResolver({ fetchImpl, env: { VENICE_API_KEY: config.apiKey },
+      endpointCatalogs: endpointMetadataForTransport(config.fetchImpl ?? fetch) });
+  }
+
+  async #refresh(): Promise<readonly VeniceModel[] | undefined> {
+    const discovered = await this.#metadata.discoverVeniceModels(this.#catalogConfig);
+    this.#models = discovered ?? VENICE_MODELS;
+    return discovered;
   }
 
   async #discover(model: string): Promise<void> {
-    const discovered = await this.#metadata.discoverVeniceModels(this.#catalogConfig);
-    this.#models = discovered ?? VENICE_MODELS;
+    const discovered = await this.#refresh();
+    // Selection accepts any Venice ID (its catalog is this live list), so a
+    // mistyped one stops here, before any request.
     if (discovered && !discovered.some(entry => entry.model === model)) {
-      throw new LLMProviderError("venice", "Select an online text model that supports function calling.");
+      throw new LLMCapabilityError("venice", "request_features", `${model} is not an online Venice text model that supports function calling.`);
     }
+  }
+
+  /**
+   * Admission reserves before the request: read Venice's list first, so the
+   * reservation uses this model's published price. Reject an unlisted model
+   * from that same discovery before generation is admitted.
+   */
+  override async getExecutionProfile(options?: LLMChatOptions) {
+    await this.#discover(options?.model?.trim() || this.#model);
+    return super.getExecutionProfile(options);
   }
 
   override async chat(messages: LLMMessage[], options?: LLMChatOptions) {

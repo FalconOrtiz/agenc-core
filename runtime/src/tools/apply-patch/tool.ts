@@ -13,6 +13,7 @@
  */
 
 import { checkToolPathPermission } from "../../permissions/path-validation.js";
+import { sessionDurableMemoryDirectoriesOf } from "../../services/extractMemories/memory-paths.js";
 import { sessionPlanFileAuthority } from "../../planning/session-plan-authority.js";
 import type { PermissionResult } from "../../permissions/types.js";
 import { nonEmptyString as asNonEmptyString } from "../../utils/stringUtils.js";
@@ -34,25 +35,7 @@ import {
 
 export const APPLY_PATCH_TOOL_NAME = "apply_patch";
 
-export const APPLY_PATCH_LARK_GRAMMAR = String.raw`start: begin_patch hunk+ end_patch
-begin_patch: "*** Begin Patch" LF
-end_patch: "*** End Patch" LF?
-
-hunk: add_hunk | delete_hunk | update_hunk
-add_hunk: "*** Add File: " filename LF add_line+
-delete_hunk: "*** Delete File: " filename LF
-update_hunk: "*** Update File: " filename LF change_move? change?
-
-filename: /(.+)/
-add_line: "+" /(.*)/ LF -> line
-
-change_move: "*** Move to: " filename LF
-change: (change_context | change_line)+ eof_line?
-change_context: ("@@" | "@@ " /(.+)/) LF
-change_line: ("+" | "-" | " ") /(.*)/ LF
-eof_line: "*** End of File" LF
-
-%import common.LF`;
+export { APPLY_PATCH_LARK_GRAMMAR } from "./grammar.js";
 
 const APPLY_PATCH_DESCRIPTION = `Use the apply_patch tool to edit files.
 
@@ -139,6 +122,9 @@ function permissionForPatch(
   // here the permission layer asked to approve a patch the tool would then
   // apply anyway (#2131).
   const planFileAuthority = sessionPlanFileAuthority(context.session);
+  // Memory files are judged against the session's own memory directories,
+  // the ones its memory prompt names.
+  const durableMemory = sessionDurableMemoryDirectoriesOf(context.session, cwd);
 
   for (const hunk of hunks) {
     for (const target of pathsForHunk(hunk)) {
@@ -151,6 +137,7 @@ function permissionForPatch(
         operationType: target.operationType,
         extraWorkingDirectories: allowedPaths,
         planFileAuthority,
+        durableMemory,
       });
       if (result.behavior !== "allow") return result;
     }

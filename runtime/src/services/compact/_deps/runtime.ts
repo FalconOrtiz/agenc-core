@@ -12,8 +12,12 @@
 import {
   createTokenAccountingRequest,
   estimateTokenAccountingRequest,
+  reportsCompletePromptTokens,
+  tokenAccountingService,
   type TokenAccountingResult,
 } from "../../../llm/token-accounting.js";
+import { boundContextImagesForProvider, contextImageShownBefore, resolveContextImageBudgetBytes } from "../../../session/query-image-budget.js";
+import { getSelectedProviderEnvironment } from "../../../utils/model/providers.js";
 import { readProviderFactoryOptions } from "../../../llm/provider.js";
 import { readGeminiRuntimeOptions } from "../../../llm/providers/gemini/runtime-options.js";
 import type { LLMMessage } from "../../../llm/types.js";
@@ -24,10 +28,28 @@ import type { CompactContext, RuntimeMessage } from "../types.js";
 export function estimateMessagesTokens(
   messages: readonly RuntimeMessage[],
   context?: CompactContext,
-  options: { readonly inputOnly?: boolean } = {},
+  options: {
+    readonly inputOnly?: boolean;
+    /**
+     * The conversation whose provider-usage calibration applies, as at dispatch. Without it the
+     * estimate is the uncalibrated conservative fallback.
+     */
+    readonly calibrationScope?: string;
+  } = {},
 ): number {
   const provider = context?.provider?.name ?? "unknown";
   const model = context?.options?.mainLoopModel ?? "unknown";
+  const calibrationScope = options.calibrationScope ??
+    (reportsCompletePromptTokens(provider, model) ? context?.admissionSession?.conversationId : undefined);
+  const accountingMessages = messages.map(toAccountingMessage);
+  // Durable screenshots can exceed the request byte cap even though the
+  // actual image projection fits. Count that projection before calibrating.
+  const projectedMessages = calibrationScope && reportsCompletePromptTokens(provider, model)
+    ? boundContextImagesForProvider(accountingMessages,
+        resolveContextImageBudgetBytes(
+          context?.admissionSession?.services?.userShell?.childEnvironment ?? getSelectedProviderEnvironment(), provider), provider,
+        context?.admissionSession ? contextImageShownBefore(context.admissionSession) : () => false).messages
+    : accountingMessages;
   const factoryOptions = context?.provider
     ? readProviderFactoryOptions(context.provider)
     : undefined;
@@ -47,7 +69,7 @@ export function estimateMessagesTokens(
   const request = createTokenAccountingRequest({
     provider,
     model,
-    messages: messages.map(toAccountingMessage),
+    messages: projectedMessages,
     options: {
       ...(systemPrompt !== undefined ? { systemPrompt } : {}),
       ...(context?.options?.tools !== undefined
@@ -68,10 +90,20 @@ export function estimateMessagesTokens(
     },
     contextWindowTokens: context?.options?.contextWindowTokens,
     reservedOutputTokens: context?.options?.maxOutputTokens,
+    ...(calibrationScope
+      ? {
+          calibrationScope,
+          ...(factoryOptions?.baseURL !== undefined
+            ? { endpointIdentity: factoryOptions.baseURL }
+            : {}),
+        }
+      : {}),
   });
   let result: TokenAccountingResult;
   try {
-    result = estimateTokenAccountingRequest(request);
+    result = calibrationScope
+      ? tokenAccountingService.estimate(request)
+      : estimateTokenAccountingRequest(request);
   } catch {
     return context?.options?.contextWindowTokens ?? Number.MAX_SAFE_INTEGER;
   }
@@ -142,6 +174,7 @@ function toAccountingMessage(message: RuntimeMessage): LLMMessage {
     // survive this projection or the auto-compaction gate measures less than
     // admission will (#2520). `phase` is an open string here and a two-value
     // union on LLMMessage, so it is narrowed rather than cast.
+    ...(message.providerContextHistory !== undefined ? { providerContextHistory: structuredClone(message.providerContextHistory) } : {}),
     ...(message.providerReasoningContent !== undefined
       ? { providerReasoningContent: message.providerReasoningContent }
       : {}),

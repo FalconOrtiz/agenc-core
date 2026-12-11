@@ -61,9 +61,9 @@ describe("session usage projection", () => {
     expect(report.agents[0]?.costEstimated).toBe(true);
     const output = formatCostReport(report);
     expect(output).toContain("Session cost: $0.045 est.");
-    expect(output).toContain("unpriced: 20 in, 10 out ($0.045 est.)");
+    expect(output).toContain("unpriced: 1 calls · 20 in · cache unknown · 10 out · $0.045 billed est.");
     expect(output).toContain("completed Worker · runner: 30 tokens · $0.045 est.");
-    expect(output).toContain("free: 20 in, 10 out ($0.00)");
+    expect(output).toContain("free: 1 calls · 20 in · cache unknown · 10 out · $0.00 billed (peak est.)");
     expect(output).toContain("recorded free-worker: 30 tokens · $0.00");
     expect(output).not.toContain("some pricing unknown");
     expect(output).not.toContain("from agent tokens");
@@ -87,7 +87,7 @@ describe("session usage projection", () => {
   });
 
   it("restores a snapshot even when no parent token_count events remain", () => {
-    const usage = summary();
+    const usage = { ...summary(), billedEstimateUsd: 0.75, hasOffPeakDiscount: true };
     const transcript = adaptTranscriptEvents([usageEvent(usage)]);
     expect(transcript.sessionCostUsd).toBe(usage.costUsd);
     expect(transcript.sessionUsage).toEqual(usage);
@@ -122,6 +122,8 @@ describe("session usage projection", () => {
 
   it.each([
     { costUsd: Number.NaN }, { costUsd: -1 }, { heldCostUsd: Number.POSITIVE_INFINITY },
+    { billedEstimateUsd: Number.NaN }, { billedEstimateUsd: -1 }, { billedEstimateUsd: "0.5" },
+    { hasOffPeakDiscount: "true" }, { hasMissingDispatchTime: 1 },
     { sequence: -1 }, { totalTokens: 1.5 }, { hasUnknownCost: "false" },
     { models: [{}] }, { agents: [{ ...totals(1), runId: "" }] },
   ])("ignores malformed usage fields %j", (invalid) => {
@@ -138,7 +140,7 @@ describe("session usage projection", () => {
     expect(report.hasUnknownCost).toBe(true);
     const output = formatCostReport(report);
     expect(output).toContain("Session cost: ≥$0.400");
-    expect(output).toContain("Unpriced calls (excluded from the known cost):");
+    expect(output).toContain("Calls without reported usage (their cost is not in the totals):");
     expect(output).not.toContain("Session cost: ≥$2.00");
   });
 

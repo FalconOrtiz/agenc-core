@@ -1,4 +1,7 @@
 import { OpenAIProvider } from "../../src/llm/providers/openai/adapter.js";
+import { OpenRouterCatalog } from "../../src/llm/registry/openrouter-live-catalog.js";
+import { clearPublishedModelCatalog } from "../../src/llm/registry/published-model-catalog.js";
+import { recordPublishedModelCosts } from "../../src/llm/registry/published-model-costs.js";
 import { withOneShotFastMode } from "../../src/one-shot-fast-mode.js";
 import { tokenAccountingService } from "../../src/llm/token-accounting.js";
 import { describe, expect, test, vi } from "vitest";
@@ -7,13 +10,11 @@ import { fitOutputReservationToContext, runAdmittedModelCall } from "../../src/b
 import type { AdmissionAcquireInput } from "../../src/budget/admission-client.js";
 import { AdmissionDeniedError } from "../../src/budget/admission-client.js";
 import { createAllowAdmissionHarness } from "./admission-test-harness.js";
-import { LLMManagedAdmissionError, LLMManagedUsagePendingError, LLMRateLimitError, markLLMPreGenerationRejection } from "../../src/llm/errors.js";
-import type { AuthBackend } from "../../src/auth/backend.js";
-import { AgenCProvider } from "../../src/llm/providers/agenc/index.js";
+import { LLMContextWindowExceededError, LLMManagedAdmissionError, LLMManagedUsagePendingError, LLMRateLimitError, markLLMPreGenerationRejection } from "../../src/llm/errors.js";
 import { OllamaProvider } from "../../src/llm/providers/ollama/adapter.js";
 import { GeminiProvider } from "../../src/llm/providers/gemini/index.js";
 import { createGeminiEndpointPlan } from "../../src/llm/providers/gemini/endpoint-plan.js";
-import { FACTORY_PROVIDER_STATE } from "../../src/llm/provider.js";
+import { createProvider, FACTORY_PROVIDER_STATE } from "../../src/llm/provider.js";
 import type { ProviderTokenCountCapability, TokenAccountingRequest } from "../../src/llm/token-accounting.js";
 import type {
   LLMChatOptions,
@@ -41,6 +42,34 @@ function response(overrides: Partial<LLMResponse> = {}): LLMResponse {
     ...overrides,
   };
 }
+
+test("budget admission and settlement use a live-only OpenRouter model's catalog rates", async () => {
+  const model = "fixture/live-budget";
+  const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({ data: [{
+    id: model, context_length: 100000, supported_parameters: ["tools"],
+    pricing: { prompt: "0.000002", completion: "0.000005" },
+  }] })));
+  try {
+    await new OpenRouterCatalog({ fetchImpl }).refresh();
+    const state = harness({ maxCostUsd: 1 });
+    const provider = { name: "openrouter", getExecutionProfile: async () => ({
+      usageReporting: "authoritative" as const, supportsMaxOutputTokens: true,
+    }) } as unknown as LLMProvider;
+    await runAdmittedModelCall({ session: state.session, provider,
+      messages: [{ role: "user", content: "hello" }], options: { model, maxOutputTokens: 200 },
+      stepId: "model:live-catalog", model, providerName: "openrouter", invoke: async () => response({ model }),
+    });
+    const admission = state.acquire.mock.calls[0]![0];
+    expect(admission.costEstimated).toBe(true);
+    expect(admission.maxCostUsd).toBeCloseTo(admission.maxInputTokens * 0.000002 + admission.maxOutputTokens * 0.000005, 10);
+    expect(state.reconcile).toHaveBeenCalledWith("reservation-1", expect.objectContaining({
+      costUsd: expect.closeTo(0.00045, 12), costEstimated: true,
+    }));
+  } finally {
+    clearPublishedModelCatalog("openrouter");
+    recordPublishedModelCosts("openrouter", new Map());
+  }
+});
 
 function harness(options: {
   readonly maxCostUsd?: number;
@@ -497,13 +526,13 @@ describe("runAdmittedModelCall", () => {
 
     await callOptions(
       state,
-      { maxOutputTokens: 200 },
+      { maxOutputTokens: 200, contextWindowTokens: 100_000 },
       async () => response(),
     );
 
     expect(countTokens).toHaveBeenCalledOnce();
     expect(state.acquire).toHaveBeenCalledWith(
-      expect.objectContaining({ maxInputTokens: 23 }),
+      expect.objectContaining({ maxInputTokens: 100_000 }),
       undefined,
     );
   });
@@ -539,6 +568,26 @@ describe("runAdmittedModelCall", () => {
     ).resolves.toBeDefined();
 
     expect(invoke).toHaveBeenCalledOnce();
+  });
+
+  test("uses the projected delegate envelope for native tools and hard-cost admission", async () => {
+    const state = harness({ maxCostUsd: 1 });
+    Object.assign(state.provider, {
+      config: { model: "grok-4.5", webSearch: true, remoteMcp: {
+        enabled: true, servers: [{ serverLabel: "remote", serverUrl: "https://mcp.example" }],
+      } },
+      projectRequestForAccounting: (messages: unknown, options: LLMChatOptions) => ({
+        messages, options: { ...options, tools: [], toolChoice: "none", toolRouting: { allowedToolNames: [] } },
+      }),
+    });
+    const invoke = vi.fn(async () => response());
+    await expect(callOptions(state, {
+      maxOutputTokens: 200, contextWindowTokens: 100_000,
+      toolRouting: { allowedToolNames: ["web_search", "mcp"] },
+    }, invoke)).resolves.toBeDefined();
+    expect(invoke).toHaveBeenCalledOnce();
+    expect(state.acquire.mock.calls[0]?.[0].maxInputTokens).toBeLessThan(100_000);
+    expect(state.acquire.mock.calls[0]?.[0].denialReason).toBeUndefined();
   });
 
   test("accounts for only the allowlisted provider-native tools", async () => {
@@ -725,6 +774,7 @@ describe("runAdmittedModelCall", () => {
     );
     expect(request?.maxCostUsd).toBeGreaterThan(0);
     expect(state.reconcile).toHaveBeenCalledWith("reservation-1", {
+      billingDetails: expect.objectContaining({ billingMode: "metered" }),
       inputTokens: 100,
       outputTokens: 50,
       // Grok 4.5: the 80 uncached and 20 cached prompt tokens at their own
@@ -760,6 +810,7 @@ describe("runAdmittedModelCall", () => {
     // Reported late usage still replaces the conservative unknown hold in the
     // real repository; it must not make the cancelled call successful.
     expect(state.reconcile).toHaveBeenCalledWith("reservation-1", {
+      billingDetails: expect.objectContaining({ billingMode: "metered" }),
       inputTokens: 100,
       outputTokens: 50,
       costUsd: expect.closeTo(0.00047, 12),
@@ -784,6 +835,7 @@ describe("runAdmittedModelCall", () => {
     const request = state.acquire.mock.calls[0]?.[0];
     expect(request?.maxCostUsd).toBeGreaterThanOrEqual(2);
     expect(state.reconcile).toHaveBeenCalledWith("reservation-1", {
+      billingDetails: expect.objectContaining({ billingMode: "metered" }),
       inputTokens: 100,
       outputTokens: 50,
       costUsd: expect.closeTo(0.02047, 12),
@@ -1024,6 +1076,7 @@ describe("runAdmittedModelCall", () => {
     await expect(callOptions(state, { maxOutputTokens: 200 }, async () =>
       response({ model: "unknown-model" }))).resolves.toMatchObject({ model: "unknown-model" });
     expect(state.reconcile).toHaveBeenCalledWith("reservation-1", {
+      billingDetails: expect.objectContaining({ billingMode: "metered" }),
       inputTokens: 100, outputTokens: 50, costUsd: 0.045, costEstimated: true,
     });
     expect(state.holdUnknown).not.toHaveBeenCalled();
@@ -1070,6 +1123,7 @@ describe("runAdmittedModelCall", () => {
       reason: "provider_execution_profile_resolution",
     });
     expect(state.reconcile).toHaveBeenCalledWith("reservation-1", {
+      billingDetails: expect.objectContaining({ billingMode: "metered" }),
       inputTokens: 100,
       outputTokens: 50,
       costUsd: expect.closeTo(0.00047, 12),
@@ -1095,41 +1149,6 @@ describe("runAdmittedModelCall", () => {
       }),
     } as unknown as LLMProvider;
   }
-
-  test("prices the managed AgenC DeepSeek route at its own rates, not the public OpenRouter row", async () => {
-    // Live run on 2026-10-01: this call settled at $3.3204, the registry
-    // ceiling, instead of the route's $0.30/M input and $1.20/M output.
-    const state = harness({ maxCostUsd: 1 });
-
-    await runAdmittedModelCall({
-      session: state.session,
-      provider: routedProvider("deepseek/deepseek-v4.1-flash"),
-      messages: [{ role: "user", content: "hello" }],
-      options: { model: "deepseek/deepseek-v4.1-flash", maxOutputTokens: 64_000 },
-      stepId: "model:managed-deepseek",
-      model: "deepseek/deepseek-v4.1-flash",
-      providerName: "agenc",
-      // The gateway passes through OpenRouter's dated generation id.
-      invoke: async () => response({
-        model: "deepseek/deepseek-v4.1-flash-20260910",
-        usage: managedDeepSeekUsage,
-      }),
-    });
-
-    const request = state.acquire.mock.calls[0]?.[0] as AdmissionAcquireInput;
-    // Routing attribution is unchanged; only the price follows the route.
-    expect(request).toMatchObject({ provider: "openrouter", model: "deepseek/deepseek-v4.1-flash" });
-    expect(request.costEstimated).toBeUndefined();
-    expect(request.maxCostUsd).toBeCloseTo(
-      (request.maxInputTokens * 0.3 + request.maxOutputTokens * 1.2) / 1_000_000,
-      12,
-    );
-    expect(state.reconcile).toHaveBeenCalledWith("reservation-1", {
-      inputTokens: 22_116,
-      outputTokens: 5,
-      costUsd: expect.closeTo(0.0066408, 12),
-    });
-  });
 
   test.each([
     { name: "a user's own OpenRouter key", providerName: "openrouter", model: "deepseek/deepseek-v4.1-flash" },
@@ -1164,6 +1183,55 @@ describe("runAdmittedModelCall", () => {
     expect(state.reconcile).toHaveBeenCalledWith("reservation-1", expect.objectContaining({
       costEstimated: true,
     }));
+  });
+
+  test("settles a user's own OpenRouter key at the charge OpenRouter reported", async () => {
+    const state = harness({ maxCostUsd: 1 });
+    const model = "deepseek/deepseek-v4.1-flash";
+    await runAdmittedModelCall({
+      session: state.session,
+      provider: {
+        name: "openrouter",
+        getExecutionProfile: async () => ({ usageReporting: "authoritative" as const, supportsMaxOutputTokens: true }),
+      } as unknown as LLMProvider,
+      messages: [{ role: "user", content: "hello" }],
+      options: { model, maxOutputTokens: 200 },
+      stepId: "model:charged",
+      model,
+      providerName: "openrouter",
+      invoke: async () => response({ model, usage: { ...managedDeepSeekUsage, providerCostUsd: 0.0066 } }),
+    });
+    // The reservation stays conservative: the charge is only known afterwards.
+    expect(state.acquire).toHaveBeenCalledWith(expect.objectContaining({ costEstimated: true }), undefined);
+    expect(state.reconcile).toHaveBeenCalledWith("reservation-1", {
+      billingDetails: expect.objectContaining({ billingMode: "metered" }),
+      inputTokens: 22_116,
+      outputTokens: 5,
+      costUsd: 0.0066,
+    });
+  });
+
+  test("never settles a managed route at the upstream charge", async () => {
+    const state = harness({ maxCostUsd: 1 });
+    await runAdmittedModelCall({
+      session: state.session,
+      provider: routedProvider("deepseek/deepseek-v4.1-flash"),
+      messages: [{ role: "user", content: "hello" }],
+      options: { model: "deepseek/deepseek-v4.1-flash", maxOutputTokens: 64_000 },
+      stepId: "model:managed-charged",
+      model: "deepseek/deepseek-v4.1-flash",
+      providerName: "agenc",
+      invoke: async () => response({
+        model: "deepseek/deepseek-v4.1-flash",
+        usage: { ...managedDeepSeekUsage, providerCostUsd: 0.0001 },
+      }),
+    });
+    expect(state.reconcile).toHaveBeenCalledWith("reservation-1", {
+      billingDetails: expect.objectContaining({ billingMode: "metered" }),
+      inputTokens: 22_116,
+      outputTokens: 5,
+      costUsd: expect.closeTo(0.0066408, 12),
+    });
   });
 
   test("voids and releases an acquired lease when routing evidence cannot be journaled", async () => {
@@ -1202,97 +1270,6 @@ describe("runAdmittedModelCall", () => {
     );
     expect(state.acknowledgeCompletion).toHaveBeenCalledOnce();
     expect(state.acknowledgeCompletion).toHaveBeenCalledWith("reservation-1");
-  });
-
-  test("pins the request-option managed route through queue delay to one wire", async () => {
-    const state = harness({ maxCostUsd: 1 });
-    let nowMs = 1_000;
-    const inferAgencModel = vi.fn(
-      ({ requestedModel }: { readonly requestedModel?: string } = {}) => ({
-        provider: "grok",
-        model:
-          requestedModel === "agenc:override"
-            ? "grok-4.5"
-            : "grok-default-should-not-run",
-      }),
-    );
-    const authBackend = {
-      login: () => ({ authenticated: true, provider: "remote" }),
-      logout: () => ({ authenticated: false }),
-      whoami: () => ({ authenticated: true, provider: "remote" }),
-      inferAgencModel,
-      vendKey: (provider: string, sessionId: string) => ({
-        kind: "api-key",
-        provider,
-        sessionId,
-        apiKey: "managed-key",
-        expiresAt: new Date(nowMs + 5).toISOString(),
-      }),
-      getSubscriptionTier: () => "team" as const,
-    } as AuthBackend;
-    const delegate = {
-      name: "grok",
-      chat: vi.fn(async () => response()),
-      chatStream: vi.fn(),
-      healthCheck: vi.fn(async () => true),
-      getExecutionProfile: vi.fn(async () => ({
-        provider: "grok",
-        model: "grok-4.5",
-        usageReporting: "authoritative" as const,
-        supportsMaxOutputTokens: true,
-      })),
-    } as unknown as LLMProvider;
-    const providerFactory = vi.fn(() => delegate);
-    const managed = new AgenCProvider({
-      authBackend,
-      sessionId: "session-1",
-      model: "agenc:default",
-      providerFactory,
-      nowMs: () => nowMs,
-    });
-    const messages = [{ role: "user" as const, content: "hello" }];
-
-    await runAdmittedModelCall({
-      session: state.session,
-      provider: managed,
-      messages,
-      options: { model: "agenc:override", maxOutputTokens: 200 },
-      stepId: "model:managed-pinned",
-      model: "agenc:override",
-      providerName: "agenc",
-      invoke: async (admittedOptions) => {
-        // Force the vended route to expire while admission is pending. The
-        // dispatched call must use the profiled delegate, not refresh/reroute.
-        nowMs += 10;
-        return managed.chat(messages, admittedOptions);
-      },
-    });
-
-    expect(state.acquire).toHaveBeenCalledWith(
-      expect.objectContaining({
-        model: "grok-4.5",
-        provider: "grok",
-        maxCostUsd: expect.any(Number),
-      }),
-      undefined,
-    );
-    expect(inferAgencModel).toHaveBeenCalledTimes(1);
-    expect(inferAgencModel).toHaveBeenCalledWith(
-      expect.objectContaining({ requestedModel: "agenc:override" }),
-    );
-    expect(providerFactory).toHaveBeenCalledTimes(1);
-    expect(delegate.chat).toHaveBeenCalledTimes(1);
-    expect(delegate.chat).toHaveBeenCalledWith(
-      messages,
-      expect.objectContaining({
-        model: "grok-4.5",
-        maxOutputTokens: 200,
-        singleWireAttempt: true,
-      }),
-    );
-    expect(delegate.chat.mock.calls[0]?.[1]).not.toHaveProperty(
-      "providerExecutionHandle",
-    );
   });
 });
 
@@ -1491,6 +1468,91 @@ describe("runAdmittedModelCall provider-usage calibration", () => {
   });
 });
 
+// 6,580 recorded DeepSeek requests (2026-10-20): the conservative fallback was 2.45x the provider's prompt count, so a
+// long session's effective window held about 42% of what the model accepts.
+describe("runAdmittedModelCall two-way calibration on DeepSeek", () => {
+  const messages = [{ role: "user" as const, content: `photonic geometry ${"x ".repeat(20_000)}` }];
+
+  function deepseekHarness(conversationId: string) {
+    const state = harness({});
+    Object.assign(state.provider, { name: "deepseek" });
+    Object.assign(state.session, { conversationId });
+    return state;
+  }
+
+  async function admittedCall(
+    state: ReturnType<typeof deepseekHarness>,
+    reportedPromptTokens: (admittedInputTokens: number) => number | Error,
+  ): Promise<number> {
+    await runAdmittedModelCall({
+      session: state.session,
+      provider: state.provider,
+      messages,
+      options: { maxOutputTokens: 4_096, contextWindowTokens: 1_048_576 },
+      stepId: `model:two-way:${state.acquire.mock.calls.length + 1}`,
+      model: "deepseek-flash",
+      providerName: "deepseek",
+      invoke: async () => {
+        const promptTokens = reportedPromptTokens(state.acquire.mock.calls.at(-1)![0].maxInputTokens);
+        if (promptTokens instanceof Error) throw promptTokens;
+        return response({
+          model: "deepseek-flash",
+          usage: {
+            promptTokens,
+            completionTokens: 50,
+            totalTokens: promptTokens + 50,
+            availability: "reported",
+            provenance: "provider",
+            cachedInputTokens: 0,
+            reasoningOutputTokens: 0,
+            webSearchRequests: 0,
+          },
+        });
+      },
+    });
+    return state.acquire.mock.calls.at(-1)![0].maxInputTokens;
+  }
+
+  test("a report lowers the next admitted input reservation of the same conversation only", async () => {
+    const state = deepseekHarness("two-way-deepseek");
+    const fallback = await admittedCall(state, (input) => Math.round(input / 2.45));
+    const ratio = Math.round(fallback / 2.45) / fallback;
+
+    const next = await admittedCall(state, (input) => input);
+
+    expect(next).toBe(Math.ceil(fallback * (ratio * 1.02)));
+    expect(next).toBeLessThan(fallback * 0.5);
+    const control = deepseekHarness("two-way-deepseek-control");
+    expect(await admittedCall(control, (input) => input)).toBe(fallback);
+  });
+
+  test("the newest complete prompt report replaces an older denser admission estimate", async () => {
+    const state = deepseekHarness("two-way-deepseek-latest-report");
+    const fallback = await admittedCall(state, (input) => Math.round(input * 0.9));
+    const reported = Math.round(fallback * 0.4);
+    await admittedCall(state, () => reported);
+
+    const next = await admittedCall(state, (input) => input);
+
+    expect(next).toBe(Math.ceil(fallback * ((reported / fallback) * 1.02)));
+    expect(next).toBeLessThan(fallback * 0.5);
+  });
+
+  test("a context-length refusal re-anchors the conversation on the prompt size the provider reports", async () => {
+    const state = deepseekHarness("two-way-deepseek-refusal");
+    const fallback = await admittedCall(state, (input) => Math.round(input / 2.45));
+    const refused = Math.round(fallback * 0.8);
+
+    await expect(admittedCall(state, () => new LLMContextWindowExceededError(
+      "deepseek",
+      `This model's maximum context length is 65536 tokens. However, you requested ${refused + 4_096} tokens ` +
+        `(${refused} in the messages, 4096 in the completion).`,
+    ))).rejects.toBeInstanceOf(LLMContextWindowExceededError);
+
+    expect(await admittedCall(state, (input) => input)).toBe(Math.ceil(fallback * ((refused / fallback) * 1.02)));
+  });
+});
+
 // Codex review, P1: the Chat Completions parser cannot report prompt-cache
 // writes (unlike Responses' input_tokens_details.cache_write_tokens), so it
 // flags its usage with cacheWritesUnreported instead. usageCostUsd only acts
@@ -1581,4 +1643,135 @@ test("does not ask after dispatch or count the new model lease twice at an inter
   expect(requestUserInput).not.toHaveBeenCalled();
   expect(invoke).toHaveBeenCalledOnce();
   expect(state.holdUnknown).not.toHaveBeenCalled();
+});
+
+describe('accounting-only plan route and request invariance', () => {
+  test.each([
+    ['openai', 'gpt-6.1-sol', 'oauth', true],
+    ['openai', 'gpt-6.1-sol', 'api_key', false],
+    ['openai', 'gpt-6.1-sol', 'oauth', false],
+    ['deepseek', 'deepseek-v4.1-flash', 'api_key', false],
+    ['grok', 'grok-4.5', 'api_key', false],
+    ['anthropic', 'claude-sonnet-4-6', 'api_key', false],
+    ['qwen-token-plan', 'qwen3.8-plus', 'api_key', false],
+    ['zai-coding-plan', 'glm-5', 'api_key', false],
+    ['grok', 'grok-composer-2.5-fast', 'api_key', false],
+  ])('%s %s %s chatgpt=%s preserves dispatch bytes', async (providerName, model, authMode, chatgptBackend) => {
+    const captured: string[] = [];
+    for (const enabled of ['off', 'on']) {
+      vi.stubEnv('AGENC_PLAN_ACCOUNTING', enabled);
+      tokenAccountingService.clear();
+      try {
+        const state = harness({});
+        const provider = Object.assign({}, state.provider, { name: providerName,
+          config: { model, authMode, chatgptBackend } }) as LLMProvider;
+        const messages = [{ role: 'user' as const, content: 'Reply OK.' }];
+        const result = await runAdmittedModelCall({ session: state.session, provider, messages,
+          options: { model, maxOutputTokens: 128 }, stepId: 'wire-parity', model, providerName,
+          invoke: async options => {
+            captured.push(JSON.stringify({ messages, options }));
+            return response({ model });
+          },
+        });
+        const details = state.reconcile.mock.calls.at(-1)?.[1].billingDetails;
+        const signIn = providerName === 'openai' && authMode === 'oauth' && chatgptBackend;
+        // The billing route is recorded at dispatch too, for calls that never report usage.
+        const dispatchedRoute = state.admission.markDispatched.mock.calls.at(-1)?.[1].details.billingMode;
+        expect(dispatchedRoute).toBe(enabled !== 'off' && (signIn ||
+          ['qwen-token-plan', 'zai-coding-plan'].includes(providerName) || model === 'grok-composer-2.5-fast') ? 'plan' : undefined);
+        if (enabled === 'off') {
+          expect(details).toBeUndefined();
+          expect(result.usage.billingMode).toBeUndefined();
+        } else {
+          const flatPlan = ['qwen-token-plan', 'zai-coding-plan'].includes(providerName) || model === 'grok-composer-2.5-fast';
+          expect(details?.billingMode).toBe(signIn || flatPlan ? 'plan' : 'metered');
+          expect(details?.cachedInputTokens).toBe(20);
+          if (signIn) {
+            expect(details?.apiEquivalentUsd).toBeGreaterThan(0);
+            expect(result.usage.billingMode).toBe('plan');
+          }
+        }
+      } finally { vi.unstubAllEnvs(); }
+    }
+    expect(captured).toHaveLength(2);
+    expect(captured[1]).toBe(captured[0]);
+  });
+});
+
+
+test('reads AGENC_PLAN_ACCOUNTING from the session environment a daemon client forwarded (coste2e37 C2)', async () => {
+  vi.stubEnv('AGENC_PLAN_ACCOUNTING', undefined);
+  tokenAccountingService.clear();
+  try {
+    const state = harness({});
+    const session = { ...state.session, services: { ...state.session.services,
+      providerEnvironment: { AGENC_PLAN_ACCOUNTING: 'off' } } } as typeof state.session;
+    const provider = Object.assign({}, state.provider, { name: 'openai',
+      config: { model: 'gpt-6.1-sol', authMode: 'oauth', chatgptBackend: true } }) as LLMProvider;
+    const messages = [{ role: 'user' as const, content: 'Reply OK.' }];
+    const result = await runAdmittedModelCall({ session, provider, messages,
+      options: { model: 'gpt-6.1-sol', maxOutputTokens: 128 }, stepId: 'session-switch', model: 'gpt-6.1-sol', providerName: 'openai',
+      invoke: async () => response({ model: 'gpt-6.1-sol' }) });
+    expect(state.reconcile.mock.calls.at(-1)?.[1].billingDetails).toBeUndefined();
+    expect(state.admission.markDispatched.mock.calls.at(-1)?.[1].details.billingMode).toBeUndefined();
+    expect(result.usage.billingMode).toBeUndefined();
+  } finally { vi.unstubAllEnvs(); }
+});
+
+test.each(['deepseek', 'openai-api', 'openai-plan'] as const)('captures identical HTTP bytes with accounting on/off: %s', async route => {
+  const captured: string[] = [];
+  for (const enabled of ['off', 'on']) {
+    vi.stubEnv('AGENC_PLAN_ACCOUNTING', enabled);
+    tokenAccountingService.clear();
+    try {
+      const deepseek = route === 'deepseek';
+      const providerName = deepseek ? 'deepseek' : 'openai';
+      const model = deepseek ? 'deepseek-flash' : 'gpt-6.1-sol';
+      const fetchImpl = vi.fn<typeof fetch>(async (input, init) => {
+        const request = new Request(input, init);
+        captured.push(JSON.stringify({ url: request.url, method: request.method,
+          headers: [...request.headers], body: await request.text() }));
+        return new Response(JSON.stringify(deepseek ? {
+          id: 'fixture', model, choices: [{ index: 0, message: { role: 'assistant', content: '7' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 38, completion_tokens: 1, total_tokens: 39, prompt_cache_hit_tokens: 0 },
+        } : {
+          id: 'fixture', object: 'response', status: 'completed', model,
+          output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '7' }] }],
+          usage: { input_tokens: 38, output_tokens: 1, total_tokens: 39, input_tokens_details: { cached_tokens: 0 } },
+        }), { headers: { 'content-type': 'application/json' } });
+      });
+      const provider = createProvider(providerName, { apiKey: 'synthetic-offline-only', model,
+        extra: { fetchImpl, responsesTransport: 'http',
+          ...(route === 'openai-plan' ? { authMode: 'oauth', chatgptBackend: true,
+            oauth: { accessToken: 'synthetic-offline-only' } } : { authMode: 'api_key' }),
+        },
+      });
+      const state = harness({});
+      const messages = [{ role: 'user' as const, content: 'Reply with just the number 7.' }];
+      await runAdmittedModelCall({ session: state.session, provider, providerName, model, messages,
+        options: { maxOutputTokens: 128, reasoningEffort: 'none' }, stepId: 'wire-body',
+        invoke: options => provider.chat(messages, options),
+      });
+      expect(fetchImpl).toHaveBeenCalledOnce();
+    } finally { vi.unstubAllEnvs(); }
+  }
+  expect(captured).toHaveLength(2);
+  expect(captured[1]).toBe(captured[0]);
+});
+
+test('records only DeepSeek token charges as eligible for the off-peak discount', async () => {
+  const state = harness({});
+  const provider = { ...state.provider, name: 'deepseek' } as LLMProvider;
+  await runAdmittedModelCall({ session: state.session, provider, model: 'deepseek-flash', providerName: 'deepseek',
+    messages: [{ role: 'user', content: 'Find the answer.' }], options: { maxOutputTokens: 128 }, stepId: 'tool-fee',
+    invoke: async () => response({ model: 'deepseek-flash', usage: {
+      promptTokens: 1000, completionTokens: 100, totalTokens: 1100,
+      cachedInputTokens: 0, webSearchRequests: 1, availability: 'reported', provenance: 'provider',
+    } }),
+  });
+  expect(state.reconcile).toHaveBeenCalledWith('reservation-1', expect.objectContaining({
+    costUsd: expect.closeTo(0.00117, 12), billingDetails: expect.objectContaining({
+      billingMode: 'metered', offPeakEligibleCostUsd: expect.closeTo(0.00042, 12),
+    }),
+  }));
 });

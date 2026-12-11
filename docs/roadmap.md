@@ -1,6 +1,6 @@
 # AgenC product roadmap
 
-**As of 2026-09-20.** Product line **0.19.5** (SDK package **0.3.0**). What is
+**As of 2026-09-20.** Product line **0.19.38** (SDK package **0.3.0**). What is
 shipped in-tree versus open backlog. Map: [INDEX.md](INDEX.md).
 
 This replaces the competitive parity plan. Superseded research and phase
@@ -13,7 +13,7 @@ shipped / open summary.
 
 ---
 
-## Shipped (in product as of 2026-09-20 / 0.19.5)
+## Shipped (in product as of 2026-09-20 / 0.19.38)
 
 ### Core coding agent
 
@@ -68,10 +68,6 @@ shipped / open summary.
 - Heartbeat runner (budget-gated when budgets enabled)
 - Budget enforcement on **heartbeat / cron / hooks** autonomous paths
 - Hooks enablement + minted tokens as part of onboard autonomy
-
-### Remote
-
-- Remote-control surfaces (see [`remote-control.md`](remote-control.md))
 
 ---
 

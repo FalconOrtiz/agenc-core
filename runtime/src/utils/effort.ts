@@ -63,7 +63,7 @@ function inferCatalogProvider(
   if (
     normalizedModel.startsWith('gemini-') || resolveGeminiThinkingModel(model)
   ) return 'gemini'
-  if (/^muse-(?:spark|wonder)-/.test(normalizedModel)) return 'meta'
+  if (/^muse-(?:spark|wonder|ember)-/.test(normalizedModel)) return 'meta'
   if (/^deepseek-v4-(?:flash|pro)$/.test(normalizedModel)) return 'deepseek'
   if (isVerifiedOpenAiReasoningModel(normalizedModel)) return 'openai'
   return undefined
@@ -241,6 +241,24 @@ function getAvailableEffortLevelsForOptionalContext(
     levels.push('max')
   }
   return levels
+}
+
+/**
+ * Whether this model takes `none`, thinking off, as a level a user can pick:
+ * the Ollama Cloud and Venice models whose live list names it,
+ * abliterated-model, and the QwenCloud (Pay-As-You-Go and Token Plan)
+ * deployments that list it (Qwen3.8 Max and Flash, GLM-5.2). Requests send it
+ * literally there (session-reasoning-effort); leaving the effort out keeps
+ * the model at its own default, which for most of them thinks.
+ */
+export function modelOffersEffortOffForContext(
+  model: string,
+  context: ProviderAuthReadContext,
+): boolean {
+  const provider = inferCatalogProvider(model, context)
+  if (provider !== 'ollama-cloud' && provider !== 'venice' && provider !== 'abliteration' &&
+      provider !== 'qwen' && provider !== 'qwen-token-plan') return false
+  return resolveReasoningEffort({ provider, model }).levels.includes('none')
 }
 
 export function getAvailableEffortLevels(

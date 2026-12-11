@@ -8,6 +8,7 @@ import { useQueuedMessage } from '../../context/QueuedMessageContext.js'
 import { ContentWidthProvider, insetContentWidth, useContentWidth } from '../../context/contentWidthContext.js'
 import { useTerminalSize } from '../../hooks/useTerminalSize.js'
 import Box from '../../ink/components/Box.js'
+import Link from '../../ink/components/Link.js'
 import wrapText from '../../ink/wrap-text.js'
 import { TerminalWriteContext } from '../../ink/useTerminalNotification.js'
 import ThemedBox from '../design-system/ThemedBox.js'
@@ -384,7 +385,7 @@ export function TuiHeader({
             <ThemedText color="lineSoft">│</ThemedText>
             <ThemedText color="inactive">task </ThemedText>
             <ThemedText color="subtle" wrap="truncate-middle">
-              {taskPda ?? '—'}
+              {taskPda ?? 'n/a'}
             </ThemedText>
           </>
         ) : null}
@@ -708,9 +709,9 @@ export function ChatBody({
   )
 }
 
-// The transcript surface (ActiveWorkSurface) adds paddingX={1} around the
-// welcome panel, so reserve 2 columns from the reported content width to avoid
-// overflowing the pane.
+// Isolated welcome panels reserve a column on either side. In the app,
+// ContentWidthProvider already accounts for the transcript padding; do not
+// subtract a second inset from that width.
 const WELCOME_INSET = 2
 
 function useWelcomeAvailableWidth(): number {
@@ -719,10 +720,8 @@ function useWelcomeAvailableWidth(): number {
   const { columns: terminalColumns } = useTerminalSize()
   // `TerminalFrameColumnsContext` intentionally defaults to 120 for isolated
   // primitives, but a real 44/80-col Ink viewport can be narrower than that.
-  // Clamp the fallback to the physical terminal so the brand row switches to
-  // its stacked compact form before Yoga starts wrapping the logo itself.
-  const available = contentWidth ?? Math.min(frameColumns, terminalColumns)
-  return Math.max(1, available - WELCOME_INSET)
+  // Clamp the fallback to the physical terminal before fitting the mark.
+  return Math.max(1, contentWidth ?? (Math.min(frameColumns, terminalColumns) - WELCOME_INSET))
 }
 
 // Portable fallback for terminals without a graphics protocol. These Braille
@@ -887,9 +886,9 @@ function AgencLogoMark({ compact = false }: { readonly compact?: boolean }): Rea
 
 // One line of keys for the cold start. Each fact appears once on the screen:
 // the folder, model and mode live in the status line under the prompt, so the
-// welcome carries only the name, the version and these keys. Segments are
-// ordered by teaching value and whole segments drop on narrow panes instead of
-// ellipsizing mid-word.
+// welcome carries only the name, the version, these keys and the repository
+// address. Segments are ordered by teaching value and whole segments drop on
+// narrow panes instead of ellipsizing mid-word.
 const WELCOME_HINT_SEGMENTS = [
   { keyName: '/', label: 'commands' },
   { keyName: '@', label: 'attach files' },
@@ -936,12 +935,47 @@ function WelcomeHintLine(): React.ReactNode {
   )
 }
 
+// The address under the keys. The label drops the scheme so it reads as an
+// address; the OSC 8 target carries the full URL.
+const AGENC_REPO_URL = 'https://github.com/tetsuo-ai/agenc-core'
+const AGENC_REPO_LABEL = 'github.com/tetsuo-ai/agenc-core'
+
+// Link emits OSC 8 when the terminal supports hyperlinks and prints the same
+// label plainly otherwise, which most terminals still detect as a link.
+function WelcomeRepoLink(): React.ReactNode {
+  return (
+    <Link url={AGENC_REPO_URL}>
+      <ThemedText color="inactive">{AGENC_REPO_LABEL}</ThemedText>
+    </Link>
+  )
+}
+
+// Reserve ten rows outside the mark: name + gap (2), transcript top
+// padding (1), and prompt/footer chrome including a wrapped placeholder (7).
+// Hints cost another gap and row; drop them before shrinking the brand mark.
+// The repository address costs one more gap and row and drops before the
+// hints. It only shows at its full width: a wrapped or cut address is worse
+// than none.
+export function welcomeColdPanelLayout(availableWidth: number, terminalRows: number): {
+  readonly compactLogo: boolean
+  readonly showHint: boolean
+  readonly showRepoLink: boolean
+} {
+  const fullWidth = Math.max(...AGENC_LOGO_MARK_LINES.map(line => stringWidth(line)))
+  const compactLogo = availableWidth < fullWidth || terminalRows < AGENC_LOGO_MARK_LINES.length + 10
+  const logoRows = compactLogo ? AGENC_LOGO_MARK_COMPACT_LINES.length : AGENC_LOGO_MARK_LINES.length
+  return {
+    compactLogo,
+    showHint: terminalRows >= logoRows + 12,
+    showRepoLink:
+      terminalRows >= logoRows + 14 && availableWidth >= stringWidth(AGENC_REPO_LABEL),
+  }
+}
+
 export function WelcomeColdPanel(): React.ReactNode {
   const availableWidth = useWelcomeAvailableWidth()
   const { rows: terminalRows } = useTerminalSize()
-  // The full mark is 20x10 cells; short panes get the 12x6 mark.
-  const compactLogo = availableWidth < 96 || terminalRows < 24
-  const showHint = terminalRows >= 16
+  const { compactLogo, showHint, showRepoLink } = welcomeColdPanelLayout(availableWidth, terminalRows)
 
   return (
     <Box
@@ -958,6 +992,7 @@ export function WelcomeColdPanel(): React.ReactNode {
         <ThemedText color="inactive">{` ${VERSION}`}</ThemedText>
       </Box>
       {showHint ? <WelcomeHintLine /> : null}
+      {showRepoLink ? <WelcomeRepoLink /> : null}
     </Box>
   )
 }
@@ -1058,12 +1093,19 @@ export function Msg({
   const glyphColor: ThemeColor =
     role === 'user' || role === 'agenc' ? 'accent' : colors[role]
   const showLabel = label !== undefined && role !== 'agenc'
+  // A sent prompt sits on the same band as the input box it came from, so it
+  // shows only its text: no ❯, and the empty glyph slot keeps the text in the
+  // input's column. A queued preview and a labeled user item (command, skill,
+  // image) keep the ❯.
+  const showGlyph = !(role === 'user' && label === undefined && !isQueued)
   return (
     <Box flexDirection="row" flexGrow={1}>
       <Box width={2} flexShrink={0}>
-        <ThemedText color={glyphColor} bold={role === 'user'}>
-          {glyph}
-        </ThemedText>
+        {showGlyph ? (
+          <ThemedText color={glyphColor} bold={role === 'user'}>
+            {glyph}
+          </ThemedText>
+        ) : null}
       </Box>
       <Box flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0}>
         {showLabel || time !== undefined || isQueued ? (
@@ -1499,6 +1541,84 @@ const APPROVAL_PREVIEW_LINE_CAP = 7
  * only `CONFIRMATION enter` in the facts row and no way to answer).
  */
 const APPROVAL_ESSENTIAL_BODY_ROWS = 6
+/**
+ * Columns an approval card's body loses to its chrome: the popup's border
+ * (2), the popup body's padding (4) and the card's own padding (2).
+ */
+const APPROVAL_CARD_CHROME_COLS = 8
+/** Columns an action row loses to the picker's left border and padding. */
+const APPROVAL_PICKER_CHROME_COLS = 2
+/** Width of `❯ 2  approve for session` and the two spaces before its scope. */
+const APPROVAL_SESSION_LABEL_COLS = 26
+/** Columns the session scope's full words need on the row, or it shows its short words. */
+const APPROVAL_SESSION_SCOPE_MIN_COLS = 22
+/** Most rows a shell command takes on the card; a longer one ends in a row naming the full view. */
+const APPROVAL_COMMAND_LINE_CAP = 8
+/**
+ * Columns left unused at the end of each command row, so a card drawn a
+ * little narrower than the terminal still shows every character of a row.
+ */
+export const APPROVAL_COMMAND_SPARE_COLS = 2
+
+/** `<U+XXXX>` for a code point, four hex digits or more, upper case. */
+function visibleCodepoint(cp: number): string {
+  return `<U+${cp.toString(16).toUpperCase().padStart(4, '0')}>`
+}
+
+/** Bidi overrides and other invisible format characters a card must not hide. */
+function isInvisibleFormatChar(cp: number): boolean {
+  return (
+    (cp >= 0x200b && cp <= 0x200f) || // zero-width space/joiners, LRM/RLM
+    (cp >= 0x202a && cp <= 0x202e) || // bidi embeddings and overrides
+    (cp >= 0x2066 && cp <= 0x2069) // bidi isolates
+  )
+}
+
+/**
+ * Every character of `text` in a visible form: a C0 control other than a
+ * line feed, or DEL, becomes caret notation (`^M` for a carriage return,
+ * `^[` for escape, `^?` for DEL), so an escape sequence is shown and never
+ * reaches the terminal to hide the text around it or conceal it; a C1
+ * control and an invisible bidi/format character become `<U+XXXX>`. A tab
+ * stays a tab (it is measured, not hidden) and a line feed is left for the
+ * row split. The card and its full view both pass their rows through this,
+ * so neither shows a shell input as something other than what will run.
+ */
+export function visibleControlChars(text: string): string {
+  let out = ''
+  for (const ch of text) {
+    const cp = ch.codePointAt(0)!
+    if (cp === 0x0a || cp === 0x09) {
+      out += ch
+    } else if (cp < 0x20 || cp === 0x7f) {
+      out += `^${String.fromCharCode(cp ^ 0x40)}`
+    } else if ((cp >= 0x80 && cp <= 0x9f) || isInvisibleFormatChar(cp)) {
+      out += visibleCodepoint(cp)
+    } else {
+      out += ch
+    }
+  }
+  return out
+}
+
+/**
+ * The rows a shell command takes `width` columns wide: each of its lines,
+ * wrapped, the first behind the `$ ` prompt glyph and the rest indented
+ * under it. Each line is made visible first ({@link visibleControlChars}),
+ * so a control character or escape sequence never drops or hides what
+ * follows it. The Enter that ends typed input adds no row. The card and its
+ * full command view both show these rows, so neither drops a character.
+ */
+export function approvalCommandRows(command: string, width: number): string[] {
+  const textWidth = Number.isFinite(width) ? Math.max(1, Math.trunc(width) - 2) : 78
+  const rows: string[] = []
+  for (const line of command.replace(/\r?\n$/u, '').split(/\r?\n/u)) {
+    for (const part of wrapText(visibleControlChars(line), textWidth, 'wrap').split('\n')) {
+      rows.push(`${rows.length === 0 ? '$' : ' '} ${part}`)
+    }
+  }
+  return rows
+}
 
 /**
  * Decide whether the approval popup can show its embedded `DiffInline` preview
@@ -1539,8 +1659,10 @@ export function approvalDiffPreviewBudget(
 export function ApprovalCard({
   risk,
   title,
+  summary,
   command,
   commandIsShell = true,
+  commandFullView = false,
   facts,
   note,
   diffPreview,
@@ -1550,9 +1672,16 @@ export function ApprovalCard({
   typedConfirmationTarget = 'yes',
   selectedIndex,
   typingWaiting = false,
+  draftText,
+  draftFocused = false,
+  sessionScope = 'allow in this session',
+  sessionScopeShort,
+  cancelLabel = 'cancel',
 }: {
   readonly risk: 'low' | 'high'
   readonly title: string
+  /** Replaces the risk summary row, for a card whose question the risk tier does not say. */
+  readonly summary?: string
   readonly command: string
   /**
    * Whether `command` is an actual SHELL command (Run/Bash) that should carry
@@ -1564,6 +1693,11 @@ export function ApprovalCard({
    * command-card callers are unchanged.
    */
   readonly commandIsShell?: boolean
+  /**
+   * The caller shows the whole shell command on `ctrl+w d`. A command too
+   * long for the card then ends in a row that names that key.
+   */
+  readonly commandFullView?: boolean
   readonly facts: readonly { readonly label: string; readonly value: string; readonly color?: ThemeColor }[]
   readonly note?: string
   readonly confirmLabel: string
@@ -1577,12 +1711,22 @@ export function ApprovalCard({
   /** Selected row of the action picker (0 approve-once, 1 session, 2 deny). */
   readonly selectedIndex?: number
   readonly typingWaiting?: boolean
+  readonly draftText?: string
+  readonly draftFocused?: boolean
+  /** What the session choice covers, shown after its label where the row has room. */
+  readonly sessionScope?: string
+  /**
+   * The few words of `sessionScope` a short or narrow card keeps on the
+   * session row (such as "all calls"). They never give way to the label.
+   */
+  readonly sessionScopeShort?: string
+  readonly cancelLabel?: string
 }): React.ReactNode {
   const variant: BadgeVariant = risk === 'high' ? 'error' : 'accent'
   const primaryFact = facts[0]?.value ?? title
   // The action picker below owns the "1/2/3 + confirm" affordance — keep the
   // summary line to identity only (no repeated confirm text, no `{}` inputs).
-  const approvalSummary = `${risk === 'high' ? 'high-risk approval' : 'needs approval'} · ${primaryFact}`
+  const approvalSummary = summary ?? `${risk === 'high' ? 'high-risk approval' : 'needs approval'} · ${primaryFact}`
   // The approval popup is rendered into a fixed-height slot (the layout
   // overlay row, or the modal context). Without a height cap the body grows
   // past the popup's own bottom border and bleeds onto the footer below it.
@@ -1605,6 +1749,15 @@ export function ApprovalCard({
   // Three short rows keep every decision visible when the terminal leaves
   // too little room for the summary, descriptions and keyboard legend.
   const compactActions = !requireTypedConfirmation && popupBodyRows < 6
+  const viewportColumns = Number.isFinite(viewport.columns)
+    ? Math.max(1, Math.trunc(viewport.columns))
+    : 80
+  // A short card drops the session choice's full words, and on a narrow one
+  // its label leaves too few columns for them: such a row shows the short
+  // words instead, after a label that gives way to them.
+  const pickerRowColumns = viewportColumns - APPROVAL_CARD_CHROME_COLS - APPROVAL_PICKER_CHROME_COLS
+  const sessionScopeIsShort = sessionScopeShort !== undefined &&
+    (compactActions || pickerRowColumns - APPROVAL_SESSION_LABEL_COLS < APPROVAL_SESSION_SCOPE_MIN_COLS)
   const showNote = note !== undefined && note.length > 0 && popupBodyRows >= 6
   // When the slot is extremely tight, drop the secondary facts grid so the
   // primary action legend + confirm row are never the ones clipped away.
@@ -1614,7 +1767,7 @@ export function ApprovalCard({
   // lines it may show) so the same decision is unit-testable without the
   // renderer; see `approvalDiffPreviewBudget`.
   const budget = approvalDiffPreviewBudget(
-    popupBodyRows,
+    popupBodyRows - (draftText !== undefined && (draftText.length > 0 || draftFocused) ? 2 : 0),
     diffPreview?.lines.length ?? 0,
   )
   const showPreview = diffPreview !== undefined && budget.showPreview
@@ -1637,13 +1790,38 @@ export function ApprovalCard({
           ]
         : shown
   }
+  // A shell command shows in full where the card has room: each of its
+  // lines, wrapped. One that does not fit ends in a row saying how much is
+  // hidden and how to see all of it. The rows sit below the picker and stay
+  // within the rows the card has left, so the answer rows never leave it.
+  const commandRows = commandIsShell
+    ? approvalCommandRows(command, viewportColumns - APPROVAL_CARD_CHROME_COLS - APPROVAL_COMMAND_SPARE_COLS)
+    : []
+  const rowsAboveCommand =
+    (draftText !== undefined && (draftText.length > 0 || draftFocused) ? 2 : 0) +
+    (typingWaiting && !draftFocused && !compactActions ? 1 : 0) +
+    (compactActions ? 0 : 1) +
+    (requireTypedConfirmation ? 2 : 3) +
+    (!requireTypedConfirmation && !compactActions ? 3 : 0)
+  const commandRowBudget = Math.max(1, Math.min(APPROVAL_COMMAND_LINE_CAP, popupBodyRows - rowsAboveCommand))
+  const shownCommandRows = commandRows.length > commandRowBudget
+    ? commandRows.slice(0, commandRowBudget - 1)
+    : commandRows
+  const hiddenCommandRows = commandRows.length - shownCommandRows.length
+  const commandMarker = hiddenCommandRows === 0
+    ? undefined
+    : `${shownCommandRows.length === 0
+        ? `$ … ${hiddenCommandRows} lines`
+        : `… +${hiddenCommandRows} more lines`}${commandFullView ? ' · ctrl+w d full command' : ''}`
   return (
     <Popup
       title={title}
       headerRight={
-        requireTypedConfirmation
-          ? `${typedConfirmationValue.length > 0 ? typedConfirmationValue : ' '} / ${typedConfirmationTarget}`
-          : 'esc to close'
+        draftFocused
+          ? 'tab review approval'
+          : requireTypedConfirmation
+            ? `${typedConfirmationValue.length > 0 ? typedConfirmationValue : ' '} / ${typedConfirmationTarget}`
+            : `esc ${cancelLabel}`
       }
       status={requestId === undefined ? undefined : `req ${requestId}`}
       accentColor={variantColor[variant]}
@@ -1654,13 +1832,23 @@ export function ApprovalCard({
       footer={
         // Only real affordances go here — there is no `e` handler, so the old
         // `e edit command` hint sent users to a dead key.
-        requireTypedConfirmation
-          ? [{ keyName: 'type', label: 'confirmation required' }]
-          : []
+        draftFocused
+          ? [{ keyName: 'tab', label: 'review approval' }]
+          : requireTypedConfirmation
+            ? [{ keyName: 'type', label: 'confirmation required' }]
+            : []
       }
     >
       <Box flexDirection="column" paddingX={1} flexShrink={0}>
-        {typingWaiting && !compactActions ? (
+        {draftText !== undefined && (draftText.length > 0 || draftFocused) ? (
+          <>
+            <ThemedText color="text2" wrap="truncate-end">{`Draft saved: ${draftText || '(empty)'}`}</ThemedText>
+            <ThemedText color="inactive" wrap="truncate-end">
+              {draftFocused ? 'Typing stays in your draft. Enter keeps it. Tab reviews approval. Esc stops the turn.' : 'Your draft will return to the input after approval.'}
+            </ThemedText>
+          </>
+        ) : null}
+        {typingWaiting && !draftFocused && !compactActions ? (
           <ThemedText color="text2" wrap="truncate-end">
             {requireTypedConfirmation
               ? `Card is waiting. Type ${typedConfirmationTarget}, then press Enter after a pause.`
@@ -1675,7 +1863,9 @@ export function ApprovalCard({
         {requireTypedConfirmation ? (
           <Box flexDirection="column" flexShrink={0}>
             <ThemedText color="inactive" wrap="truncate-end">
-              type '{typedConfirmationTarget}' to approve · esc cancel
+              {draftFocused
+                ? `Press Tab to review this approval · esc ${cancelLabel}`
+                : `type '${typedConfirmationTarget}' to approve · pause, then Enter · esc ${cancelLabel}`}
             </ThemedText>
             <Box flexDirection="row" gap={1}>
               <ThemedText color={typedConfirmationValue === typedConfirmationTarget ? 'agenc' : 'text2'}>
@@ -1705,9 +1895,27 @@ export function ApprovalCard({
               const selected = index === (selectedIndex ?? 0)
               const marker = selected ? '❯ ' : '  '
               const rowText = `${marker}${index + 1}  ${action.label}`
+              if (index === 1 && sessionScopeIsShort) {
+                // What the grant covers stays on the row: the label is cut
+                // first when the row is too narrow for both.
+                return (
+                  <Box key={action.label} flexDirection="row">
+                    <Box flexShrink={1} minWidth={0}>
+                      <ThemedText color={selected ? 'agenc' : 'text2'} bold={selected} wrap="truncate-end">
+                        {rowText}
+                      </ThemedText>
+                    </Box>
+                    <Box flexShrink={0}>
+                      <ThemedText color={selected ? 'agenc' : 'inactive'} bold={selected}>
+                        {` · ${sessionScopeShort}`}
+                      </ThemedText>
+                    </Box>
+                  </Box>
+                )
+              }
               const detailText = compactActions
-                ? (index === 2 ? ' · esc cancel' : '')
-                : `  ${action.suffix}`
+                ? (index === 2 ? ` · esc ${cancelLabel}` : '')
+                : `  ${index === 1 ? sessionScope : action.suffix}`
               return (
                 <Box key={action.label}>
                   {selected ? (
@@ -1728,15 +1936,25 @@ export function ApprovalCard({
         {!requireTypedConfirmation && !compactActions ? (
           <Box marginTop={1} marginBottom={1} flexShrink={0}>
             <ThemedText color="inactive" wrap="truncate-end">
-              1·2·3 choose   ↑↓ move   ⏎ confirm   esc cancel{diffPreview !== undefined ? '   ctrl+w d full diff' : ''}
+              1·2·3 choose   ↑↓ move   ⏎ confirm   esc {cancelLabel}{diffPreview !== undefined ? '   ctrl+w d full diff' : ''}
+              {commandMarker !== undefined && commandFullView ? '   ctrl+w d full command' : ''}
             </ThemedText>
           </Box>
         ) : null}
         {commandIsShell ? (
           // A real shell command (Run/Bash): show it behind the `$ ` prompt glyph.
-          <ThemedText color="text2" wrap="truncate-end">
-            $ {command}
-          </ThemedText>
+          <Box flexDirection="column" flexShrink={0}>
+            {shownCommandRows.map((row, index) => (
+              <ThemedText key={index} color="text2" wrap="truncate-end">
+                {row}
+              </ThemedText>
+            ))}
+            {commandMarker !== undefined ? (
+              <ThemedText color="inactive" wrap="truncate-end">
+                {commandMarker}
+              </ThemedText>
+            ) : null}
+          </Box>
         ) : showPreview || command.trim().length === 0 || command.trim() === '{}' ? null : (
           // A non-shell input (a Write/Edit file_path). Never prefix it with the
           // `$ ` shell-prompt marker — it would misread as a runnable command.
@@ -1744,8 +1962,9 @@ export function ApprovalCard({
           // the file, so this line is redundant and omitted (the `showPreview`
           // branch above); only surface the bare path when no diff is rendered.
           // Empty/`{}` inputs (EnterPlanMode and friends) render no line at all.
-          <ThemedText color="text2" wrap="truncate-end">
-            {command}
+          // A long path loses its middle, never its file name.
+          <ThemedText color="text2" wrap="truncate-middle">
+            {visibleControlChars(command)}
           </ThemedText>
         )}
         {showPreview && diffPreview !== undefined ? (
@@ -1787,7 +2006,7 @@ export function ApprovalCard({
           </Box>
         ) : null}
         {showNote ? (
-          <ThemedText color="inactive" wrap="truncate-end">
+          <ThemedText color="inactive" wrap="wrap">
             note · {note}
           </ThemedText>
         ) : null}
@@ -1898,6 +2117,9 @@ export function MenuModal<T>({
   modalMinHeight,
   rowMinHeight = 1,
   closeHint,
+  lead,
+  pinnedCount = 0,
+  activeRowColor = 'agencWash',
 }: {
   readonly title: string
   readonly count?: string
@@ -1921,6 +2143,16 @@ export function MenuModal<T>({
   readonly rowMinHeight?: number
   /** What Esc does, top right. Defaults to the popup's "esc to close". */
   readonly closeHint?: string
+  /** One line above the column headers, lined up with the first column, such as a search field. */
+  readonly lead?: ReactNode
+  /**
+   * How many items at the end of the list stay on screen under the rows that
+   * scroll, such as actions after a long list. A terminal too short to show
+   * them and one scrolling row scrolls every item instead.
+   */
+  readonly pinnedCount?: number
+  /** Background of the highlighted row. */
+  readonly activeRowColor?: ThemeColor
 }): React.ReactNode {
   const resolvedPreviewWidth = previewWidth ?? '40%'
   const resolvedListWidth = preview
@@ -1931,23 +2163,35 @@ export function MenuModal<T>({
     ? Math.max(1, Math.trunc(viewport.rows))
     : 24
   const rowHeight = Math.max(1, rowMinHeight)
-  // Leave room for the description below the list on short terminals.
-  const chromeRows = (omitTopBorder ? 1 : 2) + 3 + (detail ? 4 : 0)
+  // Rows the list cannot use: the popup's top and bottom border, its title and
+  // the rule under it, the column headers, and the footer with the rule above
+  // it. Leave room for the description below the list on short terminals.
+  const chromeRows = (omitTopBorder ? 6 : 7) + (detail ? 4 : 0) + (lead ? 1 : 0)
   const maxVisibleItems = Math.max(
     1,
     Math.floor(Math.max(1, viewportRows - chromeRows) / rowHeight),
   )
-  const visibleCount = Math.min(items.length, maxVisibleItems)
+  const pinned =
+    pinnedCount > 0 && pinnedCount < items.length && pinnedCount < maxVisibleItems
+      ? pinnedCount
+      : 0
+  const scrolling = items.length - pinned
+  const visibleCount = Math.min(scrolling, maxVisibleItems - pinned)
   const clampedActiveIndex = Math.max(0, Math.min(activeIndex, Math.max(0, items.length - 1)))
+  // On a pinned item the scrolling rows show their end, next to it.
+  const anchorIndex = Math.min(clampedActiveIndex, scrolling - 1)
   const windowStart = Math.min(
-    Math.max(0, clampedActiveIndex - Math.floor(visibleCount / 2)),
-    Math.max(0, items.length - visibleCount),
+    Math.max(0, anchorIndex - Math.floor(visibleCount / 2)),
+    Math.max(0, scrolling - visibleCount),
   )
-  const visibleItems = items.slice(windowStart, windowStart + visibleCount)
-  const windowEnd = windowStart + visibleItems.length
+  const windowEnd = windowStart + visibleCount
+  const visibleIndexes = [
+    ...Array.from({ length: visibleCount }, (_, offset) => windowStart + offset),
+    ...Array.from({ length: pinned }, (_, offset) => scrolling + offset),
+  ]
   const scrollStatus =
-    items.length > visibleItems.length
-      ? `scroll ${windowStart + 1}-${windowEnd}/${items.length}`
+    scrolling > visibleCount
+      ? `scroll ${windowStart + 1}-${windowEnd}/${scrolling}`
       : undefined
   const constrainedMinHeight =
     modalMinHeight === undefined ? undefined : Math.min(modalMinHeight, viewportRows)
@@ -1972,7 +2216,14 @@ export function MenuModal<T>({
           width={resolvedListWidth}
           overflow="hidden"
         >
-          <Box flexDirection="row" paddingX={paddingX} gap={columnGap}>
+          {lead ? (
+            <Box flexDirection="row" paddingX={paddingX} gap={columnGap} flexShrink={0}>
+              <Box width={2} flexShrink={0} />
+              {lead}
+            </Box>
+          ) : null}
+          {/* The column headers stay put while a long list scrolls. */}
+          <Box flexDirection="row" paddingX={paddingX} gap={columnGap} flexShrink={0}>
             <Box width={2} flexShrink={0} />
             {headers.map((header, index) => (
               // Same fixed cell as the rows below, so headers line up with their
@@ -1984,15 +2235,14 @@ export function MenuModal<T>({
               </Box>
             ))}
           </Box>
-          {visibleItems.map((item, visibleIndex) => {
-            const index = windowStart + visibleIndex
+          {visibleIndexes.map(index => {
             const active = index === clampedActiveIndex
-            const cells = renderRow(item, index, active)
+            const cells = renderRow(items[index] as T, index, active)
             return (
               <ThemedBox
                 key={index}
                 flexDirection="row"
-                backgroundColor={active ? 'agencWash' : undefined}
+                backgroundColor={active ? activeRowColor : undefined}
                 paddingX={paddingX}
                 gap={columnGap}
                 minHeight={rowMinHeight}

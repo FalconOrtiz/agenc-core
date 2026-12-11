@@ -139,11 +139,13 @@ export const HOSTED_FND_TEST_INCLUDE = Object.freeze([
 export const KERNEL_TEST_INCLUDE = Object.freeze([
   "tests/routines/scheduled-session-mode-sandbox.kernel.test.ts",
   "tests/sandbox/landlock-seccomp.kernel.test.ts",
+  "tests/sandbox/linux-launcher/bound-search-launch.kernel.test.ts",
   "tests/sandbox/linux-launcher/direct-bwrap.kernel.test.ts",
   "tests/sandbox/linux-launcher/linux-launcher.kernel.test.ts",
   "tests/sandbox/linux-launcher/local-binding.kernel.test.ts",
   "tests/sandbox/linux-launcher/session-sandbox.kernel.test.ts",
   "tests/sandbox/readonly-delegation.kernel.test.ts",
+  "tests/unified-exec/protected-create-session.kernel.test.ts",
   "tests/unified-exec/session-sandbox.kernel.test.ts",
   "tests/utils/process-broker-v2-lifecycle.kernel.test.ts",
 ]);
@@ -164,6 +166,12 @@ export const POWERSHELL_TEST_INCLUDE = Object.freeze([
 export const DARWIN_ONLY_DEFAULT_TEST_FILES = Object.freeze([
   "tests/utils/supervisedProcess.watchdog-spawn-failure.test.ts",
   "tests/sandbox/engine/seatbelt-chromium.darwin.test.ts",
+]);
+
+/** Whole-file process-table and POSIX signal fixtures have no Windows tests. */
+export const POSIX_PROCESS_DEFAULT_TEST_FILES = Object.freeze([
+  "tests/unified-exec/quiet-poll-process-state.test.ts",
+  "tests/unified-exec/session-end-oom.test.ts",
 ]);
 
 /**
@@ -190,6 +198,7 @@ export const DEFAULT_TEST_EXCLUDE = Object.freeze([
   ...CROSS_REPO_TEST_INCLUDE,
   ...NATIVE_TEST_INCLUDE,
   ...(process.platform === "darwin" ? [] : DARWIN_ONLY_DEFAULT_TEST_FILES),
+  ...(["linux", "darwin"].includes(process.platform) ? [] : POSIX_PROCESS_DEFAULT_TEST_FILES),
   ...KERNEL_TEST_INCLUDE,
   ...POWERSHELL_TEST_INCLUDE,
 ]);

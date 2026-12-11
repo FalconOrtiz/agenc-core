@@ -97,7 +97,7 @@ import {
 import type { ToolPermissionContext } from "../../../tools/Tool.js";
 import { getRunningTeammatesSorted } from "../../../tasks/InProcessTeammateTask/InProcessTeammateTask.js";
 import type { InProcessTeammateTaskState } from "../../../tasks/InProcessTeammateTask/types.js";
-import { type LocalAgentTaskState } from "../../../tasks/LocalAgentTask/LocalAgentTask.js";
+import { type LocalAgentTaskState } from "../../../tasks/types.js";
 import { isBackgroundTask } from "../../../tasks/types.js";
 import {
   AGENT_COLOR_TO_THEME_COLOR,
@@ -204,7 +204,10 @@ import {
 import PromptInputFooter from "./PromptInputFooter.js";
 import type { SuggestionItem } from "./PromptInputFooterSuggestions.js";
 import { PromptInputModeIndicator } from "./PromptInputModeIndicator.js";
-import { PromptInputQueuedCommands } from "./PromptInputQueuedCommands.js";
+import {
+  PromptBandQueuedInputs,
+  PromptInputQueuedCommands,
+} from "./PromptInputQueuedCommands.js";
 import { PromptInputStashNotice } from "./PromptInputStashNotice.js";
 import { useMaybeTruncateInput } from "./useMaybeTruncateInput.js";
 import { usePromptInputPlaceholder } from "./usePromptInputPlaceholder.js";
@@ -239,7 +242,7 @@ function getNativeCSIuTerminalDisplayName(): string | null {
 
 function isUltrareviewEnabled(): boolean {
   const config: Record<string, unknown> | null = null;
-  return config?.enabled === true;
+  return (config as Record<string, unknown> | null)?.enabled === true;
 }
 
 /**
@@ -422,6 +425,8 @@ type Props = {
   onBashSubmit?: (command: string) => Promise<void>;
   /** Exact TUI mount that owns commands admitted while the composer is busy. */
   queueOwner?: QueuedCommandOwner;
+  /** List every queued input in the band (prompts wait for a tool outcome review). */
+  listAllQueuedInputs?: boolean;
   /** Frozen workspace root for Bash commands admitted while busy. */
   queueExecutionCwd?: string;
   /** Restores a failed async submission without replacing a newer draft. */
@@ -620,6 +625,7 @@ function PromptInput({
   getToolUseContext,
   onBashSubmit,
   queueOwner,
+  listAllQueuedInputs = false,
   queueExecutionCwd,
   restoreComposerDraft,
   draftRestoreRevision = 0,
@@ -647,7 +653,9 @@ function PromptInput({
   // system, so treat them as a modal overlay here to stop navigation keys from
   // leaking into TextInput/footer handlers and stacking a second dialog.
   const upstreamModalOverlayActive =
-    useIsModalOverlayActive() || isLocalJSXCommandActive;
+    // Ledger guidance displays progress without asking for composer input.
+    // Keep typing and /exit available while its dismissal keys remain owned.
+    useIsModalOverlayActive("ledger-verification") || isLocalJSXCommandActive;
   const [isAutoUpdating, setIsAutoUpdating] = useState(false);
   const [exitMessage, setExitMessage] = useState<{
     show: boolean;
@@ -1509,7 +1517,7 @@ function PromptInput({
         pushToBuffer(currentInput, currentCursorOffset, currentPastedContents);
         trackAndSetInput(cleaned);
         setCurrentCursorOffset(cleaned.length);
-        return;
+        return { value: cleaned, offset: cleaned.length };
       }
       const processedValue = value.replaceAll("\t", "    ");
 
@@ -1751,7 +1759,10 @@ function PromptInput({
         submissionMode === "prompt" &&
         isAgentSwarmsEnabled()
       ) {
-        const directMessage = parseDirectMemberMessage(inputParam);
+        const rawDirectMessage = parseDirectMemberMessage(inputParam);
+        const directMessage = rawDirectMessage ?? parseDirectMemberMessage(
+          expandPastedTextRefs(inputParam, pastedContentsRef.current),
+        );
         const directMessageRefs = directMessage
           ? parseReferences(inputParam)
           : [];
@@ -1772,10 +1783,9 @@ function PromptInput({
           !directMessageHasUnsupportedAttachments
         ) {
           const directMessagePastedContents = pastedContentsRef.current;
-          const directMessageText = expandPastedTextRefs(
-            directMessage.message,
-            directMessagePastedContents,
-          );
+          const directMessageText = rawDirectMessage === null
+            ? directMessage.message
+            : expandPastedTextRefs(directMessage.message, directMessagePastedContents);
           // Consume the composer before mailbox I/O so a slow send cannot
           // erase a newer draft on completion.
           trackAndSetInput("");
@@ -1871,7 +1881,7 @@ function PromptInput({
         activeAgent.type !== "leader" &&
         onAgentSubmit
       ) {
-        await onAgentSubmit(submitInput, activeAgent.task, {
+        await onAgentSubmit(expandPastedTextRefs(submitInput, submissionPastedContents), activeAgent.task, {
           setCursorOffset: setCurrentCursorOffset,
           clearBuffer,
           resetHistory,
@@ -2163,17 +2173,19 @@ function PromptInput({
     pendingSpaceAfterPillRef.current = true;
   }
 
-  // Prune images whose [Image #N] placeholder is no longer in the input text.
-  // Covers pill backspace, Ctrl+U, char-by-char deletion — any edit that drops
-  // the ref. onImagePaste batches setPastedContents + insertTextAtCursor in the
-  // same event, so this effect sees the placeholder already present.
+  // Removing a restored text placeholder must remove its payload too, so a
+  // refused paste cannot silently ride along with the next small prompt.
+  // Keep text supplied without a placeholder on its existing attachment path.
+  const previousPasteReferences = useRef<ReadonlySet<number>>(new Set());
   useEffect(() => {
     const referencedIds = new Set(
       parseReferences(lastInternalInputRef.current).map((r) => r.id),
     );
+    const previousReferencedIds = previousPasteReferences.current;
+    previousPasteReferences.current = referencedIds;
     updatePastedContentsAndRef((prev) => {
       const orphaned = Object.values(prev).filter(
-        (c) => c.type === "image" && !referencedIds.has(c.id),
+        (c) => (c.type === "image" || previousReferencedIds.has(c.id)) && !referencedIds.has(c.id),
       );
       if (orphaned.length === 0) return prev;
       const next = {
@@ -3598,6 +3610,11 @@ function PromptInput({
               promptGlyphs.horizontal.repeat(columns)
             )}
           </Text>
+          <PromptBandQueuedInputs
+            queueOwner={queueOwner}
+            listAll={listAllQueuedInputs}
+            width={columns}
+          />
           <Box flexDirection="row" width="100%">
             <PromptInputModeIndicator
               mode={mode}
@@ -3617,25 +3634,36 @@ function PromptInput({
       ) : (
         // Borderless input: a filled band one row taller than the text, so
         // the prompt reads as its own surface without a frame around it.
+        // Inputs queued while a turn runs wait inside it, above the line
+        // the user types on; the band grows while any are queued.
         <Box
-          flexDirection="row"
-          alignItems="flex-start"
-          justifyContent="flex-start"
+          flexDirection="column"
           marginX={PROMPT_BAND_MARGIN_X}
           paddingX={PROMPT_BAND_PADDING_X}
           paddingY={1}
           backgroundColor="promptBackground"
           opaque
         >
-          <PromptInputModeIndicator
-            mode={mode}
-            permissionMode={displayedToolPermissionContext.mode}
-            isLoading={isLoading}
-            viewingAgentName={viewingAgentName}
-            viewingAgentColor={viewingAgentColor}
+          <PromptBandQueuedInputs
+            queueOwner={queueOwner}
+            listAll={listAllQueuedInputs}
+            width={columns - 2 * (PROMPT_BAND_MARGIN_X + PROMPT_BAND_PADDING_X)}
           />
-          <Box flexGrow={1} flexShrink={1} onClick={handleInputClick}>
-            {textInputElement}
+          <Box
+            flexDirection="row"
+            alignItems="flex-start"
+            justifyContent="flex-start"
+          >
+            <PromptInputModeIndicator
+              mode={mode}
+              permissionMode={displayedToolPermissionContext.mode}
+              isLoading={isLoading}
+              viewingAgentName={viewingAgentName}
+              viewingAgentColor={viewingAgentColor}
+            />
+            <Box flexGrow={1} flexShrink={1} onClick={handleInputClick}>
+              {textInputElement}
+            </Box>
           </Box>
         </Box>
       )}

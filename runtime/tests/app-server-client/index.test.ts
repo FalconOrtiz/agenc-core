@@ -395,6 +395,7 @@ describe("app-server-client daemon helpers", () => {
           },
         ],
         initialDisplayUserMessage: "Explain the selected code",
+        initialUserPromptText: "Expanded initial human request",
       });
 
       expect(createAgent).toHaveBeenCalledWith(
@@ -420,6 +421,7 @@ describe("app-server-client daemon helpers", () => {
             },
           ],
           initialDisplayUserMessage: "Explain the selected code",
+        initialUserPromptText: "Expanded initial human request",
         }),
       );
       await startAgenCDaemonPromptAgent({
@@ -676,7 +678,7 @@ describe("app-server-client daemon helpers", () => {
           bypassPermissionsWorkspace: null,
           bypassPermissionsConsentWorkspace: workspace,
           provider: "grok",
-          model: "grok-live-model",
+          model: "grok-4.7",
           profile: null,
           reasoningEffort: null,
           modelVerbosity: null,
@@ -721,7 +723,7 @@ describe("app-server-client daemon helpers", () => {
           bypassPermissionsWorkspace: workspace,
           bypassPermissionsConsentWorkspace: workspace,
           provider: "grok",
-          model: "grok-plan-model",
+          model: "grok-4.6",
           profile: null,
           reasoningEffort: null,
           modelVerbosity: null,
@@ -756,7 +758,7 @@ describe("app-server-client daemon helpers", () => {
       permissionMode: "default" as const, prePlanMode: null, autoModeActive: false,
       autoModeAvailable: false, bypassPermissionsModeAvailable: false,
       bypassPermissionsWorkspace: null, bypassPermissionsConsentWorkspace: null,
-      provider: "grok", model: "grok-live-model", profile: null, reasoningEffort: null,
+      provider: "grok", model: "grok-4.7", profile: null, reasoningEffort: null,
       modelVerbosity: null, serviceTier: null, hooksDisabled: false,
     };
     const context = await createAgenCDaemonOnlyTuiContext({
@@ -812,7 +814,7 @@ describe("app-server-client daemon helpers", () => {
           bypassPermissionsWorkspace: workspace,
           bypassPermissionsConsentWorkspace: workspace,
           provider: "grok",
-          model: "grok-live-model",
+          model: "grok-4.7",
           profile: null,
           reasoningEffort: null,
           modelVerbosity: null,
@@ -874,7 +876,7 @@ describe("app-server-client daemon helpers", () => {
           bypassPermissionsWorkspace: null,
           bypassPermissionsConsentWorkspace: workspace,
           provider: "grok",
-          model: "grok-live-model",
+          model: "grok-4.7",
           profile: null,
           reasoningEffort: null,
           modelVerbosity: null,
@@ -913,7 +915,7 @@ describe("app-server-client daemon helpers", () => {
           bypassPermissionsWorkspace: null,
           bypassPermissionsConsentWorkspace: workspace,
           provider: "grok",
-          model: "grok-live-model",
+          model: "grok-4.7",
           profile: null,
           reasoningEffort: null,
           modelVerbosity: null,
@@ -947,7 +949,7 @@ describe("app-server-client daemon helpers", () => {
           bypassPermissionsWorkspace: workspace,
           bypassPermissionsConsentWorkspace: workspace,
           provider: "grok",
-          model: "grok-live-model",
+          model: "grok-4.7",
           profile: null,
           reasoningEffort: null,
           modelVerbosity: null,
@@ -1251,7 +1253,7 @@ describe("app-server-client daemon helpers", () => {
       await expect(run("/settings")).resolves.toMatchObject({
         result: {
           kind: "error",
-          message: "Unknown command: /settings. Run /help to see available commands.",
+          message: "Unknown command: /settings. Run /config to change settings.",
         },
       });
       await expect(run("/provider grok")).resolves.toMatchObject({

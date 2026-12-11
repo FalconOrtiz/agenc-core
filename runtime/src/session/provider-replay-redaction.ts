@@ -1,3 +1,4 @@
+import { decodeDeepSeekWebReplay, encodeDeepSeekWebReplay } from "../llm/wire/deepseek-web-tools.js";
 import { isCanonicalBase64Body } from "../llm/content-conversion.js";
 import { redactSecretsInValue } from "../secrets/sanitizer.js";
 
@@ -43,11 +44,68 @@ function signedGeminiParts(value: unknown): RecordValue[] | undefined {
   return undefined;
 }
 
+/**
+ * A signed Gemini replay with its text and call arguments removed: each
+ * thought signature stays on its own part and each function call keeps its id
+ * and name. Durable persistence keeps this form when secret redaction would
+ * alter the full replay, so a resumed or compacted turn still sends every call
+ * the signature Google gave it. The text and arguments themselves come back
+ * from the durable message. Undefined when nothing signed remains.
+ */
+export function geminiSignatureOnlyReplayContent(content: string): string | undefined {
+  let parts: unknown;
+  try {
+    parts = JSON.parse(content);
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(parts) || !parts.every(record)) return undefined;
+  const reduced = parts.flatMap((part): RecordValue[] => {
+    const signature = typeof part.thoughtSignature === "string" && part.thoughtSignature.length > 0
+      ? part.thoughtSignature
+      : undefined;
+    const call = record(part.functionCall) ? part.functionCall : undefined;
+    if (call !== undefined) {
+      if (typeof call.name !== "string") return [];
+      return [{
+        functionCall: {
+          ...(typeof call.id === "string" && call.id.length > 0 ? { id: call.id } : {}),
+          name: call.name,
+          args: {},
+        },
+        ...(signature !== undefined ? { thoughtSignature: signature } : {}),
+      }];
+    }
+    if (signature === undefined) return [];
+    return [{ ...(part.thought === true ? { thought: true } : {}), text: "", thoughtSignature: signature }];
+  });
+  if (!reduced.some((part) => part.thoughtSignature !== undefined)) return undefined;
+  return JSON.stringify(reduced);
+}
+
 /** Only validated ciphertext escapes ordinary redaction, never sibling fields. */
 function redactReplay(
   value: unknown,
   redact: typeof redactSecretsInValue,
 ): unknown {
+  if (record(value) && value.version === 2 && value.provider === "deepseek" && typeof value.content === "string") {
+    const replay = decodeDeepSeekWebReplay(value.content);
+    if (replay !== undefined) {
+      const safe = redact(replay);
+      // A page signature is provider ciphertext, not a credential. Restore only
+      // this explicit protocol slot; all text, URLs and other fields stay redacted.
+      replay.server_tool_calls?.forEach((step, stepIndex) => {
+        const safeStep = safe.server_tool_calls?.[stepIndex];
+        if (!Array.isArray(step.calls) || !Array.isArray(safeStep?.calls)) return;
+        step.calls.forEach((call: unknown, callIndex: number) => {
+          const target: unknown = (safeStep.calls as unknown[])[callIndex];
+          if (record(call) && record(target) && call.type === "deepseek_read_url" && call.kind === "read_link" &&
+              typeof call.signature === "string" && isEncryptedBase64(call.signature)) target.signature = call.signature;
+        });
+      });
+      return { ...redact(value), content: encodeDeepSeekWebReplay({ ...safe }) };
+    }
+  }
   const geminiParts = signedGeminiParts(value);
   const items = geminiParts ?? encryptedItems(value);
   if (!items) return undefined;
@@ -73,9 +131,9 @@ export function redactDurableSecrets<T>(
     if (!record(original) || !record(target) || original.role !== "assistant") return;
     const replay = original[key];
     if (!record(replay) || replay.version !== 2 ||
-        (replay.provider !== "grok" && replay.provider !== "gemini")) return;
+        (replay.provider !== "grok" && replay.provider !== "gemini" && replay.provider !== "deepseek")) return;
     const safe = redactReplay(replay, redact);
-    if (safe === undefined && replay.provider === "gemini") return;
+    if (safe === undefined && (replay.provider === "gemini" || replay.provider === "deepseek")) return;
     if (safe === undefined) delete target[key];
     else target[key] = safe;
   };

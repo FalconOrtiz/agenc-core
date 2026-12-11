@@ -972,6 +972,15 @@ describe("strict canonical journal contract", () => {
     ).toBe(false);
   });
 
+  it("validates the optional recovery category on tool_call_started", () => {
+    const started = { callId: "call-1", toolName: "exec_command", args: "{}" };
+    expect(isCanonicalEventPayload("tool_call_started", started)).toBe(true);
+    for (const recoveryCategory of ["idempotent", "side-effecting", "interactive"]) {
+      expect(isCanonicalEventPayload("tool_call_started", { ...started, recoveryCategory })).toBe(true);
+    }
+    expect(isCanonicalEventPayload("tool_call_started", { ...started, recoveryCategory: "read-only" })).toBe(false);
+  });
+
   it("accepts scalar warning details and leaves older warnings valid (#2499)", () => {
     const warning = { cause: "auto_compact_failed", message: "context_limit/in_turn: durable compaction commit failed" };
     expect(isCanonicalEventPayload("warning", warning)).toBe(true);
@@ -1043,11 +1052,67 @@ describe("strict canonical journal contract", () => {
     }
   });
 
+  it("accepts elicitation_closed payloads, so a later release can journal them", () => {
+    expect(
+      isCanonicalEventPayload("elicitation_closed", {
+        requestEventId: "event:40",
+        requestEventSeq: 40,
+        kind: "mcp",
+        requestId: 7,
+        serverName: "profile",
+        turnId: "turn-1",
+        outcome: "withdrawn",
+      }),
+    ).toBe(true);
+    expect(
+      isCanonicalEventPayload("elicitation_closed", {
+        requestEventId: "sub-9",
+        kind: "request_user_input",
+        requestId: "call-1",
+        turnId: "turn-1",
+        outcome: "answered",
+      }),
+    ).toBe(true);
+    expect(
+      isCanonicalEventPayload("elicitation_closed", {
+        requestEventId: "event:40",
+        kind: "mcp",
+        requestId: 7,
+        turnId: "turn-1",
+        outcome: "closed",
+      }),
+    ).toBe(false);
+    // A close names the request event it closes.
+    expect(
+      isCanonicalEventPayload("elicitation_closed", {
+        kind: "mcp",
+        requestId: 7,
+        turnId: "turn-1",
+        outcome: "withdrawn",
+      }),
+    ).toBe(false);
+    expect(
+      isCanonicalEventPayload("elicitation_closed", {
+        requestEventId: "event:40",
+        requestEventSeq: -1,
+        kind: "mcp",
+        requestId: 7,
+        turnId: "turn-1",
+        outcome: "withdrawn",
+      }),
+    ).toBe(false);
+  });
+
   it("keeps an exhaustive fail-closed schema for every known event discriminant", () => {
-    expect(KNOWN_EVENT_TYPES.size).toBe(88);
+    expect(KNOWN_EVENT_TYPES.size).toBe(89);
     expect(CANONICAL_EVENT_SCHEMA_TYPES).toEqual([...KNOWN_EVENT_TYPES].sort());
     expect(CANONICAL_EVENT_SCHEMA_TYPES).toEqual(
-      expect.arrayContaining(["run_suspended", "run_resumed", "session_usage"]),
+      expect.arrayContaining([
+        "run_suspended",
+        "run_resumed",
+        "session_usage",
+        "elicitation_closed",
+      ]),
     );
     const eventsWithoutRequiredFields = new Set([
       "context_compacted",

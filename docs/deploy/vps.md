@@ -1,11 +1,11 @@
 # Running AgenC on a VPS
 
-**AgenC 0.19.5.** A $5-class VPS (Hetzner CX11, DigitalOcean basic, Railway
+**AgenC 0.19.38.** A $5-class VPS (Hetzner CX11, DigitalOcean basic, Railway
 container) runs the daemon fine: providers do the heavy lifting; the daemon is
 orchestration. Two supported shapes.
 
 Related: [install](../install.md) · [gateway](../gateway.md) ·
-[onboarding](../onboarding.md) · [remote control](../remote-control.md).
+[onboarding](../onboarding.md).
 
 ## Shape 1 — bare VPS with the one-line installer (recommended)
 
@@ -43,10 +43,6 @@ explicit override. Keep that posture and reach it via:
 
 `agenc security audit` flags a non-loopback override as critical. A red audit
 on a VPS is an exposed agent.
-
-Phone remote control of a desktop session uses the signed relay
-([remote-control.md](../remote-control.md)) and still requires remote login;
-it does **not** require opening the daemon to the public internet.
 
 ### Channel gateway on a VPS
 
@@ -124,10 +120,10 @@ systemctl --user edit agenc-daemon
 # Environment=OPENROUTER_API_KEY=...
 ```
 
-The unit file itself stays credential-free. Managed OpenRouter
-([managed-openrouter.md](../managed-openrouter.md)) uses remote login +
-short-lived vended keys instead of a long-lived OpenRouter secret on disk;
-BYOK still wins when set.
+The unit file itself stays credential-free. Configure your own OpenRouter key
+through the environment or native secure storage, including for free models.
+There is no AgenC account sign-in. See
+[OpenRouter setup](../managed-openrouter.md).
 
 Channel secrets for the gateway: the native secure storage (or Docker env
 equivalents), loaded by `agenc gateway run` / the gateway user unit.

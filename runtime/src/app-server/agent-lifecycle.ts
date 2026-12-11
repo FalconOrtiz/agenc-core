@@ -1,3 +1,4 @@
+import { hasRuntimeHistoryWrapper, userFacingHistoryText } from "../session/user-facing-history-text.js";
 import { promoteOneShotRun, selectRelaxedOneShot } from "../durability/one-shot-durability.js";
 /**
  * In-memory daemon lifecycle for user-started background agents.
@@ -42,6 +43,8 @@ import {
 } from "../state/runtime-settings-snapshot.js";
 
 import { AsyncLock } from "../utils/async-lock.js";
+import { canonicalRolloutHoldsNoInput } from "../session/rollout-input.js";
+import { UNUSED_TUI_PREWARM_STOP_REASON } from "./agent-stop-reasons.js";
 import {
   captureRecoverableCommandEnvironment,
   captureRecoverableSessionEnvironment,
@@ -99,12 +102,15 @@ import type {
   AgentStatus,
   AgentSummary,
   AgentToolOutputLog,
+  ElicitationPendingParams,
+  ElicitationPendingResult,
   ElicitationRespondParams,
   ElicitationRespondResult,
   ExitPlanApprovalPayload,
   JsonObject,
   JsonValue,
   MessageContent,
+  MessageSkillInvocation,
   PermissionListParams,
   PermissionListResult,
   RunCancelParams,
@@ -391,6 +397,13 @@ export interface AgenCDaemonAgentManagerOptions {
     ids: readonly string[],
     signal?: AbortSignal,
   ) => Promise<void> | undefined;
+  /**
+   * Mode for a new agent whose `runtimeOptions` leave `lightMode` unset: the
+   * daemon's config.toml `light_mode`, then Light. The value is recorded with
+   * the session, so a restart or resume never re-reads it. Resumed agents
+   * keep their recorded mode. Without it an unset mode stays standard.
+   */
+  readonly defaultLightMode?: () => boolean;
 }
 
 export interface AgenCDaemonAgentToolOutputReadParams {
@@ -622,6 +635,7 @@ export class AgenCDaemonAgentManager {
         signal?: AbortSignal,
       ) => Promise<void> | undefined)
     | undefined;
+  readonly #defaultLightMode: (() => boolean) | undefined;
   #shuttingDown = false;
   #shutdownDisposition: "cancel" | "suspend_idle" = "cancel";
   #activeCreates = 0;
@@ -679,6 +693,7 @@ export class AgenCDaemonAgentManager {
     this.#cancelRunTreeDurable = options.cancelRunTreeDurable;
     this.#voidBudgetHoldsForAgents = options.voidBudgetHoldsForAgents;
     this.#waitForStartupRestore = options.waitForStartupRestore;
+    this.#defaultLightMode = options.defaultLightMode;
   }
 
   createAgent(
@@ -812,6 +827,7 @@ export class AgenCDaemonAgentManager {
           params.initialContent !== undefined ||
           params.deferInitialTurn !== undefined ||
           params.initialDisplayUserMessage !== undefined ||
+          params.initialUserPromptText !== undefined ||
           params.metadata !== undefined ||
           params.unattendedAllow !== undefined ||
           params.unattendedDeny !== undefined)
@@ -1041,9 +1057,21 @@ export class AgenCDaemonAgentManager {
         params.toolPolicy,
         retainedMetadata,
       );
-      const requestedRuntimeOptions = validateAgentRuntimeOptions(
+      const validatedRuntimeOptions = validateAgentRuntimeOptions(
         params.runtimeOptions,
       );
+      // A new agent whose creator chose no mode starts in the daemon default.
+      // The settled value is recorded below like an explicit one. A resume
+      // passes its request through: the retained mode decides it.
+      const requestedRuntimeOptions =
+        resumeSessionId === undefined &&
+        validatedRuntimeOptions.lightMode === undefined &&
+        this.#defaultLightMode !== undefined
+          ? Object.freeze({
+              ...validatedRuntimeOptions,
+              lightMode: this.#defaultLightMode(),
+            })
+          : validatedRuntimeOptions;
       const retainedRuntimeOptions =
         resumeSessionId === undefined
           ? undefined
@@ -1149,6 +1177,9 @@ export class AgenCDaemonAgentManager {
                 : {}),
               ...(params.deferInitialTurn !== undefined
                 ? { deferInitialTurn: params.deferInitialTurn }
+                : {}),
+              ...(params.initialUserPromptText !== undefined
+                ? { initialUserPromptText: params.initialUserPromptText }
                 : {}),
               ...(params.initialDisplayUserMessage !== undefined
                 ? {
@@ -2067,7 +2098,9 @@ export class AgenCDaemonAgentManager {
     const reason = normalizeNonEmpty(params.reason) ?? "agent.stop";
     const pending = this.#agentStopTasks.get(agentId);
     if (pending !== undefined) return pending.result;
-    const task = this.#stopAgentOnce(agentId, reason);
+    const task = reason === UNUSED_TUI_PREWARM_STOP_REASON
+      ? this.#stopUnusedTuiPrewarm(agentId, reason)
+      : this.#stopAgentOnce(agentId, reason);
     const operation = { result: task };
     this.#agentStopTasks.set(agentId, operation);
     try {
@@ -2077,6 +2110,60 @@ export class AgenCDaemonAgentManager {
         this.#agentStopTasks.delete(agentId);
       }
     }
+  }
+
+  /**
+   * Stop a session the TUI created while its user typed and then never used,
+   * and archive its canonical thread when the thread holds no input: an
+   * untouched TUI leaves no session to list, resume or continue. A daemon
+   * that restarted without restoring the agent still archives the thread.
+   */
+  async #stopUnusedTuiPrewarm(
+    agentId: string,
+    reason: string,
+  ): Promise<AgentStopResult> {
+    let stopped: AgentStopResult | undefined;
+    let notFound: unknown;
+    try {
+      stopped = await this.#stopAgentOnce(agentId, reason);
+    } catch (error) {
+      if (
+        !(error instanceof AgenCDaemonAgentLifecycleError) ||
+        error.code !== "AGENT_NOT_FOUND"
+      ) {
+        throw error;
+      }
+      notFound = error;
+    }
+    const archived = this.#archiveUntouchedThread(agentId);
+    if (stopped !== undefined) return stopped;
+    if (archived) return { agentId, stopped: false };
+    throw notFound;
+  }
+
+  /** Archive a root thread whose canonical rollout records no input. */
+  #archiveUntouchedThread(threadId: string): boolean {
+    const store = this.#threadStore;
+    if (store === undefined) return false;
+    let thread: StoredThread;
+    try {
+      thread = store.readThread({
+        threadId,
+        includeArchived: false,
+        includeHistory: false,
+      });
+    } catch (error) {
+      if (error instanceof ThreadNotFoundError) return false;
+      throw error;
+    }
+    if (
+      thread.rolloutPath === undefined ||
+      !canonicalRolloutHoldsNoInput(thread.rolloutPath)
+    ) {
+      return false;
+    }
+    store.archiveThread({ threadId });
+    return true;
   }
 
   async #stopAgentOnce(agentId: string, reason: string): Promise<AgentStopResult> {
@@ -3097,28 +3184,41 @@ export class AgenCDaemonAgentManager {
         `AgenC daemon session has no working directory: ${params.sessionId}`,
       );
     }
-    // Clients address the daemon session (`session_...`), but the durable
-    // effect rows and the live runtime session belong to the agent's
-    // conversation (`conv-...`). The live runner resolves only its own
-    // conversation, so review against that id. Injected runners without a
-    // live journal keep the legacy daemon-session keying.
-    const reviewSessionId =
-      this.#runner?.resolveLiveEffectReview !== undefined
-        ? session.agentId
-        : params.sessionId;
+    // The attached daemon session authorizes its canonical conversation and
+    // durable spawn descendants. Never infer authority from a supplied id.
+    const reviewSessionIds = this.#runner?.effectReviewSessionIds?.(session.agentId) ?? [
+      this.#runner?.resolveLiveEffectReview !== undefined ? session.agentId : params.sessionId,
+    ];
+    if (params.effectSessionId !== undefined && !reviewSessionIds.includes(params.effectSessionId)) {
+      throw new AgenCDaemonAgentLifecycleError("INVALID_ARGUMENT",
+        `Session ${params.effectSessionId} is not owned by parent ${params.sessionId}; attach to its owning session to review it`);
+    }
+    const selectedIds = params.effectSessionId === undefined ? reviewSessionIds : [params.effectSessionId];
     const driver = openStateDatabases({ cwd: session.cwd, agencHome: this.#agencHome });
     try {
-      const candidates =
-        params.toolCallId !== undefined
-          ? [
-              {
-                sessionId: reviewSessionId,
-                toolCallId: params.toolCallId,
-                toolName: "",
-                startedAt: "",
-              },
-            ]
-          : [...listUnresolvedUnknownOutcomeEffects(driver, reviewSessionId)];
+      const durableEffects = new StateRunDurabilityRepository(driver);
+      const pending = selectedIds.flatMap(id => [...listUnresolvedUnknownOutcomeEffects(driver, id)]);
+      const candidates = params.toolCallId === undefined ? pending : selectedIds.flatMap(id => {
+        const effect = durableEffects.getEffectBySessionCall(id, params.toolCallId!);
+        if (params.attempt !== undefined && effect?.runId !== params.attempt.runId) return [];
+        const legacy = pending.find(candidate => candidate.sessionId === id && candidate.toolCallId === params.toolCallId);
+        return effect === undefined && legacy === undefined ? [] : [{ sessionId: id,
+          toolCallId: params.toolCallId!, toolName: effect?.toolName ?? legacy?.toolName ?? "", startedAt: effect?.intentAt ?? legacy?.startedAt ?? "" }];
+      });
+      if (params.toolCallId !== undefined && candidates.length > 1) {
+        throw new AgenCDaemonAgentLifecycleError("INVALID_ARGUMENT",
+          `Tool call ${params.toolCallId} has multiple owning sessions. Review one at a time from this parent: ` +
+          candidates.map(effect => `/resolve ${effect.toolCallId} <confirmed_committed|confirmed_no_effect|remains_unknown> --session ${effect.sessionId}`).join("; "));
+      }
+      // Keep exact-attempt stale checks on the canonical owner even if the
+      // requested record disappeared. They must not silently turn into no-ops.
+      if (params.toolCallId !== undefined && candidates.length === 0) {
+        candidates.push({ sessionId: params.effectSessionId ?? reviewSessionIds[0]!,
+          toolCallId: params.toolCallId, toolName: "", startedAt: "" });
+      }
+      const reviewSessionId = candidates[0]?.sessionId ?? reviewSessionIds[0]!;
+      const remainingCount = () => reviewSessionIds.reduce((count, id) =>
+        count + listUnresolvedUnknownOutcomeEffects(driver, id).length, 0);
       const resolved: SessionResolveToolCallResult["resolved"][number][] = [];
 
       if (!isEvidenceToolCallResolution(params)) {
@@ -3129,7 +3229,7 @@ export class AgenCDaemonAgentManager {
           // v1/v2 effect stays pending until an evidence-bearing request arrives.
           if (
             durableEffects.getEffectBySessionCall(
-              reviewSessionId,
+              effect.sessionId,
               effect.toolCallId,
             ) !== undefined
           ) {
@@ -3137,7 +3237,7 @@ export class AgenCDaemonAgentManager {
           }
           if (
             resolveUnknownOutcomeEffect(driver, {
-              sessionId: reviewSessionId,
+              sessionId: effect.sessionId,
               toolCallId: effect.toolCallId,
             })
           ) {
@@ -3150,10 +3250,7 @@ export class AgenCDaemonAgentManager {
         return {
           sessionId: params.sessionId,
           resolved,
-          remaining: listUnresolvedUnknownOutcomeEffects(
-            driver,
-            reviewSessionId,
-          ).length,
+          remaining: remainingCount(),
         };
       }
 
@@ -3234,10 +3331,7 @@ export class AgenCDaemonAgentManager {
           });
         }
       }
-      const remaining = listUnresolvedUnknownOutcomeEffects(
-        driver,
-        reviewSessionId,
-      ).length;
+      const remaining = remainingCount();
       return { sessionId: params.sessionId, resolved, remaining };
     } finally {
       driver.close();
@@ -3399,6 +3493,7 @@ export class AgenCDaemonAgentManager {
         ? { serverName: params.serverName }
         : {}),
       response: params.response,
+      ...(params.requestEventId !== undefined ? { requestEventId: params.requestEventId } : {}),
     });
     if (!resolved) {
       throw new AgenCDaemonAgentLifecycleError(
@@ -3407,6 +3502,27 @@ export class AgenCDaemonAgentManager {
       );
     }
     return { requestId: params.requestId, resolved };
+  }
+
+  async pendingElicitations(
+    params: ElicitationPendingParams,
+  ): Promise<ElicitationPendingResult> {
+    const agentId = await this.#resolveActiveAgentIdForSession(
+      params.sessionId,
+      { allowElicitationResponse: true },
+    );
+    const snapshot = await this.#runner!.pendingElicitations?.(agentId);
+    if (snapshot === undefined || snapshot === null) {
+      throw new AgenCDaemonAgentLifecycleError(
+        "AGENT_NOT_FOUND",
+        `AgenC daemon session has no live runtime: ${params.sessionId}`,
+      );
+    }
+    return {
+      sessionId: params.sessionId,
+      asOfSequence: snapshot.asOfSequence,
+      pending: snapshot.pending,
+    };
   }
 
   async clearSessionHistory(
@@ -4054,6 +4170,7 @@ export class AgenCDaemonAgentManager {
     return await this.#runner.previewFileRewind(agentId, {
       sessionId: params.sessionId,
       messageOrdinal: params.messageOrdinal,
+      ...(params.userMessageId !== undefined ? { userMessageId: params.userMessageId } : {}),
     });
   }
 
@@ -4079,6 +4196,7 @@ export class AgenCDaemonAgentManager {
     return await this.#runner.rewindFilesToMessage(agentId, {
       sessionId: params.sessionId,
       messageOrdinal: params.messageOrdinal,
+      ...(params.userMessageId !== undefined ? { userMessageId: params.userMessageId } : {}),
     });
   }
 
@@ -4332,6 +4450,8 @@ export class AgenCDaemonAgentManager {
 
   async streamAgentMessage(params: {
     readonly exactOutput?: boolean;
+    /** Settings of the skill the user started this turn with. */
+    readonly skillInvocation?: MessageSkillInvocation;
     readonly sessionId: string;
     readonly content: MessageContent;
     readonly messageId: string;
@@ -4339,6 +4459,7 @@ export class AgenCDaemonAgentManager {
     readonly acceptedAt: string;
     readonly ifBusy?: "reject";
     readonly displayUserMessage?: string | null;
+    readonly userPromptText?: string;
     readonly methodName?: "message.send" | "message.stream";
     /** Set only by authenticated daemon ingress, never by RPC payload metadata. */
     readonly localMcpAccess?: boolean;
@@ -4405,7 +4526,11 @@ export class AgenCDaemonAgentManager {
         content: params.content,
         originalContent: params.content,
         ...(params.exactOutput !== undefined ? { exactOutput: params.exactOutput } : {}),
+        ...(params.skillInvocation !== undefined
+          ? { skillInvocation: params.skillInvocation }
+          : {}),
         ...(params.localMcpAccess !== undefined ? { localMcpAccess: params.localMcpAccess } : {}),
+        ...(params.userPromptText !== undefined ? { userPromptText: params.userPromptText } : {}),
         ...(params.displayUserMessage !== undefined
           ? { displayUserMessage: params.displayUserMessage }
           : {}),
@@ -5121,6 +5246,9 @@ function toolPolicyToMetadata(policy: SessionToolPolicy): JsonObject {
       : {}),
     ...(policy.deferMcpTools !== undefined
       ? { deferMcpTools: policy.deferMcpTools }
+      : {}),
+    ...(policy.noFsWriteTools !== undefined
+      ? { noFsWriteTools: [...policy.noFsWriteTools] }
       : {}),
   };
 }
@@ -6694,7 +6822,12 @@ function transcriptMessagesFromRolloutItems(
     }
   }
   const messages: { role: string; text: string }[] = [];
-  const push = (role: string, text: string): void => {
+  const push = (role: string, rawText: string): void => {
+    // A user-role history item can be a prompt wrapped in <system-reminder>
+    // or a runtime-written message; show the user's own words only.
+    const text = role === "user" && hasRuntimeHistoryWrapper(rawText)
+      ? userFacingHistoryText(rawText)
+      : rawText;
     if ((role === "user" || role === "assistant") && text.length > 0) {
       messages.push({ role, text });
     }

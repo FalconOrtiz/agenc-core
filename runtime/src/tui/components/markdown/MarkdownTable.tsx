@@ -23,6 +23,14 @@ const SAFETY_MARGIN = 4;
 const MIN_COLUMN_WIDTH = 3;
 
 /**
+ * A word up to this many cells wide is never split across lines: a table
+ * that cannot give every column room for its words uses the vertical format.
+ * Only longer runs without a space (addresses, long paths, hashes) may
+ * break inside a cell, and they break without losing a character.
+ */
+const MAX_UNBROKEN_WORD_WIDTH = 24;
+
+/**
  * Maximum number of lines per row before switching to vertical format.
  * When wrapping would make rows taller than this, vertical (key-value)
  * format provides better readability.
@@ -50,13 +58,15 @@ function getMarkdownTableGlyphs(): TableGlyphs {
       }
     };
   }
+  // A quiet frame: rounded outer corners; the only inner rule sits under
+  // the header row (see renderBorderLine callers).
   return {
     vertical: '│',
     horizontal: '─',
     borders: {
-      top: ['┌', '┬', '┐'],
+      top: ['╭', '┬', '╮'],
       middle: ['├', '┼', '┤'],
-      bottom: ['└', '┴', '┘']
+      bottom: ['╰', '┴', '╯']
     }
   };
 }
@@ -69,22 +79,21 @@ type Props = {
 
 /**
  * Wrap text to fit within a given width, returning array of lines.
- * ANSI-aware: preserves styling across line breaks.
- *
- * @param hard - If true, break words that exceed width (needed when columns
- *               are narrower than the longest word). Default false.
+ * ANSI-aware: preserves styling across line breaks. Breaks at spaces; a word
+ * wider than the whole width continues on the next line, so no line is ever
+ * wider than `width` and no character is lost.
  */
-function wrapText(text: string, width: number, options?: {
-  hard?: boolean;
-}): string[] {
+function wrapText(text: string, width: number): string[] {
   if (width <= 0) return [text];
   // Strip trailing whitespace/newlines before wrapping.
   // formatToken() adds EOL to paragraphs and other token types,
   // which would otherwise create extra blank lines in table cells.
   const trimmedText = text.trimEnd();
+  // trim drops the space left over at a wrap point, so a continuation line
+  // starts in the same column as the first line of its cell.
   const wrapped = wrapAnsi(trimmedText, width, {
-    hard: options?.hard ?? false,
-    trim: false,
+    hard: true,
+    trim: true,
     wordWrap: true
   });
   // Filter out empty lines that result from trailing newlines or
@@ -114,6 +123,9 @@ export function MarkdownTable({
   const inheritedContentWidth = useContentWidth();
   const terminalWidth = Math.max(1, Math.floor(forceWidth ?? inheritedContentWidth ?? actualTerminalWidth));
   const tableGlyphs = getMarkdownTableGlyphs();
+  // The frame is a quiet theme gray (the terminal gray on ANSI themes), so
+  // the cells, not the lines, carry the table.
+  const border = color('subtle', theme);
 
   // Format cell content to ANSI string. Memoized per render by the cell's
   // `tokens` reference: the ~4-5 layout passes (getMinWidth, getIdealWidth,
@@ -134,12 +146,12 @@ export function MarkdownTable({
     return stripAnsi(formatCell(tokens_0));
   }
 
-  // Get the longest word width in a cell (minimum width to avoid breaking words)
+  // Get the width a cell needs so that none of its words is split. Words
+  // wider than MAX_UNBROKEN_WORD_WIDTH do not count: they may break.
   function getMinWidth(tokens_1: Token[] | undefined): number {
     const text = getPlainText(tokens_1);
-    const words = text.split(/\s+/).filter(w => w.length > 0);
-    if (words.length === 0) return MIN_COLUMN_WIDTH;
-    return maxOf(words.map(w_0 => stringWidth(w_0)), MIN_COLUMN_WIDTH);
+    const wordWidths = text.split(/\s+/).map(w => stringWidth(w)).filter(w_0 => w_0 > 0 && w_0 <= MAX_UNBROKEN_WORD_WIDTH);
+    return maxOf(wordWidths, MIN_COLUMN_WIDTH);
   }
 
   // Get ideal width (full content without wrapping)
@@ -175,13 +187,14 @@ export function MarkdownTable({
   const totalMin = minWidths.reduce((sum, w_1) => sum + w_1, 0);
   const totalIdeal = idealWidths.reduce((sum_0, w_2) => sum_0 + w_2, 0);
 
-  // Track whether columns are narrower than longest words (needs hard wrap)
-  let needsHardWrap = false;
+  // The columns cannot all hold their words: splitting short words and
+  // numbers would deform them, so the vertical format takes over.
+  const columnsTooNarrow = totalMin > availableWidth;
   let columnWidths: number[];
   if (totalIdeal <= availableWidth) {
     // Everything fits - use ideal widths
     columnWidths = idealWidths;
-  } else if (totalMin <= availableWidth) {
+  } else if (!columnsTooNarrow) {
     // Need to shrink - give each column its min, distribute remaining space
     const extraSpace = availableWidth - totalMin;
     const overflows = idealWidths.map((ideal, i) => ideal - minWidths[i]!);
@@ -192,11 +205,8 @@ export function MarkdownTable({
       return min + extra;
     });
   } else {
-    // Table wider than terminal at minimum widths
-    // Shrink columns proportionally to fit, allowing word breaks
-    needsHardWrap = true;
-    const scaleFactor = availableWidth / totalMin;
-    columnWidths = minWidths.map(w_3 => Math.max(Math.floor(w_3 * scaleFactor), MIN_COLUMN_WIDTH));
+    // Not rendered as a table (see columnsTooNarrow); keep the widths valid.
+    columnWidths = minWidths;
   }
 
   // Step 4: Calculate max row lines to determine if vertical format is needed
@@ -205,18 +215,14 @@ export function MarkdownTable({
     // Check header
     for (let i_1 = 0; i_1 < token.header.length; i_1++) {
       const content = formatCell(token.header[i_1]!.tokens);
-      const wrapped = wrapText(content, columnWidths[i_1]!, {
-        hard: needsHardWrap
-      });
+      const wrapped = wrapText(content, columnWidths[i_1]!);
       maxLines = Math.max(maxLines, wrapped.length);
     }
     // Check rows
     for (const row_1 of token.rows) {
       for (let i_2 = 0; i_2 < row_1.length; i_2++) {
         const content_0 = formatCell(row_1[i_2]?.tokens);
-        const wrapped_0 = wrapText(content_0, columnWidths[i_2]!, {
-          hard: needsHardWrap
-        });
+        const wrapped_0 = wrapText(content_0, columnWidths[i_2]!);
         maxLines = Math.max(maxLines, wrapped_0.length);
       }
     }
@@ -224,8 +230,7 @@ export function MarkdownTable({
   }
 
   // Use vertical format if wrapping would make rows too tall
-  const maxRowLines = calculateMaxRowLines();
-  const useVerticalFormat = maxRowLines > MAX_ROW_LINES;
+  const useVerticalFormat = columnsTooNarrow || calculateMaxRowLines() > MAX_ROW_LINES;
 
   // Render a single row with potential multi-line cells
   // Returns an array of strings, one per line of the row
@@ -235,32 +240,34 @@ export function MarkdownTable({
     // Get wrapped lines for each cell (preserving ANSI formatting)
     const cellLines = cells.map((cell, colIndex_1) => {
       const formattedText = formatCell(cell.tokens);
-      const themedText = !isHeader && colIndex_1 === 0 ? color('agenc', theme)(formattedText) : formattedText;
+      const themedText = isHeader
+        ? `${ANSI_BOLD_START}${formattedText}${ANSI_BOLD_END}`
+        : colIndex_1 === 0 ? color('agenc', theme)(formattedText) : formattedText;
       const width = columnWidths[colIndex_1]!;
-      return wrapText(themedText, width, {
-        hard: needsHardWrap
-      });
+      return wrapText(themedText, width);
     });
 
     // Find max number of lines in this row
     const maxLines_0 = maxOf(cellLines.map(lines => lines.length), 1);
 
-    // Calculate vertical offset for each cell (to center vertically)
-    const verticalOffsets = cellLines.map(lines_0 => Math.floor((maxLines_0 - lines_0.length) / 2));
+    // Every cell starts on the row's first line. With no rules between body
+    // rows, the first line of a row is where its cells begin.
+    const verticalOffsets = cellLines.map(() => 0);
 
     // Build each line of the row as a single string
     const result: string[] = [];
     for (let lineIdx = 0; lineIdx < maxLines_0; lineIdx++) {
-      let line = tableGlyphs.vertical;
+      let line = border(tableGlyphs.vertical);
       for (let colIndex_2 = 0; colIndex_2 < cells.length; colIndex_2++) {
         const lines_1 = cellLines[colIndex_2]!;
         const offset = verticalOffsets[colIndex_2]!;
         const contentLineIdx = lineIdx - offset;
         const lineText = contentLineIdx >= 0 && contentLineIdx < lines_1.length ? lines_1[contentLineIdx]! : '';
         const width_0 = columnWidths[colIndex_2]!;
-        // Headers always centered; data uses table alignment
-        const align = isHeader ? 'center' : token.align?.[colIndex_2] ?? 'left';
-        line += ' ' + padAligned(lineText, stringWidth(lineText), width_0, align) + ` ${tableGlyphs.vertical}`;
+        // Headers and data follow the column's alignment (left by default),
+        // so a header sits over its column's text.
+        const align = token.align?.[colIndex_2] ?? 'left';
+        line += ' ' + padAligned(lineText, stringWidth(lineText), width_0, align) + ' ' + border(tableGlyphs.vertical);
       }
       result.push(line);
     }
@@ -275,7 +282,7 @@ export function MarkdownTable({
       line_0 += tableGlyphs.horizontal.repeat(width_1 + 2);
       line_0 += colIndex_3 < columnWidths.length - 1 ? cross : right;
     });
-    return line_0;
+    return border(line_0);
   }
 
   // Render vertical format (key-value pairs) for extra-narrow terminals
@@ -283,9 +290,18 @@ export function MarkdownTable({
     const lines_2: string[] = [];
     const headers = token.header.map(h => getPlainText(h.tokens));
     const separatorWidth = Math.max(1, Math.min(terminalWidth - 1, 40));
-    const separator = tableGlyphs.horizontal.repeat(separatorWidth);
+    const separator = border(tableGlyphs.horizontal.repeat(separatorWidth));
     // Small indent for wrapped lines (just 2 spaces)
     const wrapIndent = '  ';
+    // A table with no data rows (also a streamed table whose first row has
+    // not arrived yet) still shows its headers, one per line.
+    if (token.rows.length === 0) {
+      for (const header_1 of headers) {
+        for (const line_3 of wrapText(header_1, Math.max(terminalWidth - 1, 10))) {
+          lines_2.push(`${ANSI_BOLD_START}${line_3}${ANSI_BOLD_END}`);
+        }
+      }
+    }
     token.rows.forEach((row_2, rowIndex) => {
       if (rowIndex > 0) {
         lines_2.push(separator);
@@ -296,30 +312,27 @@ export function MarkdownTable({
         const rawValue = (colIndex_4 === 0 ? color('agenc', theme)(formatCell(cell_0.tokens)) : formatCell(cell_0.tokens)).trimEnd();
         const value = rawValue.replace(/\n+/g, ' ').replace(/\s+/g, ' ').trim();
 
-        // Wrap value to fit terminal, accounting for label on first line
-        const firstLineWidth = terminalWidth - stringWidth(label) - 3;
-        const subsequentLineWidth = terminalWidth - wrapIndent.length - 1;
-
-        // Two-pass wrap: first line is narrower (label takes space),
-        // continuation lines get the full width minus indent.
-        const firstPassLines = wrapText(value, Math.max(firstLineWidth, 10));
-        const firstLine = firstPassLines[0] || '';
-        let wrappedValue: string[];
-        if (firstPassLines.length <= 1 || subsequentLineWidth <= firstLineWidth) {
-          wrappedValue = firstPassLines;
+        // Wrap label and value as one text, so the first line is shorter by
+        // the label and no second pass has to join broken lines again. A
+        // stand-in takes the place of the label and colon while wrapping. It
+        // is shorter than them by the indent, because the first line has no
+        // indent: every line then ends at most one cell before the edge.
+        const wrapWidth = Math.max(terminalWidth - wrapIndent.length - 1, 10);
+        const labelStandIn = 'x'.repeat(Math.max(1, stringWidth(label) + 1 - wrapIndent.length));
+        const labelLine = `${ANSI_BOLD_START}${label}:${ANSI_BOLD_END}`;
+        let valueLines: string[];
+        if (labelStandIn.length + 1 >= wrapWidth) {
+          // The label alone fills the line: the value starts below it.
+          lines_2.push(labelLine);
+          valueLines = wrapText(value, wrapWidth);
         } else {
-          // Re-join remaining text and re-wrap to the wider continuation width
-          const remainingText = firstPassLines.slice(1).map(l => l.trim()).join(' ');
-          const rewrapped = wrapText(remainingText, subsequentLineWidth);
-          wrappedValue = [firstLine, ...rewrapped];
+          const [firstLine = '', ...rest] = wrapText(`${labelStandIn} ${value}`, wrapWidth);
+          lines_2.push(labelLine + firstLine.slice(labelStandIn.length));
+          valueLines = rest;
         }
 
-        // First line: bold label + value
-        lines_2.push(`${ANSI_BOLD_START}${label}:${ANSI_BOLD_END} ${wrappedValue[0] || ''}`);
-
         // Subsequent lines with small indent (skip empty lines)
-        for (let i_3 = 1; i_3 < wrappedValue.length; i_3++) {
-          const line_1 = wrappedValue[i_3]!;
+        for (const line_1 of valueLines) {
           if (!line_1.trim()) continue;
           lines_2.push(`${wrapIndent}${line_1}`);
         }
@@ -343,11 +356,16 @@ export function MarkdownTable({
   tableLines.push(renderBorderLine('top'));
   tableLines.push(...renderRowLines(token.header, true));
   tableLines.push(renderBorderLine('middle'));
-  token.rows.forEach((row_3, rowIndex_0) => {
-    tableLines.push(...renderRowLines(row_3, false));
-    if (rowIndex_0 < token.rows.length - 1) {
-      tableLines.push(renderBorderLine('middle'));
-    }
+  // No rules between body rows: one rule under the header is enough. When a
+  // row wraps onto several lines, an empty line inside the frame keeps the
+  // rows apart, so a wrapped cell never reads as the start of the next row.
+  const bodyRows = token.rows.map(row_3 => renderRowLines(row_3, false));
+  const spaceRows = bodyRows.some(lines_3 => lines_3.length > 1);
+  const spacerLine = border(tableGlyphs.vertical) +
+    columnWidths.map(width_2 => ' '.repeat(width_2 + 2) + border(tableGlyphs.vertical)).join('');
+  bodyRows.forEach((lines_4, rowIndex_0) => {
+    if (rowIndex_0 > 0 && spaceRows) tableLines.push(spacerLine);
+    tableLines.push(...lines_4);
   });
   tableLines.push(renderBorderLine('bottom'));
 

@@ -1259,6 +1259,37 @@ describe("daemon-owned scheduled turns", () => {
 });
 
 describe("runTurn — T6 gap #119 lifecycle emits", () => {
+  test.each([true, false])("prepares the first Light sampling request with installed skills=%s", async installed => {
+    const skill: LLMTool = { type: "function", function: {
+      name: "Skill", description: "Load a skill", parameters: { type: "object" },
+    } };
+    let visible = false;
+    const discoverToolNames = vi.fn((names: readonly string[]) => {
+      if (names.includes("Skill")) visible = true;
+    });
+    const registry = { ...mkRegistry(), discoverToolNames,
+      toLLMTools: () => visible ? [skill] : [],
+    } as ToolRegistry;
+    const chatStream = vi.fn(mkProvider({ content: "done" }).chatStream);
+    const { session } = mkSession({
+      provider: { ...mkProvider({}), chatStream }, registry,
+      runtimeOptions: resolveAgentRuntimeOptions({}, { lightMode: true }),
+      skillsManager: { skillsForConfig: async () => ({ availableSkills: installed ? [{
+        name: "house-style", description: "Apply the house style", loadedFrom: "skills", scope: "project",
+      }] : [] }) } as unknown as SessionServices["skillsManager"],
+    });
+    await drain(session.runTurn("Apply the house style to this paragraph.", { ctx: mkCtx() }));
+    expect(chatStream).toHaveBeenCalledOnce();
+    expect(chatStream.mock.calls[0]?.[2]?.tools?.map(tool => tool.function.name)).toEqual(installed ? ["Skill"] : []);
+    if (installed) {
+      expect(discoverToolNames).toHaveBeenCalledWith(["Skill"]);
+      expect(JSON.stringify(chatStream.mock.calls[0]?.[0])).toContain("If a skill fits, use Skill.");
+    } else {
+      expect(discoverToolNames).not.toHaveBeenCalled();
+      expect(JSON.stringify(chatStream.mock.calls[0]?.[0])).not.toContain("The following skills");
+    }
+  });
+
   test("stops before sampling when the canonical session cost cap is exhausted", async () => {
     const chatStream = vi.fn(
       mkProvider({ content: "must not run" }).chatStream,
@@ -2648,6 +2679,25 @@ describe("runTurn — T6 gap #119 lifecycle emits", () => {
       "main user prompt",
       "other notification",
     ]);
+  });
+
+  test("expands multiple text pastes in drained queued prompts in composer order", async () => {
+    const seenMessages: LLMMessage[][] = [];
+    enqueue({
+      uuid: crypto.randomUUID(),
+      value: "Typed prefix [Pasted text #2 +1 lines] between [Pasted text #1] suffix",
+      mode: "prompt", priority: "next",
+      pastedContents: {
+        1: { id: 1, type: "text", content: "last paste" },
+        2: { id: 2, type: "text", content: "first paste\nwith [Pasted text #1] quoted" },
+      },
+    });
+    const { provider } = mkSingleToolFollowUpProvider({ seenMessages });
+    const { session } = mkSession({ provider, registry: mkStaticToolRegistry() });
+    await drain(session.runTurn("start", { ctx: mkCtx() }));
+    const text = seenMessages[1]?.map(testMessageText).join("\n");
+    expect(text).toContain("Typed prefix first paste\nwith [Pasted text #1] quoted between last paste suffix");
+    expect(text).not.toContain("[Pasted text #2");
   });
 
   test("preserves pasted images on drained queued prompts", async () => {
@@ -4379,93 +4429,17 @@ describe("runTurn — live sampling request contract", () => {
     }
   });
 
-  test("plan mode retries when provider returns assistant text without a tool call", async () => {
-    const ctx = { ...mkCtx(), permissionMode: "plan" } as TurnContext;
-
-    const exitPlanTool: LLMTool = {
-      type: "function",
-      function: {
-        name: "ExitPlanMode",
-        description: "exit plan mode",
-        parameters: { type: "object" },
-      },
-    };
-    const seenMessages: LLMMessage[][] = [];
-    let calls = 0;
-    const provider: LLMProvider = {
-      name: "stub-provider",
-      chat: async () => ({
-        content: "",
-        toolCalls: [],
-        usage: { promptTokens: 0, completionTokens: 0, totalTokens: 0 },
-        model: "test-model",
-        finishReason: "stop",
-      }),
-      chatStream: async (messages) => {
-        seenMessages.push(messages.map((message) => ({ ...message })));
-        calls += 1;
-        if (calls === 1) {
-          return {
-            content:
-              "Questions for you:\n1. Which path should I take?\n\nReply with preferences.",
-            toolCalls: [],
-            usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-            model: "test-model",
-            finishReason: "stop",
-          };
-        }
-        if (calls === 2) {
-          return {
-            content: "",
-            toolCalls: [
-              {
-                id: "exit-plan",
-                name: "ExitPlanMode",
-                arguments: JSON.stringify({ plan: "## Plan\n\nUse tools." }),
-              },
-            ],
-            usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-            model: "test-model",
-            finishReason: "tool_calls",
-          };
-        }
-        return {
-          content: "Plan mode exited.",
-          toolCalls: [],
-          usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
-          model: "test-model",
-          finishReason: "stop",
-        };
-      },
-      healthCheck: async () => true,
-    };
-    const registry = {
-      tools: [],
-      toLLMTools: () => [exitPlanTool],
-      dispatch: async (toolCall: LLMToolCall) => {
-        (ctx as { permissionMode: PermissionMode }).permissionMode =
-          "bypassPermissions";
-        return { content: "exited", isError: false };
-      },
-    } as ToolRegistry;
-    const { session } = mkSession({ provider, registry, permissionModeRegistry: new PermissionModeRegistry({
-      ...createEmptyToolPermissionContext(), mode: "plan",
-    }) });
-
-    await drain(session.runTurn("plan this", { ctx }));
-
-    // The stub registry returns a plain tool result instead of running the
-    // real ExitPlanMode side effects, so plan mode remains active and the
-    // retry guard exhausts its bounded retry budget.
-    expect(calls).toBe(5);
-    const secondRequestText = seenMessages[1]
-      ?.map((message) => String(message.content))
-      .join("\n");
-    expect(secondRequestText).toContain(
-      "Plan mode requires this step to end with a tool call.",
-    );
-    expect(secondRequestText).not.toContain("Reply with preferences");
+  test("plan mode accepts a text-only answer without retrying or approving execution", async () => {
+    const provider = mkProvider({ content: "No changes needed." });
+    const chat = vi.spyOn(provider, "chatStream");
+    const registry = { tools: [], toLLMTools: () => [{ type: "function", function: { name: "ExitPlanMode", description: "Present a plan", parameters: { type: "object" } } }], dispatch: vi.fn() } as unknown as ToolRegistry;
+    const { session } = mkSession({ provider, registry, permissionModeRegistry: new PermissionModeRegistry({ ...createEmptyToolPermissionContext(), mode: "plan" }) });
+    await drain(session.runTurn("Just explain; do not change anything.", { ctx: mkCtx({ permissionMode: "plan" }) }));
+    expect(chat).toHaveBeenCalledTimes(1);
+    expect(registry.dispatch).not.toHaveBeenCalled();
+    expect(session.permissionModeRegistry.current().mode).toBe("plan");
   });
+
 });
 
 describe("runTurn — model request context ordering", () => {
@@ -4886,9 +4860,9 @@ describe("runTurn — D1 isRetryableStreamError type-based discrimination", () =
     );
   });
 
-  test("managed wire retries reuse the sampling UUID while tool rounds and new turns receive distinct UUIDs", async () => {
+  test("direct wire retries reuse sampling snapshots without sending account request headers", async () => {
     vi.spyOn(Math, "random").mockReturnValue(0.5);
-    const model = "openrouter/openai/gpt-5";
+    const model = "openai/gpt-5";
     const fetchImpl = vi.fn<typeof fetch>(async () => {
       const attempt = fetchImpl.mock.calls.length;
       if (attempt === 1) {
@@ -4909,9 +4883,9 @@ describe("runTurn — D1 isRetryableStreamError type-based discrimination", () =
     });
     const provider = createProvider("openrouter", {
       apiKey: "synthetic-session",
-      baseURL: "https://id.agenc.ag/v1/auth/openrouter/v1",
+      baseURL: "https://openrouter.ai/api/v1",
       model,
-      extra: { managedGateway: true, maxRetries: 0, maxTokens: 100, fetchImpl },
+      extra: { maxRetries: 0, maxTokens: 100, fetchImpl },
     });
     // Adapter retries are disabled: each failed fetch must re-enter through
     // runSamplingRequest's outer reconnect loop using its saved snapshot.
@@ -4931,7 +4905,9 @@ describe("runTurn — D1 isRetryableStreamError type-based discrimination", () =
     await drain(session.runTurn("Another request", { ctx: { ...ctx, subId: "turn-next" } }));
 
     expect(chatStream).toHaveBeenCalledTimes(5);
-    const ids = fetchImpl.mock.calls.map(([, init]) => new Headers(init?.headers).get("Idempotency-Key"));
+    const wireIds = fetchImpl.mock.calls.map(([, init]) => new Headers(init?.headers).get("Idempotency-Key"));
+    expect(wireIds).toEqual(Array(5).fill(null));
+    const ids = chatStream.mock.calls.map(([, , options]) => options?.managedRequestId);
     for (const id of ids) expect(id).toMatch(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u);
     expect(ids.slice(0, 3)).toEqual(Array(3).fill(ids[0]));
     expect(new Set([ids[0], ids[3], ids[4]]).size).toBe(3);
@@ -4939,7 +4915,7 @@ describe("runTurn — D1 isRetryableStreamError type-based discrimination", () =
     expect(bodies.slice(0, 3)).toEqual(Array(3).fill(bodies[0]));
     const continuation = JSON.parse(bodies[3]!).messages;
     const toolCallId = continuation.find((message: { role: string }) => message.role === "assistant").tool_calls[0].id;
-    expect(toolCallId).toMatch(/^call_[a-f0-9]{32}$/u);
+    expect(toolCallId).toBe("synthetic-read");
     expect(continuation).toContainEqual(expect.objectContaining({ role: "tool", tool_call_id: toolCallId }));
     for (const body of bodies) {
       expect(body).not.toContain("managedRequestId");
@@ -5356,6 +5332,59 @@ describe("runTurn — D1 isRetryableStreamError type-based discrimination", () =
     );
   });
 
+  test.each([
+    ["text", false], ["reasoning", false], ["partial-tool", false], ["complete-tool", false],
+    ["partial-tool", true],
+  ] as const)(
+    "retries a DeepSeek stream cut during %s without tool effects (persistent: %s)",
+    async (cut, persistent) => {
+      vi.spyOn(Math, "random").mockReturnValue(0);
+      const frame = (delta: unknown, finish_reason?: string) =>
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
+      const fetchImpl = vi.fn<typeof fetch>(async () => new Response(
+        persistent || fetchImpl.mock.calls.length === 1
+          ? frame(cut === "text" ? { content: "abandoned text" }
+            : cut === "reasoning" ? { reasoning_content: "abandoned reasoning" }
+            : { tool_calls: [{ index: 0, id: "cut-tool", type: "function", function: {
+                name: "stream_write", arguments: cut === "partial-tool" ? '{"path":' : "{}",
+              } }] })
+          : frame({ content: "fresh answer" }) + frame({}, "stop") + "data: [DONE]\n\n",
+        { headers: { "content-type": "text/event-stream" } },
+      ));
+      const provider = createProvider("deepseek", {
+        apiKey: "synthetic-session", model: "deepseek-flash", extra: { maxRetries: 0, fetchImpl },
+      });
+      const dispatch = vi.fn(async () => ({ content: "unexpected side effect", isError: false }));
+      const { session, events, getState } = mkSession({ provider, registry: {
+        tools: [{ name: "stream_write", description: "write", inputSchema: { type: "object" }, execute: dispatch }],
+        toLLMTools: () => [], dispatch,
+      }, configStoreBase: { provider_outage_wait_ms: 0 }, sessionConfiguration: {
+        provider: { slug: "deepseek" }, collaborationMode: { model: "deepseek-flash" },
+      } });
+      await drain(session.runTurn("hello", { ctx: { ...mkCtx(), modelProviderId: "deepseek",
+        modelInfo: { ...mkCtx().modelInfo, slug: "deepseek-flash" }, collaborationMode: { model: "deepseek-flash" },
+      } }));
+      expect(fetchImpl).toHaveBeenCalledTimes(persistent ? 6 : 2);
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(events.some(event => event.msg.type === "tool_call_started")).toBe(false);
+      if (persistent) {
+        expect(events).toContainEqual(expect.objectContaining({ msg: {
+          type: "stream_error", payload: expect.objectContaining({
+            message: expect.stringContaining("Type continue and press Enter"),
+          }),
+        } }));
+        expect(events.some(event => event.msg.type === "turn_failed")).toBe(true);
+        expect(events.some(event => event.msg.type === "turn_complete")).toBe(false);
+      } else {
+        expect(events).toContainEqual(expect.objectContaining({ msg: {
+          type: "turn_complete", payload: expect.objectContaining({ lastAgentMessage: "fresh answer" }),
+        } }));
+      }
+      expect(JSON.stringify(getState().history)).not.toContain("abandoned");
+      expect(JSON.stringify(getState().history)).not.toContain("cut-tool");
+    },
+  );
+
   test("LP-07 clears failed streamed tool state before retrying", async () => {
     vi.spyOn(Math, "random").mockReturnValue(0.5);
     let attempts = 0;
@@ -5677,7 +5706,7 @@ describe("runTurn — D1 isRetryableStreamError type-based discrimination", () =
     }
   });
 
-  test("LP-07 cancels queued default streamed tool work in the live turn path", async () => {
+  test("LP-07 retries queued undispatched streamed tool work without side effects", async () => {
     vi.spyOn(Math, "random").mockReturnValue(0.5);
 
     let attempts = 0;
@@ -5721,7 +5750,7 @@ describe("runTurn — D1 isRetryableStreamError type-based discrimination", () =
           });
         }
         return {
-          content: "should not retry",
+          content: "retry ok",
           toolCalls: [],
           usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
           model: "test-model",
@@ -5742,8 +5771,11 @@ describe("runTurn — D1 isRetryableStreamError type-based discrimination", () =
 
     await drain(session.runTurn("hello", { ctx: mkCtx() }));
 
-    expect(attempts).toBe(1);
+    expect(attempts).toBe(2);
     expect(sideEffects).toBe(0);
+    expect(events).toContainEqual(expect.objectContaining({ msg: {
+      type: "turn_complete", payload: expect.objectContaining({ lastAgentMessage: "retry ok" }),
+    } }));
     expect(events).toContainEqual(
       expect.objectContaining({
         msg: {
@@ -5751,7 +5783,7 @@ describe("runTurn — D1 isRetryableStreamError type-based discrimination", () =
           payload: expect.objectContaining({
             callId: "tool_unsafe",
             isError: true,
-            result: expect.stringContaining("network connection lost"),
+            result: expect.stringContaining("stream disconnected"),
           }),
         },
       }),
@@ -5822,7 +5854,7 @@ describe("runTurn — D1 isRetryableStreamError type-based discrimination", () =
     );
   });
 
-  test("LP-07 preserves already-started streamed tool results in durable history after retry refusal", async () => {
+  test.each([false, true])("LP-07 preserves already-started streamed tool results after retry refusal (read-only: %s)", async (readOnly) => {
     let attempts = 0;
     let sideEffects = 0;
     let releaseTool!: () => void;
@@ -5838,6 +5870,7 @@ describe("runTurn — D1 isRetryableStreamError type-based discrimination", () =
       description: "streamed write",
       inputSchema: { type: "object", additionalProperties: false },
       concurrencyClass: SHARED_READ,
+      ...(readOnly ? { isReadOnly: true, metadata: { mutating: false } } : {}),
       execute: async () => {
         sideEffects += 1;
         markToolStarted();
@@ -5902,6 +5935,11 @@ describe("runTurn — D1 isRetryableStreamError type-based discrimination", () =
 
     expect(attempts).toBe(1);
     expect(sideEffects).toBe(1);
+    expect(events).toContainEqual(expect.objectContaining({ msg: {
+      type: "turn_failed", payload: expect.objectContaining({
+        message: expect.stringContaining("Type continue and press Enter"),
+      }),
+    } }));
     expect(events).toContainEqual(
       expect.objectContaining({
         msg: {
@@ -6263,7 +6301,7 @@ describe("runTurn — D1 isRetryableStreamError type-based discrimination", () =
     expect(sawAbort).toBe(true);
   });
 
-  test("LP-07 does not replay interactive read-only streamed tools", async () => {
+  test("LP-07 retries undispatched interactive tools without prompting", async () => {
     vi.spyOn(Math, "random").mockReturnValue(0.5);
 
     let attempts = 0;
@@ -6310,7 +6348,7 @@ describe("runTurn — D1 isRetryableStreamError type-based discrimination", () =
           });
         }
         return {
-          content: "should not retry",
+          content: "retry ok",
           toolCalls: [],
           usage: { promptTokens: 1, completionTokens: 1, totalTokens: 2 },
           model: "test-model",
@@ -6322,7 +6360,7 @@ describe("runTurn — D1 isRetryableStreamError type-based discrimination", () =
 
     await drain(session.runTurn("hello", { ctx: mkCtx() }));
 
-    expect(attempts).toBe(1);
+    expect(attempts).toBe(2);
     expect(prompts).toBe(0);
     expect(events).toContainEqual(
       expect.objectContaining({
@@ -6330,17 +6368,17 @@ describe("runTurn — D1 isRetryableStreamError type-based discrimination", () =
           type: "stream_error",
           payload: expect.objectContaining({
             cause: "stream_disconnected",
-            message: expect.stringContaining("not retrying"),
+            message: expect.stringContaining("retrying"),
           }),
         },
       }),
     );
-    expect(events).not.toContainEqual(
+    expect(events).toContainEqual(
       expect.objectContaining({
         msg: {
           type: "turn_complete",
           payload: expect.objectContaining({
-            lastAgentMessage: "should not retry",
+            lastAgentMessage: "retry ok",
           }),
         },
       }),

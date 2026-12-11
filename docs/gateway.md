@@ -5,14 +5,14 @@ your local daemon. It is a **daemon client**: it talks to the daemon only
 through the embedding SDK (`@tetsuo-ai/agenc-sdk`), never runtime internals.
 Channels are a client-side addition, not a runtime change.
 
-**Shipped channels (0.19.5):** Telegram, Discord, Slack, WebChat, and stdio.
+**Shipped channels (0.19.38):** Telegram, Discord, Slack, WebChat, and stdio.
 Signal, WhatsApp, and email **channels** are **not** shipped. (The LIVE
 **Browser** tool is a coding-agent capability, not a gateway channel — see
 [browser.md](browser.md).)
 
 Related: [quickstart](quickstart.md) · [onboarding](onboarding.md) ·
-[remote control](remote-control.md) · [VPS deploy](deploy/vps.md) ·
-[managed OpenRouter](managed-openrouter.md).
+[VPS deploy](deploy/vps.md) ·
+[OpenRouter setup](managed-openrouter.md).
 
 ## CLI
 
@@ -135,7 +135,24 @@ client). Create a bot with @BotFather, store the token:
 AGENC_TELEGRAM_BOT_TOKEN=123:ABC
 ```
 
-Streaming replies edit one message in place.
+Streaming replies edit their message in place. A reply longer than one
+Telegram message (4,096 characters) continues in follow-up messages in the
+same chat or topic, six messages at most; a longer reply ends with
+`… (truncated)`. If the final text needs fewer messages than the streamed
+draft used, the leftover messages are deleted. The final update of a reply
+must land: a flood limit is waited out (`retry_after`, at most 10 seconds)
+and retried once, an edit that still fails is sent as new messages, and if
+that fails too the turn is reported as not delivered.
+
+**Concurrency.** Updates are handed over without waiting for the agent turn.
+One conversation (a chat, or one forum topic) is answered in arrival order;
+different conversations run side by side, four turns at a time. Up to 100
+more updates wait. When that queue is full one update is dropped with a log
+line and no reply: the newest one of the chat that holds the most waiting
+places, so a busy chat cannot push the others out. Updates that are dropped,
+or still waiting when the gateway stops, are not delivered again. An
+owner's `/stop`, `/start`, `/status` or `/help` in the private chat is
+answered at once, ahead of running turns.
 
 **Rich Messages.** Text can use Bot API Rich Messages
 (`rich_message.markdown`) so headings, lists, links, code, and tables render
@@ -169,6 +186,13 @@ The first owner DMs `/owner <code>` to claim the bot. After that:
 - group traffic bypasses pairing while public replies are on.
 
 Owner/control state lives at `<AGENC_HOME>/gateway/control.json` (`0600`).
+If that file exists but cannot be read as a JSON object (empty, cut short,
+not an object, or a read error), the bot fails closed: public group replies
+are off, stored owners are ignored, and `/owner` claims are refused. The
+reason is logged once. An owner from `AGENC_TELEGRAM_ADMIN_PEER_IDS` can
+replace the file with `/stop` or `/start`; stored owners are not restored.
+Removing the file instead returns the bot to its first-run state: public
+replies on, no stored owner, and open to a new `/owner` claim.
 Public command menus are empty. Owner controls stay on configured owner/admin
 chats. `/start` and `/stop` must not be advertised as public group commands.
 
@@ -318,9 +342,19 @@ Full pin table, payload shape, and pitfalls:
 
 - **Pairing by default.** An unknown sender (DMs **and** groups, unless
   Telegram owner `bypassAccess`) gets no agent access until paired. Codes are
-  host-only, 10-minute TTL; see them with `agenc gateway pairing pending`.
-  `approve` can pair a peer without the peer seeing a code. `dmPolicy`:
-  `pairing` (default), `allowlist`, `open`, or `disabled`.
+  host-only, 12 hex characters, 10-minute TTL; see them with
+  `agenc gateway pairing pending`. `approve` can pair a peer without the peer
+  seeing a code. `dmPolicy`: `pairing` (default), `allowlist`, `open`, or
+  `disabled`.
+- **Wrong codes are limited.** Once a code is pending, a message from that
+  sender that could be the code (one word of the code's length) and does
+  not match is a failed attempt. The fifth one voids the code and locks
+  that sender out of pairing on that channel for 15 minutes. During the
+  lockout the pairing gate stays silent for that sender: no notice, no new
+  code, and even the correct code is refused; the gateway logs one line per
+  ignored message. The lockout ends on its own, or at once when the host runs
+  `agenc gateway pairing approve`. Other text never counts, and neither does
+  the message that opened the request.
 - **`open` requires an explicit `"*"`.** `dmPolicy: "open"` alone still
   denies; the allowlist must literally contain `"*"`.
 - **Telegram owner controls override public/private routing** when configured
@@ -462,7 +496,7 @@ agenc gateway pairing revoke telegram 123456789
 |---|---|---|
 | `config.toml` `[gateway]` | 0600 | policies, bindings, hooks flag |
 | Native secure storage | OS-managed | bot tokens and gateway bearer tokens |
-| `gateway/pairing.json` | 0600 | paired senders |
+| `gateway/pairing.json` | 0600 | paired senders, pending codes, pairing lockouts |
 | `gateway/pairing.json.lock.sqlite` | 0600 | cross-process pairing transaction lock |
 | `gateway/sessions.json` | 0600 | channel → daemon session map |
 | `gateway/control.json` | 0600 | Telegram owner/public state |
@@ -473,9 +507,13 @@ Writes use a unique temporary file, file sync, atomic rename, and directory sync
 where supported. Gateway and CLI processes therefore share one ordered sequence
 of approvals, revocations, and single-use challenges.
 
-Runtime callers must await `PairingStore.approve`, `revoke`, `challenge`, `redeem`,
-`listPending`, and `evaluateDmAccess`. Read-only `isPaired` and `listPaired`
-queries remain synchronous. The pairing JSON format stays at version 1.
+Runtime callers must await `PairingStore.approve`, `revoke`, `challenge`,
+`beginChallenge`, `redeem`, `listPending`, and `evaluateDmAccess`. Read-only
+`isPaired`, `listPaired`, and `lockedUntil` queries remain synchronous. The
+pairing JSON format stays at version 1. Failed-attempt counts
+(`failedAttempts` on a pending record) and lockouts (the `lockouts` map) are
+optional fields of that version: a file written by an earlier release loads
+unchanged, and an earlier release ignores them.
 Restart existing gateway processes after upgrading so every writer uses the lock.
 
 Session mappings reattach conversations after gateway restart; the daemon
@@ -493,6 +531,13 @@ inbound callback), `stop`, and `send` (return the channel-native message id;
 `StdioChannelAdapter`, `TelegramChannelAdapter`, `DiscordChannelAdapter`,
 `SlackChannelAdapter`, `WebChatChannelAdapter`. Register in `startGateway`
 (`runtime/src/gateway/run.ts`).
+
+The last flush of a turn carries `final: true` and the whole answer. An
+adapter may treat earlier edits as best effort (the Telegram adapter logs and
+skips a failed streaming edit, because the next one carries newer text), but
+a final `send` that cannot deliver must reject. On an edit, `send` returns
+the handle later edits should use: the same one, or a new one when the
+adapter had to post a new message.
 
 The session router observes a rejected `send` immediately, including a failed
 streaming edit. It stops queued sends and ignores later text chunks for that

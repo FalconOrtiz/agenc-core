@@ -55,6 +55,13 @@ import {
   canConnectToUnixSocket,
   isAgenCWindowsNamedPipePath,
 } from "./transport/unix-socket.js";
+import { DAEMON_AGENT_HARD_STOP_TIMEOUT_MS, DAEMON_AGENT_STOP_TIMEOUT_MS } from "./operation-deadline.js";
+import {
+  compareAgenCRuntimeBuilds,
+  formatKeptNewerDaemonNotice,
+  sameAgenCRuntimeBuild,
+  type AgenCRuntimeBuild,
+} from "./daemon-build-order.js";
 
 export type AgenCDaemonAutostartStatus = "already-running" | "started";
 
@@ -70,7 +77,22 @@ export type AgenCDaemonAutostartStatus = "already-running" | "started";
 export const AGENC_DAEMON_AUTOSTART_READY_TIMEOUT_MS =
   resolveAgenCDaemonReadyTimeoutMs({});
 
-const AGENC_DAEMON_BUILD_SKEW_STOP_TIMEOUT_MS = 5_000;
+/**
+ * A daemon left running by an older build stops itself when asked: it
+ * suspends its agents (the agent stop budget, then a hard stop), flushes
+ * snapshots and closes state. The replacement waits that long plus a margin.
+ * A daemon with many sessions needs more than a few seconds, and giving up
+ * sooner failed the first launch after an update.
+ */
+const AGENC_DAEMON_BUILD_SKEW_STOP_TIMEOUT_MS =
+  DAEMON_AGENT_STOP_TIMEOUT_MS + DAEMON_AGENT_HARD_STOP_TIMEOUT_MS + 5_000;
+/** Say why startup pauses once the old daemon has been stopping this long. */
+const AGENC_DAEMON_SLOW_STOP_NOTICE_MS = 3_000;
+/**
+ * Linux only: once a daemon has had its whole shutdown window, SIGTERM gets
+ * this long before SIGKILL, never another full window.
+ */
+const AGENC_DAEMON_SIGTERM_GRACE_MS = 5_000;
 const AGENC_DAEMON_ORPHAN_STOP_TIMEOUT_MS = 1_000;
 const AGENC_DAEMON_FORCE_STOP_GRACE_MS = 2_000;
 const AGENC_DAEMON_STOP_POLL_MS = 50;
@@ -92,6 +114,19 @@ const AGENC_DAEMON_UNBOUND_EXIT_WAIT_MS = 30_000;
  */
 const AGENC_DAEMON_AUTOSTART_MAX_RESTART_CYCLES = 3;
 const AGENC_DAEMON_AUTOSTART_RESTART_BACKOFF_MS = [250, 1_000, 4_000] as const;
+
+/** Daemon instances this process already said it keeps; one notice each. */
+const keptNewerDaemonNotices = new Set<string>();
+
+function reportKeptNewerDaemon(
+  io: AgenCDaemonCliIo,
+  daemon: AgenCDaemonInstanceIdentity,
+  client: AgenCRuntimeBuild,
+): void {
+  if (keptNewerDaemonNotices.has(daemon.instanceId)) return;
+  keptNewerDaemonNotices.add(daemon.instanceId);
+  io.stderr.write(`${formatKeptNewerDaemonNotice(daemon, client)}\n`);
+}
 
 export interface AgenCDaemonConnectionTarget {
   readonly pid: number;
@@ -232,7 +267,18 @@ export async function resolveAgenCDaemonAutostartConfig(
 export async function ensureAgenCDaemonAutostart(
   options: AgenCDaemonAutostartOptions = {},
 ): Promise<AgenCDaemonAutostartResult> {
-  return ensureAgenCDaemonAutostartCycle(options, 0);
+  // Includes waiting behind another client's restart lifecycle lock. Healthy
+  // resident connections finish before the line is shown. Use stderr so print
+  // mode's response (including JSON output) stays intact.
+  const progress = setTimeout(() => {
+    options.io?.stderr.write("Starting AgenC...\n");
+  }, 1_000);
+  progress.unref?.();
+  try {
+    return await ensureAgenCDaemonAutostartCycle(options, 0);
+  } finally {
+    clearTimeout(progress);
+  }
 }
 
 /**
@@ -346,7 +392,7 @@ async function ensureAgenCDaemonAutostartCycle(
 
     let respawnReason: string | null = null;
     if (pid !== null && !host.isPidRunning(pid)) {
-      respawnReason = `daemon pid ${pid} not running — stale pid file`;
+      respawnReason = `daemon pid ${pid} not running: stale pid file`;
     } else if (pid === null) {
       respawnReason = "no daemon pid recorded";
     }
@@ -604,12 +650,23 @@ async function ensureAgenCDaemonAutostartCycle(
       : runtimeRoot !== null
         ? readDistVersion(runtimeRoot)
         : null;
+    // Never stop a daemon newer than this client: an update restarted it
+    // while this older client kept running, and stopping it would start this
+    // client's older runtime in its place. A daemon whose order cannot be told
+    // keeps running too. An older daemon, or the same version and build time
+    // from another commit, is replaced as before.
+    const daemonOrder = currentVersion === null
+      ? undefined
+      : compareAgenCRuntimeBuilds(verifiedInstance.identity, currentVersion);
     if (
       currentVersion !== null &&
-      (verifiedInstance.identity.runtimeVersion !==
-        currentVersion.runtimeVersion ||
-        verifiedInstance.identity.commit !== currentVersion.commit ||
-        verifiedInstance.identity.buildTime !== currentVersion.buildTime)
+      !sameAgenCRuntimeBuild(verifiedInstance.identity, currentVersion) &&
+      (daemonOrder === 1 || daemonOrder === undefined)
+    ) {
+      reportKeptNewerDaemon(io, verifiedInstance.identity, currentVersion);
+    } else if (
+      currentVersion !== null &&
+      !sameAgenCRuntimeBuild(verifiedInstance.identity, currentVersion)
     ) {
       io.stderr.write(
         `agenc: starting daemon (daemon build identity differs from on-disk runtime)\n`,
@@ -623,6 +680,9 @@ async function ensureAgenCDaemonAutostartCycle(
           host,
           options,
           gracefulTimeoutMs: AGENC_DAEMON_BUILD_SKEW_STOP_TIMEOUT_MS,
+          onSlowStop: () => io.stderr.write(
+            `agenc: waiting for the previous daemon (pid ${verifiedInstance.identity.pid}) to finish stopping\n`,
+          ),
         });
         await removeVerifiedAgenCDaemonMetadata({
           expected: verifiedInstance,
@@ -1022,10 +1082,18 @@ async function waitForAgenCDaemonPidExit(
   host: AgenCDaemonAutostartHost,
   identity: AgenCDaemonProcessIdentity,
   timeoutMs: number,
+  onSlowStop?: () => void,
 ): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
+  const startedAt = Date.now();
+  const deadline = startedAt + timeoutMs;
+  let slowStopReported = false;
   while (Date.now() < deadline) {
     if (!host.isPidRunning(identity.pid)) return true;
+    if (onSlowStop !== undefined && !slowStopReported &&
+      Date.now() - startedAt >= AGENC_DAEMON_SLOW_STOP_NOTICE_MS) {
+      slowStopReported = true;
+      onSlowStop();
+    }
     await host.sleep(AGENC_DAEMON_STOP_POLL_MS);
   }
   if (!host.isPidRunning(identity.pid)) return true;
@@ -1217,6 +1285,8 @@ async function terminateRecordedAgenCDaemonInstance(params: {
   readonly host: AgenCDaemonAutostartHost;
   readonly options: AgenCDaemonAutostartOptions;
   readonly gracefulTimeoutMs: number;
+  /** Called once if the daemon is still stopping after a few seconds. */
+  readonly onSlowStop?: () => void;
 }): Promise<void> {
   await revalidateRecordedAgenCDaemonInstance({
     expected: params.expected,
@@ -1243,6 +1313,7 @@ async function terminateRecordedAgenCDaemonInstance(params: {
       params.host,
       params.expected.process,
       params.gracefulTimeoutMs,
+      params.onSlowStop,
     ))
   ) {
     return;
@@ -1258,7 +1329,7 @@ async function terminateRecordedAgenCDaemonInstance(params: {
   // is second-resolution, and Windows signalling by PID has the same handle
   // rebinding problem, so neither can safely close the post-proof TOCTOU.
   if (hostPlatform(params.host) !== "linux") {
-    throw daemonSurvivedTermination(params.expected.identity.pid);
+    throw daemonDidNotStop(params.expected.identity.pid, params.gracefulTimeoutMs);
   }
 
   await withAgenCDaemonLifecycleLock(params.host, async () => {
@@ -1276,7 +1347,7 @@ async function terminateRecordedAgenCDaemonInstance(params: {
     await waitForAgenCDaemonPidExit(
       params.host,
       params.expected.process,
-      params.gracefulTimeoutMs,
+      Math.min(params.gracefulTimeoutMs, AGENC_DAEMON_SIGTERM_GRACE_MS),
     )
   ) {
     return;
@@ -1680,6 +1751,13 @@ function hostPlatform(host: AgenCDaemonAutostartHost): NodeJS.Platform {
 function processIdentityUnavailable(pid: number): AgenCDaemonAutostartError {
   return new AgenCDaemonAutostartError(
     `AgenC daemon process identity could not be verified (pid ${pid})`,
+  );
+}
+
+/** Off Linux nothing is signalled: the daemon was asked to stop and is still running. */
+function daemonDidNotStop(pid: number, timeoutMs: number): AgenCDaemonAutostartError {
+  return new AgenCDaemonAutostartError(
+    `AgenC daemon did not stop within ${Math.ceil(timeoutMs / 1000)} s of its shutdown request (pid ${pid})`,
   );
 }
 

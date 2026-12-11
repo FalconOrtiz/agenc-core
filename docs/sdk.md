@@ -160,6 +160,16 @@ reservation is voided. Check the session environment and run `agenc doctor`
 rather than weakening the sandbox. Commands interrupted after they start still
 retain unknown-effect accounting until their outcome is established.
 
+`lightMode` chooses the new session's mode: `true` for Light, `false` for
+standard. When it is omitted, the session takes the daemon default, which is
+Light unless the daemon's `config.toml` sets `light_mode = false`. Before
+0.19.12 an omitted value meant standard, so an embedder that depends on the
+standard tool set should pass `lightMode: false`. Daemons before protocol 1.19
+have no Light mode: `false` is not sent to them and `true` fails with
+`AgencCapabilityUnavailableError`. `promptViaSubprocess()` runs `agenc -p`,
+which also starts in Light; pass `extraArgs: ["--standard"]` for standard
+mode.
+
 `dangerouslyBypassApprovalsAndSandbox` defaults to `false`. Set it to `true`
 only when the embedding application deliberately grants both approval bypass
 and unrestricted OS execution to the new session. The daemon retains that
@@ -216,8 +226,11 @@ capability option must remain opt-in and bind delivery to a concrete handler.
 
 Usage/cost: after the turn ends the SDK fetches `session.snapshot` and puts
 `tokenUsage` on the result (`includeUsage: false` to skip). That aggregate is
-the live session total. Historical per-turn duration and usage after attach
-or restore come from `session.transcript.v2` `turnResults` (see
+the live session total; its `costUsd` includes what the session's own tool
+calls were charged (see
+[daemon.md](reference/daemon.md#public-methods-agenc_daemon_methods)).
+Historical per-turn duration and usage after attach or restore come from
+`session.transcript.v2` `turnResults` (see
 [daemon.md](reference/daemon.md#closed-turn-results)). Raw daemon snapshot
 responses may carry an additive `contextBreakdown` object, but the current
 public SDK type does not expose a named field. `SessionTranscriptV2Result`
@@ -386,7 +399,9 @@ continues in the daemon. `model` and `provider` ride on the run session
 bootstrap the same way `agenc run start --model` does. Omitting them uses
 the daemon default, including for children that inherit the run's provider.
 `lightMode: true` runs the Goal session, implementer, reviewer, repair children,
-and their sub-agents in Light mode. Omit it for standard mode. The setting is
+and their sub-agents in Light mode; `lightMode: false` runs them in standard
+mode. When it is omitted, a new Goal takes the daemon default, which is Light
+unless the daemon's `config.toml` sets `light_mode = false`. The setting is
 frozen with the run and reported as `runStatus(id).workflow.lightMode` after
 restart. A continuation inherits its source Goal's mode unless it explicitly
 sets `lightMode` to `true` or `false`. Clients can check the
@@ -482,7 +497,6 @@ Mirrored in `packages/agenc-sdk/src/protocol.ts` as `AGENC_SDK_DAEMON_METHODS`
 | tools / permissions | `tool.approve`, `tool.deny`, `tool.cancel`, `elicitation.respond`, `permission.list`                                                                                                                                                                    |
 | exec / fs           | `fs.fuzzy_search`, `commandExec.start`, `commandExec.write`, `commandExec.resize`, `commandExec.terminate`                                                                                                                                              |
 | health / daemon     | `health.ping`, `health.ready`, `health.stats`, `daemon.reload`, `daemon.shutdown`                                                                                                                                                                       |
-| auth                | `auth.login`, `auth.whoami`, `auth.logout`                                                                                                                                                                                                              |
 
 `fs.fuzzy_search` accepts an optional `limit` from 1 through 1,000 and an
 optional `refresh` flag that waits for a verified replacement index
@@ -498,7 +512,7 @@ evidence shape (`toolCallId`, `disposition`, `evidenceRef`, and
 `evidenceSha256`), and partial mixtures are rejected. An earlier-shape request
 leaves durable effects unchanged in `remaining`.
 
-Protocol version constant: **`1.9.0`**
+Protocol version constant: **`1.37.0`**
 (`AGENC_SDK_DAEMON_PROTOCOL_VERSION`). Handshake rules and
 `PROTOCOL_VERSION_UNSUPPORTED` live in [daemon.md](reference/daemon.md).
 The SDK retries initialization at a daemon running protocol 1.0 through 1.8 and
@@ -548,8 +562,6 @@ Important raw protocol additions:
 | `RequestUserInputResponse.clientResult`     | Typed client result returned through `elicitation.respond`; Ledger receipts are challenge- and field-bound            |
 | `ToolApproveParams.allowAllToolsForSession` | Valid only with `scope: "session"`; promotes the daemon session to `bypassPermissions` transactionally                |
 | `SessionSetPermissionModeParams.bypassAuthority` | Optional `"operator_tool_approval"` only. Forwards explicit operator consent for a live switch to `bypassPermissions` in the session's exact cwd. Other strings are rejected before the route runs. Stored `/permissions accept-bypass` consent still satisfies the same gate. |
-| `AuthWhoamiResult.subscriptionTier`         | Tier from the latest verified remote `/v1/auth/me` snapshot; identity also carries compatibility `plan` data          |
-| `AuthLoginResult`                           | App-server login result contains non-secret state/identity only; the backend bearer is never returned over daemon RPC |
 
 Plain `scope: "session"` without `allowAllToolsForSession: true` keeps the
 narrower equivalent-rule approval cache. Interactive approval/deny/elicitation

@@ -26,6 +26,7 @@ import {
   type NetworkSeccompMode,
 } from "./landlock.js";
 import { planLandlockConfinement } from "./landlock-exec.js";
+import { protectedCreateExitCode, startProtectedCreateMonitor } from "./protected-create-monitor.js";
 import {
   landlockLaunchArgs,
   probeLandlock,
@@ -233,6 +234,7 @@ async function runLinuxSandboxOptions(
         extraDeviceBindPaths,
         hostCommandCwd,
         env,
+        onStderr: deps.onStderr,
       });
     }
     if (options.inheritedCwd && launcher.supportsBindFd !== true) {
@@ -264,6 +266,8 @@ async function runLinuxSandboxOptions(
         );
     const protectedMonitor = startProtectedCreateMonitor(
       bwrapArgs.protectedCreateTargets,
+      bwrapArgs.nestedGitScanRoots,
+      bwrapArgs.nestedGitBaseline,
     );
     const spawned = spawnBubblewrap(launcher, finalArgs, {
       cwd: hostCommandCwd,
@@ -277,7 +281,11 @@ async function runLinuxSandboxOptions(
     try {
       const exitCode = await waitForChildWithSignalRelay(spawned.child);
       protectedCreateViolation = protectedMonitor.stop();
-      return protectedCreateViolation && exitCode === 0 ? 1 : exitCode;
+      // The launcher's stderr is the command's: say where a nested repository
+      // created during the command went.
+      const protectedCreateNotice = protectedMonitor.notice?.();
+      if (protectedCreateNotice !== undefined) emitLauncherNotice(protectedCreateNotice, deps.onStderr);
+      return protectedCreateExitCode(exitCode, protectedCreateViolation);
     } finally {
       if (!protectedCreateViolation) protectedMonitor.stop();
       spawned.cleanup();
@@ -285,6 +293,19 @@ async function runLinuxSandboxOptions(
   } finally {
     preparedProxy?.cleanup();
     if (inheritedCwdFd !== undefined) fs.closeSync(inheritedCwdFd);
+  }
+}
+
+/**
+ * The launcher's stderr is the command's: a notice about a nested repository
+ * created during the command goes there, as one line per outcome, or to the
+ * caller's stderr hook when one is given.
+ */
+function emitLauncherNotice(notice: string, onStderr: ((line: string) => void) | undefined): void {
+  if (onStderr !== undefined) {
+    for (const line of notice.split("\n")) onStderr(line);
+  } else {
+    process.stderr.write(`${notice}\n`);
   }
 }
 
@@ -296,6 +317,7 @@ async function runUnderLandlockFallback(input: {
   readonly extraDeviceBindPaths: readonly string[];
   readonly hostCommandCwd: string;
   readonly env: NodeJS.ProcessEnv;
+  readonly onStderr?: (line: string) => void;
 }): Promise<number> {
   const unavailable =
     "AgenC could not find bubblewrap on PATH; install bubblewrap or " +
@@ -344,26 +366,31 @@ async function runUnderLandlockFallback(input: {
       }),
       ...input.options.command,
     ];
-    const child = spawn(launcherPath, args, {
-      cwd: input.hostCommandCwd,
-      env: input.env,
-      stdio: input.options.browserCdpOverStdio
-        ? ["ignore", "ignore", "inherit", 0, 1]
-        : program === null
-          ? "inherit"
-          : ["inherit", "inherit", "inherit", program.fd],
-    });
     // Same post-hoc guarantee as the bubblewrap path: creating a protected
     // metadata target during the run fails the run even when the command
-    // itself exits 0.
-    const protectedMonitor = startProtectedCreateMonitor([
-      ...plan.protectedCreateTargets,
-    ]);
+    // itself exits 0. Watch from before the command starts.
+    const protectedMonitor = startProtectedCreateMonitor(
+      [...plan.protectedCreateTargets],
+      [...plan.nestedGitScanRoots],
+    );
     let protectedCreateViolation = false;
     try {
+      const child = spawn(launcherPath, args, {
+        cwd: input.hostCommandCwd,
+        env: input.env,
+        stdio: input.options.browserCdpOverStdio
+          ? ["ignore", "ignore", "inherit", 0, 1]
+          : program === null
+            ? "inherit"
+            : ["inherit", "inherit", "inherit", program.fd],
+      });
       const exitCode = await waitForChildWithSignalRelay(child);
       protectedCreateViolation = protectedMonitor.stop();
-      return protectedCreateViolation && exitCode === 0 ? 1 : exitCode;
+      // The launcher's stderr is the command's: say where a nested repository
+      // created during the command went.
+      const protectedCreateNotice = protectedMonitor.notice?.();
+      if (protectedCreateNotice !== undefined) emitLauncherNotice(protectedCreateNotice, input.onStderr);
+      return protectedCreateExitCode(exitCode, protectedCreateViolation);
     } finally {
       if (!protectedCreateViolation) protectedMonitor.stop();
     }
@@ -743,34 +770,6 @@ export function isProcMountFailure(stderr: string): boolean {
   // bubblewrap reports a procfs mount failure as "Can't mount proc on <dest>"
   // (older builds also emit "Can't mount new procfs").
   return /can't mount (?:new )?proc(?:fs)?\b/i.test(stderr);
-}
-
-function startProtectedCreateMonitor(
-  targets: readonly string[],
-): { readonly stop: () => boolean } {
-  if (targets.length === 0) return { stop() { return false; } };
-  let violation = false;
-  const scan = () => {
-    for (const target of targets) {
-      if (fs.existsSync(target)) {
-        violation = true;
-      }
-      try {
-        fs.rmSync(target, { recursive: true, force: true });
-      } catch {
-        // Best-effort cleanup for protected metadata created during launch.
-      }
-    }
-  };
-  scan();
-  const interval = setInterval(scan, 100);
-  return {
-    stop(): boolean {
-      clearInterval(interval);
-      scan();
-      return violation;
-    },
-  };
 }
 
 /**

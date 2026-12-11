@@ -5,6 +5,7 @@
  */
 
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type {
   LocalRuntimeBootstrap,
   PreparedConfiguredExecutionAuthority,
@@ -32,6 +33,7 @@ import {
 import {
   readSessionSelection,
   resolveProviderModelSelection,
+  type CatalogValidationOptions,
 } from "../../session/provider-model-selection.js";
 import {
   mergeProviderModelLayer,
@@ -70,6 +72,7 @@ import {
   applySessionExecutionAuthority,
   executionAuthorityForPermissionContext,
   sandboxExecutionBrokerAuthorityFromSessionAuthority,
+  sessionExecutionAuthorityFromConfiguration,
 } from "../../session/configuration.js";
 import { SandboxExecutionBroker } from "../../sandbox/execution-broker.js";
 import {
@@ -238,6 +241,20 @@ function installDaemonPermissionAuthorityCoordinator(
       let preparedMcpAuthorityRefreshStarted = false;
       let authorityTransitionCompleted = false;
       try {
+        if (
+          stagedConfiguredAuthority === undefined &&
+          preparedConfigReload === undefined &&
+          preparedMcpAuthorityRefresh === undefined &&
+          runtimeSettingsCommitMetadata(metadata)?.reason === "permission_mode_changed" &&
+          isDeepStrictEqual(authority, sessionExecutionAuthorityFromConfiguration(session.sessionConfiguration))
+        ) {
+          // Ordinary permission choices govern future tool admission. When
+          // execution authority is unchanged, publishing that choice must not
+          // drain the broker and terminate already-approved running commands.
+          await publication.commit();
+          authorityTransitionCompleted = true;
+          return;
+        }
         await transitionSandboxExecutionBrokerAuthority(
           broker,
           sandboxExecutionBrokerAuthorityFromSessionAuthority(
@@ -1414,6 +1431,9 @@ function runtimeSettingsWithRestoreOverrides(
   params: AgenCBackgroundAgentRestoreParams,
   workspaceRoot: string,
   config: AgenCConfig,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+  /** Reads the provider's live list cached in the restored session's home. */
+  readCachedLiveList?: CatalogValidationOptions["readCachedLiveList"],
 ): RunRuntimeSettingsSnapshot {
   const permissionMode = params.permissionMode ?? canonical.permissionMode;
   const permissionChanged = permissionMode !== canonical.permissionMode;
@@ -1434,6 +1454,16 @@ function runtimeSettingsWithRestoreOverrides(
         ? { model_provider: params.provider }
         : {}),
       ...(params.model !== undefined ? { model: params.model } : {}),
+    },
+    env,
+    // Automatic daemon restore repeats the saved pair. Only a new model
+    // override is an admission request; catalog drift cannot block replay.
+    {
+      validateCatalog: params.model !== undefined && (
+        params.model !== canonical.model ||
+        (params.provider !== undefined && params.provider !== canonical.provider)
+      ),
+      ...(readCachedLiveList !== undefined ? { readCachedLiveList } : {}),
     },
   );
   // Resuming on another model is a model switch: the effort stays only when

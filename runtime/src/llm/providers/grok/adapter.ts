@@ -8,6 +8,7 @@
  */
 
 import { observeInitialHttpResponse, withInitialHttpRejection } from "../../initial-http-rejection.js";
+import { observeStreamTransportActivity } from "../../stream-transport-activity.js";
 import { normalizePromptCacheKey } from "../../prompt-cache-key.js";
 import type {
   LLMChatOptions,
@@ -1045,12 +1046,15 @@ export class GrokProvider implements LLMProvider {
   }
 
   /**
-   * Refresh the OAuth bearer before the wire attempt when the stored grant
-   * is inside its expiry window. singleWireAttempt turns cannot rely on the
-   * in-band 401 retry (they are forbidden by the admission lease), so this
-   * is the only recovery point on that path. No-ops in bearer-key mode, and
-   * never throws: a failed pre-flight leaves the current bearer in place so
-   * the wire error reports itself instead of a local refresh crash.
+   * Bring the OAuth bearer up to date before the wire attempt: refresh it
+   * when the stored grant is inside its expiry window, and adopt the stored
+   * grant when it is no longer the bearer this instance holds (a /grok-login
+   * or a sibling process's rotation after this provider was built).
+   * singleWireAttempt turns cannot rely on the in-band 401/403 retry (they
+   * are forbidden by the admission lease), so this is the only recovery
+   * point on that path. No-ops in bearer-key mode, and never throws: a
+   * failed pre-flight leaves the current bearer in place so the wire error
+   * reports itself instead of a local refresh crash.
    */
   private oauthCallbacksInstalled = false;
   private async refreshOAuthBearerIfExpiring(): Promise<void> {
@@ -1061,10 +1065,17 @@ export class GrokProvider implements LLMProvider {
         await import("../../../utils/xaiOauthCredentials.js");
       const blob = readXaiOauthCredentials(this.config.credentialHome);
       if (blob === undefined || blob.quarantinedAt !== undefined) return;
-      if (!xaiOauthTokenIsExpiring(blob)) return;
+      // Observed 2026-11-04: a session opened on an expired sign-in kept
+      // sending that bearer after /grok-login stored a fresh grant, because
+      // the fresh grant was not expiring; every turn failed with HTTP 403
+      // until the session restarted. The refresh callback adopts a stored
+      // grant that differs from the bearer it is handed, with no token
+      // exchange.
+      const storedGrantReplaced = blob.accessToken !== this.config.apiKey;
+      if (!storedGrantReplaced && !xaiOauthTokenIsExpiring(blob)) return;
       await this.authRefreshCallbacks.refreshBearer({
         attempt: 0,
-        previousError: Object.assign(new Error("oauth_bearer_expiring"), {
+        previousError: Object.assign(new Error("oauth_bearer_preflight"), {
           status: 401 as const,
         }),
       });
@@ -2233,6 +2244,18 @@ export class GrokProvider implements LLMProvider {
   }
 
 
+  validateRequest(messages: readonly LLMMessage[], options: LLMChatOptions): void {
+    if (options.structuredOutput?.enabled === false || !options.structuredOutput?.schema) {
+      // Tool conversion can reject ambiguous names even without a schema.
+      // Reuse selection so multi-agent omission and native routing stay exact.
+      this.resolveResponseTools(options.toolRouting?.allowedToolNames, options.toolChoice, options.tools);
+      return;
+    }
+    // This owns vision routing and the attached native/client tool selection.
+    // Do not consult or change the continuation chain during local preflight.
+    this.buildRequestPlan(messages, options, { disableIncremental: true });
+  }
+
   async getExecutionProfile() {
     return (
       await resolveContextWindowProfile({
@@ -2256,6 +2279,17 @@ export class GrokProvider implements LLMProvider {
           ? this.config.maxTokens
           : undefined,
     };
+  }
+
+  projectRequestForAccounting(messages: readonly LLMMessage[], options: LLMChatOptions) {
+    const plan = this.buildRequestPlan(messages, options, { disableIncremental: true });
+    const attachedTools = new Set(Array.isArray(plan.params.tools) ? plan.params.tools : []);
+    // The configured catalog and vision routing decide what is actually sent,
+    // even when a request overrides the model. Preserve that exact selection.
+    const providerNativeTools = this.providerNativeTools
+      .filter(({ payload }) => attachedTools.has(payload))
+      .map(({ name, toolType, payload }) => ({ name, toolType, payload }));
+    return { messages, options, providerNativeTools };
   }
 
   private buildRequestPlan(
@@ -2321,7 +2355,8 @@ export class GrokProvider implements LLMProvider {
         timeout: this.config.timeoutMs,
         maxRetries: this.config.maxRetries ?? 2,
         fetch: ((...args: Parameters<typeof fetch>) =>
-          (this.config.fetchImpl ?? fetch)(...args).then(observeInitialHttpResponse)) as typeof fetch,
+          (this.config.fetchImpl ?? fetch)(...args)
+            .then(observeInitialHttpResponse).then(observeStreamTransportActivity)) as typeof fetch,
       });
       installAgenCManagedSdkFetch(client);
       return client;
@@ -2677,7 +2712,6 @@ export class GrokProvider implements LLMProvider {
     }
 
     if (allowedToolNames.length === 0) {
-      console.warn("[GrokProvider] Tool allowlist resolved to empty set — all tools suppressed for this call");
       return {
         tools: [],
         chars: 0,
@@ -2751,9 +2785,8 @@ export class GrokProvider implements LLMProvider {
       // executor can decide to abort, retry without tools, or surface a
       // clear error to the operator. The previous behavior shipped under
       // `fallback_full_catalog_no_matches` is removed.
-      console.warn(
-        `[GrokProvider] Tool allowlist resolved to ${requestedToolNames.length} names but zero matched the provider catalog — suppressing all tools for this call (requested: ${requestedToolNames.join(", ")})`,
-      );
+      // Keep projection pure, including pre-admission validation. The caller
+      // receives the structured resolution code without logging supplied names.
       return {
         tools: [],
         chars: 0,

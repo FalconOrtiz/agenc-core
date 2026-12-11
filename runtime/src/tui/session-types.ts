@@ -43,6 +43,7 @@ export interface AgenCCompactProgressControls {
 export interface PermissionModeRegistryLike {
   current(): ToolPermissionContext;
   update?(next: ToolPermissionContext): Promise<void> | void;
+  subscribeToContextChange: import("../permissions/permission-mode.js").PermissionModeRegistry["subscribeToContextChange"];
   subscribeToModeChange?(
     cb: (
       next: ToolPermissionContext["mode"],
@@ -85,7 +86,6 @@ export interface AgenCBridgeSession extends AgenCCompactProgressControls {
     readonly executionAdmission?: SessionServices["executionAdmission"];
     readonly configStore?: ConfigStore;
     readonly authManager?: SessionServices["authManager"];
-    readonly authBackend?: SessionServices["authBackend"];
     readonly mcpManager?: SessionServices["mcpManager"];
     readonly skillsManager?: SessionServices["skillsManager"];
     readonly skillsWatcher?: SessionServices["skillsWatcher"];
@@ -194,17 +194,18 @@ export interface AgenCBridgeSession extends AgenCCompactProgressControls {
         readonly message: string;
       }
   >;
-  previewFileRewind?(params: { readonly messageOrdinal: number }): Promise<{
+  previewFileRewind?(params: { readonly messageOrdinal: number; readonly userMessageId?: string }): Promise<{
     readonly ok: boolean;
     readonly sessionId: string;
     readonly code?: string;
     readonly message?: string;
     readonly canRestoreFiles?: boolean;
+    readonly checkpointAvailable?: boolean;
     readonly filesChanged?: readonly string[];
     readonly insertions?: number;
     readonly deletions?: number;
   }>;
-  rewindFilesToMessage?(params: { readonly messageOrdinal: number }): Promise<{
+  rewindFilesToMessage?(params: { readonly messageOrdinal: number; readonly userMessageId?: string }): Promise<{
     readonly ok: boolean;
     readonly sessionId: string;
     readonly code?: string;
@@ -220,6 +221,7 @@ export interface AgenCBridgeSession extends AgenCCompactProgressControls {
     message: string,
     opts?: {
       readonly displayUserMessage?: string | null;
+      readonly userPromptText?: string;
     },
   ): Promise<void>;
   enqueueIdleInput?(input: LLMMessage, ownership?: IdleInputOwnership): number;

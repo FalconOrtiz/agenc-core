@@ -8,12 +8,9 @@ import { Box, Text } from '../../ink.js';
 import { stringWidth } from '../../ink/stringWidth.js';
 import { Byline } from '../design-system/Byline.js';
 import FullWidthRow from '../design-system/FullWidthRow.js';
-import { ShimmerVerb } from './ShimmerVerb.js';
+import ThemedText from '../design-system/ThemedText.js';
+import { WAVE_PREFIX_WIDTH, WaveDots } from './WaveDots.js';
 import type { SpinnerMode } from './types.js';
-import {
-  formatStreamQuietWarning,
-  STREAM_QUIET_WARNING_MS,
-} from '../../../llm/stream-watchdog.js';
 import { computeSpinnerMessageMaxWidth, truncateSpinnerText } from './utils.js';
 
 const SEP_WIDTH = stringWidth(' · ');
@@ -222,6 +219,7 @@ export type SpinnerAnimationRowProps = {
   leaderIsIdle?: boolean;
   thinkingStatus: 'thinking' | number | null;
   effortSuffix: string;
+  streamQuietWarning?: string | null;
   showLeaderTokenStats?: boolean;
 };
 
@@ -231,7 +229,7 @@ export function SpinnerAnimationRow({
   hasActiveTools,
   responseLengthRef,
   message,
-  messageColor,
+  overrideColor,
   loadingStartTimeRef,
   totalPausedMsRef,
   pauseStartTimeRef,
@@ -242,6 +240,7 @@ export function SpinnerAnimationRow({
   teammateTokens,
   foregroundedTeammate,
   thinkingStatus,
+  streamQuietWarning,
   showLeaderTokenStats = true,
 }: SpinnerAnimationRowProps): React.ReactNode {
   // Whole-second wall clock with a live tick, so the elapsed timer and the
@@ -293,8 +292,8 @@ export function SpinnerAnimationRow({
     trackLiveness &&
     !hasRunningTeammates &&
     !toolsRunning &&
-    msSinceLastToken >= STREAM_QUIET_WARNING_MS
-      ? formatStreamQuietWarning(msSinceLastToken)
+    streamQuietWarning
+      ? streamQuietWarning
       : null;
   const stallNoteText =
     quietWarningText ??
@@ -321,8 +320,9 @@ export function SpinnerAnimationRow({
         : null;
   let thinkingWidthValue = thinkingText ? stringWidth(thinkingText) : 0;
 
-  // Two cells of left inset before the shimmering verb, two after it.
-  const messageWidth = stringWidth(visibleMessage) + 4;
+  // Two cells of inset (the marker column of the rows above), the wave mark
+  // and its space before the verb, two cells after it.
+  const messageWidth = stringWidth(visibleMessage) + 2 + WAVE_PREFIX_WIDTH + 2;
   const wantsThinking = thinkingStatus !== null;
   // The stall note is itself a liveness signal, so surface the timer/tokens
   // alongside it even before the usual 30s threshold.
@@ -334,31 +334,34 @@ export function SpinnerAnimationRow({
   let showThinking = wantsThinking && availableSpace > thinkingWidthValue;
 
 
+  const warningWidth = quietWarningText ? stallNoteWidth + SEP_WIDTH : 0;
+  const statusSpace = Math.max(0, availableSpace - warningWidth);
   const usedAfterThinking = showThinking ? thinkingWidthValue + SEP_WIDTH : 0;
-  const showTimer = wantsTimerAndTokens && availableSpace > usedAfterThinking + timerWidth;
+  const showTimer = wantsTimerAndTokens && statusSpace > usedAfterThinking + timerWidth;
   const usedAfterTimer = usedAfterThinking + (showTimer ? timerWidth + SEP_WIDTH : 0);
-  const showTokens = wantsTimerAndTokens && totalTokens > 0 && availableSpace > usedAfterTimer + tokensWidth;
+  const showTokens = wantsTimerAndTokens && totalTokens > 0 && statusSpace > usedAfterTimer + tokensWidth;
   // Only append the rate when it actually fits next to the token count.
   const usedAfterTokens = usedAfterTimer + (showTokens ? tokensWidth + SEP_WIDTH : 0);
   const rateSuffix = showTokens && rateText ? ` · ${rateText}` : '';
   const showRate =
-    rateSuffix !== '' && availableSpace > usedAfterTokens + stringWidth(rateSuffix);
+    rateSuffix !== '' && statusSpace > usedAfterTokens + stringWidth(rateSuffix);
   const usedAfterRate = usedAfterTokens + (showRate ? stringWidth(rateSuffix) : 0);
   const fitStallNote =
-    stallNoteText !== null && availableSpace > usedAfterRate + stallNoteWidth + SEP_WIDTH;
-  const thinkingOnly = showThinking && thinkingStatus === 'thinking' && !spinnerSuffix && !showTimer && !showTokens;
+    quietWarningText !== null ||
+    (stallNoteText !== null && availableSpace > usedAfterRate + stallNoteWidth + SEP_WIDTH);
+  const thinkingOnly = showThinking && thinkingStatus === 'thinking' && !spinnerSuffix && !showTimer && !showTokens && !quietWarningText;
 
   const parts = [
-    ...(spinnerSuffix ? [<Text dimColor key="suffix">{spinnerSuffix}</Text>] : []),
-    ...(showTimer ? [<Text dimColor key="elapsedTime">{timerText}</Text>] : []),
+    ...(spinnerSuffix ? [<ThemedText color="text3" key="suffix">{spinnerSuffix}</ThemedText>] : []),
+    ...(showTimer ? [<ThemedText color="text3" key="elapsedTime">{timerText}</ThemedText>] : []),
     ...(showTokens ? [
-      <Text dimColor key="tokens">{tokensLabel}{showRate ? rateSuffix : ''}</Text>,
+      <ThemedText color="text3" key="tokens">{tokensLabel}{showRate ? rateSuffix : ''}</ThemedText>,
     ] : []),
     ...(fitStallNote && stallNoteText ? [
       <Text color="warning" key="stall">{stallNoteText}</Text>,
     ] : []),
     ...(showThinking && thinkingText ? [
-      <Text dimColor key="thinking">{thinkingOnly ? `(${thinkingText})` : thinkingText}</Text>,
+      <ThemedText color="text3" key="thinking">{thinkingOnly ? `(${thinkingText})` : thinkingText}</ThemedText>,
     ] : []),
   ];
   // Claude Code parity: the leader's byline ends with the interrupt
@@ -367,9 +370,9 @@ export function SpinnerAnimationRow({
   if (
     !thinkingOnly &&
     parts.length > 0 &&
-    availableSpace > usedAfterRate + ESC_HINT_WIDTH + SEP_WIDTH
+    (quietWarningText !== null || availableSpace > usedAfterRate + ESC_HINT_WIDTH + SEP_WIDTH)
   ) {
-    parts.push(<Text dimColor key="esc">{ESC_HINT_TEXT}</Text>);
+    parts.push(<ThemedText color="text3" key="esc">{ESC_HINT_TEXT}</ThemedText>);
   }
 
   const status =
@@ -401,15 +404,12 @@ export function SpinnerAnimationRow({
 
   return (
     <FullWidthRow>
-      {/* No glyph: the verb itself carries the motion, a band of light
-          sweeping across it while the turn is in flight. */}
+      {/* Three dots, the first in the marker column of the rows above, light
+          up left to right while the turn is in flight; the verb holds still. */}
       <Box flexDirection="row" flexWrap="wrap" marginTop={1} paddingLeft={2}>
-        <ShimmerVerb
-          text={visibleMessage}
-          base={messageColor}
-          peak="text"
-          reducedMotion={reducedMotion}
-        />
+        <WaveDots reducedMotion={reducedMotion} />
+        <Text> </Text>
+        <ThemedText color={overrideColor ?? 'text2'}>{visibleMessage}</ThemedText>
         {status}
       </Box>
     </FullWidthRow>

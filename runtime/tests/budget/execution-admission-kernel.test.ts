@@ -164,6 +164,23 @@ function waitForAbort(signal: AbortSignal): Promise<unknown> {
 }
 
 describe("state-only admission storage", () => {
+  it("discovers idle projects without opening them and recovers before their first admission", async () => {
+    const first = kernel("lazy-original");
+    const client = bind(first, "lazy-run");
+    const lease = await acquire(client);
+    client.reconcile(lease.reservation.reservationId, { inputTokens: 3, outputTokens: 4, costUsd: 0 });
+    client.release?.();
+    first.close();
+    vi.mocked(openStateDatabasePaths).mockClear();
+    const restarted = kernel("lazy-restarted");
+    restarted.deferExistingState();
+    expect(openStateDatabasePaths).not.toHaveBeenCalled();
+    const resumed = bind(restarted, "lazy-run");
+    expect(openStateDatabasePaths).toHaveBeenCalledTimes(1);
+    expect(restarted.sumReconciledUsageByRunId("lazy-run").totalTokens).toBe(7);
+    resumed.release?.();
+  });
+
   it("keeps FULL state recovery/admission without opening independent logs", async () => {
     const paths = resolveStateDatabasePaths({ cwd, agencHome: home });
     const value = kernel("state-only-admission");
@@ -591,11 +608,12 @@ describe("ExecutionAdmissionKernel recovery", () => {
     expect(second.scope.runId).toBe("root-run-id");
     expect(firstLease.request.step).toMatchObject({
       runId: "root-run-id",
-      stepId: "session:review-a:same-logical-step",
+      // The session id is one JSON string, so a colon in it stays in it.
+      stepId: 'session:"review-a":same-logical-step',
     });
     expect(secondLease.request.step).toMatchObject({
       runId: "root-run-id",
-      stepId: "session:review-b:same-logical-step",
+      stepId: 'session:"review-b":same-logical-step',
     });
     first.reconcile(firstLease.reservation.reservationId, {
       inputTokens: 0,
@@ -1774,5 +1792,63 @@ it("exposes durable admission dimensions for Goal without relabeling other calle
   parent.release?.();
   expect(value.getLatestJournalEventByRunId("goal-child")).toMatchObject({
     event: "denied", details: { budgetDimension: "tokens" },
+  });
+});
+
+describe("observation capacity without durable admission", () => {
+  const observationInput = { stepId: "read-1", kind: "tool_exec" as const,
+    maxInputTokens: 0, maxOutputTokens: 0, maxCostUsd: 0 };
+  it("uses shared capacity and cancellation without creating jobs, usage or journal records", async () => {
+    const value = kernel("observations");
+    const client = bind(value, "reader");
+    const before = value.listJournal({ cwd, runId: "reader" });
+    const lease = client.tryAcquireObservation!(observationInput)!;
+    expect(lease).toBeDefined();
+    expect(value.activeCount).toBe(1);
+    expect(client.tryAcquireObservation!({ ...observationInput, stepId: "read-2" })).toBeUndefined();
+    expect(value.listJournal({ cwd, runId: "reader" })).toEqual(before);
+    const queued = acquire(bind(value, "writer"));
+    await flushScheduler();
+    expect(value.queuedCount).toBe(1);
+    client.cancelAdmissions!("cancel-reader");
+    expect(lease.signal.aborted).toBe(true);
+    expect(value.activeCount).toBe(1);
+    lease.release();
+    const writer = await queued;
+    expect(value.activeCount).toBe(1);
+    const writerClient = bind(value, "writer");
+    writerClient.void(writer.reservation.reservationId, "test-finished");
+    writerClient.acknowledgeCompletion(writer.reservation.reservationId);
+    expect(() => client.tryAcquireObservation!(observationInput)).toThrow(/cancel/);
+    expect(value.listJournal({ cwd, runId: "reader" }).some(event => event.stepId === "read-1")).toBe(false);
+  });
+  it("holds abort-ignoring observations until released and preserves deadline and close signals", async () => {
+    const value = kernel("observation-abort");
+    const client = bind(value, "reader");
+    const abort = new AbortController();
+    const lease = client.tryAcquireObservation!(observationInput, abort.signal)!;
+    abort.abort(new Error("stop"));
+    expect(lease.signal.aborted).toBe(true);
+    expect(value.activeCount).toBe(1);
+    lease.release(); lease.release();
+    expect(value.activeCount).toBe(0);
+    expect(() => client.tryAcquireObservation!(observationInput, abort.signal)).toThrow("stop");
+    const closed = client.tryAcquireObservation!(observationInput)!;
+    value.close();
+    expect(closed.signal.aborted).toBe(true);
+    closed.release();
+    expect(() => client.tryAcquireObservation!(observationInput)).toThrow();
+  });
+  it("rejects invalid per-call deadlines the same way acquire does", () => {
+    const value = kernel("observation-deadline");
+    const client = bind(value, "reader");
+    const invalid = { ...observationInput, deadlineAt: "not-a-timestamp" };
+    expect(() => client.acquire({ ...invalid, stepId: "write-1" })).toThrow(
+      "request.deadlineAt must be an ISO timestamp",
+    );
+    expect(() => client.tryAcquireObservation!(invalid)).toThrow(
+      "request.deadlineAt must be an ISO timestamp",
+    );
+    expect(value.activeCount).toBe(0);
   });
 });
