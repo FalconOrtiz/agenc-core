@@ -8,6 +8,7 @@
  * never participate in provider selection here.
  */
 
+import { getWebSocketProxyUrl } from "../utils/proxy.js";
 import { snapshotProviderEnvironment, type ProviderEnvironment } from "./provider-environment.js";
 export { snapshotProviderEnvironment, type ProviderEnvironment } from "./provider-environment.js";
 import {
@@ -17,6 +18,7 @@ import {
 } from "../utils/geminiAuth.js";
 import {
   readOpenAiOauthCredentials,
+  readOpenAiOauthCredentialsAsync,
   refreshOpenAiSubscriptionIfNeeded,
 } from "../utils/openAiOauthCredentials.js";
 import {
@@ -52,11 +54,13 @@ import {
   assertXaiOauthBaseUrl,
   isTrustedXaiOauthInferenceBaseUrl,
 } from "../services/xai/oauth.js";
-import type { AuthBackend, AuthSubscriptionTier } from "../auth/backend.js";
 
 import { LLMMissingCredentialsError } from "./errors.js";
 
 /** Lower-precedence credentials discovered at the canonical ingress. */
+
+const OPENAI_PLATFORM_BASE_URL = "https://api.openai.com/v1";
+
 export interface ProviderCredentialCandidates {
   readonly savedApiKey?: string;
 }
@@ -110,9 +114,7 @@ export type ReadSavedProviderApiKey = (
 
 export interface ProviderRuntimeCredentialOptions {
   readonly readSavedApiKey?: ReadSavedProviderApiKey;
-  readonly authBackend?: AuthBackend;
   readonly sessionId?: string;
-  readonly subscriptionTier?: AuthSubscriptionTier;
 }
 
 export interface ResolvedProviderRuntimeAuthority extends ResolvedProviderCredentialAuthority {
@@ -588,9 +590,22 @@ function resolveProviderCredentialAuthorityCore(
           forcedExtra.authMode = "oauth";
           forcedExtra.oauth = {
             accessToken: initialAccessToken,
+            accountId: subscription.accountId,
             ...(stored?.refreshToken !== undefined
               ? { refreshToken: stored.refreshToken }
               : {}),
+            reloadCredentials: async () => {
+              const current = await readOpenAiOauthCredentialsAsync(home, true);
+              if (current?.apiKey !== undefined) return undefined;
+              const subscription = resolveStoredChatGptSubscriptionCredentials(current);
+              if (!subscription) return undefined;
+              activeAccessToken = subscription.bearerToken;
+              return {
+                accessToken: subscription.bearerToken,
+                refreshToken: current?.refreshToken,
+                accountId: subscription.accountId,
+              };
+            },
             refreshAccessToken: async () => {
               try {
                 const refreshed = await refreshOpenAiSubscriptionIfNeeded(
@@ -613,6 +628,7 @@ function resolveProviderCredentialAuthorityCore(
                 return {
                   kind: "refreshed" as const,
                   accessToken: credentials.accessToken,
+                  accountId: credentials.accountId,
                   ...(credentials.refreshToken !== undefined
                     ? { refreshToken: credentials.refreshToken }
                     : {}),
@@ -779,6 +795,16 @@ function resolveProviderCredentialAuthorityCore(
   }
 
   let extra = mergeExtra(requested.extra, resolvedExtra, forcedExtra);
+  // The Responses WebSocket does not use an HTTP proxy. The endpoint is final
+  // only here (a ChatGPT sign-in moves it to chatgpt.com), so this is where a
+  // session with no transport chosen is kept on HTTP when a proxy applies to
+  // the endpoint its requests go to.
+  if (
+    provider === "openai" && extra?.responsesTransport === undefined &&
+    getWebSocketProxyUrl(baseURL ?? OPENAI_PLATFORM_BASE_URL, env) !== undefined
+  ) {
+    extra = { ...(extra ?? {}), responsesTransport: "http" };
+  }
   if (provider === "openrouter" && resolvedExtra.defaultHeaders !== undefined) {
     extra = {
       ...(extra ?? {}),
@@ -845,27 +871,6 @@ export function resolveProviderCredentialAuthority(
   );
 }
 
-/** Retired provider names fail before any account or provider request. */
-export function assertHostedAgencSubscriptionAuthority(params: {
-  readonly provider: ProviderName;
-  readonly authBackend?: AuthBackend;
-  readonly subscriptionTier?: AuthSubscriptionTier;
-}): void {
-  if (params.provider === "agenc") {
-    throw new Error("AgenC accounts no longer provide models. Choose a provider with your own credentials or a local server.");
-  }
-}
-
-export async function assertHostedAgencModelAuthority(params: {
-  readonly provider: ProviderName;
-  readonly model?: string;
-  readonly sessionId?: string;
-  readonly authBackend?: AuthBackend;
-  readonly subscriptionTier?: AuthSubscriptionTier;
-}): Promise<void> {
-  assertHostedAgencSubscriptionAuthority(params);
-}
-
 /** Local credential choice shared by consent preview and live preparation. */
 export async function resolveProviderLocalCredentialAuthority(
   provider: ProviderName,
@@ -923,14 +928,6 @@ export async function resolveProviderRuntimeAuthority(
   selectedAuthority?: ResolvedProviderRuntimeAuthority,
 ): Promise<ResolvedProviderRuntimeAuthority> {
   const selected = selectedAuthority ?? await resolveProviderLocalCredentialAuthority(provider, requested, env, runtime);
-  const sessionId = nonEmpty(runtime.sessionId);
-  await assertHostedAgencModelAuthority({
-    provider,
-    model: requested.model,
-    sessionId,
-    authBackend: runtime.authBackend,
-    subscriptionTier: runtime.subscriptionTier,
-  });
 
   return Object.freeze({
     factoryOptions: selected.factoryOptions,
@@ -943,7 +940,6 @@ export function requireProviderRuntimeCredential(
   provider: ProviderName,
   authority: ResolvedProviderRuntimeAuthority,
 ): void {
-  assertHostedAgencSubscriptionAuthority({ provider });
   if (authority.credential.status !== "missing") return;
   throw new LLMMissingCredentialsError(provider,
     `${provider} provider requires credentials. Set ${authority.credential.missingLabel}.`,

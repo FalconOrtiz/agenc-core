@@ -39,6 +39,7 @@ import { randomUUID } from "node:crypto";
 import { isHiddenGoalContinuation } from "./hidden-goal-history.js";
 import { MAX_RECOVERY_CANONICAL_LINE_BYTES } from "../state/recovery-contract.js";
 import { isKnownEmptyProviderReasoning } from "../llm/types.js";
+import { restoreOmittedBinaryCarriers } from "../llm/content-conversion.js";
 import { persistDisplayAttachments } from "./display-artifact-store.js";
 import { boundDisplayCompletionEvent } from "./display-completion.js";
 import { createLazySavedPluginSecretRedactor } from '../plugins/secret-redaction.js';
@@ -112,7 +113,6 @@ import {
   droppedReasoningEffortNotice,
   reasoningEffortForModel,
 } from "./reasoning-effort-for-model.js";
-import type { AuthBackend, AuthSubscriptionTier } from "../auth/backend.js";
 import type { BudgetTracker } from "../conversation/token-budget.js";
 import { shutdownEffectSettlementSupervisor } from "../budget/effect-settlement-supervisor.js";
 import type { SessionSubmitOptions } from "./autonomous-mode.js";
@@ -124,7 +124,7 @@ import type { UserPromptSubmitHook } from "../hooks/user-prompt-submit.js";
 import type { ToolRegistry } from "./_deps/tool-registry.js";
 import type { PermissionModeRegistry } from "../permissions/permission-mode.js";
 import { getAttachmentTrackingState } from "./attachment-state.js";
-import { capturePromptCacheState } from "./prompt-cache-state.js";
+import { capturePromptCacheState, coreCatalogSwitchItem } from "./prompt-cache-state.js";
 import type { QuerySource } from "./_deps/query-source.js";
 import {
   freshDenialTracking,
@@ -215,7 +215,6 @@ import { runWithCanonicalSettingsAuthority } from "../utils/settings/canonicalAu
 import type { UnifiedExecProcessManagerLike, UnifiedExecOwnerBinding, UnifiedExecOwnerLifetime } from "../unified-exec/types.js";
 import type { CodeModeService } from "../tools/code-mode/types.js";
 import type { ToolLatencyStore } from "../tools/tool-latency-store.js";
-import type { PolicyLimitsService } from "../services/policyLimits/index.js";
 import type { ExecutionAdmissionClient } from "../budget/admission-client.js";
 import type { AgentStatus as RuntimeAgentStatus } from "../agents/status.js";
 import type {
@@ -1414,8 +1413,6 @@ export interface SessionServices {
   readonly showRawAgentReasoning: boolean;
   readonly execPolicy: ExecPolicyManager;
   readonly authManager: AuthManager;
-  readonly authBackend?: AuthBackend;
-  readonly authSubscriptionTier?: AuthSubscriptionTier;
   readonly modelsManager: ModelsManager;
   readonly toolApprovals: ApprovalStore;
   readonly guardianRejections: Map<string, unknown>;
@@ -1554,7 +1551,6 @@ export interface SessionServices {
   /** External hook effects fail closed unless this session-owned authority permits them. */
   readonly hookExecutionAuthority?: HookExecutionAuthority;
   readonly hooksRuntime?: ConfiguredHooksRuntime;
-  readonly policyLimits?: PolicyLimitsService;
   /**
    * Adaptive per-tool drain-timeout latency store (Goal #4a). In-memory,
    * session-scoped. Optional so minimal/test SessionServices literals need not
@@ -1728,7 +1724,14 @@ export interface SessionFileRewindParams {
 }
 
 export type SessionFileRewindErrorCode =
-  "ACTIVE_TURN" | "MESSAGE_NOT_FOUND" | "NO_FILE_HISTORY";
+  | "ACTIVE_TURN"
+  | "MESSAGE_NOT_FOUND"
+  | "NO_FILE_HISTORY"
+  /**
+   * The rewind ran and could not put every file back. It restored what it
+   * could and removed nothing; the message names the files.
+   */
+  | "RESTORE_INCOMPLETE";
 
 export type SessionPreviewFileRewindResult =
   | {
@@ -3531,6 +3534,8 @@ export class Session {
           prepared.provider.binding.instance,
         );
         previousClient?.resetResponsesContinuation();
+        // The retired provider keeps no connection open and opens none ahead.
+        if (previousClient !== nextClient) previousClient?.releaseTransports();
         nextClient?.bindConversationId(this.conversationId);
         nextClient?.resetResponsesContinuation();
         this.clearOwnedProviderSwitch(pending);
@@ -3989,6 +3994,24 @@ export class Session {
   isRolloutPersistenceSuspended(): boolean {
     return this.rolloutPersistenceSuspendDepth > 0;
   }
+
+  /**
+   * System-shaped text a child received ahead of its inherited messages (a
+   * session memory child's copy of its parent's base instructions). Every
+   * request frames it as a leading system message of the history would be
+   * (run-turn-sampling-request.ts), but it is not history: it is never written
+   * to the rollout, never offered to a compaction, and it outlasts compactions
+   * and turns.
+   */
+  get inheritedSystemHistory(): readonly string[] {
+    return this.inheritedSystemHistoryParts;
+  }
+
+  setInheritedSystemHistory(parts: readonly string[]): void {
+    this.inheritedSystemHistoryParts = [...parts];
+  }
+
+  private inheritedSystemHistoryParts: readonly string[] = [];
 
   async withRolloutPersistenceSuspended<T>(fn: () => Promise<T>): Promise<T> {
     this.writeBehind.finish();
@@ -4631,10 +4654,39 @@ export class Session {
   private attachedFileHistory: import("./file-history.js").FileHistory | null =
     null;
 
+  /**
+   * The sidecar that drives the attached engine. Null when the session was
+   * given the engine alone, or nothing at all.
+   */
+  private attachedFileHistorySidecar:
+    | import("./file-history.js").FileHistorySidecar
+    | null = null;
+
   attachFileHistory(
     fileHistory: import("./file-history.js").FileHistory,
+    sidecar?: import("./file-history.js").FileHistorySidecar,
   ): void {
     this.attachedFileHistory = fileHistory;
+    this.attachedFileHistorySidecar = sidecar ?? null;
+  }
+
+  /**
+   * Tool dispatch calls this directly before a tool runs, so that file
+   * history records the "before" state of the files the tool is about to
+   * change ahead of the tool's first write. A returned promise must be
+   * awaited before the tool starts; it never rejects. `undefined` means
+   * there is nothing to wait for, and is also the answer when no file
+   * history is attached.
+   */
+  captureFileStateBeforeToolCall(
+    toolName: string,
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<void> | undefined {
+    const sidecar = this.attachedFileHistorySidecar;
+    // Undefined, not null, on a session a test built without the constructor.
+    if (sidecar === null || sidecar === undefined) return undefined;
+    return sidecar.captureBeforeToolCall(toolName, args, signal);
   }
 
   /**
@@ -4783,9 +4835,22 @@ export class Session {
           message: "No file history is available for the selected message.",
         };
       }
-      const restoredFiles = await fileHistory.rewindToMessage(
-        target.userMessageId,
-      );
+      const rewind = await fileHistory.rewindWithReport(target.userMessageId);
+      const restoredFiles = rewind.changed;
+      if (rewind.notRestored.length > 0) {
+        // Not a success: the caller would otherwise take the workspace for
+        // the selected point, and the TUI shows a message only on failure.
+        return {
+          ok: false,
+          sessionId: this.conversationId,
+          code: "RESTORE_INCOMPLETE",
+          message:
+            (restoredFiles.length === 0
+              ? "No file was restored. "
+              : `Restored ${restoredFiles.length} file${restoredFiles.length === 1 ? "" : "s"}. `) +
+            `${fileHistory.describeIncompleteRewind(rewind)} Fix the cause and restore again.`,
+        };
+      }
       return {
         ok: true,
         sessionId: this.conversationId,
@@ -4992,7 +5057,12 @@ export class Session {
           : params.compactionResult.transaction.committed.replacement_history;
       const applyProjection = async (): Promise<void> => {
         await this.state.with((sessionState) => {
-          sessionState.history = projectedItems.map(responseItemToLlmMessage);
+          // The kept tail keeps its screenshots in memory where the durable
+          // replacement could only store an omission note.
+          sessionState.history = restoreOmittedBinaryCarriers(
+            projectedItems.map(responseItemToLlmMessage),
+            sessionState.history,
+          );
         });
       };
       if (params.compactionResult.transaction !== undefined) {
@@ -5144,6 +5214,12 @@ export class Session {
         },
       };
     }
+    if (typeof this.rolloutStore?.appendRollout === "function") {
+      // The core catalog switch gets its own line at the first event after it
+      // happens, so a process that dies in the switching turn keeps it.
+      const switched = coreCatalogSwitchItem(this, this.services?.registry);
+      if (switched !== undefined) this.rolloutStore.appendRollout(switched);
+    }
     if (typeof this.rolloutStore?.appendRollout === "function" &&
       ["turn_complete", "turn_failed", "turn_aborted"].includes(event.msg.type)) {
       // Event-only facades also borrow this method. They can persist terminal
@@ -5151,7 +5227,7 @@ export class Session {
       const cacheProvider = this.services?.providerService?.current().instance;
       if (cacheProvider) {
         const cache: RolloutItem = { type: "session_state", payload: {
-          promptCache: capturePromptCacheState(this, cacheProvider),
+          promptCache: capturePromptCacheState(this, cacheProvider, this.services.registry),
         } };
         // Cache metadata is optional. Oversized state must not prevent a turn
         // from completing or make its canonical recovery line unreadable.
@@ -6602,6 +6678,13 @@ export class Session {
       await this.shutdownCore();
     } catch (error) {
       shutdownError = error;
+    }
+    // A provider that holds a connection between requests closes it with the
+    // session and opens none ahead afterwards.
+    try {
+      readProviderHttpClient(this.services.providerService?.current().instance)?.releaseTransports();
+    } catch {
+      /* best-effort */
     }
     let resourceReleaseError: unknown;
     try {

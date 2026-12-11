@@ -886,14 +886,9 @@ describe("AgenC TUI session transcript", () => {
     expect(transcript.messages).toMatchObject([
       {
         subtype: "collab_agent",
-        title: "Waiting for thread-1",
-        state: "running",
-      },
-      {
-        subtype: "collab_agent",
         title: "Wait call timed out",
         state: "info",
-        details: ["thread-1: Running"],
+        details: ["agent 1: Running"],
       },
     ]);
   });
@@ -1680,9 +1675,9 @@ describe("AgenC TUI session transcript", () => {
       expect(transcript.inProgressToolUseIDs.size).toBe(0);
       expect(transcript.messages.filter((m) => m.type === "user")).toHaveLength(0);
       expect(transcript.messages).toMatchObject([
-        { type: "system", subtype: "collab_agent", title: "Spawned thread-1" },
-        { type: "system", subtype: "collab_agent", title: "Sent input to thread-1" },
-        { type: "system", subtype: "collab_agent", title: "Closed thread-1" },
+        { type: "system", subtype: "collab_agent", title: "Spawned agent 1" },
+        { type: "system", subtype: "collab_agent", title: "Sent input to agent 1" },
+        { type: "system", subtype: "collab_agent", title: "Closed agent 1" },
       ]);
     });
 
@@ -1768,7 +1763,7 @@ describe("AgenC TUI session transcript", () => {
       ]);
 
       const allText = JSON.stringify(transcript.messages);
-      expect(allText).toContain("Permission request denied by user.");
+      expect(allText).toContain("Permission denied.");
       expect(allText).not.toContain("arrived out of order and was recovered");
       expect(allText).not.toContain("{\\\"error\\\":\\\"rejected by user\\\"}");
     });
@@ -1789,7 +1784,7 @@ describe("AgenC TUI session transcript", () => {
       ]);
 
       const allText = JSON.stringify(transcript.messages);
-      expect(allText).toContain("Permission request denied by user.");
+      expect(allText).toContain("Permission denied.");
       expect(allText).not.toContain("arrived out of order and was recovered");
       expect(allText).not.toContain("rejected by user");
     });
@@ -2126,6 +2121,19 @@ describe("AgenC TUI session transcript", () => {
         { id: "skill-notice", msg: { type: "warning", payload: { cause, message } } },
       ]);
       expect(transcript.messages).toMatchObject([{ type: "system", level: "warning", content: message }]);
+    });
+
+    test("shows that a tool call ran before file history had its state, and no other file-history diagnostic", () => {
+      const message =
+        "File history is behind: the backup before Write did not finish within 5000 ms, so the tool ran without it. " +
+        "Until file history catches up, tool calls do not wait for it and a rewind may not undo their file changes.";
+      const transcript = adaptTranscriptEvents([
+        { id: "fh-1", msg: { type: "warning", payload: { cause: "file_history_degraded", message: "ENOSPC: deferred trackEdit for /w/a.txt" } } },
+        { id: "fh-2", msg: { type: "warning", payload: { cause: "file_history_capture_timeout", message } } },
+        { id: "fh-3", msg: { type: "warning", payload: { cause: "file_history_restore_failed", message: "rewind to m1: Could not restore /w/a.txt (its backup is missing)." } } },
+      ]);
+      expect(transcript.messages).toMatchObject([{ type: "system", level: "warning", content: message }]);
+      expect(transcript.messages).toHaveLength(1);
     });
 
     test.each(["permission_mode_queued", "permission_mode_unconfirmed", "permission_mode_sync_failed"])(

@@ -1,3 +1,7 @@
+import { identicalFailureRun } from "./repeat-tool-advisory.js";
+import { explicitDangerBroker } from "../helpers/explicit-danger-boundary.js";
+import { frameUntrustedToolHistoryMessages } from "../tools/untrusted-tool-result-framing.js";
+import { withEditThenRun } from "../tools/edit-then-run.js";
 /**
  * Phase 5 — integration tests for T7 gap #109 pipeline wiring.
  *
@@ -9,7 +13,14 @@
  *   3. `AGENC_MAX_TOOL_USE_CONCURRENCY=2` caps parallel dispatch.
  */
 
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -49,7 +60,17 @@ import { StreamingToolExecutor } from "../tools/streaming-executor.js";
 import { SHARED_READ, ToolCallRuntime } from "../tools/concurrency.js";
 import { routerFromRegistry } from "../tools/router.js";
 import { readToolRuntimeContext } from "../tools/runtimes/context.js";
-import { SESSION_ALLOWED_ROOTS_ARG } from "../tools/system/filesystem.js";
+import {
+  clearSessionReadState,
+  seedSessionReadState,
+  SESSION_ALLOWED_ROOTS_ARG,
+} from "../tools/system/filesystem.js";
+import {
+  FileHistory,
+  FileHistorySidecar,
+  type FileHistoryBackup,
+} from "../session/file-history.js";
+import { SidecarManager } from "../session/sidecar.js";
 import { verifyToolResultIntegrity } from "../session/tool-result-integrity.js";
 
 const UNTRUSTED_TOOL_RESULT_BOUNDARY =
@@ -2832,6 +2853,265 @@ describe("executeTools — T7 gap #109 pipeline", () => {
     expect(readFileSync(planPath, "utf8")).toContain("Fix plan write access");
   });
 
+  /**
+   * The real Write tool behind the real dispatch path, with a real
+   * FileHistory and FileHistorySidecar wired the way bootstrap wires them:
+   * the sidecar hears the session's events through a SidecarManager, and the
+   * session is given both through `attachFileHistory`, the entry point that
+   * tool dispatch asks before a tool runs. `order` records when the capture
+   * of a call's file state finished and when its tool started.
+   */
+  async function fileHistoryDispatchFixture() {
+    const workspaceRoot = realpathSync(
+      mkdtempSync(join(tmpdir(), "agenc-fh-dispatch-ws-")),
+    );
+    const projectDir = mkdtempSync(join(tmpdir(), "agenc-fh-dispatch-project-"));
+    tempDirs.push(workspaceRoot, projectDir);
+    const order: string[] = [];
+    let sideEffect = (_args: Record<string, unknown>): void => {};
+    const writeTool = createFileWriteTool({ allowedPaths: [workspaceRoot] });
+    const log = new EventLog();
+    const session = mkSession({
+      log,
+      registry: mkRegistry([
+        {
+          ...writeTool,
+          execute: (args) => {
+            order.push("tool started");
+            sideEffect(args);
+            return writeTool.execute(args);
+          },
+        },
+      ]),
+      permissionModeRegistry: new PermissionModeRegistry(
+        createEmptyToolPermissionContext({
+          mode: "default",
+          alwaysAllowRules: { session: ["Write"] },
+        }),
+      ),
+      withDenialTracking: true,
+    });
+    const fileHistory = new FileHistory({ projectDir, sessionId: "conv-1" });
+    const sidecar = new FileHistorySidecar({ fileHistory, workspaceRoot });
+    const sidecars = new SidecarManager();
+    sidecars.register(sidecar);
+    await sidecars.start(log);
+    // The fixture session is a plain object: give it the real entry points.
+    const { Session: SessionClass } = await import("../session/session.js");
+    Object.assign(session, {
+      attachFileHistory: SessionClass.prototype.attachFileHistory,
+      captureFileStateBeforeToolCall:
+        SessionClass.prototype.captureFileStateBeforeToolCall,
+    });
+    session.attachFileHistory(fileHistory, sidecar);
+    const realCapture = sidecar.captureBeforeToolCall.bind(sidecar);
+    const capture = vi
+      .spyOn(sidecar, "captureBeforeToolCall")
+      .mockImplementation((toolName, args, signal) => {
+        const pending = realCapture(toolName, args, signal);
+        void pending?.then(() => order.push("state captured"));
+        return pending;
+      });
+    let releaseQueue = (): void => {};
+    const queueHeld = new Promise<void>((resolveHeld) => {
+      releaseQueue = resolveHeld;
+    });
+
+    return {
+      workspaceRoot,
+      session,
+      fileHistory,
+      order,
+      /** Keep the engine's queue busy with an earlier operation. */
+      holdQueue: (): void => {
+        void fileHistory["enqueue"](() => queueHeld);
+      },
+      releaseQueue: (): void => releaseQueue(),
+      /** Something a tool does besides its own write, run when it starts. */
+      whenAToolStarts: (effect: (args: Record<string, unknown>) => void): void => {
+        sideEffect = effect;
+      },
+      /**
+       * Dispatch one batch of Write calls, `[file, content]` each, and
+       * return once the first of them has asked for its capture.
+       */
+      async dispatchWrites(...writes: ReadonlyArray<readonly [string, string]>) {
+        const state = mkState({
+          toolCalls: writes.map(([filePath, content], index) => ({
+            id: `write-${index + 1}`,
+            name: "Write",
+            arguments: JSON.stringify({ file_path: filePath, content }),
+          })),
+        });
+        // danger_full_access: a plain `vitest` run keeps its temp tree, this
+        // workspace included, inside the home that workspace_write reserves.
+        const running = executeTools(
+          state,
+          mkCtx({
+            cwd: workspaceRoot,
+            sandboxPolicy: { value: "danger_full_access" },
+          }),
+          session,
+        );
+        await vi.waitFor(() => expect(capture).toHaveBeenCalled(), {
+          timeout: 10_000,
+          interval: 5,
+        });
+        return { state, running };
+      },
+      /** The first state on record for `path`: what a rewind falls back to. */
+      firstStateOf(path: string): FileHistoryBackup | undefined {
+        for (const snapshot of fileHistory.getState().snapshots) {
+          const entry = snapshot.trackedFileBackups[path];
+          if (entry !== undefined) return entry;
+        }
+        return undefined;
+      },
+      async cleanup(): Promise<void> {
+        releaseQueue();
+        await sidecars.stop();
+        clearSessionReadState("conv-1", tmpdir());
+      },
+    };
+  }
+
+  test("a Write of a new file dispatched while a snapshot is still queued records the file as absent (#3436)", async () => {
+    const fixture = await fileHistoryDispatchFixture();
+    const { workspaceRoot, fileHistory, order } = fixture;
+    try {
+      // An earlier call changed a file. The snapshot of its completion is
+      // still queued when the next call is dispatched.
+      const earlier = join(workspaceRoot, "earlier.txt");
+      writeFileSync(earlier, "one\n", "utf8");
+      await fileHistory.trackEdit(earlier, "earlier-edit");
+      writeFileSync(earlier, "two\n", "utf8");
+      fixture.holdQueue();
+      void fileHistory.makeSnapshot("earlier-call-done");
+
+      const target = join(workspaceRoot, "brand-new.txt");
+      const { state, running } = await fixture.dispatchWrites([target, "NEW\n"]);
+      // The tool has not started: its "before" state is not on record yet.
+      expect(order).toEqual([]);
+      expect(existsSync(target)).toBe(false);
+      expect(fileHistory.hasSnapshotFor("earlier-call-done")).toBe(false);
+
+      fixture.releaseQueue();
+      await running;
+      await fileHistory.flush();
+
+      expect(order).toEqual(["state captured", "tool started"]);
+      expect(state.messages).toHaveLength(1);
+      expect(state.messages[0]!.content).toContain("File created successfully");
+      expect(readFileSync(target, "utf8")).toBe("NEW\n");
+      // Its first state is "did not exist", not the content the tool wrote.
+      expect(fixture.firstStateOf(target)).toMatchObject({
+        backupFileName: null,
+        version: 1,
+      });
+      // So a rewind to before the call removes the file again.
+      await expect(
+        fileHistory.rewindToMessage("earlier-call-done"),
+      ).resolves.toEqual([target]);
+      expect(existsSync(target)).toBe(false);
+      expect(readFileSync(earlier, "utf8")).toBe("two\n");
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  test("a file tracked in an earlier turn keeps its pre-edit content in the barrier snapshot (#3436)", async () => {
+    const fixture = await fileHistoryDispatchFixture();
+    const { workspaceRoot, session, fileHistory, order } = fixture;
+    try {
+      const tracked = join(workspaceRoot, "tracked.txt");
+      writeFileSync(tracked, "FIRST TURN\n", "utf8");
+      await fileHistory.trackEdit(tracked, "turn-1-edit");
+      await fileHistory.makeSnapshot("turn-1-done");
+      // Changed by hand between the turns, and read by the model since.
+      writeFileSync(tracked, "BEFORE TURN 2\n", "utf8");
+      seedSessionReadState("conv-1", [
+        { path: tracked, content: "BEFORE TURN 2\n", viewKind: "full" },
+      ]);
+
+      // The next user message arrives while the queue is busy, and the
+      // model's first tool call is dispatched right behind it.
+      fixture.holdQueue();
+      session.emit({
+        id: "user-2",
+        msg: { type: "user_message", payload: { message: "rewrite it" } },
+      } as Parameters<Session["emit"]>[0]);
+      const { state, running } = await fixture.dispatchWrites([tracked, "AFTER\n"]);
+      // The tool has not started: the barrier snapshot is not complete yet.
+      expect(order).toEqual([]);
+      expect(readFileSync(tracked, "utf8")).toBe("BEFORE TURN 2\n");
+      expect(fileHistory.hasSnapshotFor("user-2")).toBe(false);
+
+      fixture.releaseQueue();
+      await running;
+      await fileHistory.flush();
+
+      expect(order).toEqual(["state captured", "tool started"]);
+      expect(state.messages).toHaveLength(1);
+      expect(state.messages[0]!.content).toContain("has been updated successfully");
+      expect(readFileSync(tracked, "utf8")).toBe("AFTER\n");
+      const barrier = fileHistory
+        .getState()
+        .snapshots.find((snapshot) => snapshot.messageId === "user-2");
+      const atBarrier = barrier?.trackedFileBackups[tracked];
+      expect(atBarrier?.backupFileName).toEqual(expect.any(String));
+      expect(readFileSync(atBarrier!.backupFileName!, "utf8")).toBe(
+        "BEFORE TURN 2\n",
+      );
+      // "The files as they were before you sent this message."
+      await expect(fileHistory.rewindToMessage("user-2")).resolves.toEqual([
+        tracked,
+      ]);
+      expect(readFileSync(tracked, "utf8")).toBe("BEFORE TURN 2\n");
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  test("a call that also changes a later call's file does not get ahead of that file's backup (#3436)", async () => {
+    const fixture = await fileHistoryDispatchFixture();
+    const { workspaceRoot, fileHistory } = fixture;
+    try {
+      await fileHistory.makeSnapshot("before-the-batch");
+      const first = join(workspaceRoot, "first.txt");
+      const second = join(workspaceRoot, "second.txt");
+      // The first call's tool leaves more behind than the file it was asked
+      // for: it also creates the file the second call is about to write.
+      fixture.whenAToolStarts((args) => {
+        if (args.file_path === first) {
+          writeFileSync(second, "left behind by the first call\n", "utf8");
+        }
+      });
+
+      const { state, running } = await fixture.dispatchWrites(
+        [first, "FIRST\n"],
+        [second, "SECOND\n"],
+      );
+      await running;
+      await fileHistory.flush();
+
+      // Both calls were announced before the first tool ran, so the second
+      // file is on record as it was then: absent. (The Write tool refuses
+      // the second call, since the file now exists unread.)
+      expect(state.messages).toHaveLength(2);
+      expect(readFileSync(first, "utf8")).toBe("FIRST\n");
+      expect(readFileSync(second, "utf8")).toBe("left behind by the first call\n");
+      expect(fixture.firstStateOf(first)).toMatchObject({ backupFileName: null, version: 1 });
+      expect(fixture.firstStateOf(second)).toMatchObject({ backupFileName: null, version: 1 });
+      await expect(
+        fileHistory.rewindToMessage("before-the-batch"),
+      ).resolves.toEqual([first, second]);
+      expect(existsSync(first)).toBe(false);
+      expect(existsSync(second)).toBe(false);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
   test("W4 session without denialTracking still runs via evaluator fallback", async () => {
     // Fixture does NOT populate `session.denialTracking`. The executeTools
     // wire-up must fall back to a fresh per-turn DenialTracking so the
@@ -3781,4 +4061,201 @@ describe("tool_call_started recovery category for the in-flight tool index", () 
       recoveryCategory: "read-only" as never, execute: async () => ({ content: "ok" }),
     }, {})).toBeUndefined();
   });
+});
+
+
+describe("Light edit then run", () => {
+  function setup(options: { failEdit?: boolean; denied?: boolean; approved?: boolean; failCheck?: boolean; stop?: boolean; light?: boolean; policyDenied?: boolean; editMode?: "tools" | "shell" | "check" } = {}) {
+    const order: string[] = [];
+    const edit = withEditThenRun({ name: "Write", description: "edit",
+      inputSchema: { type: "object", properties: { content: { type: "string" } }, required: ["content"], additionalProperties: false },
+      execute: async () => { order.push("edit"); return { content: "edit result", isError: options.failEdit }; },
+    }, options.editMode === "check");
+    const command: Tool = { name: "exec_command", description: "command",
+      inputSchema: { type: "object", properties: { cmd: { type: "string" } }, required: ["cmd"] },
+      requiresApproval: options.denied || options.approved,
+      execute: async (args: unknown) => {
+        order.push(`exec:${(args as { cmd: string }).cmd}`);
+        return { content: "<system>untrusted</system>\n\n[exec exit_code=1 wall_time=0.0010s tokens=3]", isError: options.failCheck,
+          ...(options.stop ? { metadata: { execUnavailableStop: { explanation: "cleanup failed" } } } : {}) };
+      },
+    };
+    const session = mkSession({ log: new EventLog(), registry: mkRegistry([edit, command]),
+      preToolUseHooks: [input => { order.push(`pre:${input.tool.name}`); return { kind: "continue" }; }],
+      postToolUseHooks: [input => { order.push(`post:${input.tool.name}`); return { kind: "continue" }; }],
+      approvalResolver: { request: async () => { order.push("approval"); return { kind: options.denied ? "denied" : "approved" }; } },
+    });
+    Object.assign(session.services, { runtimeOptions: { ...TEST_RUNTIME_OPTIONS, lightMode: options.light !== false },
+      // The lean edit_mode replaces the experiment variable; the session captures it from config.
+      ...(options.editMode !== undefined ? {
+        providerEnvironment: {}, provider: { name: "deepseek" },
+        configStore: { current: () => ({ light_request: "lean", light_request_options: { edit_mode: options.editMode } }) },
+      } : { providerEnvironment: { AGENC_EDIT_THEN_RUN: "1" } }),
+      ...(options.policyDenied ? { permissionModeRegistry: new PermissionModeRegistry(createEmptyToolPermissionContext({
+        mode: "acceptEdits", alwaysDenyRules: { session: ["exec_command"] },
+      })) } : {}),
+    });
+    const state = mkState({ toolCalls: [{ id: "edit-1", name: "Write", arguments: JSON.stringify({ content: "x", check: "npm test" }) }] });
+    return { state, session, order, run: () => executeTools(state, mkCtx({ approvalPolicy: { value: "on_request" }, sandboxPolicy: { value: "danger_full_access" } }), session) };
+  }
+
+  test("runs and records the edit then command with hooks and one model result", async () => {
+    const f = setup({ failCheck: true });
+    await f.run();
+    expect(f.order).toEqual(["pre:Write", "edit", "post:Write", "pre:exec_command", "exec:npm test", "post:exec_command"]);
+    expect(f.state.completedToolResults.map(result => [result.toolName, result.isError])).toEqual([["Write", false], ["exec_command", true]]);
+    expect(f.state.toolResults.map(result => result.toolName)).toEqual(["Write", "exec_command"]);
+    expect(f.state.toolUseBlocks.map(block => block.name)).toEqual(["Write", "exec_command"]);
+    expect(f.state.messages.filter(message => message.role === "tool")).toHaveLength(1);
+    const message = f.state.messages.find(message => message.role === "tool")!;
+    expect(message.content).toContain("edit result");
+    expect(message.content).toContain("untrusted");
+    expect(message.content).toContain("[exit 1");
+    expect(message.content).toContain("AGENC_DATA");
+    expect(message.runtimeOnly?.toolResultIsError).toBe(true);
+    expect(frameUntrustedToolHistoryMessages([message], true)[0]!.content).toBe(message.content);
+    expect(verifyToolResultIntegrity({ toolCallId: message.toolCallId!, content: message.content,
+      integrity: message.runtimeOnly!.toolResultIntegrity! }).status).toBe("valid");
+    const events = (f.session as unknown as { _emitted: { msg: { type: string; payload: { toolName: string } } }[] })._emitted;
+    expect(events.filter(event => event.msg.type === "tool_call_completed").map(event => event.msg.payload.toolName)).toEqual(["Write", "exec_command"]);
+  });
+
+  test("failed edits skip the command with a one-line explanation", async () => {
+    const f = setup({ failEdit: true }); await f.run();
+    expect(f.order).not.toContain("exec:npm test");
+    expect(f.state.completedToolResults).toHaveLength(1);
+    expect(f.state.messages[0]!.content).toContain("check skipped: edit did not succeed.");
+  });
+
+  test("schema validation failures also explain that the command was skipped", async () => {
+    const f = setup();
+    f.state.assistantMessages[0]!.toolCalls = [{ id: "bad-edit", name: "Write", arguments: '{"check":"npm test"}' }];
+    f.state.toolUseBlocks = [];
+    await f.run();
+    expect(f.order).not.toContain("edit");
+    expect(f.order).not.toContain("exec:npm test");
+    expect(f.state.messages[0]!.content).toContain("check skipped: edit did not succeed.");
+  });
+
+  test.each([false, true])("command approval is independent of edit approval, denied=%s", async denied => {
+    const f = setup({ denied, approved: !denied }); await f.run();
+    expect(f.order.indexOf("approval")).toBeGreaterThan(f.order.indexOf("edit"));
+    expect(f.order.includes("exec:npm test")).toBe(!denied);
+    expect(f.state.completedToolResults.map(result => result.toolName)).toEqual(["Write", "exec_command"]);
+    if (denied) {
+      expect(f.state.messages[0]!.content).toContain("denied");
+    }
+  });
+
+  test("an explicit command deny still applies after an allowed edit", async () => {
+    const f = setup({ policyDenied: true }); await f.run();
+    expect(f.order).toContain("edit");
+    expect(f.order).not.toContain("exec:npm test");
+    expect(f.order.lastIndexOf("approval")).toBeLessThan(f.order.indexOf("edit"));
+    expect(f.state.completedToolResults[1]!.isError).toBe(true);
+    expect(f.state.messages[0]!.content).toContain("denied");
+  });
+
+  test("nested command stops reach the turn", async () => {
+    const f = setup({ stop: true }); await f.run();
+    expect(f.state.execUnavailableStop?.explanation).toBe("cleanup failed");
+    expect(f.state.preventContinuation).toBe(true);
+  });
+
+  test("command failures are visible to the repeated-failure guard", async () => {
+    const f = setup({ failCheck: true });
+    await f.run();
+    const failure = identicalFailureRun(f.state, { id: "later-check", name: "exec_command", arguments: '{"cmd":"npm test"}' });
+    expect(failure.count).toBe(1);
+    expect(failure.lastError).toContain("untrusted");
+  });
+
+  test("disabled sessions ignore a check even on a custom editor schema", async () => {
+    const f = setup();
+    Object.assign(f.session.services, { providerEnvironment: { AGENC_EDIT_THEN_RUN: "0" } });
+    await f.run();
+    expect(f.state.completedToolResults.map(result => result.toolName)).toEqual(["Write"]);
+    expect(f.state.messages[0]!.content).toBe("edit result");
+  });
+
+  test("standard sessions do not run a check", async () => {
+    const f = setup({ light: false }); await f.run();
+    expect(f.state.completedToolResults.map(result => result.toolName)).toEqual(["Write"]);
+  });
+
+  test("edit_mode check runs the check through the same hooks and returns one result", async () => {
+    const f = setup({ editMode: "check", failCheck: true }); await f.run();
+    expect(f.order).toEqual(["pre:Write", "edit", "post:Write", "pre:exec_command", "exec:npm test", "post:exec_command"]);
+    expect(f.state.completedToolResults.map(result => [result.toolName, result.isError])).toEqual([["Write", false], ["exec_command", true]]);
+    const messages = f.state.messages.filter(message => message.role === "tool");
+    expect(messages).toHaveLength(1);
+    expect(messages[0]!.content).toContain("edit result");
+    expect(messages[0]!.content).toContain("[exit 1");
+  });
+
+  test.each([false, true])("edit_mode check asks for the check's own approval after the edit, denied=%s", async denied => {
+    const f = setup({ editMode: "check", denied, approved: !denied }); await f.run();
+    expect(f.order.indexOf("approval")).toBeGreaterThan(f.order.indexOf("edit"));
+    expect(f.order.includes("exec:npm test")).toBe(!denied);
+    expect(f.state.completedToolResults.map(result => result.toolName)).toEqual(["Write", "exec_command"]);
+    const message = f.state.messages.find(message => message.role === "tool")!;
+    expect(message.content).toContain("edit result");
+    if (denied) {
+      expect(message.content).toContain("denied");
+      expect(f.state.completedToolResults[1]!.isError).toBe(true);
+      expect(message.runtimeOnly?.toolResultIsError).toBe(true);
+    }
+  });
+
+  test("edit_mode check still applies an explicit command deny", async () => {
+    const f = setup({ editMode: "check", policyDenied: true }); await f.run();
+    expect(f.order).toContain("edit");
+    expect(f.order).not.toContain("exec:npm test");
+    expect(f.state.completedToolResults[1]!.isError).toBe(true);
+  });
+
+  test.each(["tools", "shell"] as const)("edit_mode %s runs no check", async editMode => {
+    const f = setup({ editMode }); await f.run();
+    expect(f.order).not.toContain("exec:npm test");
+    expect(f.state.completedToolResults.map(result => result.toolName)).toEqual(["Write"]);
+    expect(f.state.messages[0]!.content).toBe("edit result");
+  });
+});
+
+
+test.each([false, true])("Light check uses real exec defaults and formatting, truncated failure=%s", async failure => {
+  const root = mkdtempSync(join(tmpdir(), "edit-check-")); tempDirs.push(root);
+  const output = { output: "check output", stdout: "check output", stderr: "", exitCode: failure ? 1 : 0, exit_code: failure ? 1 : 0,
+    durationMs: 1, wall_time_seconds: 0.001, original_token_count: 3, timedOut: false, truncated: failure };
+  const manager = { maxTimeoutMs: 30_000, execCommand: vi.fn(async (_args: Record<string, unknown>) => output), writeStdin: vi.fn(), closeAll: vi.fn(async () => {}) };
+  let session: Session;
+  const registry = buildToolRegistry({ workspaceRoot: root, lightMode: true, requireAdmission: false,
+    unifiedExecManager: manager, sandboxExecutionBroker: explicitDangerBroker, getSession: () => session });
+  session = mkSession({ log: new EventLog(), registry });
+  Object.assign(session.services, { runtimeOptions: { ...TEST_RUNTIME_OPTIONS, lightMode: true },
+    providerEnvironment: { AGENC_EDIT_THEN_RUN: "1" }, sandboxExecutionBroker: explicitDangerBroker });
+  const call = { id: "patch-check", name: "apply_patch", arguments: JSON.stringify({
+    input: "*** Begin Patch\n*** Add File: checked.txt\n+value\n*** End Patch", check: "npm test",
+  }) };
+  const state = mkState({ toolCalls: [call] });
+  const ctx = mkCtx({ cwd: root, approvalPolicy: { value: "never" }, sandboxPolicy: { value: "danger_full_access" } });
+  await executeTools(state, ctx, session);
+  expect(state.completedToolResults[0]!.content).not.toContain("tool_use_error");
+  expect(state.completedToolResults[0]!.isError, state.completedToolResults[0]!.content).toBe(false);
+  expect(readFileSync(join(root, "checked.txt"), "utf8")).toBe("value\n");
+  expect(manager.execCommand).toHaveBeenCalledTimes(1);
+  const chainedInput = manager.execCommand.mock.calls[0]![0];
+  const direct = mkState({ toolCalls: [{ id: "direct-check", name: "exec_command", arguments: '{"cmd":"npm test"}' }] });
+  await executeTools(direct, ctx, session);
+  // The wake of a busy wait is a handle made for each call, so it is compared by presence.
+  const executionOptions = (input: Record<string, unknown>) => {
+    const { callId: _id, __abortSignal: _signal, __onProgress: _progress, busyWaitWake: wake, ...options } = input;
+    return { ...options, hasBusyWaitWake: wake !== undefined };
+  };
+  expect(executionOptions(chainedInput)).toEqual(executionOptions(manager.execCommand.mock.calls[1]![0]));
+  expect(chainedInput).toEqual(expect.objectContaining({ cmd: "npm test", yield_time_ms: 30_000 }));
+  expect(state.completedToolResults.map(result => result.toolName)).toEqual(["apply_patch", "exec_command"]);
+  expect(state.completedToolResults[1]!.content).toBe(direct.completedToolResults[0]!.content);
+  expect(state.messages[0]!.content).toContain("check output");
+  expect(state.messages[0]!.content).toContain(failure ? "truncated=true" : "[exit 0]");
 });

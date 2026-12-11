@@ -23,6 +23,7 @@ import { ABLITERATION_MODELS } from "../llm/registry/abliteration-models.js";
 
 import { MISTRAL_CHAT_MODELS } from "../llm/registry/mistral-models.js";
 import { QWEN_CURRENT_MODELS, QWEN_EXISTING_RATE_ROWS, type QwenCurrentRate } from "../llm/registry/qwen-current-models.js";
+import { QWEN_TOKEN_PLAN_PREVIEW_MODEL_IDS } from "../llm/registry/qwen-token-plan-models.js";
 import { join } from "node:path";
 import { promises as fsp } from "node:fs";
 import { monotonicMs } from "./_deps/utils.js";
@@ -413,6 +414,12 @@ const COST_TIER_GPT_6_SOL = openAiTier({
   fast: [4, 20, 0.4, 5],
   longContext: { standard: [4, 15, 0.4, 5], fast: [8, 30, 0.8, 10] },
 });
+// GPT-6.2 Standard and Fast prices from developers.openai.com/api/docs/pricing.
+const COST_TIER_GPT_6_2_ASTRA = openAiTier({
+  standard: [8, 40, 0.4, 10],
+  fast: [16, 80, 0.8, 20],
+  longContext: { standard: [16, 60, 0.8, 20], fast: [32, 120, 1.6, 40] },
+});
 // Independently verified against /api/docs/models/gpt-6.1-sol and
 // /api/docs/pricing on 2026-09-29. Cache reads are 5% of input, not 10%.
 const COST_TIER_GPT_6_1_SOL = openAiTier({
@@ -598,7 +605,8 @@ function geminiDatedTier(
 // is on by default for Gemini 2.5 and newer, so a repeated prefix bills at the
 // cached rate. Text and image input rates only; audio input costs more on the
 // Flash-Lite and 2.5 Flash rows.
-// - Gemini 4 Argon: $2 / $10 / $0.10 through 2026-11-30, then $4 / $20 / $0.20.
+// - Gemini 4 Argon and Carbon: $2 / $10 / $0.10 through 2026-11-30,
+//   then $4 / $20 / $0.20. Carbon pricing verified 2026-11-11.
 //   Implicit caching only; no free tier; no long-context tier.
 // - 3.8 and 3.6 Flash: $0.75 / $3.75 / $0.075 through 2026-12-31, then
 //   $1.50 / $7.50 / $0.15.
@@ -606,12 +614,32 @@ function geminiDatedTier(
 //   3.6 Flash (changelog 2026-10-08), so they bill as those models. The page
 //   no longer lists a 3.5 Flash price.
 const COST_TIER_GEMINI_4_ARGON = geminiDatedTier([2, 10, 0.1], [4, 20, 0.2], "2026-12-01");
+// Gemini 4 Hydrogen (pricing page, read 2026-11-15): $1.50 / $7.50 / $0.075,
+// no end date, no long-context tier, implicit caching only; has a free tier.
+const COST_TIER_GEMINI_4_HYDROGEN = geminiTier([1.5, 7.5, 0.075]);
 const COST_TIER_GEMINI_3_1_PRO = geminiTier([2, 12, 0.2], [4, 18, 0.4]);
 const COST_TIER_GEMINI_3_FLASH = geminiDatedTier([0.75, 3.75, 0.075], [1.5, 7.5, 0.15], "2027-01-01");
 const COST_TIER_GEMINI_3_FLASH_LITE = geminiTier([0.3, 2.5, 0.03]);
 const COST_TIER_GEMINI_3_1_FLASH_LITE = geminiTier([0.25, 1.5, 0.025]);
 const COST_TIER_GEMINI_3_FLASH_PREVIEW = geminiTier([0.5, 3, 0.05]);
 const COST_TIER_GEMINI_2_5_PRO = geminiTier([1.25, 10, 0.125], [2.5, 15, 0.25]);
+// Deprecated 2026-11-02: from 2026-12-01 the Gemini API answers requests for
+// gemini-2.5-pro with gemini-3.8-flash and bills them at its rates
+// (deprecations page). The new rates are lower and the page names no hour, so
+// the row switches at 08:00 UTC on 2026-12-02, after December 1 has ended in
+// every time zone Google could mean: an estimate around the change errs
+// high, not low. Only the gemini: key carries the date; the bare id, which
+// other routes can fall back to, keeps the 2.5 Pro rates. The gemini: key
+// also prices Vertex AI, whose schedule for 2.5 Pro was not checked.
+// gemini-2.5-flash goes to gemini-3.5-flash-lite the same day, whose rates
+// equal the 2.5 Flash row, so that row needs no date.
+const COST_TIER_GEMINI_2_5_PRO_ROUTED = Object.freeze({
+  ...COST_TIER_GEMINI_2_5_PRO,
+  priceChange: Object.freeze({
+    effectiveFromMs: Date.parse("2026-12-02T08:00:00Z"),
+    rates: COST_TIER_GEMINI_3_FLASH,
+  }),
+});
 const COST_TIER_GEMINI_2_5_FLASH = geminiTier([0.3, 2.5, 0.03]);
 const COST_TIER_GEMINI_2_5_FLASH_LITE = geminiTier([0.1, 0.4, 0.01]);
 
@@ -642,6 +670,9 @@ const COST_TIER_DEEPSEEK_V4_PRO: Readonly<ModelCostEntry> = Object.freeze({
 // calls cost half; these estimates are not authoritative managed-credit usage.
 // https://api-docs.deepseek.com/quick_start/pricing/
 const COST_TIER_DEEPSEEK_V41_FLASH_NATIVE: Readonly<ModelCostEntry> = Object.freeze({
+  // App tools: billed text/image queries and fetched pages all cost $0.00075.
+  // The wire maps their billable counts into webSearchRequests, never display counts.
+  webSearchUsdPerRequest: 0.00075,
   inputUsdPer1K: 0.0003,
   outputUsdPer1K: 0.0012,
   cachedInputUsdPer1K: 0.000006,
@@ -1020,6 +1051,27 @@ export const DEFAULT_MODEL_COSTS: Readonly<Record<string, ModelCostEntry>> =
         },
       ]),
     )),
+    // Muse Ember USD/1M: 0.10 input, 0.004 cached, 0.50 output up to 200K.
+    // Above 200K input (including cache hits), the entire request costs 3x.
+    // Standard mode only. Reviewed 2026-11-11:
+    // https://dev.meta.ai/docs/pricing-rate-limits
+    "meta:muse-ember-1.0": {
+      inputUsdPer1K: 0.0001,
+      outputUsdPer1K: 0.0005,
+      cachedInputUsdPer1K: 0.000004,
+      cachedInputIncludedInInputTokens: true,
+      webSearchUsdPerRequest: 0.0025,
+      longContext: {
+        aboveInputTokens: 200_000,
+        rates: {
+          inputUsdPer1K: 0.0003,
+          outputUsdPer1K: 0.0015,
+          cachedInputUsdPer1K: 0.000012,
+          cachedInputIncludedInInputTokens: true,
+          webSearchUsdPerRequest: 0.0025,
+        },
+      },
+    },
     // Muse Wonder USD/1M: 4.00 input, 0.20 cached input, 20.00 output; no
     // Contributor mode on the Model API. Verified 2026-10-12:
     // https://dev.meta.ai/docs/pricing-rate-limits
@@ -1102,6 +1154,9 @@ export const DEFAULT_MODEL_COSTS: Readonly<Record<string, ModelCostEntry>> =
     ),
     ...openAiCostAliases("gpt-6-astra", COST_TIER_GPT_6_ASTRA),
     ...openAiCostAliases("gpt-6-sol", COST_TIER_GPT_6_SOL),
+    "openai:gpt-6.2-astra": COST_TIER_GPT_6_2_ASTRA,
+    // GPT-6.2 Sol has the same Standard, Fast and long-context rates as 6.1 Sol.
+    "openai:gpt-6.2-sol": COST_TIER_GPT_6_1_SOL,
     ...openAiCostAliases("gpt-6.1-sol", COST_TIER_GPT_6_1_SOL),
     ...openAiCostAliases("gpt-6.1-terra", COST_TIER_GPT_6_1_TERRA),
     ...openAiCostAliases("gpt-6-luna", COST_TIER_GPT_6_LUNA),
@@ -1295,6 +1350,8 @@ export const DEFAULT_MODEL_COSTS: Readonly<Record<string, ModelCostEntry>> =
     "kimi:kimi-k2.6": COST_TIER_KIMI_K26,
     // Gemini rates and sources sit with the COST_TIER_GEMINI_* rows above.
     ...geminiCostAliases("gemini-4-argon", COST_TIER_GEMINI_4_ARGON),
+    ...geminiCostAliases("gemini-4-carbon", COST_TIER_GEMINI_4_ARGON),
+    ...geminiCostAliases("gemini-4-hydrogen", COST_TIER_GEMINI_4_HYDROGEN),
     ...geminiCostAliases("gemini-3.1-pro-preview", COST_TIER_GEMINI_3_1_PRO),
     ...geminiCostAliases("gemini-3.1-pro-preview-customtools", COST_TIER_GEMINI_3_1_PRO),
     // Gemma is free-only on the Gemini API pricing page (2026-09-29).
@@ -1308,8 +1365,11 @@ export const DEFAULT_MODEL_COSTS: Readonly<Record<string, ModelCostEntry>> =
     ...geminiCostAliases("gemini-3.5-flash", COST_TIER_GEMINI_3_FLASH),
     ...geminiCostAliases("gemini-3.5-flash-lite", COST_TIER_GEMINI_3_FLASH_LITE),
     ...geminiCostAliases("gemini-3.1-flash-lite", COST_TIER_GEMINI_3_1_FLASH_LITE),
+    // Shut down as a model; the id is still answered by gemini-3.1-flash-lite.
+    ...geminiCostAliases("gemini-3.1-flash-lite-preview", COST_TIER_GEMINI_3_1_FLASH_LITE),
     ...geminiCostAliases("gemini-3-flash-preview", COST_TIER_GEMINI_3_FLASH_PREVIEW),
     ...geminiCostAliases("gemini-2.5-pro", COST_TIER_GEMINI_2_5_PRO),
+    "gemini:gemini-2.5-pro": COST_TIER_GEMINI_2_5_PRO_ROUTED,
     ...geminiCostAliases("gemini-2.5-flash", COST_TIER_GEMINI_2_5_FLASH),
     ...geminiCostAliases("gemini-2.5-flash-lite", COST_TIER_GEMINI_2_5_FLASH_LITE),
     ...Object.fromEntries(MISTRAL_CHAT_MODELS.flatMap((entry) => {
@@ -1331,6 +1391,9 @@ export const DEFAULT_MODEL_COSTS: Readonly<Record<string, ModelCostEntry>> =
     // https://www.alibabacloud.com/help/en/model-studio/token-plan-personal-overview
     // https://docs.z.ai/devpack/overview
     "qwen-token-plan": PLAN_INCLUDED,
+    // Credits still accrue, including thinking; $0 denotes no per-call USD
+    // overage, not free usage. Alibaba publishes no fixed Credits/token rate.
+    ...Object.fromEntries(QWEN_TOKEN_PLAN_PREVIEW_MODEL_IDS.map(model => [`qwen-token-plan:${model}`, PLAN_INCLUDED])),
     "zai-coding-plan": PLAN_INCLUDED,
     // Served only through the Grok Build CLI, billed to the user's Grok plan.
     "grok:grok-composer-2.5-fast": PLAN_INCLUDED,
@@ -1452,6 +1515,8 @@ export interface ModelUsage {
    * `usage.cost`). When set it is the cost, and no rate card is consulted.
    */
   readonly providerCostUsd?: number;
+  /** Accounting annotation only, recorded after a ChatGPT sign-in response. */
+  readonly billingMode?: "plan";
   /**
    * When these tokens were billed (epoch milliseconds), for a model whose
    * price changes on an announced date. Unset means now.
@@ -1572,6 +1637,7 @@ export function computeUsdCostWithResolution(
   usage: ModelUsage,
   registry: Readonly<Record<string, ModelCostEntry>>,
 ): CostResolution {
+  if (usage.provider === "openai" && usage.billingMode === "plan") return { costUsd: 0, known: true };
   const match = resolveModelCostEntry(usage, registry);
   const charged = usage.providerCostUsd;
   if (charged !== undefined && Number.isFinite(charged) && charged >= 0) {
@@ -1766,6 +1832,8 @@ export function hasManagedRoutePrice(
  * because a Pro sibling costs many times its base model.
  */
 const OPENAI_EXACTLY_PRICED_MODELS = Object.freeze([
+  "gpt-6.2-astra",
+  "gpt-6.2-sol",
   "gpt-6.1-sol",
   "gpt-6.1-terra",
   "gpt-6-astra",
@@ -2088,6 +2156,11 @@ export interface SessionCostRecord {
 }
 
 export interface SessionCostModelUsage {
+  /** Conservative pre-plan accounting retained only for existing budget guards. */
+  readonly planAccountingCostUsd?: number;
+  readonly planCalls?: number;
+  readonly apiEquivalentUsd?: number;
+  readonly apiEquivalentUnknown?: boolean;
   readonly model: string;
   readonly provider?: string;
   readonly inputTokens: number;
@@ -2165,6 +2238,10 @@ function coerceSessionModelUsage(
     turns: normalizeCounter(row.turns as number | undefined),
     costUsd: normalizeCost(row.costUsd as number | undefined),
     ...(typeof row.costKnown === "boolean" ? { costKnown: row.costKnown } : {}),
+    ...(typeof row.planCalls === "number" ? { planCalls: normalizeCounter(row.planCalls) } : {}),
+    ...(typeof row.planAccountingCostUsd === "number" ? { planAccountingCostUsd: normalizeCost(row.planAccountingCostUsd) } : {}),
+    ...(row.apiEquivalentUnknown === true ? { apiEquivalentUnknown: true } : {}),
+    ...(typeof row.apiEquivalentUsd === "number" ? { apiEquivalentUsd: normalizeCost(row.apiEquivalentUsd) } : {}),
   };
 }
 
@@ -2407,6 +2484,7 @@ export class CostSidecar implements Sidecar {
   private restoredPerModelBaselines = new Map<string, ModelUsage>();
   private restoredPerModelCostUsd = new Map<string, number>();
   private explicitPerModelUsage = new Map<string, ModelUsage>();
+  private planUsage = new Map<string, { planCalls: number; apiEquivalentUsd: number; planAccountingCostUsd: number; apiEquivalentUnknown?: boolean }>();
   private explicitPerModelCostUsd = new Map<string, number>();
   private restoredSessionId: string | null = null;
   private restoredWallDurationMs = 0;
@@ -2502,6 +2580,7 @@ export class CostSidecar implements Sidecar {
             totalTokens: msg.payload.totalTokens ?? 0,
             turns: 0,
             singleCall: true,
+            ...(msg.payload.billingMode === "plan" ? { billingMode: "plan" as const } : {}),
             ...(msg.payload.speed === "fast" ? { speed: "fast" as const } : {}),
             ...(chargedUsd(msg.payload.providerCostUsd) !== undefined
               ? { providerCostUsd: chargedUsd(msg.payload.providerCostUsd) }
@@ -2510,8 +2589,18 @@ export class CostSidecar implements Sidecar {
           const resolvedEntry = resolveModelCostEntry(callDelta, this.registry);
           const standardEntry = resolvedEntry?.entry;
           const callCost = computeUsdCostWithResolution(callDelta, this.registry);
+          if (callDelta.billingMode === "plan") {
+            const equivalent = computeUsdCostWithResolution({ ...callDelta, billingMode: undefined, providerCostUsd: undefined }, this.registry);
+            const before = this.planUsage.get(key);
+            this.planUsage.set(key, { planCalls: (before?.planCalls ?? 0) + 1,
+              apiEquivalentUsd: (before?.apiEquivalentUsd ?? 0) + (equivalent.known ? equivalent.costUsd : 0),
+              planAccountingCostUsd: (before?.planAccountingCostUsd ?? 0) +
+                computeUsdCostWithResolution({ ...callDelta, billingMode: undefined }, this.registry).costUsd,
+              ...(!equivalent.known || before?.apiEquivalentUnknown ? { apiEquivalentUnknown: true } : {}),
+            });
+          }
           if (
-            callDelta.providerCostUsd !== undefined || provider === "ollama-cloud" ||
+            callDelta.billingMode === "plan" || callDelta.providerCostUsd !== undefined || provider === "ollama-cloud" ||
             !callCost.known || (callDelta.cacheCreation1hInputTokens ?? 0) > 0 ||
             // A dated price is fixed when the call bills, so a session that
             // crosses the change keeps each call at the rate of its moment.
@@ -2585,6 +2674,13 @@ export class CostSidecar implements Sidecar {
     return total + this.restoredCostAdjustmentUsd;
   }
 
+  /** Existing budget guards keep their pre-plan accounting, separate from billed display. */
+  getTotalAccountingCostUsd(): number {
+    let cost = this.getTotalCostUsd();
+    for (const plan of this.planUsage.values()) cost += plan.planAccountingCostUsd;
+    return cost;
+  }
+
   getPerModelUsage(): ReadonlyArray<ModelUsage> {
     return Array.from(this.perModel.values());
   }
@@ -2603,6 +2699,7 @@ export class CostSidecar implements Sidecar {
       turns: usage.turns,
       costUsd: this.getModelUsageCostUsd(usage),
       costKnown: !this.unknownCostModels.has(usageKey(usage.model, usage.provider)),
+      ...this.planUsage.get(usageKey(usage.model, usage.provider)),
     }));
   }
 
@@ -2888,7 +2985,7 @@ export class CostSidecar implements Sidecar {
       }
       if (usage.webSearchRequests > 0) {
         usageParts.push(
-          `${formatTokenCount(usage.webSearchRequests)} web search`,
+          `${formatTokenCount(usage.webSearchRequests)} ${usage.provider === "deepseek" ? "web tools" : "web search"}`,
         );
       }
       return `${label}: ${usageParts.join(", ")} (${formatUsdCost(cost)})`;
@@ -2925,6 +3022,7 @@ export class CostSidecar implements Sidecar {
     this.restoredPerModelBaselines = new Map();
     this.restoredPerModelCostUsd = new Map();
     this.explicitPerModelUsage = new Map();
+    this.planUsage.clear();
     this.explicitPerModelCostUsd = new Map();
     this.restoredSessionId = null;
     this.restoredWallDurationMs = 0;
@@ -3186,6 +3284,11 @@ export class CostSidecar implements Sidecar {
         turns: row.turns,
       };
       const key = usageKey(usage.model, usage.provider);
+      if (row.planCalls !== undefined) this.planUsage.set(key, {
+        planCalls: row.planCalls, apiEquivalentUsd: row.apiEquivalentUsd ?? 0,
+        planAccountingCostUsd: row.planAccountingCostUsd ?? row.apiEquivalentUsd ?? 0,
+        ...(row.apiEquivalentUnknown ? { apiEquivalentUnknown: true } : {}),
+      });
       this.perModel.set(key, usage);
       this.restoredPerModelBaselines.set(key, { ...usage });
       this.restoredPerModelCostUsd.set(key, row.costUsd);

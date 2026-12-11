@@ -103,6 +103,7 @@ import { StatusEffortContext, StatusContextUsageContext, StatusTurnBusyContext, 
 import { resolveZeroDataRetentionStatus } from "../../llm/zero-data-retention.js";
 import { readVeniceMenuModels } from "../../commands/venice-menu-models.js";
 import { readSessionSelection } from "../../session/provider-model-selection.js";
+import { terminalTitle } from "../terminal-title.js";
 import { offPeakScheduleFor } from "../../session/off-peak-pricing.js";
 import {
   getSavedEffortOffForContext,
@@ -231,6 +232,7 @@ import { updateRuntimeState } from "../../utils/config.js";
 import { registerCleanup } from "../../utils/cleanupRegistry.js";
 import { AgenCConfigEditsBuilder } from "../../config/edit.js";
 import { logError } from "../../utils/log.js";
+import { promptSubmissionErrorText } from "../prompt-submission-error-text.js";
 import {
   createFileStateCacheWithSizeLimit,
   READ_FILE_STATE_CACHE_SIZE,
@@ -2294,13 +2296,6 @@ function AnimatedTerminalTitle(t0) {
 function _temp6(current) {
   return (current + 1) % TITLE_ANIMATION_FRAME_COUNT;
 }
-function terminalTitle(props: Parameters<typeof startupModel>[0]): string {
-  const provider = props.session.sessionConfiguration?.provider?.slug?.trim();
-  const model = startupModel(props)?.trim();
-  if (provider && model) return `AgenC ${provider}/${model}`;
-  if (model) return `AgenC ${model}`;
-  return "AgenC";
-}
 type AgenCTuiShellProps = AgenCTuiProps & {
   readonly roleWorkspaceCwd: string;
 };
@@ -2726,9 +2721,10 @@ function AgenCTuiShell(props: AgenCTuiShellProps): React.ReactElement {
     const pluginStorageRoot =
       props.session.services.runtimeOptions?.pluginStorageRoot;
     if (pluginStorageRoot === undefined) {
+      logError(new Error("Session is missing captured plugin storage authority"));
       addNotification({
         key: "agent-catalog-load-error",
-        text: "Session is missing captured plugin storage authority",
+        text: "Session configuration is incomplete. Reopen the session.",
         color: "error",
         priority: "high",
       });
@@ -2753,10 +2749,11 @@ function AgenCTuiShell(props: AgenCTuiShellProps): React.ReactElement {
         }));
       })
       .catch((error) => {
+        logError(error);
         if (!cancelled) {
           addNotification({
             key: "agent-catalog-load-error",
-            text: error instanceof Error ? error.message : String(error),
+            text: "Could not load agents for this workspace.",
             color: "error",
             priority: "high",
           });
@@ -2841,15 +2838,12 @@ function AgenCTuiShell(props: AgenCTuiShellProps): React.ReactElement {
       terminalName:
         remoteAuthSessionContext.environment.TERM_PROGRAM ??
         remoteAuthSessionContext.environment.TERM,
-      authBackend: props.session.services.authBackend,
-      remoteAuthSessionContext,
     }),
     [
       agencHome,
       config,
       props.session.cwd,
       props.session.sessionConfiguration?.cwd,
-      props.session.services.authBackend,
       remoteAuthSessionContext,
       toolPermissionContext.mode,
     ],
@@ -3100,7 +3094,6 @@ function AgenCTuiShell(props: AgenCTuiShellProps): React.ReactElement {
     () =>
       buildDefaultRegistry({
         surface: "daemon-tui",
-        remoteControlEnabled: () => configStore.current().remote_control?.enabled === true,
       }),
     [],
   );
@@ -4005,13 +3998,12 @@ function AgenCTuiShell(props: AgenCTuiShellProps): React.ReactElement {
             setPendingEcho(null);
             return;
           }
-          const message = error instanceof Error ? error.message : String(error);
+          logError(error);
+          const message = promptSubmissionErrorText(error, submitted);
           showTransientResult(message, { display: "error" });
           addNotification({
             key: "prompt-submit-failed",
-            text: submitted
-              ? `Message sent, but cleanup failed: ${message}`
-              : `Submission failed: ${message}`,
+            text: message,
             color: "error",
             priority: "immediate",
             timeoutMs: 10_000,
@@ -4154,14 +4146,10 @@ function AgenCTuiShell(props: AgenCTuiShellProps): React.ReactElement {
               display: result.kind === "error" ? "error" : undefined,
               persistent: [
                 "compact",
-                "login",
-                "logout",
                 "grok-login",
                 "grok-logout",
                 "openai-login",
                 "openai-logout",
-                "whoami",
-                "subscription",
                 "usage",
               ].includes(commandName as string),
             });
@@ -4283,8 +4271,8 @@ function AgenCTuiShell(props: AgenCTuiShellProps): React.ReactElement {
         // catch here. Surface in the UI so the operator can see what
         // happened — most commonly the agent was evicted after a
         // mid-turn compact failure or daemon restart.
-        const message_0 =
-          err_1 instanceof Error ? err_1.message : String(err_1);
+        logError(err_1);
+        const message_0 = promptSubmissionErrorText(err_1);
         showTransientResult(message_0, {
           display: "error",
           // Keep a rejected submission actionable until the next user action.
@@ -4295,13 +4283,11 @@ function AgenCTuiShell(props: AgenCTuiShellProps): React.ReactElement {
         // owns the main tool surface.
         addNotification({
           key: "prompt-submit-failed",
-          text: `Submission failed: ${message_0}`,
+          text: message_0,
           color: "error",
           priority: "immediate",
           timeoutMs: 10_000,
-          // The remediation lives at the tail of these messages (sandbox
-          // setup commands, failing paths); truncating to one line hides
-          // exactly the part the user needs.
+          // Keep the suggested next step visible on narrow terminals.
           wrap: true,
         });
         if (pendingSubmissionIdRef.current === clientMessageId) setPendingSubmission(false);
@@ -4586,7 +4572,15 @@ function AgenCTuiShell(props: AgenCTuiShellProps): React.ReactElement {
     mcpServers: mcpSurface.servers,
   });
   useStartupNotices();
-  const title = useMemo(() => terminalTitle(props), [props]);
+  const titleModel = useAppState((state) => state.mainLoopModelForSession ?? state.mainLoopModel);
+  // Not memoized: the provider is read from the session's current selection,
+  // which can change without the model id changing.
+  const title = terminalTitle({
+    session: props.session,
+    startupModel: startupModel(props),
+    startupProvider: props.session.sessionConfiguration?.provider?.slug,
+    liveModel: titleModel,
+  });
   const titleIsAnimating =
     transcript.isStreaming &&
     permissionRequests.length === 0 &&
@@ -5039,6 +5033,7 @@ function AgenCTuiShell(props: AgenCTuiShellProps): React.ReactElement {
       pauseStartTimeRef={pauseStartTimeRef}
       responseLengthRef={responseLengthRef}
       streamQuietWarning={transcript.streamQuietWarning}
+      turnEfficiency={transcript.turnEfficiency}
       verbose={false}
       providerAuthContext={remoteAuthSessionContext}
       hasActiveTools={hasActiveToolActivity}
@@ -5190,6 +5185,16 @@ function AgenCTuiShell(props: AgenCTuiShellProps): React.ReactElement {
     toolJSX.shouldHidePromptInput === true;
   const inlineToolJSX =
     toolJSX !== null && !toolOwnsPrompt ? toolJSX.jsx : null;
+  // Phase 5 #53: hide PromptInput while a permission overlay or
+  // elicitation prompt is active so a single Enter doesn't fire both.
+  // Text answers go through the overlay's own input.
+  const showPromptInput = shouldShowPromptInputState({
+    isMessageSelectorVisible,
+    permissionRequestCount: permissionRequests.length,
+    hasElicitationPrompt: elicitation.prompt !== null,
+    completionPipelineOwnsPrompt: completionPipelineActive,
+    toolShouldHidePromptInput: toolJSX?.shouldHidePromptInput === true,
+  });
   const modalToolJSX = toolOwnsPrompt ? toolJSX.jsx : null;
   const scrollableContent = (
     <>
@@ -5228,7 +5233,13 @@ function AgenCTuiShell(props: AgenCTuiShellProps): React.ReactElement {
           viewport in fullscreen mode. */}
       {fullscreen ? <Box flexGrow={1} /> : null}
       {fullscreen ? (
-        <PromptInputQueuedCommands queueOwner={commandQueueOwner} />
+        // Typed inputs wait inside the prompt band; they are listed here only
+        // while the prompt is hidden, so they never drop out of view.
+        <PromptInputQueuedCommands
+          queueOwner={commandQueueOwner}
+          listAll={reviewBlocksPrompt}
+          showInputs={!showPromptInput}
+        />
       ) : null}
     </>
   );
@@ -5255,16 +5266,6 @@ function AgenCTuiShell(props: AgenCTuiShellProps): React.ReactElement {
       <ElicitationRequestOverlay elicitation={elicitation} />
     ) : null;
 
-  // Phase 5 #53: hide PromptInput while a permission overlay or
-  // elicitation prompt is active so a single Enter doesn't fire both.
-  // Text answers go through the overlay's own input.
-  const showPromptInput = shouldShowPromptInputState({
-    isMessageSelectorVisible,
-    permissionRequestCount: permissionRequests.length,
-    hasElicitationPrompt: elicitation.prompt !== null,
-    completionPipelineOwnsPrompt: completionPipelineActive,
-    toolShouldHidePromptInput: toolJSX?.shouldHidePromptInput === true,
-  });
   const promptInputElement = showPromptInput ? (
     <PromptInput
       debug={false}
@@ -5302,6 +5303,7 @@ function AgenCTuiShell(props: AgenCTuiShellProps): React.ReactElement {
       getToolUseContext={getToolUseContext}
       onBashSubmit={runQueuedBashCommand}
       queueOwner={commandQueueOwner}
+      listAllQueuedInputs={reviewBlocksPrompt}
       queueExecutionCwd={queueWorkspaceRoot}
       restoreComposerDraft={restoreComposerDraft}
       draftRestoreRevision={draftRestoreRevision}

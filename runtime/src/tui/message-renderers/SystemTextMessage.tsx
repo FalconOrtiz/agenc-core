@@ -1,5 +1,6 @@
 // biome-ignore-all assist/source/organizeImports: internal-only import markers must not be reordered
 import { Box, Text } from '../ink.js';
+import { formatTurnEfficiency } from '../turn-efficiency.js';
 import { feature } from 'bun:bundle';
 import * as React from 'react';
 import { useState } from 'react';
@@ -352,7 +353,7 @@ function CollabAgentSystemMessage({
       <Box minWidth={2}>
         {/*
           A collab row that is still running ("Waiting for agents", "Spawned
-          …") gets the same sweeping star as a running tool call, so every
+          …") gets the same breathing dot as a running tool call, so every
           in-flight thing in the transcript reads the same way. Settled rows
           keep the static mark.
         */}
@@ -395,7 +396,13 @@ function TurnDurationMessage({
     return running.length > 0 ? getPillLabel(running) : null;
   });
   const showTurnDuration = settings.tui?.showTurnDuration ?? true;
-  const duration = formatDuration(message.durationMs);
+  // `tui.turnStats`: "brief" (default) is the 0.19.32 closing line, the
+  // duration plus the model calls when there were several. "full" adds the
+  // input, cached share and output of #3430. The footer already shows the
+  // session's cache share and cost, so the default does not repeat them.
+  const fullTurnStats = settings.tui?.turnStats === "full";
+  const { columns } = useTerminalSize();
+  const contentWidth = useContentWidth();
   const hasBudget = message.budgetLimit !== undefined;
   let budgetSuffix = "";
   if (hasBudget) {
@@ -410,17 +417,22 @@ function TurnDurationMessage({
   if (!showTurnDuration && !hasBudget) {
     return null;
   }
+  const backgroundSuffix = backgroundTaskSummary ? ` \u00B7 ${backgroundTaskSummary} still running` : "";
   const modelCalls = typeof message.modelCalls === "number" && message.modelCalls > 1
     ? ` \u00B7 ${message.modelCalls} model calls`
     : "";
-  const turnDuration = showTurnDuration && `done in ${duration}${modelCalls}`;
-  const backgroundSuffix = backgroundTaskSummary && ` \u00B7 ${backgroundTaskSummary} still running`;
+  const footer = !showTurnDuration
+    ? `${budgetSuffix}${backgroundSuffix}`
+    : fullTurnStats
+      ? formatTurnEfficiency({ modelCalls: message.modelCalls, usage: message.turnUsage ?? null },
+          message.durationMs, contentWidth ?? columns, `${budgetSuffix}${backgroundSuffix}`)
+      : `done in ${formatDuration(message.durationMs)}${modelCalls}${budgetSuffix}${backgroundSuffix}`;
 
   // A quiet closing line under each finished turn, aligned with the reply
   // glyphs: no glyph of its own and the faintest gray.
   return (
     <Box flexDirection="row" marginTop={addMargin ? 1 : 0} backgroundColor={bg} width="100%">
-      <ThemedText color="subtle">{turnDuration}{budgetSuffix}{backgroundSuffix}</ThemedText>
+      <ThemedText color="subtle" wrap="truncate-end">{footer}</ThemedText>
     </Box>
   );
 }

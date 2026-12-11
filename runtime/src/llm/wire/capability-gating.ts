@@ -33,8 +33,8 @@ import {
 import type { ProviderReasoningProvenance } from "../types.js";
 import { isQwenFlashNextModel } from "../registry/qwen-flash-next.js";
 import { isQwenCoder30BModel } from "../registry/qwen-coder-30b.js";
-import { resolveQwenCurrentModel } from "../registry/qwen-current-models.js";
-import { resolveQwenTokenPlanHostedModel } from "../registry/qwen-token-plan-models.js";
+import { isQwen4MaxModel, QWEN4_MAX_EFFORT_ALIASES, resolveQwenCurrentModel } from "../registry/qwen-current-models.js";
+import { isQwen4MaxPreviewModel, resolveQwenTokenPlanHostedModel } from "../registry/qwen-token-plan-models.js";
 import { isAgenCDeepSeekModel, AGENC_DEEPSEEK_V41_MODEL } from "../registry/agenc-deepseek.js";
 import { isNativeDeepSeekModel } from "../registry/deepseek-models.js";
 import { gatewayFamilyDefaultEffort, gatewayModelFamily } from "../model-family.js";
@@ -55,6 +55,8 @@ export interface ChatCompletionsCapabilityHints {
    * accept flag alone would forward values the destination rejects.
    */
   readonly reasoningEffortAllowedValues?: ReadonlySet<string>;
+  /** Documented effort aliases, applied before the allowed-value check. */
+  readonly reasoningEffortAliases?: Readonly<Partial<Record<string, string>>>;
   /**
    * Effort sent when the session sets none. A DeepSeek model runs at high on
    * DeepSeek's own API by default; gateways default it differently (Ollama
@@ -475,7 +477,10 @@ export function chatCompletionsCapabilityHintsForProvider(
   // 0% without markers (live, 2026-10-31). Qwen3.7/3.8 cache implicitly.
   const usesRollingCacheMarkers = slug === "qwen-token-plan" &&
     /(?:^|[/:])qwen3\.6-(?:flash|plus)(?:$|[-_.:])/i.test(model ?? "");
+  const isQwen4Max = isQwenCloud && isQwen4MaxModel(model);
   const preservesThinkingHistory =
+    isQwen4Max ||
+    (slug === "qwen-token-plan" && isQwen4MaxPreviewModel(model)) ||
     (slug === "qwen" &&
       /(?:^|[/:])qwen3\.(?:7-(?:max|plus|flash)|6-(?:max-preview|plus|flash))(?:$|[-_.:])/i.test(
         model ?? "",
@@ -700,8 +705,22 @@ export function chatCompletionsCapabilityHintsForProvider(
     ...(reasoningEffortAllowedValues !== undefined
       ? { reasoningEffortAllowedValues }
       : {}),
+    ...(slug === "qwen-token-plan" && isQwen4MaxPreviewModel(model)
+      ? { reasoningEffortAliases: { minimal: "low" } }
+      : isQwen4Max
+      ? { reasoningEffortAliases: QWEN4_MAX_EFFORT_ALIASES }
+      : {}),
     ...(slug === "meta" || isZai
       ? { toolChoicePolicy: "auto_only" as const }
+      : {}),
+    // Meta caches a prompt prefix on the backend that served it and routes
+    // requests that share a `prompt_cache_key` together. Without the key the
+    // calls of one session land on different backends: measured on Muse Spark
+    // 1.3 and Muse Ember with a byte-identical prefix, every other call had
+    // no cached tokens. Chat Completions accepts the field like Responses does.
+    // https://dev.meta.ai/docs/prompt-caching
+    ...(slug === "meta"
+      ? { promptCacheKeyFields: ["prompt_cache_key"] as const }
       : {}),
     ...(isKimi
       ? {

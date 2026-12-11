@@ -1,7 +1,8 @@
 import * as oneShotDurability from "../../src/durability/one-shot-durability.js";
 import { ModelRegistry, modelRegistryEntryToModelInfo } from "../../src/llm/model-registry.js";
 import { ModelMetadataResolver } from "../../src/llm/model-metadata.js";
-import { clearPublishedModelCatalogs } from "../../src/llm/registry/published-model-catalog.js";
+import { OpenRouterCatalog } from "../../src/llm/registry/openrouter-live-catalog.js";
+import { clearPublishedModelCatalogs, publishedModelCatalogEntries } from "../../src/llm/registry/published-model-catalog.js";
 import { resolveSessionReasoningEffort } from "../../src/session/session-reasoning-effort.js";
 import { buildAnthropicMessagesRequest } from "../../src/llm/wire/messages-anthropic.js";
 import desktopEffortCatalog from "../llm/desktop-effort-catalog.json";
@@ -63,7 +64,6 @@ import { AgenCDaemonJsonRpcDispatcher } from "./daemon-dispatcher.js";
 import { AgenCProjectTrustService } from "./project-trust.js";
 import { AgenCDaemonSessionManager } from "./session-lifecycle.js";
 import type { AgentStatus } from "../agents/status.js";
-import type { AuthBackend } from "../auth/backend.js";
 import type {
   AdmissionAcquireInput,
   ExecutionAdmissionClient,
@@ -287,29 +287,6 @@ function makeStubConversationThreadManager(opts: {
   };
 }
 
-function makeAuthBackend(
-  kind: NonNullable<AuthBackend["kind"]>,
-  apiKey: string,
-): AuthBackend {
-  return {
-    kind,
-    login: vi.fn(() => ({ authenticated: true, provider: kind })),
-    logout: vi.fn(() => ({ authenticated: false })),
-    whoami: vi.fn(() => ({ authenticated: true, provider: kind })),
-    vendKey: vi.fn((provider, sessionId) => ({
-      kind: "api-key",
-      provider: String(provider),
-      sessionId,
-      apiKey,
-    })),
-    inferAgencModel: vi.fn(() => ({
-      provider: "agenc",
-      model: "agenc:grok",
-    })),
-    getSubscriptionTier: vi.fn(() => "pro"),
-  };
-}
-
 function runtimeSettingsRolloutItem(
   runId: string,
   settings: RunRuntimeSettingsSnapshot,
@@ -335,6 +312,21 @@ function runtimeSettingsRolloutItem(
       },
     },
   };
+}
+
+/**
+ * The TUI, another process, reads OpenRouter's live list into the daemon's
+ * home. The daemon process keeps none of what that process recorded.
+ */
+async function tuiCachesOpenRouterList(home: string, models: readonly string[]): Promise<void> {
+  const body = JSON.stringify({ data: models.map((id) => ({
+    id, name: id, context_length: 200000,
+    architecture: { input_modalities: ["text"], output_modalities: ["text"] },
+    supported_parameters: ["tools"], pricing: { prompt: "0.000001", completion: "0.000002" },
+  })) });
+  const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () => new Response(body));
+  expect((await new OpenRouterCatalog({ home, fetchImpl }).refresh()).source).toBe("live");
+  clearPublishedModelCatalogs();
 }
 
 function canonicalRuntimeSettings(
@@ -421,7 +413,6 @@ function makeTopLevelRunner(opts: {
   readonly threadShutdown?: ReturnType<typeof vi.fn>;
   readonly threadAppendMessage?: ReturnType<typeof vi.fn>;
   readonly hydrateStateWith?: ReturnType<typeof vi.fn>;
-  readonly authBackend?: AuthBackend;
   readonly env?: NodeJS.ProcessEnv;
   readonly argv?: readonly string[];
   readonly now?: () => string;
@@ -1110,9 +1101,6 @@ function makeTopLevelRunner(opts: {
   })) as unknown as ReturnType<typeof vi.fn> & AgenCBootstrapFunction;
   const runner = new AgenCDelegateBackgroundAgentRunner({
     ...opts.additionalRunnerOptions,
-    ...(opts.authBackend !== undefined
-      ? { authBackend: opts.authBackend }
-      : {}),
     bootstrap,
     ensureAgentControl: vi.fn(() => ({
       control,
@@ -4099,6 +4087,54 @@ describe("AgenC delegate background-agent runner", () => {
   });
 
   it.each([
+    { label: "refused with its date while no list is cached in the home", cached: false },
+    { label: "accepted when the OpenRouter list cached in the home has it", cached: true },
+  ])("a resume onto a model past its bundled retirement date is $label", async (entry) => {
+    // Bundled OpenRouter row retired on 2026-11-11 (issue #3447).
+    const model = "bytedance-seed/seed-1.6";
+    const runId = `session-settings-resume-retired-${entry.cached ? "cached" : "bundled"}`;
+    const baseline = canonicalRuntimeSettings();
+    const rolloutItems = [runtimeSettingsRolloutItem(runId, baseline)];
+    const harness = makeTopLevelRunner({
+      conversationId: runId,
+      rolloutItems,
+      canonicalRuntimeSettings: true,
+    });
+    const home = harness.configStore.homeContext.path;
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-11-12T12:00:00Z") });
+    // The daemon process has read no OpenRouter list of its own.
+    clearPublishedModelCatalogs();
+    try {
+      if (entry.cached) await tuiCachesOpenRouterList(home, ["x-ai/grok-4.5", model]);
+      expect(publishedModelCatalogEntries("openrouter")).toBeUndefined();
+      const restoring = harness.runner.restoreAgent({
+        agentId: runId,
+        objective: "resume on a model given with --resume",
+        explicitColdResume: true,
+        runtimeSettings: baseline,
+        provider: "openrouter",
+        model,
+      });
+      if (entry.cached) {
+        await expect(restoring).resolves.toBe(true);
+        expect(harness.session.pendingProviderSwitch).toMatchObject({ provider: "openrouter", model });
+        expect(recordedRuntimeSettingsEvents(rolloutItems).at(-1)?.msg?.payload).toMatchObject({
+          reason: "model_provider_changed", provider: "openrouter", model,
+        });
+      } else {
+        await expect(restoring).rejects.toThrow(
+          `OpenRouter retired '${model}' on 2026-11-11. Pick another model.`,
+        );
+        expect(harness.session.pendingProviderSwitch).toBeNull();
+      }
+    } finally {
+      vi.useRealTimers();
+      clearPublishedModelCatalogs();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
     { label: "none keeps following the model default", effort: null, cleared: true },
     { label: "a level is a chosen level", effort: "high", cleared: undefined },
   ] as const)("a restored journal with $label", async (entry) => {
@@ -6938,6 +6974,55 @@ describe("AgenC delegate background-agent runner", () => {
     );
   });
 
+  it("accepts a model the OpenRouter list cached in the home has, past its bundled retirement date", async () => {
+    // Bundled OpenRouter row retired on 2026-11-11 (issue #3447). The TUI
+    // offers it while OpenRouter's live list has it; the daemon checks the pick.
+    const model = "bytedance-seed/seed-1.6";
+    const refusal = `OpenRouter retired '${model}' on 2026-11-11. Pick another model.`;
+    const agentId = "retired-model-cached-live-list";
+    const { runner, session, rolloutItems, configStore } = makeTopLevelRunner({
+      conversationId: agentId,
+      canonicalRuntimeSettings: true,
+    });
+    const home = configStore.homeContext.path;
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-11-12T12:00:00Z") });
+    clearPublishedModelCatalogs();
+    try {
+      await runner.startAgent({ objective: "work", cwd: process.cwd() });
+      const before = recordedRuntimeSettingsEvents(rolloutItems).length;
+      // No list in this process and none cached in the home: the bundled date decides.
+      await expect(
+        runner.setAgentModel(agentId, { provider: "openrouter", model }),
+      ).resolves.toMatchObject({
+        applied: false,
+        provider: "grok",
+        model: "base-model",
+        summary: `Model switch to "${model}" blocked: ${refusal}`,
+      });
+      expect(session.pendingProviderSwitch).toBeNull();
+      expect(recordedRuntimeSettingsEvents(rolloutItems)).toHaveLength(before);
+
+      await tuiCachesOpenRouterList(home, ["x-ai/grok-4.5", model]);
+      expect(publishedModelCatalogEntries("openrouter")).toBeUndefined();
+      await expect(
+        runner.setAgentModel(agentId, { provider: "openrouter", model }),
+      ).resolves.toMatchObject({ applied: true, provider: "openrouter", model });
+      expect(session.pendingProviderSwitch).toEqual({ provider: "openrouter", model });
+      // A retired model that list does not have is still refused, with its date.
+      await expect(
+        runner.setAgentModel(agentId, { provider: "openrouter", model: "poolside/laguna-s-2.1" }),
+      ).resolves.toMatchObject({
+        applied: false,
+        summary: "Model switch to \"poolside/laguna-s-2.1\" blocked: " +
+          "OpenRouter retired 'poolside/laguna-s-2.1' on 2026-10-31. Pick another model.",
+      });
+    } finally {
+      vi.useRealTimers();
+      clearPublishedModelCatalogs();
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
   it("rejects an impossible background provider/model pair before durable staging", async () => {
     const agentId = "conflicting-model-provider-selection";
     const { runner, session, rolloutItems } = makeTopLevelRunner({
@@ -6977,21 +7062,6 @@ describe("AgenC delegate background-agent runner", () => {
     await runner.startAgent({ objective: "work", cwd: process.cwd() });
     expect((await runner.getAgentSnapshot(agentId))?.runtimeSettings).toMatchObject({ reasoningEffort });
     expect(recordedRuntimeSettingsEvents(rolloutItems).at(-1)?.msg?.payload).toMatchObject({ reasoningEffort });
-  });
-
-  it("persists an exact hidden managed model in initial runtime settings", async () => {
-    const agentId = "managed-deepseek-initial-settings";
-    const h = makeTopLevelRunner({ conversationId: agentId, canonicalRuntimeSettings: true });
-    h.sessionState.sessionConfiguration.provider.slug = "agenc";
-    h.sessionState.sessionConfiguration.collaborationMode.model = "deepseek/deepseek-v4.1-flash";
-    h.sessionState.sessionConfiguration.collaborationMode.reasoningEffort = "high";
-    await h.runner.startAgent({ objective: "work", cwd: process.cwd() });
-    expect((await h.runner.getAgentSnapshot(agentId))?.runtimeSettings).toMatchObject({
-      provider: "agenc",
-      model: "deepseek/deepseek-v4.1-flash",
-      reasoningEffort: "high",
-    });
-    expect(recordedRuntimeSettingsEvents(h.rolloutItems)).toHaveLength(1);
   });
 
   it("updates response detail durably between turns, clears it, and combines it atomically with effort", async () => {
@@ -9778,11 +9848,9 @@ describe("AgenC delegate background-agent runner", () => {
     ).rejects.toThrow(/internal-only/);
   });
 
-  it("passes account identity into delegate bootstrap without model vending", async () => {
-    const authBackend = makeAuthBackend("local", "managed-key");
+  it("starts a delegate bootstrap without any AgenC account", async () => {
     const { runner, bootstrap } = makeTopLevelRunner({
       conversationId: "parent-session",
-      authBackend,
       argv: ["node", "agenc"],
     });
 
@@ -9797,62 +9865,7 @@ describe("AgenC delegate background-agent runner", () => {
       argv: ["node", "agenc"],
       executionAdmissionAutonomous: true,
     });
-    expect(bootstrapOptions?.authBackend).not.toBe(authBackend);
-    await expect(
-      bootstrapOptions?.authBackend?.vendKey("grok", "daemon-session"),
-    ).rejects.toThrow("AgenC accounts no longer provide models");
-    expect(await bootstrapOptions?.authBackend?.whoami()).toMatchObject({ authenticated: true, provider: "local" });
-    expect(authBackend.whoami).toHaveBeenCalled();
-    expect(authBackend.vendKey).not.toHaveBeenCalled();
-  });
-
-  it("updateRuntimeConfig replaces account identity while model vending stays retired", async () => {
-    const initialAuthBackend = makeAuthBackend("local", "managed-key-before");
-    const reloadedAuthBackend = makeAuthBackend("remote", "managed-key-after");
-    const { runner, bootstrap } = makeTopLevelRunner({
-      conversationId: "parent-session",
-      authBackend: initialAuthBackend,
-      argv: ["node", "agenc"],
-    });
-
-    await runner.startAgent({
-      objective: "before auth reload",
-      unattendedAllow: [],
-      unattendedDeny: [],
-    });
-    const firstRuntimeAuthBackend =
-      vi.mocked(bootstrap).mock.calls[0]?.[0].authBackend;
-    if (firstRuntimeAuthBackend === undefined) {
-      throw new Error("expected first daemon runtime auth backend");
-    }
-    expect(firstRuntimeAuthBackend.kind).toBe("local");
-    await expect(
-      firstRuntimeAuthBackend.vendKey("grok", "daemon-session"),
-    ).rejects.toThrow("AgenC accounts no longer provide models");
-
-    expect(await firstRuntimeAuthBackend.whoami()).toMatchObject({ provider: "local" });
-    runner.updateRuntimeConfig({ authBackend: reloadedAuthBackend });
-    expect(await firstRuntimeAuthBackend.whoami()).toMatchObject({ provider: "remote" });
-    expect(initialAuthBackend.vendKey).not.toHaveBeenCalled();
-    expect(reloadedAuthBackend.vendKey).not.toHaveBeenCalled();
-
-    await expect(
-      firstRuntimeAuthBackend.vendKey("grok", "daemon-session"),
-    ).rejects.toThrow("AgenC accounts no longer provide models");
-
-    await runner.stopAgent("parent-session");
-
-    await runner.startAgent({
-      objective: "after auth reload",
-      unattendedAllow: [],
-      unattendedDeny: [],
-    });
-    const secondRuntimeAuthBackend =
-      vi.mocked(bootstrap).mock.calls[1]?.[0].authBackend;
-    expect(secondRuntimeAuthBackend?.kind).toBe("remote");
-    await expect(
-      secondRuntimeAuthBackend?.vendKey("grok", "daemon-session"),
-    ).rejects.toThrow("AgenC accounts no longer provide models");
+    expect(bootstrapOptions).not.toHaveProperty("authBackend");
   });
 
   it("[managed-thread] returns conversationId as agentId with no delegate fork", async () => {

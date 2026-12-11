@@ -8,14 +8,67 @@
  * Every id answered a parallel two-tool call and its tool-result round trip on
  * the Token Plan endpoint. The plan's `auto` router publishes no limits or
  * controls and is not listed.
- * Sources: docs/models/qwen-token-plan-2026-10-31.md.
+ * The separate Qwen4 preview contract below is documentation-only and has no
+ * PAYG route; the released Qwen4 Max shares its PAYG contract. Sources:
+ * docs/models/qwen-token-plan-2026-10-31.md, docs/models/qwen4-max-preview-2026-11.md
+ * and docs/models/qwen4-max-2026-11.md.
  */
 import type { RegisteredModelCatalogEntry } from "./model-catalog.js";
 import {
+  isQwen4MaxModel,
+  QWEN4_MAX_MODEL,
+  QWEN4_MAX_PICKER_PRIORITY,
   qwenCurrentCatalogEntry,
   resolveQwenCurrentModel,
   type QwenCurrentModel,
 } from "./qwen-current-models.js";
+
+/** Plan-only preview, documented 2026-11-13. Never inherit a PAYG contract. */
+export const QWEN4_MAX_PREVIEW_MODEL = Object.freeze({
+  model: "qwen4-max-preview",
+  displayName: "Qwen4 Max Preview",
+  contextWindow: 1_000_000,
+  // The xhigh thinking budget is 262,144; leave 131,072 for the answer.
+  maxOutputTokens: 393_216,
+  vision: true,
+  thinking: "hybrid",
+  totalOutputCap: true,
+  // Keep the documented off switch and the minimal compatibility alias in
+  // saved/session choices. The chat wire sends minimal as low.
+  reasoningLevels: Object.freeze(["none", "minimal", "low", "medium", "xhigh"] as const),
+  defaultReasoningLevel: "xhigh",
+  // Singapore JSON Schema support is unverified and the structured-output
+  // guide still excludes the region. Keep the Token Plan's local refusal.
+  supportsStructuredOutput: false,
+  // Alibaba closes at 2026-11-25 16:00 UTC. Core only supports UTC dates,
+  // so retire at the start of that day, 16 hours before the provider closes.
+  retiresOn: "2026-11-25",
+} satisfies QwenCurrentModel);
+
+export const QWEN_TOKEN_PLAN_PREVIEW_MODEL_IDS: readonly string[] = Object.freeze([
+  QWEN4_MAX_PREVIEW_MODEL.model,
+  "qwen4.0-max-preview",
+]);
+
+export function isQwen4MaxPreviewModel(model: string | undefined): boolean {
+  return QWEN_TOKEN_PLAN_PREVIEW_MODEL_IDS.includes(model?.trim().toLowerCase() ?? "");
+}
+
+/** Resolve the billing alias too, without adding a second picker choice. */
+export const QWEN_TOKEN_PLAN_PREVIEW_CATALOG: readonly RegisteredModelCatalogEntry[] = Object.freeze(
+  QWEN_TOKEN_PLAN_PREVIEW_MODEL_IDS.map((model, index) => qwenCurrentCatalogEntry(
+    "qwen-token-plan", { ...QWEN4_MAX_PREVIEW_MODEL, model }, -1,
+    index === 0 ? "list" : "none",
+  )),
+);
+
+/**
+ * The released Qwen4 Max on the Token Plan: the same id and wire contract as Pay-As-You-Go (the plan's
+ * supported-models table and its live Models API list `qwen4-max`, 2026-11-16). Billed in Credits.
+ */
+export const QWEN_TOKEN_PLAN_QWEN4_MAX_CATALOG: readonly RegisteredModelCatalogEntry[] = Object.freeze([
+  qwenCurrentCatalogEntry("qwen-token-plan", QWEN4_MAX_MODEL, QWEN4_MAX_PICKER_PRIORITY, "list"),
+]);
 
 const TOKEN_PLAN_HOSTED_CONTRACTS: Readonly<Record<string, string>> = Object.freeze({
   "deepseek-v4.1-flash": "deepseek-v4.1-flash",
@@ -32,12 +85,17 @@ export const QWEN_TOKEN_PLAN_HOSTED_MODEL_IDS: readonly string[] = Object.freeze
   Object.keys(TOKEN_PLAN_HOSTED_CONTRACTS),
 );
 
-/** The Pay-As-You-Go contract a Token Plan hosted model uses, under its own id. */
+/** The reviewed Token Plan deployment contract, including its plan-only preview. */
 export function resolveQwenTokenPlanHostedModel(
   model: string | undefined,
 ): QwenCurrentModel | undefined {
   const id = model?.trim().toLowerCase();
   if (id === undefined) return undefined;
+  if (isQwen4MaxModel(id)) return QWEN4_MAX_MODEL;
+  if (isQwen4MaxPreviewModel(id)) {
+    return id === QWEN4_MAX_PREVIEW_MODEL.model ? QWEN4_MAX_PREVIEW_MODEL
+      : Object.freeze({ ...QWEN4_MAX_PREVIEW_MODEL, model: id });
+  }
   const source = Object.hasOwn(TOKEN_PLAN_HOSTED_CONTRACTS, id) ? TOKEN_PLAN_HOSTED_CONTRACTS[id] : undefined;
   const contract = source === undefined ? undefined : resolveQwenCurrentModel(source);
   if (contract === undefined) return undefined;

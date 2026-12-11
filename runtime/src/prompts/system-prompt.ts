@@ -1,3 +1,5 @@
+import { resolveLightRequest } from "../session/light-request/settings.js";
+import { leanLightSystemText, leanMinimalSystemText } from "../session/light-request/system-text.js";
 import { resolveWebSearchMode, WEB_SEARCH_ON_INSTRUCTION } from "../tools/web-search-mode.js";
 /**
  * System prompt assembly — AgenC-owned sections, static-then-dynamic,
@@ -43,7 +45,7 @@ import {
   lightBudgetActions,
   LIGHT_BUDGET_DEADLINE,
 } from "./light-budget-prompt.js";
-import { lightEditsWithApplyPatch, lightStatesTaskLimits, lightUsesDeepSeekPrompt, lightUsesDeepSeekWorkRules, lightUsesGlmTuning, lightUsesQwenTuning } from "../tools/light-profile.js";
+import { lightEditsWithApplyPatch, lightStatesTaskLimits, lightUsesGeminiBatching, lightUsesDeepSeekPrompt, lightUsesDeepSeekWorkRules, lightUsesDeepSeekWrite, lightUsesGlmTuning, lightUsesQwenTuning } from "../tools/light-profile.js";
 import { spawnSync } from "node:child_process";
 import { platform as osPlatform, type as osType, release as osRelease } from "node:os";
 
@@ -1209,7 +1211,8 @@ export async function assembleSystemPrompt(
     ...(ctx.currentDate !== undefined ? { currentDate: ctx.currentDate } : {}),
   };
   // Managed routing is resolved later by the delegated concrete adapter.
-  const responseDetail = envInfoInputs.provider === "openai" || envInfoInputs.provider === "agenc"
+  const lightRequest = resolveLightRequest(session, envInfoInputs.provider);
+  const responseDetail = envInfoInputs.provider === "openai" || envInfoInputs.provider === "agenc" || lightRequest !== undefined
     ? null
     : getResponseDetailSection(ctx.responseDetailOverride);
 
@@ -1265,7 +1268,14 @@ export async function assembleSystemPrompt(
     readConfiguredLeanSystemPrompt(session),
     envInfoInputs.model,
   );
-  const staticSections: Array<string | null> = light
+  const staticSections: Array<string | null> = lightRequest?.short_system_prompt
+    ? [lightRequest.system_text === "minimal"
+        ? leanMinimalSystemText(cwd, lightRequest.tool_result_markers)
+        : leanLightSystemText(),
+        session.services?.runtimeOptions?.nonInteractive === true ? null : getMemoryInstructionsSection(opts.memoryInstructions),
+        typeof session.services?.runtimeOptions?.deadlineAt === "number" ? LIGHT_BUDGET_DEADLINE : null,
+      ]
+    : light
     ? [
         lightBudgetWorkflow(
           opts.outputStyle != null,
@@ -1276,6 +1286,17 @@ export async function assembleSystemPrompt(
           lightUsesQwenTuning(envInfoInputs.provider, envInfoInputs.model),
           lightUsesDeepSeekPrompt(envInfoInputs.provider, envInfoInputs.model),
           lightUsesDeepSeekWorkRules(envInfoInputs.provider, envInfoInputs.model),
+          lightUsesDeepSeekWrite(envInfoInputs.provider, envInfoInputs.model),
+          // A tool policy can remove an editor (disabled_tools or a session
+          // tool policy); the head then does not name it. A child on its
+          // parent's provider and model reuses the parent's head
+          // (agents/run-agent.ts refreshChildBaseInstructions), so only a
+          // child on another model gets a head built from its own tools.
+          {
+            write: opts.enabledToolNames?.has("Write") ?? true,
+            applyPatch: opts.enabledToolNames?.has("apply_patch") ?? true,
+          },
+          lightUsesGeminiBatching(envInfoInputs.provider, envInfoInputs.model),
         ),
         lightBudgetSystem(),
         lightBudgetActions(),
@@ -1435,7 +1456,7 @@ export async function assembleSystemPrompt(
 
   const sections: string[] = [
     ...staticParts,
-    SYSTEM_PROMPT_DYNAMIC_BOUNDARY,
+    ...(lightRequest?.environment_in_system ? [] : [SYSTEM_PROMPT_DYNAMIC_BOUNDARY]),
     ...dynamicParts,
   ];
 

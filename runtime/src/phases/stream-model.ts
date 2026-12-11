@@ -1,3 +1,8 @@
+import { projectRepeatedReads } from "../tools/read-result-projection.js";
+import { resolveLightRequest } from "../session/light-request/settings.js";
+import { defaultLightModelVerbosity } from "../llm/openai-light-verbosity.js";
+import { lightSessionUsesOpenAiSocket } from "../llm/openai-light-transport.js";
+import { openAiLightOutputEnabled } from "../llm/openai-light-output.js";
 import { DegenerateTextDetector } from "../llm/degenerate-text.js";
 import { completeReasoningCapSample, type ReasoningCapSample } from "../session/reasoning-cap-policy.js";
 /**
@@ -97,6 +102,8 @@ import type {
   ToolUseBlock,
   TurnState,
 } from "../session/turn-state.js";
+import { preservesQueryPrefix } from "../session/query-prefix-providers.js";
+import { snapshotCompactionQueryPrefix, rememberCompactionQueryPrefix } from "../services/compact/query-prefix.js";
 import { runAdmittedModelCall } from "../budget/admitted-model-call.js";
 
 export interface StreamModelRequestContract {
@@ -108,12 +115,14 @@ export interface StreamModelRequestContract {
   readonly managedRequestId?: string;
   readonly input: ReadonlyArray<LLMMessage>;
   readonly tools: ReadonlyArray<LLMTool>;
-  readonly parallelToolCalls: boolean;
+  readonly parallelToolCalls?: boolean;
   readonly baseInstructions: string;
+  readonly systemPromptLayout?: "single";
   readonly toolChoice?: LLMToolChoice;
   readonly contextWindowTokens?: number;
   readonly maxOutputTokens?: number;
   readonly skipCacheWrite?: boolean;
+  readonly deepSeekAppTools?: boolean;
 }
 
 type AdmittedModelAttempt = "primary" | "prewarm" | "prewarm_fallback";
@@ -212,7 +221,7 @@ function toVisibleAssistantText(
 function buildProviderMessages(
   request: StreamModelRequestContract,
 ): LLMMessage[] {
-  return request.input.map(cloneLlmMessageSnapshot);
+  return [...projectRepeatedReads(request.input)].map(cloneLlmMessageSnapshot);
 }
 
 function cloneProviderTools(tools: ReadonlyArray<LLMTool>): LLMTool[] {
@@ -322,7 +331,11 @@ export function buildProviderOptions(
       : {}),
     tools: transferToolOwnership ? request.tools : cloneProviderTools(request.tools),
     parallelToolCalls: request.parallelToolCalls,
+    ...(request.deepSeekAppTools === true ? { deepSeekAppTools: true } : {}),
     ...(systemPrompt.length > 0 ? { systemPrompt } : {}),
+    ...(request.systemPromptLayout !== undefined
+      ? { systemPromptLayout: request.systemPromptLayout }
+      : {}),
     ...(promptCacheKey !== undefined ? { promptCacheKey } : {}),
     ...(promptCacheScopeKey !== undefined ? { promptCacheScopeKey } : {}),
     ...(traceSink !== undefined
@@ -342,17 +355,32 @@ export function buildProviderOptions(
       : {}),
     toolRouting: { allowedToolNames },
     reasoningEffort: resolveMainLoopReasoningEffort(session, ctx),
-    ...((request.reasoningOnlyRecovery === true ||
+    ...(request.deepSeekAppTools !== true && (request.reasoningOnlyRecovery === true ||
       (request.reasoningCapSample?.kind === "extra" && session.config?.reasoningCapPolicy === "streak2" &&
         request.reasoningCapTarget?.provider === session.services.provider.name &&
         request.reasoningCapTarget.model === model)) && supportsThinkingOffRecovery(
       session.services.provider.name,
       model,
     ) ? { disableThinkingForRecovery: true as const } : {}),
-    reasoningSummary: ctx.reasoningSummary,
-    ...(ctx.reasoningSummaryIsDefault === true ? { reasoningSummaryIsDefault: true as const } : {}),
-    modelVerbosity: ctx.modelVerbosity,
-    responseDetailOverride: ctx.responseDetailOverride ?? undefined,
+    // `no-summary` (llm/openai-light-output.ts): a Light session on OpenAI whose user chose no
+    // summary level asks for none, so the wire adds no `summary: "auto"` for the replay.
+    ...(ctx.reasoningSummaryIsDefault === true && lightSessionUsesOpenAiSocket(session, session.services.provider.name) &&
+      openAiLightOutputEnabled(session.services.providerEnvironment, session.services.provider.name, "no-summary")
+      ? { reasoningSummary: "none" as const }
+      : {
+        reasoningSummary: ctx.reasoningSummary,
+        ...(ctx.reasoningSummaryIsDefault === true ? { reasoningSummaryIsDefault: true as const } : {}),
+      }),
+    // Light on the GPT-6 family asks for short answers through the native
+    // field unless the user chose a level (see openai-light-verbosity.ts).
+    modelVerbosity: ctx.modelVerbosity ??
+      defaultLightModelVerbosity(session, session.services.provider.name, model),
+    ...(lightSessionUsesOpenAiSocket(session, session.services.provider.name)
+      ? { lightSession: true as const } : {}),
+    // Lean carries this live preference in runtime context, outside the
+    // pinned system prefix. Do not let the wire fallback append it again.
+    responseDetailOverride: resolveLightRequest(session, session.services.provider.name) === undefined
+      ? ctx.responseDetailOverride ?? undefined : undefined,
     serviceTier:
       ctx.serviceTier === "priority" ||
       ctx.serviceTier === "flex"
@@ -1409,6 +1437,7 @@ export async function streamModel(
     const model =
       recoveryFallback?.toModel ?? skillInvocationRequestModel(session, ctx) ??
         session.config?.model ?? ctx.config.model;
+    let successfulPrefix: ReturnType<typeof snapshotCompactionQueryPrefix> | undefined;
     const response = await runAdmittedModelCall({
       session,
       provider: session.services.provider,
@@ -1443,12 +1472,21 @@ export async function streamModel(
         // The active request owns this label. UI settings may belong to a
         // different session or may change while this stream is still quiet.
         activeReasoningEffort = admittedOptions.reasoningEffort;
+        if (preservesQueryPrefix(providerName)) successfulPrefix = snapshotCompactionQueryPrefix({
+          provider: providerName, model: admittedOptions.model ?? model ?? ctx.modelInfo.slug,
+          messages, source: state.messages,
+          options: { systemPrompt: admittedOptions.systemPrompt,
+            systemPromptLayout: admittedOptions.systemPromptLayout,
+            tools: admittedOptions.tools, promptCacheKey: admittedOptions.promptCacheKey,
+            ...(admittedOptions.deepSeekAppTools === true ? { deepSeekAppTools: true } : {}) },
+        });
         return withStreamTransportActivity(
           () => watchdog.kick("bytes"),
           () => provider.chatStream(messages, onChunk, admittedOptions),
         );
       },
     });
+    if (successfulPrefix && response.finishReason !== "error") rememberCompactionQueryPrefix(session, successfulPrefix);
     // Some providers return an empty/nonstreamed result without any chunks.
     flushStartupLogIndex();
     // Legacy admission-disabled providers can resolve after an abort. Never
@@ -1796,6 +1834,7 @@ export async function streamModel(
           totalTokens: response.usage.totalTokens,
           model: response.model,
           provider: providerName,
+          ...(response.usage.billingMode === "plan" ? { billingMode: "plan" as const } : {}),
           ...(cached !== undefined ? { cachedInputTokens: cached } : {}),
           ...(cacheCreation1h !== undefined ? { cacheCreation1hInputTokens: cacheCreation1h } : {}),
           ...(cacheCreation !== undefined

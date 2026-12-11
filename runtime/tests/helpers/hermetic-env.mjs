@@ -161,6 +161,9 @@ export const HERMETIC_RUNTIME_AUTH_ENV_VARS = Object.freeze([
   'AGENC_SLACK_BOT_TOKEN',
   'AGENC_SLACK_APP_TOKEN',
   'AGENC_HOOKS_TOKEN',
+  // inbound MCP SSE server bearer (an ambient value would override the
+  // token each test resolves from its hermetic native secure storage)
+  'AGENC_MCP_SERVER_TOKEN',
   // CI credentials inherited by raw child-process tests
   'ACTIONS_ID_TOKEN_REQUEST_TOKEN',
   'ACTIONS_ID_TOKEN_REQUEST_URL',
@@ -215,6 +218,7 @@ export const HERMETIC_AGENC_STATE_ENV_VARS = Object.freeze([
   'AGENC_AUTH_MANAGED_KEYS_ENABLED',
   // system prompt head selection (a test that needs it sets it explicitly)
   'AGENC_LEAN_SYSTEM_PROMPT',
+  'AGENC_LIGHT_REQUEST',
   // ambient authorization/profile switches must not weaken a default worker
   'AGENC_ALLOW_UNTRUSTED_HOOKS',
   'AGENC_DISABLE_COMMAND_INJECTION_CHECK',
@@ -224,6 +228,15 @@ export const HERMETIC_AGENC_STATE_ENV_VARS = Object.freeze([
   'AGENC_DEFER_RARE_TOOLS',
   // exec_command timeout behavior (a test that needs it sets it explicitly)
   'AGENC_EXEC_HARD_TIMEOUT',
+  // waiting past the yield while a command is busy (a test that needs it sets it explicitly)
+  'AGENC_EXEC_WAIT_WHILE_BUSY',
+  'AGENC_DEEPSEEK_SUBSHELL_BACKGROUND_GUARD',
+  // a check that runs right after an edit (a test that needs it sets it explicitly)
+  'AGENC_EDIT_THEN_RUN',
+  // read and command output shaping switches (a test that needs one sets it explicitly)
+  'AGENC_EXEC_OUTPUT_KEEP',
+  'AGENC_READ_DEDUP',
+  'AGENC_READ_RANGE_NOTE',
   // endpoints and subprocess/service activation
   'AGENC_BACKEND_URL',
   'AGENC_DAEMON_URL',
@@ -239,6 +252,8 @@ export const HERMETIC_AGENC_STATE_ENV_VARS = Object.freeze([
   'AGENC_PROVIDER_MANAGED_BY_HOST',
   // opt-in provider wire changes (tests that need one set it explicitly)
   'AGENC_OPENAI_REASONING_REPLAY',
+  'AGENC_OPENAI_TRANSPORT',
+  'AGENC_OPENAI_TOOL_FORMAT',
   'AGENC_DEEPSEEK_REASONING_ONLY_REPLAY',
   // DeepSeek Search API behind WebSearch (a test that needs it sets it explicitly)
   'AGENC_DEEPSEEK_WEB_SEARCH',

@@ -179,6 +179,11 @@ Legacy `system.*` utilities (not the primary edit surface):
 | `system.delete` |
 | `system.move` |
 
+`system.move` refuses a destination that already exists unless `overwrite`
+is `true`. That holds for a file and for an empty directory. A directory
+that is not empty is never replaced, and neither is a directory by a file
+or a file by a directory.
+
 ### Shell / process
 
 | Name | Notes |
@@ -275,7 +280,32 @@ that has printed nothing for a minute adds one line with its processes' state
 and CPU time, the CPU used since the previous check and the members that
 exited since then (Linux `/proc`, macOS `ps`; nothing on Windows). The line
 names the command's own processes only: AgenC's process broker, bubblewrap
-and session sandbox executor around the command are left out. On Linux
+and session sandbox executor around the command are left out. In Light
+sessions a wait does not end at its yield while the command is clearly still
+working: when an `exec_command` yield passes (the default 30 s or a longer
+explicit `yield_time_ms`; not `background: true`, `tty` or `detach`), or the
+yield of an empty `write_stdin` poll passes (no yield or one of at least 30 s,
+of a session not started with `background: true`), and the command's own processes
+used at least a quarter of a CPU core since the previous check, the call keeps
+waiting, checking every 5 s, until the command exits, stops using CPU (a
+server waiting for requests, a `sleep`, a stalled script), its `timeoutMs`
+passes, or 240 s have passed since the call started. The result is then the
+command's exit with all its output instead of a `session_id` the model would
+poll with another model call. A prompt queued for the conversation, which the
+turn gives the model after the tool phase, ends the wait at once, with the
+command still running as a session, and so does the start of the deadline
+reserve of a run started with `--deadline`. An interrupt stops the wait as it
+stops a yield.
+Platforms without a process reader (Windows) keep the yield. A check that
+finds no process of the command left (its root gone, or in the persistent
+sandbox and the reusable command server only their executor) waits up to a
+second for its exit, so the result is the exit rather than a session that has
+ended. With
+`AGENC_DIAGNOSTICS_FILE` set, every wait that went past its yield writes one
+`exec_busy_wait` line: how it ended, how long it held the call, and the CPU
+share measured at each check.
+`AGENC_EXEC_WAIT_WHILE_BUSY=0` in the session environment turns this off;
+Standard sessions never wait past the yield. On Linux
 the environment note of the system prompt adds one line with the cgroup CPU
 quota and memory limit (cgroup v2 `cpu.max` and `memory.max` on the process's
 cgroup path, or the v1 controllers) when one is stricter than what `nproc` and
@@ -678,7 +708,17 @@ without starting a model turn. Use `--persist user` to retain a rule in
 `config.toml` for new sessions; `/permissions export` displays the current
 rules. Persisted add/remove operations also refresh the live rule sources before
 reporting success, without selecting a different model or effort. A matching
-deny wins over allow rules in every mode, including bypass.
+deny wins over allow rules in every mode, including bypass. A whole-tool ask
+rule (for example `ImagineEdit`), and a PreToolUse hook that answers ask, still
+ask about every call in a mode that asks, but the tool's own check runs first on
+every path: a deny it reaches, such as a `FileRead` deny on the image the tool
+would send, is returned as a deny, and a safety check (a protected path) keeps
+its reason, so its card offers that one call only whether the ask came from the
+rule, the hook, or both. Because the tool's own check (which includes the
+permission mode) runs first, a hook that answers ask is refused in a mode that
+never asks: in `dontAsk` a hook ask ends as a deny rather than a card (default
+and `acceptEdits` still ask). In `auto` mode the safety classifier runs before a
+hook's card, so a classifier deny refuses the call before any card appears.
 Shell deny and ask rules with command content are checked before any approval
 prompt, including exact commands, wildcard/prefix patterns, compound commands
 and shell wrappers. Transparent launchers such as `env`, `command`, `nice`,
@@ -752,7 +792,9 @@ The shell write policy permits workspace content writes in `bypassPermissions`,
 `acceptEdits` and `auto`, and after approval otherwise. Default mode presents
 an approval card for a shell edit rather than rejecting an edit the user can
 approve. Literal shell mutation targets are tracked for file-history restore,
-including newly created files; dynamic targets may not be fully tracked.
+including newly created files; dynamic targets may not be fully tracked. The
+source and destination of `system.move` and the path of `system.delete` are
+tracked as well, when they are regular files or do not exist.
 Read operands, globs, pipes and redirects to `/dev/null` do not count as writes.
 Read-only substitutions such as `$(pwd)` run without a write approval. Embedded
 literal writes are classified, including protected targets. Opaque substitutions
@@ -763,9 +805,62 @@ continues to enforce outside-workspace boundaries in restricted modes.
 Protected writes and removals remain refused, including `.git`, `.agenc`,
 `.agents`, the AgenC home, shell and git config files and dangerous root
 removals. Outside-workspace deletion guards and the sandbox remain unchanged.
+Under `workspace-write` a native file write (Write, Edit, MultiEdit,
+apply_patch) is checked where it lands: through every link on its path,
+dangling links included, against each protected entry where it really is on
+disk (a `.git/hooks` linked to another folder), and for a file with other
+hard links, against those links too. A write that reaches a protected entry
+this way gets the same refusal and run-without-sandbox question as a write
+naming it. A standalone nested repository (`sub/.git`, not a `.git/modules`
+submodule) is protected the same way: its execution and redirection surface is
+read-only so a later host-side git descending into it through a gitlink cannot
+run a planted hook, config key or alternates redirect. Narrowing applies only to
+a real repository (a `.git` with `HEAD` and an `objects` directory); a `.git`
+that is not a repository stays fully read-only, so a confined command cannot
+leave a repository skeleton under a `.git` the workspace never initialized.
+A nested repository that appears while a command runs is moved aside, not
+deleted: when the command ends, its `.git` is renamed in place to
+`.git.agenc-moved-<time>-<id>`, a name git does not use, so the folder is no longer
+a repository and no later git command runs its hooks or config, while every file
+is kept. Only if it cannot be moved is its `.git` removed instead, and if it can be
+neither moved nor removed it is left in place. In every case the command fails and
+its output says which happened and where. AgenC cannot tell who made such a
+repository: if you made it yourself, check its hooks and config before renaming it
+back to `.git`.
+AgenC's own git status refresh in the footer no longer descends into submodules,
+so a submodule's own state is not shown there and its hooks never run from the
+refresh. A nested `.git` that is a pointer (a gitfile or a symlink), not a
+directory, is a descent redirect in the same way. The file tools refuse
+creating or rewriting one. On the Linux shell path, an existing gitfile pointer
+that points at writable workspace data, or that does not resolve, is bound
+read-only. A benign one, such as a linked worktree's or an absorbed submodule's
+`.git`, which points into the protected `.git/worktrees` or `.git/modules`, stays
+writable so the worktree can still be removed. A pointer that a command creates,
+rewrites or replaces during its run so that it points at writable data is moved
+aside like a nested repository (removed only if it cannot be moved), and the
+command fails; an existing pointer left unchanged is kept. On macOS the sandbox
+profile refuses, at any depth below a writable root, writes to a nested `.git`
+entry itself and to its execution surface: a command cannot create a nested
+`.git`, rename a directory onto one, create a gitfile or symlink pointer there,
+or write a nested hook or config, while inert writes inside an existing nested
+repository (refs, objects, HEAD) still work. macOS has no run-time monitor, so it
+refuses these up front where Linux moves them aside after the command. Each
+file tool call is also bound to the files it was checked
+against before any approval prompt: if a link on its path is pointed
+elsewhere before it runs, the tool changes, reads or sends nothing and says
+to run the call again.
 Only the combined approvals-and-sandbox bypass lifts the existing guards for
 undeterminable targets and outside removals. `exec_command`'s `workdir` keeps
 its existing workspace/additional-directory checks.
+
+Under that combined bypass, the shell policy also permits moving an existing
+whole `.git` directory to an absent `.git` path inside the same workspace.
+This lets an application directory replacement restore its repository metadata
+from the backup directory. Both paths must be concrete and resolve without
+symlinks, and neither may sit under another protected directory or explicit
+protected root. Existing destinations, worktree pointer files, deletion of
+`.git`, and direct writes to its contents remain protected. Approval bypass
+with an active sandbox does not enable this exception.
 
 Calls in a model tool batch settle independently. A failed shell call does not
 cancel other calls; the model receives every result before deciding what to do
@@ -955,6 +1050,16 @@ protected with the sandbox off. The model's explicit way out is unchanged:
 one card before the call runs, or granted without a card under
 `bypassPermissions`.
 
+`sandbox_permissions` takes `"default"`, `"require_escalated"` or
+`"with_additional_permissions"`. On `exec_command` and `write_stdin`, a value
+that can only mean the default sandbox (`"use_default"`, `"none"`, an empty
+string or `null`, in any letter case, with a space or hyphen for the
+underscore) is read as `"default"` before any hook, rule or approval sees the
+call; no value is ever read as an escalation. Any other value refuses the call
+with a message that names the value and the three modes
+(`runtime/src/tools/system/sandbox-permission-values.ts`,
+`runtime/src/tools/schema-errors.ts`).
+
 ### Mobile session-wide approval
 
 Remote clients may settle the currently pending request with
@@ -1084,10 +1189,14 @@ cookies, or plugin storage writable to a confined child.
 
 `protectAgencHomeUnderWritableRoot`
 (`runtime/src/sandbox/agenc-home-protection.ts`) adds the canonical home to
-`reservedReadOnlyPaths` through `protectDesktopAuthority`. Detection walks
-`getWritableRootsWithCwd` on the **granted** profile (`grantedProfile`), so a
+`reservedReadOnlyPaths` through `protectDesktopAuthority`. Detection checks
+the writable roots of the **granted** profile (`grantedProfile`), so a
 per-command extra write root that contains home still reserves it without
-widening the base profile. `sandboxAgencHome` canonicalizes the bound
+widening the base profile. It reads only the root paths
+(`getWritableRootPathsWithCwd`, the same roots `getWritableRootsWithCwd`
+lists): their read-only carve-outs and the nested-repository scan are
+computed where a sandbox is built, not again for this check on every tool
+call. `sandboxAgencHome` canonicalizes the bound
 session home (`configStore.homeContext.path`) and prefers it over the
 environment, including symlink aliases.
 

@@ -671,6 +671,11 @@ vi.mock("./dialogs/CostThresholdDialog.js", async () => {
 vi.mock("./PromptInput/PromptInput.js", async () => {
   const React = await import("react");
   const { parseLocalControlCommand } = await import("../../../src/commands/local-control.js");
+  // Queued inputs wait inside the prompt band: the stand-in prompt draws the
+  // real band block, so what the user sees of the queue stays checked here.
+  const { PromptBandQueuedInputs } = await import(
+    "../../../src/tui/components/PromptInput/PromptInputQueuedCommands.js"
+  );
   const { useStatusEffort } = await import("../context/statusEffortContext.js");
   return {
     default: ({
@@ -697,6 +702,8 @@ vi.mock("./PromptInput/PromptInput.js", async () => {
       onboardingInput,
       onBashSubmit,
       draftRestoreRevision,
+      queueOwner,
+      listAllQueuedInputs,
     }: {
       input: string;
       onSubmit: (
@@ -727,6 +734,8 @@ vi.mock("./PromptInput/PromptInput.js", async () => {
       onOpenModelMenu?: () => Promise<void> | void;
       onboardingInput?: unknown;
       draftRestoreRevision?: number;
+      queueOwner?: unknown;
+      listAllQueuedInputs?: boolean;
       onBashSubmit?: (
         command: string,
         admittedCwd?: string,
@@ -768,9 +777,19 @@ vi.mock("./PromptInput/PromptInput.js", async () => {
         onboardingInput,
         onBashSubmit,
         draftRestoreRevision,
+        listAllQueuedInputs,
         statusEffort: useStatusEffort(),
       });
-      return React.createElement("ink-text", null, `prompt:${input}`);
+      return React.createElement(
+        React.Fragment,
+        null,
+        React.createElement(PromptBandQueuedInputs, {
+          queueOwner: queueOwner as never,
+          listAll: listAllQueuedInputs === true,
+          width: 94,
+        }),
+        React.createElement("ink-text", null, `prompt:${input}`),
+      );
     },
   };
 });
@@ -1045,7 +1064,6 @@ function createSession(
     readonly roleWorkspaceCwd?: string;
     readonly agentDefinitions?: AgenCBridgeSession["agentDefinitions"];
     readonly enqueueIdleInputBatch?: AgenCBridgeSession["enqueueIdleInputBatch"];
-    readonly authBackend?: AgenCBridgeSession["services"]["authBackend"];
     readonly configStore?: import("../../config/store.js").ConfigStore;
     readonly executeShellCommand?: AgenCBridgeSession["executeShellCommand"];
     readonly localExecutionCapable?: boolean;
@@ -1101,9 +1119,6 @@ function createSession(
           };
         },
       },
-      ...(opts.authBackend !== undefined
-        ? { authBackend: opts.authBackend }
-        : {}),
       ...(opts.localExecutionCapable === true
         ? { executionAdmission: {} as never }
         : {}),
@@ -2376,8 +2391,14 @@ describeWithVitestMocks("AgenCTuiApp render smoke", () => {
       for (const prompt of ["OPEN IT IN CHROME", "run", "runeun", "so"]) {
         await (providerProbe.promptProps.at(-1)!.onSubmit as (value: string, helpers: typeof helpers) => Promise<void>)(prompt, helpers);
       }
-      await vi.waitFor(() => expect(stripAnsi(output()).replace(/\s/gu, "")).toContain('"text":"so"'));
-      expect(stripAnsi(output()).replace(/\s/gu, "")).toContain("OPENITINCHROME");
+      // The queued prompts are listed by number in the prompt band, every one
+      // of them, in order: the band lists them all while review blocks them.
+      await vi.waitFor(() => expect(stripAnsi(output()).replace(/\s/gu, "")).toContain("4so"));
+      expect(providerProbe.promptProps.at(-1)!.listAllQueuedInputs).toBe(true);
+      // The output is the stream of repaints, so each entry is checked on its own.
+      for (const entry of ["OPENITINCHROME", "2run", "3runeun", "4so", "dropsthelast"]) {
+        expect(stripAnsi(output()).replace(/\s/gu, "")).toContain(entry);
+      }
       expect(stripAnsi(output()).replace(/\s/gu, "")).toContain("reviewneeded·promptswaitfortooloutcomereview");
       expect(session.submit).not.toHaveBeenCalled();
       publish({ type: "effect_review_resolved", payload: { callId: "call-browser", resolution: { workflowStatus: "pending", disposition: "remains_unknown" } } });
@@ -2415,7 +2436,7 @@ describeWithVitestMocks("AgenCTuiApp render smoke", () => {
     const helpers = { clearBuffer: vi.fn(), resetHistory: vi.fn(), setCursorOffset: vi.fn() };
     try { await withRenderedApp(<AgenCTuiApp session={session} isInteractive={false} />, async ({ output }) => {
       await (providerProbe.promptProps.at(-1)!.onSubmit as (value: string, helpers: typeof helpers) => Promise<void>)("keep this prompt", helpers);
-      await vi.waitFor(() => expect(stripAnsi(output()).replace(/\s/gu, "")).toContain('"text":"keepthisprompt"'));
+      await vi.waitFor(() => expect(stripAnsi(output()).replace(/\s/gu, "")).toContain("1keepthisprompt"));
       expect(session.submit).toHaveBeenCalledTimes(1);
       publish(eventDelivered
         ? { type: "effect_review_resolved", payload: { callId: "call-race", resolution: { workflowStatus: "resolved" } } }
@@ -3135,6 +3156,32 @@ describeWithVitestMocks("AgenCTuiApp render smoke", () => {
         expect(output()).toContain("/skills");
       },
     );
+  });
+
+  test("passes turn usage to the activity row without another snapshot read", async () => {
+    const { AgenCTuiApp } = await import("./App.js");
+    const getDaemonSessionSnapshot = vi.fn(async () => ({
+      sessionId: "conversation-app-smoke",
+      contextBreakdown: {
+        model: "gpt-4o", windowTokens: 100_000, effectiveWindowTokens: 100_000,
+        compactionWindowTokens: 100_000, compactionInputTokens: 60_000, compactionThresholdTokens: 80_000,
+        messageTokens: 10, systemPromptTokens: 10, systemToolTokens: 0, mcpToolTokens: 0, memoryFileTokens: 0,
+      },
+    }));
+    const session = {
+      ...createSession(), getDaemonSessionSnapshot,
+      getInitialTranscriptEvents: () => [
+        { id: "start", type: "turn_started", payload: { turnId: "efficiency-turn" } },
+        { id: "dispatch", type: "execution_admission", payload: { event: "dispatched", kind: "model_turn" } },
+        { id: "usage", type: "token_count", payload: { provider: "openai", promptTokens: 128_000, completionTokens: 2_100, cachedInputTokens: 124_160 } },
+      ],
+    } as unknown as AgenCBridgeSession;
+    resetShellSurfaceProbe();
+    await renderApp(<AgenCTuiApp session={session} isInteractive={false} />);
+    expect(providerProbe.spinnerProps.at(-1)).toMatchObject({
+      turnEfficiency: { modelCalls: 1, lastRequest: { inputTokens: 128_000, cachedInputTokens: 124_160, outputTokens: 2_100 } },
+    });
+    expect(getDaemonSessionSnapshot).toHaveBeenCalledTimes(1);
   });
 
   test("shows spinner while a tool runs after buffered assistant text", async () => {
@@ -4253,7 +4300,7 @@ describeWithVitestMocks("AgenCTuiApp render smoke", () => {
         expect.objectContaining({
           apiKeyStatus: "valid",
           onboardingInput: expect.objectContaining({
-            placeholder: "Enter keeps olive",
+            placeholder: "Enter keeps auto",
             allowEmptySubmit: true,
           }),
         }),
@@ -5772,14 +5819,12 @@ describeWithVitestMocks("AgenCTuiApp render smoke", () => {
     const session = {
       ...createSession({
         configStore: createAppConfigStore(defaultConfig(), agencHome),
-        authBackend: { saveByokKey: vi.fn(async () => {}) } as never,
       }),
       submit: vi.fn(async () => {}),
       setPendingProviderSwitch: vi.fn(),
     };
-    // Isolate AGENC_HOME: a real ~/.agenc/auth.json (hosted managed session)
-    // would reorder the onboarding provider menu and swap the API-key step
-    // for the hosted-access path, breaking the scripted anonymous flow.
+    // Isolate AGENC_HOME so the real home's saved keys and config never
+    // reach the scripted first-run flow.
     const previousAgencHome = process.env.AGENC_HOME;
     process.env.AGENC_HOME = agencHome;
     // Finishing setup never sends a message on the user's behalf.
@@ -5941,21 +5986,13 @@ describeWithVitestMocks("AgenCTuiApp render smoke", () => {
 
   test("routes a checked BYOK key through the real first-run TUI submission path", async () => {
     const { AgenCTuiApp } = await import("./App.js");
-    const savedKeys = new Map<string, string>();
     const agencHome = mkdtempSync(join(tmpdir(), "agenc-onboarding-app-"));
     const session = {
       ...createSession({
-        authBackend: {
-          saveByokKey: async ({ provider, apiKey }: { provider: string; apiKey: string }) => {
-            savedKeys.set(provider, apiKey);
-          },
-        } as never,
         configStore: createAppConfigStore(defaultConfig(), agencHome),
       }),
       setPendingProviderSwitch: vi.fn(),
     };
-    // Isolate AGENC_HOME: a real ~/.agenc/auth.json (hosted managed session)
-    // would replace the BYOK API-key step with the hosted-access path.
     const previousAgencHome = process.env.AGENC_HOME;
     process.env.AGENC_HOME = agencHome;
     const fetchSpy = vi
@@ -6000,7 +6037,7 @@ describeWithVitestMocks("AgenCTuiApp render smoke", () => {
           // The full terminal history must also remain secret-free: checking
           // only the latest frame would miss a transient disclosure.
           expect(output()).not.toContain("xai-app-key-for-tests");
-          expect(savedKeys.get("grok")).toBe("xai-app-key-for-tests");
+          expect(await savedProviderKey(agencHome, "grok")).toBe("xai-app-key-for-tests");
         },
       );
     } finally {
@@ -6014,21 +6051,11 @@ describeWithVitestMocks("AgenCTuiApp render smoke", () => {
     }
   });
 
-  test.each(["local", "remote"])("persists first-run BYOK provider selection with a %s auth backend", async (backendKind) => {
-    const { LocalAuthBackend } = await import("../../auth/backends/local.js");
+  test("persists the first-run BYOK provider selection and its key", async () => {
     const { AgenCTuiApp } = await import("./App.js");
-    const savedKeys = new Map<string, string>();
     const agencHome = mkdtempSync(join(tmpdir(), "agenc-onboarding-persist-"));
-    const fallbackSave = vi.spyOn(LocalAuthBackend.prototype, "saveByokKey").mockImplementation(async ({ provider, apiKey }) => {
-      savedKeys.set(provider, apiKey);
-    });
     const session = {
       ...createSession({
-        authBackend: (backendKind === "remote" ? { kind: "remote" } : {
-          saveByokKey: async ({ provider, apiKey }: { provider: string; apiKey: string }) => {
-            savedKeys.set(provider, apiKey);
-          },
-        }) as never,
         configStore: createAppConfigStore(defaultConfig(), agencHome),
       }),
       setPendingProviderSwitch: vi.fn(),
@@ -6072,7 +6099,7 @@ describeWithVitestMocks("AgenCTuiApp render smoke", () => {
             provider: "deepseek",
             model: "deepseek-flash",
           });
-          expect(savedKeys.get("deepseek")).toBe(
+          expect(await savedProviderKey(agencHome, "deepseek")).toBe(
             "sk-deepseek-onboarding-test",
           );
           const configToml = readFileSync(
@@ -6085,7 +6112,6 @@ describeWithVitestMocks("AgenCTuiApp render smoke", () => {
         },
       );
     } finally {
-      fallbackSave.mockRestore();
       fetchSpy.mockRestore();
       providerProbe.promptSubmits.length = 0;
       if (previousAgencHome === undefined) {
@@ -6097,6 +6123,16 @@ describeWithVitestMocks("AgenCTuiApp render smoke", () => {
     }
   });
 });
+
+/** The key first-run setup saved for this home, read the way the provider runtime reads it. */
+async function savedProviderKey(agencHome: string, provider: string): Promise<string | undefined> {
+  const { readProviderKey } = await import("../../auth/provider-keys.js");
+  const { captureSecureStorageIngress } = await import("../../utils/secureStorage/home.js");
+  return readProviderKey(
+    captureSecureStorageIngress(TEST_REMOTE_AUTH_SESSION_CONTEXT.environment, agencHome).home,
+    provider,
+  );
+}
 
 function createRendererSession(): Parameters<
   typeof installElicitationResolvers
