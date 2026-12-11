@@ -29,6 +29,7 @@ const entry = [
   'src/sandbox/linux-launcher/main-impl.ts',
   'src/tui/main.tsx',
   'src/tui/pending-resume.ts',
+  'src/tui/update-relaunch-state.ts',
 ];
 
 const runtimeRoot =
@@ -299,6 +300,21 @@ function compileMacOsKeychainHelper(): void {
   chmodSync(macOsKeychainHelperDist, 0o755);
 }
 
+function compileMacOsRuntimeInventory(): void {
+  if (process.platform !== 'darwin') return;
+  const output = resolve(runtimeRoot, 'dist/agenc-runtime-inventory');
+  const result = spawnSync(process.env.CC?.trim() || 'cc', [
+    '-O2', '-std=c11', '-Wall', '-Wextra', '-Werror',
+    '-D_FORTIFY_SOURCE=2', '-fstack-protector-strong',
+    '-o', output, resolve(runtimeRoot, 'native/agenc-runtime-inventory.c'),
+    '-lproc',
+  ], { cwd: runtimeRoot, encoding: 'utf8' });
+  if (result.error !== undefined || result.status !== 0) {
+    throw new Error(`macOS runtime inventory build failed: ${result.error?.message ?? result.stderr}`);
+  }
+  chmodSync(output, 0o755);
+}
+
 function compileWindowsProcessBroker(): void {
   if (process.platform !== 'win32') return;
   const compilers = windowsCSharpCompilerCandidates();
@@ -311,14 +327,16 @@ function compileWindowsProcessBroker(): void {
   const errors: string[] = [];
   for (const compiler of compilers) {
     const result = spawnSync(
-      compiler,
+      compiler.path,
       [
         '/nologo',
         '/target:exe',
         '/optimize+',
         '/checked+',
-        '/deterministic+',
-        `/pathmap:${runtimeRoot}=.`,
+        // The in-box .NET Framework 4.x compiler predates these Roslyn flags.
+        ...(compiler.supportsReproducibleBuild
+          ? ['/deterministic+', `/pathmap:${runtimeRoot}=.`]
+          : []),
         `/out:${windowsProcessBrokerDist}`,
         windowsProcessBrokerSource,
       ],
@@ -342,10 +360,10 @@ function compileWindowsProcessBroker(): void {
       return;
     }
     errors.push(
-      `${compiler}: ${
+      `${compiler.path}: ${
         result.error?.message ??
-        result.stderr?.trim() ??
-        `exit ${result.status ?? 'unknown'}`
+        ([result.stdout?.trim(), result.stderr?.trim()].filter(Boolean).join('\n') ||
+          `exit ${result.status ?? 'unknown'}`)
       }`,
     );
   }
@@ -354,8 +372,13 @@ function compileWindowsProcessBroker(): void {
   );
 }
 
-function windowsCSharpCompilerCandidates(): string[] {
-  const candidates: string[] = [];
+interface WindowsCSharpCompiler {
+  path: string;
+  supportsReproducibleBuild: boolean;
+}
+
+function windowsCSharpCompilerCandidates(): WindowsCSharpCompiler[] {
+  const candidates: WindowsCSharpCompiler[] = [];
   const programFilesX86 = process.env['ProgramFiles(x86)'];
   const programFiles = process.env.ProgramFiles;
   const visualStudioRoots = [programFilesX86, programFiles].filter(
@@ -390,7 +413,7 @@ function windowsCSharpCompilerCandidates(): string[] {
             candidate &&
             isTrustedWindowsBuildTool(candidate, visualStudioRoots)
           ) {
-            candidates.push(candidate);
+            candidates.push({ path: candidate, supportsReproducibleBuild: true });
           }
         }
       }
@@ -405,11 +428,11 @@ function windowsCSharpCompilerCandidates(): string[] {
     ]) {
       const candidate = resolve(systemRoot, relativePath);
       if (isTrustedWindowsBuildTool(candidate, [systemRoot])) {
-        candidates.push(candidate);
+        candidates.push({ path: candidate, supportsReproducibleBuild: false });
       }
     }
   }
-  return [...new Set(candidates)];
+  return [...new Map(candidates.map(candidate => [candidate.path, candidate])).values()];
 }
 
 function isTrustedWindowsBuildTool(
@@ -637,6 +660,7 @@ const agencRuntimeAssets = {
       compileLinuxLandlockRun();
       compileLinuxSecretServiceHelper();
       compileMacOsKeychainHelper();
+      compileMacOsRuntimeInventory();
       compileWindowsProcessBroker();
     });
   },
@@ -802,6 +826,7 @@ const agencKnownMissingOptionalExternal = {
 
 export const __agencBuildConfigTest = {
   agencOptionalExternal,
+  compileWindowsProcessBroker,
   entry,
   featureFlagLiteral,
   inlineCopiedTreeFeatureCalls,
@@ -849,7 +874,6 @@ const external = [
   '@modelcontextprotocol/sdk',
   'node-pty',
   '@anthropic-ai/bedrock-sdk',
-  '@aws-sdk/client-bedrock',
   '@aws-sdk/client-bedrock-runtime',
   '@smithy/core',
   '@smithy/node-http-handler',

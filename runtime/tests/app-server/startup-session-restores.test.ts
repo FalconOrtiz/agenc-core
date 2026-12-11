@@ -20,6 +20,44 @@ interface Target {
   readonly sessionId?: string;
 }
 
+it("keeps hundreds of saved sessions cold until named, including after another restore finishes", async () => {
+  const task = vi.fn(async () => "published" as const);
+  const restores = new StartupSessionRestores({
+    targets: Array.from({ length: 230 }, (_, index) => ({ runId: `run-${index}`, sessionId: `session-${index}` })),
+    concurrency: 4,
+    onDemand: true,
+    task,
+  });
+  restores.start();
+  await delay(10);
+  expect(task).not.toHaveBeenCalled();
+  expect(restores.waitForRequest("health.ready", {})).toBeUndefined();
+  expect(restores.waitForRequest("agent.create", { objective: "new session" })).toBeUndefined();
+  expect(restores.pendingForRequest("session.attach", { sessionId: "session-229" })).toBe(1);
+  await restores.waitForRequest("session.attach", { sessionId: "session-229" });
+  await delay(10);
+  expect(task).toHaveBeenCalledExactlyOnceWith(
+    { runId: "run-229", sessionId: "session-229" }, expect.anything(),
+  );
+  expect(restores.unsettled).toBe(229);
+  await restores.shutdown({ graceMs: 0, abortGraceMs: 0 });
+  expect(await restores.settled).toMatchObject({ published: 1, abandoned: 229 });
+});
+
+it("yields to I/O between batches even when hundreds of restores finish immediately", async () => {
+  let completed = 0;
+  const restores = new StartupSessionRestores({
+    targets: Array.from({ length: 193 }, (_, index) => ({ runId: `run-${index}` })),
+    concurrency: 4,
+    task: async () => { completed++; return "published" as const; },
+  });
+  restores.start();
+  const atIoTurn = await new Promise<number>(resolve => setImmediate(() => resolve(completed)));
+  expect(atIoTurn).toBeGreaterThan(0);
+  expect(atIoTurn).toBeLessThan(193);
+  expect((await restores.settled).published).toBe(193);
+});
+
 /** Restores that wait until the test releases each one, by run id. */
 function gatedRestores(
   runIds: readonly string[],
@@ -342,6 +380,24 @@ describe("daemon dispatcher with sessions still restoring", () => {
     return { dispatcher, handled, publish: () => publish() };
   }
 
+  it("reports the request's restore wait and completion without delaying new work", async () => {
+    const { dispatcher, publish } = dispatcherWithPendingRestore();
+    const sendNotification = vi.fn();
+    const connection = dispatcher.createConnection({ sendNotification });
+    await connection.dispatch({ jsonrpc: JSON_RPC_VERSION, id: "init", method: "initialize", params: { protocol: { version: AGENC_DAEMON_PROTOCOL_VERSION } } });
+    const waiting = connection.dispatch({ jsonrpc: JSON_RPC_VERSION, id: 2, method: "agent.attach", params: { agentId: pending.runId } });
+    await vi.waitFor(() => expect(sendNotification).toHaveBeenCalledWith({
+      jsonrpc: JSON_RPC_VERSION, method: "event.startup_restore", params: { requestId: 2, remaining: 1 },
+    }));
+    await connection.dispatch({ jsonrpc: JSON_RPC_VERSION, id: 3, method: "agent.create", params: { objective: "new work" } });
+    expect(sendNotification).toHaveBeenCalledTimes(1);
+    publish();
+    await waiting;
+    expect(sendNotification).toHaveBeenLastCalledWith({
+      jsonrpc: JSON_RPC_VERSION, method: "event.startup_restore", params: { requestId: 2, remaining: 0 },
+    });
+  });
+
   it("holds every method that names a session still restoring until it is published", async () => {
     const { dispatcher, handled, publish } = dispatcherWithPendingRestore();
     const neverWait = new Set([
@@ -352,6 +408,7 @@ describe("daemon dispatcher with sessions still restoring", () => {
       "health.stats",
       "daemon.reload",
       "daemon.shutdown",
+      "daemon.shutdownIfIdle",
       "session.list",
       "agent.list",
     ]);

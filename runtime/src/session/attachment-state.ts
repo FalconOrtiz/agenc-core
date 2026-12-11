@@ -26,6 +26,7 @@
  * @module
  */
 
+import type { RelevantMemoriesAttachment } from "../prompts/attachments/types.js";
 import type { SwarmRoutingDecision } from "../agents/swarm-routing.js";
 import {
   createAttachmentRetentionLedger,
@@ -71,6 +72,12 @@ export interface AttachmentTrackingState {
   lastMcpInstructionsHash?: string;
   /** Exact root-human turn whose MCP resource mentions were consumed. */
   lastMcpResourceMentionTurnId?: string;
+  /**
+   * Turn whose root-human text the Light helper-request producer
+   * (prompts/attachments/delegation-request.ts) has read; it reads each
+   * turn's text once, on the turn's first request.
+   */
+  lastDelegationRequestTurnId?: string;
   /**
    * Map of MCP server name → instruction block last announced. Same
    * rationale as `lastDeferredToolsSet`. MCP instructions are immutable
@@ -133,6 +140,12 @@ export interface AttachmentTrackingState {
    * keyed memory injection when turn 0 carries no substantive query).
    */
   sessionStartMemoryRecallChecked: boolean;
+  /** Frozen selection and rendered content for the latest human turn. Kept
+   * across compaction so a tool continuation never reranks or rereads it. */
+  relevantMemoryRecall?: {
+    readonly turnId: string;
+    readonly memories: RelevantMemoriesAttachment["memories"];
+  };
   /**
    * Paths selected for fresh recall in the current request. Cleared at the
    * start of every producer run; retained attachment fingerprints separately
@@ -177,6 +190,8 @@ export interface AttachmentTrackingState {
   listedSkillNames: Set<string>;
   /** Exact root-human turn already covered by a listing/relevance evaluation. */
   lastSkillListingRootTurnId?: string;
+  /** The workspace file names were considered for this conversation (prompts/attachments/workspace-files.ts). */
+  workspaceFilesSent?: boolean;
   /**
    * Workspace-instruction and memory-index texts at the head of the prompt,
    * frozen for the session so the cached prefix holds (prompts/instruction-head.ts).

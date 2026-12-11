@@ -4,6 +4,14 @@ import { resolveProviderCredentialAuthority } from "../../../src/llm/provider-op
 import { resolveProviderCapabilityEntry } from "../../../src/llm/capabilities.js";
 import { resolveRegisteredModelCatalogEntry } from "../../../src/llm/registry/model-catalog.js";
 import { OLLAMA_CLOUD_MODELS } from "../../../src/llm/registry/ollama-cloud-models.js";
+import {
+ clearPublishedModelCatalogs,
+ publishedModelDetailRecordedAt,
+ recordPublishedModelCatalog,
+ recordPublishedModelDetail,
+} from "../../../src/llm/registry/published-model-catalog.js";
+import { ModelMetadataResolver } from "../../../src/llm/model-metadata.js";
+import { EndpointMetadataCache } from "../../../src/llm/endpoint-metadata-cache.js";
 import { chatCompletionsCapabilityHintsForProvider } from "../../../src/llm/wire/capability-gating.js";
 import type { LLMTool, LLMMessage } from "../../../src/llm/types.js";
 
@@ -50,6 +58,97 @@ describe("direct Ollama Cloud provider",()=>{
   // No Ollama Cloud model lists `minimal`: an unlisted level is never sent.
   await provider.chat([{role:"user",content:"hi"}],{reasoningEffort:"minimal"});
   expect(body(fetchImpl,fetchImpl.mock.calls.length-1).reasoning_effort).toBeUndefined();
+ });
+
+ test("uses the row the session already read instead of reading it again before the first request",async()=>{
+  const ollamaRows=async(input:RequestInfo|URL)=>{
+   const url=input instanceof Request?input.url:String(input);
+   if(url.endsWith("/api/tags"))return Response.json({models:[{name:model,model,capabilities:["completion","tools","thinking","vision"]},{name:"glm-5.3",model:"glm-5.3",capabilities:["completion","tools","thinking"]}]});
+   if(url.endsWith("/api/show"))return Response.json({capabilities:["completion","tools","thinking","vision"],model_info:{"deepseek.context_length":1048576},thinking:{values:["low","high","max"],default:"high"}});
+   return reply();
+  };
+  const urls:string[]=[];
+  const fetchImpl=vi.fn<typeof fetch>().mockImplementation(async(input)=>{urls.push(input instanceof Request?input.url:String(input));return ollamaRows(input);});
+  const metadata=()=>urls.filter(url=>url.startsWith("https://ollama.com/api/")).sort();
+  const profile=(provider:unknown,options:object={})=>(provider as {getExecutionProfile:(o:object)=>Promise<unknown>}).getExecutionProfile(options);
+  try{
+   // The session's resolver reads the model's rows when the session starts.
+   await new ModelMetadataResolver({fetchImpl:vi.fn<typeof fetch>().mockImplementation(ollamaRows),env:{OLLAMA_API_KEY:"fixture-key"}}).discoverOllamaCloudModels({},model);
+   expect(publishedModelDetailRecordedAt("ollama-cloud",model)).toBeTypeOf("number");
+   const provider=createProvider("ollama-cloud",{model,apiKey:"fixture-key",extra:{fetchImpl}});
+   await profile(provider);
+   await provider.chat([{role:"user",content:"hi"}]);
+   expect(metadata()).toEqual([]);
+   expect(urls).toEqual(["https://ollama.com/v1/chat/completions"]);
+   // A model this process has not read yet is still read first.
+   await profile(provider,{model:"glm-5.3"});
+   expect(metadata()).toEqual(["https://ollama.com/api/show","https://ollama.com/api/tags"]);
+   // So is a row read long ago.
+   urls.length=0;
+   recordPublishedModelDetail("ollama-cloud",model,Date.now()-16*60_000);
+   await profile(createProvider("ollama-cloud",{model,apiKey:"fixture-key",extra:{fetchImpl}}));
+   expect(metadata()).toEqual(["https://ollama.com/api/show","https://ollama.com/api/tags"]);
+  }finally{clearPublishedModelCatalogs();}
+ });
+
+ test("a complete model list drops the marks of earlier per-model reads",()=>{
+  try{
+   recordPublishedModelDetail("ollama-cloud",model);
+   recordPublishedModelCatalog("ollama-cloud",[],{});
+   expect(publishedModelDetailRecordedAt("ollama-cloud",model)).toBeTypeOf("number");
+   recordPublishedModelCatalog("ollama-cloud",[],{replace:true});
+   expect(publishedModelDetailRecordedAt("ollama-cloud",model)).toBeUndefined();
+   recordPublishedModelDetail("ollama-cloud",model);
+   clearPublishedModelCatalogs();
+   expect(publishedModelDetailRecordedAt("ollama-cloud",model)).toBeUndefined();
+  }finally{clearPublishedModelCatalogs();}
+ });
+
+ test("marks a model's row with the time Ollama answered it, never a cache's time",async()=>{
+  const rows=async(input:RequestInfo|URL)=>{
+   const url=input instanceof Request?input.url:String(input);
+   if(url.endsWith("/api/tags"))return Response.json({models:[{name:model,model,capabilities:["completion","tools"]}]});
+   if(url.endsWith("/api/show"))return Response.json({capabilities:["completion","tools"],model_info:{"deepseek.context_length":1048576}});
+   return new Response("not found",{status:404});
+  };
+  const env={OLLAMA_API_KEY:"fixture-key"};
+  const t0=Date.parse("2026-10-22T12:00:00Z");
+  vi.useFakeTimers({toFake:["Date"]});
+  try{
+   vi.setSystemTime(t0);
+   const fetchImpl=vi.fn<typeof fetch>().mockImplementation(rows);
+   const resolver=new ModelMetadataResolver({fetchImpl,env});
+   await resolver.discoverOllamaCloudModels({},model);
+   expect(publishedModelDetailRecordedAt("ollama-cloud",model)).toBe(t0);
+   // Twenty minutes later the same resolver answers from its own cache: no
+   // request, so the row is no newer than before.
+   vi.setSystemTime(t0+20*60_000);
+   const reads=fetchImpl.mock.calls.length;
+   await resolver.discoverOllamaCloudModels({},model);
+   expect(fetchImpl.mock.calls.length).toBe(reads);
+   expect(publishedModelDetailRecordedAt("ollama-cloud",model)).toBe(t0);
+
+   // A new session's resolver reusing an earlier session's download (the
+   // daemon shares them) is told when that download was answered, so the
+   // provider still skips its own read before the first request.
+   clearPublishedModelCatalogs();
+   const shared=new EndpointMetadataCache();
+   const sharedFetch=vi.fn<typeof fetch>().mockImplementation(rows);
+   const t1=t0+30*60_000;
+   vi.setSystemTime(t1);
+   await new ModelMetadataResolver({fetchImpl:sharedFetch,env,endpointCatalogs:shared}).discoverOllamaCloudModels({},model);
+   expect(publishedModelDetailRecordedAt("ollama-cloud",model)).toBe(t1);
+   vi.setSystemTime(t1+5*60_000);
+   await new ModelMetadataResolver({fetchImpl:sharedFetch,env,endpointCatalogs:shared}).discoverOllamaCloudModels({},model);
+   expect(sharedFetch).toHaveBeenCalledTimes(2);
+   expect(publishedModelDetailRecordedAt("ollama-cloud",model)).toBe(t1);
+
+   // A failed read marks nothing.
+   clearPublishedModelCatalogs();
+   const failing=vi.fn<typeof fetch>().mockImplementation(async()=>new Response("busy",{status:503}));
+   await new ModelMetadataResolver({fetchImpl:failing,env}).discoverOllamaCloudModels({},model);
+   expect(publishedModelDetailRecordedAt("ollama-cloud",model)).toBeUndefined();
+  }finally{vi.useRealTimers();clearPublishedModelCatalogs();}
  });
 
  test("preserves streamed tool calls, usage and thinking for continuation",async()=>{

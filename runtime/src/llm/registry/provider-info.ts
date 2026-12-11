@@ -142,16 +142,13 @@ function mergeDerivedProviderModels(
 export type BuiltInProviderOnboardingAccess =
   | "api-key"
   | "environment"
-  | "local"
-  | "managed";
+  | "local";
 
 export interface BuiltInProviderOnboardingInfo {
   /** Stable provider-picker rank. Lower values appear first. */
   readonly order: number;
   /** Mutually exclusive first-run credential/readiness path. */
   readonly access: BuiltInProviderOnboardingAccess;
-  /** A signed-in AgenC subscription may supply this provider's key. */
-  readonly supportsManagedKeyAccess: boolean;
 }
 
 export interface ProviderCredentialFieldDefinition {
@@ -241,12 +238,10 @@ const AMAZON_BEDROCK_REGIONAL_ENDPOINT = Object.freeze({
 function onboardingInfo(
   order: number,
   access: BuiltInProviderOnboardingAccess,
-  supportsManagedKeyAccess = false,
 ): BuiltInProviderOnboardingInfo {
   return Object.freeze({
     order,
     access,
-    supportsManagedKeyAccess,
   });
 }
 
@@ -341,7 +336,7 @@ export const BUILT_IN_PROVIDER_DEFINITIONS = Object.freeze({
     baseURL: "https://openrouter.ai/api/v1",
     credentials: apiKeyCredentials(["OPENROUTER_API_KEY"]),
     baseURLEnvVars: ["OPENROUTER_BASE_URL"],
-    onboarding: onboardingInfo(70, "api-key", true),
+    onboarding: onboardingInfo(70, "api-key"),
   }),
   venice: providerDefinition({
     name: "Venice AI",
@@ -524,14 +519,6 @@ export const BUILT_IN_PROVIDER_DEFINITIONS = Object.freeze({
     baseURLEnvVars: ["AWS_BEDROCK_BASE_URL"],
     onboarding: onboardingInfo(150, "environment"),
   }),
-  agenc: providerDefinition({
-    name: "AgenC",
-    defaultModel: "agenc",
-    baseURL: "https://id.agenc.ag/v1",
-    credentials: noCredentials(),
-    baseURLEnvVars: ["AGENC_BASE_URL"],
-    onboarding: onboardingInfo(160, "managed"),
-  }),
 } as const);
 
 export type BuiltInProviderSlug = keyof typeof BUILT_IN_PROVIDER_DEFINITIONS;
@@ -680,7 +667,6 @@ export const BUILT_IN_PROVIDER_MODEL_CATALOG: Readonly<
     "amazon.nova-lite-v1:0",
     "amazon.nova-micro-v1:0",
   ] }),
-  agenc: Object.freeze(["agenc"]),
 });
 
 /**
@@ -722,7 +708,6 @@ export interface BuiltInProviderInfo {
   readonly credentials: ProviderCredentialDefinition;
   readonly baseURLEnvVars: readonly string[];
   readonly supportsApiKeylessAuth: boolean;
-  readonly requiresManagedAuth: boolean;
   readonly onboarding: BuiltInProviderOnboardingInfo;
 }
 
@@ -748,7 +733,6 @@ export function resolveBuiltInProviderInfo(
     credentials: definition.credentials,
     baseURLEnvVars: definition.baseURLEnvVars,
     supportsApiKeylessAuth: definition.supportsApiKeylessAuth,
-    requiresManagedAuth: definition.onboarding.access === "managed",
     onboarding: definition.onboarding,
   };
 }
@@ -820,5 +804,7 @@ export function resolveBuiltInProviderSlug(
 // funds.ts imports nothing so the catalog can load first; give it the display
 // names it uses for billing refusals.
 registerProviderFundsDisplayNames(
-  (provider) => listBuiltInProviderInfo().find((info) => info.id === provider)?.name,
+  (provider) => Object.hasOwn(BUILT_IN_PROVIDER_DEFINITIONS, provider)
+    ? BUILT_IN_PROVIDER_DEFINITIONS[provider as BuiltInProviderSlug].name
+    : undefined,
 );

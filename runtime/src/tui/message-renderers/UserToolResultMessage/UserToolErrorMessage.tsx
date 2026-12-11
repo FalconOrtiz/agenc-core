@@ -2,16 +2,16 @@ import { feature } from 'bun:bundle';
 import * as React from 'react';
 import { BULLET_OPERATOR } from '../../../constants/figures.js';
 import { Text } from '../../ink.js';
-import { filterToolProgressMessages, type Tool, type Tools } from '../../../tools/Tool';
-import type { ProgressMessage } from '../../../types/message';
+import { filterToolProgressMessages, type Tool, type Tools } from '../../../tools/Tool.js';
+import type { ProgressMessage } from '../../../types/message.js';
 import type { AgenCToolResultBlockParam } from '../../../types/message.js';
 import { INTERRUPT_MESSAGE_FOR_TOOL_USE, isClassifierDenial, PLAN_REJECTION_PREFIX, REJECT_MESSAGE_WITH_REASON_PREFIX } from '../../../utils/messages.js';
-import { isPermissionDeniedToolResult, PERMISSION_DENIED_TOOL_RESULT_MESSAGE } from '../../tool-result-denial.js';
-import { FallbackToolUseErrorMessage } from '../../components/FallbackToolUseErrorMessage';
-import { InterruptedByUser } from '../../components/InterruptedByUser';
-import { MessageResponse } from '../../components/MessageResponse';
+import { isPermissionDeniedToolResult, PERMISSION_DENIED_DISPLAY_TEXT } from '../../tool-result-denial.js';
+import { FallbackToolUseErrorMessage } from '../../components/FallbackToolUseErrorMessage.js';
+import { InterruptedByUser } from '../../components/InterruptedByUser.js';
+import { MessageResponse } from '../../components/MessageResponse.js';
 import { RejectedPlanMessage, RejectedToolUseMessage } from '../../components/v2/messagePrimitives.js';
-import { getTextToolResultContent } from './utils';
+import { getTextToolResultContent } from './utils.js';
 import { useFullscreenMode } from '../../context/fullscreenModeContext.js';
 type Props = {
   progressMessagesForMessage: ProgressMessage[];
@@ -32,7 +32,7 @@ export function UserToolErrorMessage({
 }: Props): React.ReactNode {
   const fullscreen = useFullscreenMode();
   if (isPermissionDeniedToolResult(param.content)) {
-    return <MessageResponse height={1}><Text dimColor={true}>{PERMISSION_DENIED_TOOL_RESULT_MESSAGE}</Text></MessageResponse>;
+    return <MessageResponse height={1}><Text dimColor={true}>{PERMISSION_DENIED_DISPLAY_TEXT}</Text></MessageResponse>;
   }
 
   const textContent = getTextToolResultContent(param.content);

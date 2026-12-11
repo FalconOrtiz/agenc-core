@@ -1,44 +1,55 @@
+import { cacheUnknownNote, sessionSpendLabel, usageCachePercent, usagePlanLabel } from "../../session/usage-display.js";
+import type { AdmissionUsageSummary } from "../../budget/admission-types.js";
 import { c as _c } from "react-compiler-runtime";
 import { homedir } from 'node:os';
-import { resolve, sep } from 'node:path';
+import { basename, resolve, sep } from 'node:path';
 import React, { createContext, type ReactNode, type RefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { fileURLToPath } from 'url';
 import { useFullscreenMode } from '../context/fullscreenModeContext.js';
 import { useSessionUsage } from '../context/sessionUsageContext.js';
-import { ModalContext } from '../context/modalContext';
+import { ModalContext } from '../context/modalContext.js';
 import { PromptOverlayProvider } from '../context/promptOverlayContext.js';
-import { useTerminalSize } from '../hooks/useTerminalSize';
+import { useTerminalSize } from '../hooks/useTerminalSize.js';
 import { selectAgenCTuiGlyphs } from "../glyphs.js";
 import ScrollBox, { type ScrollBoxHandle } from '../ink/components/ScrollBox.js';
 import instances from '../ink/instances.js';
 import { Box, Text } from '../ink.js';
 import { isBackgroundTask } from '../../tasks/types.js';
-import type { Message } from '../../types/message';
+import type { Message } from '../../types/message.js';
 import { openBrowser, openPath } from '../../utils/browser.js';
 import { logError } from '../../utils/log.js';
 import { plural } from '../../utils/stringUtils.js';
-import { truncateMiddleToWidth } from '../../utils/truncate.js';
 import { modelDisplayString } from '../../utils/model/model.js';
 import { getTotalCost } from '../../cost/tracker.js';
 import { formatUsdCost } from '../../session/cost.js';
-import { isOffPeakAt, msUntilNextUtcHour, type OffPeakSchedule } from '../../session/off-peak-pricing.js';
 import { isNullRenderingAttachment } from '../message-visibility.js';
 import { PromptDialogOverlay, PromptSuggestionsList } from './PromptOverlaySurfaces.js';
 import { permissionModePlainLabel } from '../../permissions/mode-display.js';
 import type { PermissionMode } from '../../permissions/types.js';
-import type { StickyPrompt } from './VirtualMessageList';
+import type { StickyPrompt } from './VirtualMessageList.js';
 import { useAppStateMaybeOutsideOfProvider } from '../state/AppState.js';
 import { PlanModeBanner } from './v2/primitives.js';
-import { useStatusEffort, useStatusContextUsage, useStatusPromptCache, useStatusOffPeakSchedule } from '../context/statusEffortContext.js';
+import { useStatusEffort, useStatusContextUsage, useStatusPromptCache, useStatusZdr, useStatusWebSearch } from '../context/statusEffortContext.js';
 import ThemedText from './design-system/ThemedText.js';
 import { useTheme } from './design-system/ThemeProvider.js';
 import { LedgerStatus } from './LedgerStatus.js';
 import { swarmStatusPresentation } from './SwarmStatusIndicator.js';
-import { stringWidth } from '../ink/stringWidth.js';
+import {
+  layoutStatusLine,
+  STATUS_LINE_SEPARATOR,
+  type PlacedStatusLineFact,
+  type StatusLineColor,
+  type StatusLineFact,
+  type StatusLineSpan,
+} from './statusLineLayout.js';
+import type { ZeroDataRetentionStatus } from '../../llm/zero-data-retention.js';
 
 /** Rows of transcript context kept visible above the modal pane's ▔ divider. */
 const MODAL_TRANSCRIPT_PEEK = 2;
-/** The status line under the prompt is one plain row; there is no top bar. */
+/**
+ * The status line under the prompt is one plain row, or two when a narrow
+ * terminal cannot hold every fact on one; there is no top bar.
+ */
 const BOTTOM_CHROME_ROWS = 1;
 const MIN_ROWS_FOR_BOTTOM_CHROME = 5;
 const MIN_ROWS_FOR_SCROLLABLE = 2;
@@ -66,12 +77,13 @@ export function calculateModalViewport(
 
 export function calculateFullscreenLayoutBudget(
   terminalRows: number,
+  statusRows: number = BOTTOM_CHROME_ROWS,
 ): FullscreenLayoutBudget {
   const rows = Number.isFinite(terminalRows)
     ? Math.max(0, Math.trunc(terminalRows))
     : 0;
   const showBottomChrome = rows >= MIN_ROWS_FOR_BOTTOM_CHROME;
-  const chromeRows = showBottomChrome ? BOTTOM_CHROME_ROWS : 0;
+  const chromeRows = showBottomChrome ? statusRows : 0;
   const contentRows = Math.max(1, rows - chromeRows);
 
   return {
@@ -87,14 +99,17 @@ export function calculateFullscreenLayoutBudget(
  * transcript gives these rows up while the list is open, so the prompt and
  * the status line always keep theirs.
  */
-export function calculateSuggestionListRows(terminalRows: number): number {
+export function calculateSuggestionListRows(
+  terminalRows: number,
+  statusRows: number = BOTTOM_CHROME_ROWS,
+): number {
   const rows = Number.isFinite(terminalRows)
     ? Math.max(0, Math.trunc(terminalRows))
     : 0;
-  const budget = calculateFullscreenLayoutBudget(rows);
+  const budget = calculateFullscreenLayoutBudget(rows, statusRows);
   const contentRows = Math.max(
     1,
-    rows - (budget.showBottomChrome ? BOTTOM_CHROME_ROWS : 0),
+    rows - (budget.showBottomChrome ? statusRows : 0),
   );
   return Math.max(0, contentRows - budget.bottomMaxHeight);
 }
@@ -401,9 +416,12 @@ export function FullscreenLayout(t0) {
     rows: terminalRows,
     columns
   } = useTerminalSize();
-  const layoutBudget = calculateFullscreenLayoutBudget(terminalRows);
+  // The status line reports whether it needs a second row; the transcript,
+  // prompt and suggestion list give that row up instead of overlapping it.
+  const [statusRows, setStatusRows] = useState<1 | 2 | 3>(1);
+  const layoutBudget = calculateFullscreenLayoutBudget(terminalRows, statusRows);
   const isFullscreen = useFullscreenMode();
-  const [stickyPrompt, setStickyPrompt] = useState(null);
+  const [stickyPrompt, setStickyPrompt] = useState<StickyPrompt | null>(null);
   let t4;
   if ($[0] === Symbol.for("react.memo_cache_sentinel")) {
     t4 = {
@@ -495,7 +513,7 @@ export function FullscreenLayout(t0) {
     }
     // The suggestion list sits under the prompt, between the bottom slot and
     // the status line, outside the slot's clip.
-    const t15 = <PromptSuggestionsList availableRows={calculateSuggestionListRows(terminalRows)} />;
+    const t15 = <PromptSuggestionsList availableRows={calculateSuggestionListRows(terminalRows, statusRows)} />;
     const t16 = <PromptDialogOverlay />;
     const t14Content = <Box flexGrow={1} flexDirection="column" overflow="hidden">{t8}<DesignPlanModeBanner />{t11}{t12}{t13}{t16}</Box>;
     const showFileTreeGutter = shouldShowFileTreeGutter(columns, terminalRows, modal != null) && fileTreeGutter !== undefined && fileTreeGutter !== null && fileTreeGutter !== false;
@@ -525,7 +543,7 @@ export function FullscreenLayout(t0) {
     } else {
       t18 = $[37];
     }
-    return <PromptOverlayProvider>{layoutBudget.showScrollable ? t14 : null}{t17}{t15}{layoutBudget.showBottomChrome ? <StatusLineChrome columns={columns} /> : null}{t18}</PromptOverlayProvider>;
+    return <PromptOverlayProvider>{layoutBudget.showScrollable ? t14 : null}{t17}{t15}{layoutBudget.showBottomChrome ? <StatusLineChrome columns={columns} onRowsChange={setStatusRows} /> : null}{t18}</PromptOverlayProvider>;
   }
   let t8;
   if ($[42] !== bottom || $[43] !== modal || $[44] !== overlay || $[45] !== scrollable) {
@@ -566,29 +584,8 @@ function useSessionSpendLabel(): string {
   if (usage === null) return '';
   // An estimated call was priced at the registry ceiling because its model
   // has no known price: that figure is not a cost, so say so instead.
-  if (usage?.costEstimated === true) return PRICE_UNKNOWN_LABEL;
-  if (usage !== undefined) return `${usage.hasUnknownCost ? '≥' : ''}${formatUsdCost(usage.costUsd)}`;
+  if (usage !== undefined) return sessionSpendLabel(usage);
   return spend;
-}
-
-/** Whether a call made now bills off-peak. Re-checks on each whole UTC hour,
- *  where every recorded window starts and ends. */
-function useOffPeakNow(schedule: OffPeakSchedule | null): boolean {
-  const [, setHourTick] = useState(0);
-  useEffect(() => {
-    if (schedule === null) return;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const arm = (): void => {
-      timer = setTimeout(() => {
-        setHourTick(tick => tick + 1);
-        arm();
-      }, msUntilNextUtcHour(Date.now()) + 1_000);
-      timer.unref?.();
-    };
-    arm();
-    return () => clearTimeout(timer);
-  }, [schedule]);
-  return schedule !== null && isOffPeakAt(schedule, Date.now());
 }
 
 function DesignPlanModeBanner(): React.ReactNode {
@@ -601,10 +598,32 @@ function statusModeLabel(mode: PermissionMode): string {
   return permissionModePlainLabel(mode);
 }
 
-const STATUS_FOLDER_MIN_COLUMNS = 80;
+/**
+ * One word for a mode once the row runs short. "never asks" keeps both words:
+ * it is the mode that matters most to see, and "never" alone says nothing.
+ */
+const SHORT_MODE_LABELS: Partial<Record<PermissionMode, string>> = {
+  default: 'asks',
+  acceptEdits: 'edits',
+  plan: 'plan',
+  dontAsk: 'rules',
+  auto: 'auto',
+};
+
+/**
+ * Floors for the middle-shortened facts. On one row they stop well before a
+ * name gets hard to read, since a second row is still free; once the line
+ * has wrapped, they go lower before the terminal cuts anything.
+ */
+const STATUS_FOLDER_MIN_WIDTH = 10;
+const STATUS_MODEL_MIN_WIDTH = 16;
+const STATUS_FOLDER_LAST_RESORT_WIDTH = 6;
+const STATUS_MODEL_LAST_RESORT_WIDTH = 10;
 
 export type StatusLineSegments = {
-  readonly folder: string | null;
+  readonly folder: string;
+  /** The folder's own name, its short form ("runtime" for "~/agenc-core/runtime"). */
+  readonly folderName?: string;
   readonly model: string;
   readonly effort: string | null;
   readonly mode: string;
@@ -614,12 +633,11 @@ export type StatusLineSegments = {
 };
 
 /**
- * What the status line shows, each fact once: folder, model and mode
- * on the left, spend on the right once there is a figure. Narrow terminals
- * drop the folder.
+ * What the status line shows, each fact once: folder, model and mode on the
+ * left, spend on the right once there is a figure. No fact is dropped for
+ * width; `layoutStatusLine` shortens and wraps instead.
  */
 export function statusLineSegments(
-  columns: number,
   folder: string,
   modelLabel: string,
   mode: PermissionMode,
@@ -628,7 +646,7 @@ export function statusLineSegments(
   lightMode = true,
 ): StatusLineSegments {
   return {
-    folder: columns >= STATUS_FOLDER_MIN_COLUMNS ? folder : null,
+    folder,
     model: modelLabel,
     effort,
     mode: statusModeLabel(mode),
@@ -646,53 +664,158 @@ export type StatusLineUsageSpan = {
 };
 
 export type StatusLineUsageItem = {
-  readonly key: 'ctx' | 'cache' | 'spend';
+  readonly key: 'ctx' | 'cache' | 'spend' | 'plan';
   readonly spans: readonly StatusLineUsageSpan[];
 };
 
 const OFF_PEAK_NOTE = ' off-peak';
+const PEAK_ESTIMATE_NOTE = ' peak est.';
+const PRICE_UNKNOWN_SHORT_LABEL = 'no price';
 
 /**
- * The usage facts on the right of the status line, in order: context, the
- * share of input served from prompt cache, then spend. Their names and the
- * "off-peak" note use secondary ink and the figures use the value color, so
- * the numbers read at a glance. A context share of 80% or more shows as an
- * error. "off-peak" qualifies a dollar figure while a call made now bills at
- * the provider's off-peak rate; a spend that is not a figure ("price
- * unknown") keeps primary ink and gets no note.
+ * `swarm`: sub-agents ran or run, so ctx is named the lead's. `cache`: whose
+ * calls the cache share covers. `unknownCalls`: calls left out of that share
+ * because they reported no cache count.
  */
+export type StatusUsageScope = {
+  readonly swarm: boolean;
+  readonly cache: 'swarm' | 'lead';
+  readonly unknownCalls: number;
+};
+
+/**
+ * What the status line's ctx and cache figures cover, for a session whose
+ * ledger records billing routes. `swarm` is true once sub-agents have usage
+ * or are running, so ctx reads "ctx lead" from the first spawn on, not only
+ * after the first sub-agent call returns. Undefined for older summaries.
+ */
+export function statusUsageScope(
+  usage: Pick<AdmissionUsageSummary, 'planCalls' | 'includesSubagents' | 'cacheInputTokens' | 'cacheUnreportedCalls'> | null | undefined,
+  runningAgents: number,
+): StatusUsageScope | undefined {
+  if (usage === null || usage === undefined) return undefined;
+  if (usage.planCalls === undefined && usage.includesSubagents !== true) return undefined;
+  return {
+    swarm: usage.includesSubagents === true || runningAgents > 0,
+    cache: usage.cacheInputTokens !== undefined && usage.includesSubagents === true ? 'swarm' : 'lead',
+    unknownCalls: usage.cacheInputTokens === undefined ? 0 : usage.cacheUnreportedCalls ?? 0,
+  };
+}
+
 export function statusLineUsageItems(
   contextPercent: number | null,
   cachePercent: number | null,
   spend: string | null,
-  offPeak: boolean,
+  costBasis: 'off-peak' | 'peak-estimate' | null,
   valueColor: 'accentSoft' | 'accent' = 'accentSoft',
+  scope?: StatusUsageScope,
+  planLabel: string | null = null,
 ): StatusLineUsageItem[] {
   const items: StatusLineUsageItem[] = [];
   if (contextPercent !== null) {
     items.push({ key: 'ctx', spans: [
-      { text: 'ctx ', color: 'text2' },
+      { text: scope?.swarm ? 'ctx lead ' : 'ctx ', color: 'text2' },
       { text: `${contextPercent}%`, color: contextPercent >= 80 ? 'error' : valueColor },
     ] });
   }
   if (cachePercent !== null) {
+    // "swarm cache" is the share over the lead and its sub-agents; plain
+    // "cache" is the lead's own. Calls without a cache count are named.
+    const unknown = cacheUnknownNote(scope?.unknownCalls);
     items.push({ key: 'cache', spans: [
-      { text: 'cache ', color: 'text2' },
+      { text: scope?.cache === 'swarm' ? 'swarm cache ' : 'cache ', color: 'text2' },
       { text: `${cachePercent}%`, color: valueColor },
+      ...(unknown ? [{ text: ` ${unknown}`, color: 'text2' as const }] : []),
     ] });
   }
   if (spend !== null) {
-    const figure = /^≥?\$/u.test(spend);
+    const figure = /^(swarm )?(≥?\$[^ ]+)(.*)$/u.exec(spend);
+    const note = costBasis === 'off-peak' ? OFF_PEAK_NOTE : costBasis === 'peak-estimate' ? PEAK_ESTIMATE_NOTE : null;
     items.push({ key: 'spend', spans: !figure
       ? [{ text: spend, color: 'text' }]
-      : [{ text: spend, color: valueColor }, ...(offPeak ? [{ text: OFF_PEAK_NOTE, color: 'text2' as const }] : [])] });
+      : [...(figure[1] ? [{ text: figure[1], color: 'text2' as const }] : []),
+        { text: figure[2]!, color: valueColor },
+        ...(figure[3] ? [{ text: figure[3], color: 'text2' as const }] : []),
+        ...(note === null ? [] : [{ text: note, color: 'text2' as const }])] });
   }
+  // The subscription that covers the plan calls, by name ("ChatGPT plan").
+  if (planLabel !== null) items.push({ key: 'plan', spans: [{ text: planLabel, color: 'text2' }] });
   return items;
 }
 
-/** The visible text of one usage fact. */
-function usageItemText(item: StatusLineUsageItem): string {
-  return item.spans.map(span => span.text).join('');
+/**
+ * The status line's ZDR badge: green when the provider and model keep
+ * nothing, red when data may be kept. While AgenC cannot tell (a custom
+ * address) the line shows no badge; /status still explains the state. A
+ * known badge has no shorter form and is never dropped.
+ */
+export function statusLineZdrFact(status: ZeroDataRetentionStatus | null): StatusLineFact | null {
+  if (status === null || status.state === 'unknown') return null;
+  const span: StatusLineSpan = status.state === 'zdr'
+    ? { text: 'ZDR', color: 'success' }
+    : { text: 'ZDR', color: 'error' };
+  return { key: 'zdr', forms: [[span]] };
+}
+
+/** The usage block with short cache/off-peak/unknown labels, then the ZDR badge. */
+export function statusLineRightFacts(
+  items: readonly StatusLineUsageItem[],
+  zdr: ZeroDataRetentionStatus | null,
+  webSearch = false,
+): StatusLineFact[] {
+  const facts: StatusLineFact[] = items.map((item): StatusLineFact => {
+    const short = item.key === 'cache'
+      ? item.spans.map(span => (span.text.endsWith('cache ') ? { ...span, text: span.text.replace('cache ', 'c ') }
+        : / calls? unknown\)$/u.test(span.text) ? { ...span, text: span.text.replace(/ calls? unknown\)$/u, ' unknown)') } : span))
+      : item.key === 'spend'
+        ? item.spans.map(span => (
+          span.text.endsWith(OFF_PEAK_NOTE) ? { ...span, text: span.text.replace(OFF_PEAK_NOTE, ' op') }
+            : span.text === PRICE_UNKNOWN_LABEL ? { ...span, text: PRICE_UNKNOWN_SHORT_LABEL } : span
+        ))
+        : null;
+    const changed = short !== null && short.some((span, index) => span.text !== item.spans[index]?.text);
+    return { key: item.key, forms: changed ? [item.spans, short] : [item.spans] };
+  });
+  if (webSearch) facts.push({ key: "web-search", forms: [[{ text: "Web", color: "subtle" }]] });
+  const badge = statusLineZdrFact(zdr);
+  return badge === null ? facts : [...facts, badge];
+}
+
+/** The facts on the left: folder, model, effort, mode, then session markers. */
+export function statusLineLeftFacts(params: {
+  readonly segments: StatusLineSegments;
+  readonly mode: PermissionMode;
+  readonly swarm: ReturnType<typeof swarmStatusPresentation> | null;
+  readonly shellCount: number;
+  readonly runningAgents: number;
+}): StatusLineFact[] {
+  const { segments } = params;
+  const bypass = params.mode === 'bypassPermissions';
+  const one = (key: string, text: string, color: StatusLineColor, short?: string, bold?: boolean): StatusLineFact => ({
+    key,
+    forms: short === undefined || short === text
+      ? [[{ text, color, ...(bold ? { bold } : {}) }]]
+      : [[{ text, color, ...(bold ? { bold } : {}) }], [{ text: short, color, ...(bold ? { bold } : {}) }]],
+  });
+  const shortMode = SHORT_MODE_LABELS[params.mode];
+  return [
+    {
+      ...one('folder', segments.folder, 'text2', segments.folderName),
+      minWidth: STATUS_FOLDER_MIN_WIDTH,
+      lastResortMinWidth: STATUS_FOLDER_LAST_RESORT_WIDTH,
+    },
+    {
+      ...one('model', segments.model, 'text'),
+      minWidth: STATUS_MODEL_MIN_WIDTH,
+      lastResortMinWidth: STATUS_MODEL_LAST_RESORT_WIDTH,
+    },
+    ...(segments.effort !== null ? [one('effort', segments.effort, 'text', segments.effort.replace(/ effort$/u, ''))] : []),
+    one('mode', segments.mode, bypass ? 'error' : 'text', shortMode, bypass),
+    ...(segments.harness !== null ? [one('harness', segments.harness, 'text', 'std')] : []),
+    ...(params.swarm !== null ? [one('swarm', params.swarm.label, params.swarm.color, undefined, params.swarm.bold)] : []),
+    ...(params.shellCount > 0 ? [one('shells', `${params.shellCount} ${params.shellCount === 1 ? 'shell' : 'shells'}`, 'text')] : []),
+    ...(params.runningAgents > 0 ? [one('agents', `${params.runningAgents} ${params.runningAgents === 1 ? 'agent' : 'agents'}`, 'text')] : []),
+  ];
 }
 
 /** Only the real home directory is represented by ~; preserve the remaining path. */
@@ -706,17 +829,50 @@ export function workspacePathLabel(cwd: string, home: string = homedir()): strin
       : directory;
 }
 
-function workspaceFolderLabel(columns: number): string {
-  return truncateMiddleToWidth(workspacePathLabel(process.cwd()), Math.max(12, Math.floor(columns * 0.24)));
+/** The workspace folder's own name; `~` for the home directory itself. */
+export function folderName(cwd: string, home: string = homedir()): string {
+  const label = workspacePathLabel(cwd, home);
+  return label === '~' ? label : basename(resolve(cwd)) || label;
 }
 
 /**
- * The one status line under the prompt. Plain text on the terminal's own
- * background, no border or wash: cwd uses secondary ink, facts
- * use primary ink, and risky state uses the warning tone. Context and spend
- * sit on the right.
+ * Facts the terminal may cut when even the shortest forms are too wide (only
+ * below about 40 columns): the names, then the spend. Everything else, the
+ * ZDR badge above all, keeps its width.
  */
-function StatusLineChrome({ columns }: { columns: number }): React.ReactNode {
+const STATUS_LINE_CUTTABLE: ReadonlySet<string> = new Set(['folder', 'model', 'spend']);
+
+/** One block of facts joined by separators, each fact in its own colors. */
+function StatusLineFacts({ facts }: { readonly facts: readonly PlacedStatusLineFact[] }): React.ReactNode {
+  return facts.map((fact, index) => {
+    const cuttable = STATUS_LINE_CUTTABLE.has(fact.key);
+    return (
+      <React.Fragment key={fact.key}>
+        {index > 0 ? <ThemedText color="text2">{STATUS_LINE_SEPARATOR}</ThemedText> : null}
+        <Box flexShrink={cuttable ? 1 : 0} {...(cuttable ? { minWidth: 0 } : {})} overflow="hidden">
+          <Text wrap="truncate-end">
+            {fact.spans.map((span, spanIndex) => (
+              <ThemedText key={spanIndex} color={span.color} bold={span.bold}>{span.text}</ThemedText>
+            ))}
+          </Text>
+        </Box>
+      </React.Fragment>
+    );
+  });
+}
+
+/**
+ * The status line under the prompt. Plain text on the terminal's own
+ * background, no border or wash: cwd uses secondary ink, facts use primary
+ * ink, and risky state uses the error tone. Context, cache, spend and the ZDR
+ * badge sit on the right. Nothing is dropped for width: facts take short
+ * forms, then the usage block moves to a second row (`layoutStatusLine`).
+ */
+function StatusLineChrome({ columns, onRowsChange }: {
+  columns: number;
+  /** Told the row count the line takes, so the layout can give it room. */
+  onRowsChange?: (rows: 1 | 2 | 3) => void;
+}): React.ReactNode {
   const model = useAppStateMaybeOutsideOfProvider(state => state.mainLoopModel) ?? 'agenc';
   const mode = useAppStateMaybeOutsideOfProvider(state => state.toolPermissionContext.mode) ?? 'default';
   const swarmMode = useAppStateMaybeOutsideOfProvider(state => state.swarmMode) === true;
@@ -730,92 +886,77 @@ function StatusLineChrome({ columns }: { columns: number }): React.ReactNode {
   const shellCount = Object.values(tasks).filter(task =>
     isBackgroundTask(task) && task.type === 'local_bash',
   ).length;
-  const folder = React.useMemo(() => workspaceFolderLabel(columns), [columns]);
+  // Only the folder's own name ("~" for home): a path cut in the middle
+  // ("/Users/someone…/project") says less and takes more room.
+  const folder = React.useMemo(() => folderName(process.cwd()), []);
   const spend = useSessionSpendLabel();
   const effort = useStatusEffort();
   const contextPercent = useStatusContextUsage();
-  const cachePercent = useStatusPromptCache();
-  const offPeakSchedule = useStatusOffPeakSchedule();
-  const offPeak = useOffPeakNow(offPeakSchedule);
+  const leadCachePercent = useStatusPromptCache();
+  const usage = useSessionUsage();
+  const cachePercent = usage?.cacheInputTokens !== undefined ? usageCachePercent(usage) : leadCachePercent;
+  const usageScope = statusUsageScope(usage, runningAgents);
+  const detailedUsage = usageScope !== undefined;
+  const costBasis = detailedUsage ? null : usage?.hasMissingDispatchTime ? 'peak-estimate'
+    : usage?.billedEstimateUsd !== undefined && usage.hasOffPeakDiscount ? 'off-peak' : null;
+  const zdr = useStatusZdr();
+  const webSearch = useStatusWebSearch();
   // Unset means the default (Light). A session sets it from its runtime options.
   const lightMode = useAppStateMaybeOutsideOfProvider(state => state.lightMode) !== false;
   const [themeName] = useTheme();
-  const segments = statusLineSegments(columns, folder, modelDisplayString(model), mode, spend, effort, lightMode);
-  const bypass = mode === 'bypassPermissions';
+  const segments = {
+    ...statusLineSegments(folder, modelDisplayString(model), mode, spend, effort, lightMode),
+    folderName: folderName(process.cwd()),
+  };
   // ANSI magenta on black falls under 4.5:1 in several stock palettes
   // (PuTTY, Ubuntu, the Windows console), so the dark ANSI theme shows the
   // figures in its bright accent instead.
   const valueColor = themeName === 'dark-ansi' ? 'accent' : 'accentSoft';
-  const rightItems = statusLineUsageItems(contextPercent, cachePercent, segments.spend, offPeak, valueColor);
-  const items: Array<{ key: string; label: string; color: 'text' | 'text2' | 'error' | 'accentSoft' | 'accent'; bold?: boolean }> = [
-    ...(segments.folder !== null ? [{ key: 'folder', label: segments.folder, color: 'text2' as const }] : []),
-    { key: 'model', label: segments.model, color: 'text' },
-    ...(segments.effort !== null ? [{ key: 'effort', label: segments.effort, color: 'text' as const }] : []),
-    { key: 'mode', label: segments.mode, color: bypass ? 'error' : 'text', bold: bypass },
-    ...(segments.harness !== null ? [{ key: 'harness', label: segments.harness, color: 'text' as const }] : []),
-    ...(swarmMode ? [{ key: 'swarm', ...swarmStatusPresentation(runningAgents) }] : []),
-    ...(shellCount > 0 ? [{ key: 'shells', label: `${shellCount} ${shellCount === 1 ? 'shell' : 'shells'}`, color: 'text' as const }] : []),
-    ...(runningAgents > 0 ? [{ key: 'agents', label: `${runningAgents} ${runningAgents === 1 ? 'agent' : 'agents'}`, color: 'text' as const }] : []),
-  ];
-  // Reserve the truthful context/cost block first. Drop the cache share
-  // before anything else, then cwd, shorten effort/mode, then drop
-  // swarm/effort/harness and the off-peak note before truncating the model.
-  // Every segment remains in this single row even at a narrow width.
-  const width = () => items.reduce((sum, item) => sum + stringWidth(item.label), Math.max(0, items.length - 1) * 3);
-  const space = (): number => {
-    const rightWidth = stringWidth(rightItems.map(usageItemText).join(' · '));
-    return Math.max(1, columns - 4 - rightWidth - (rightWidth > 0 ? 1 : 0));
-  };
-  const drop = (key: string) => {
-    const index = items.findIndex(item => item.key === key);
-    if (index >= 0) items.splice(index, 1);
-  };
-  if (width() > space()) {
-    const cacheIndex = rightItems.findIndex(item => item.key === 'cache');
-    if (cacheIndex >= 0) rightItems.splice(cacheIndex, 1);
-  }
-  if (width() > space()) drop('folder');
-  if (width() > space()) {
-    for (const item of items) {
-      if (item.key === 'effort') item.label = item.label.replace(/ effort$/, '');
-      if (item.key === 'mode') item.label = item.label.replace(/ mode$/, '');
-    }
-  }
-  for (const key of ['swarm', 'effort', 'harness']) {
-    if (width() > space()) drop(key);
-  }
-  const spendIndex = rightItems.findIndex(item => item.key === 'spend');
-  const spendItem = rightItems[spendIndex];
-  if (spendItem && width() > space()) {
-    rightItems[spendIndex] = { ...spendItem, spans: spendItem.spans.filter(span => span.text !== OFF_PEAK_NOTE) };
-  }
-  const leftWidth = space();
-  const modelItem = items.find(item => item.key === 'model');
-  if (modelItem && width() > leftWidth) {
-    modelItem.label = truncateMiddleToWidth(modelItem.label, Math.max(1, stringWidth(modelItem.label) - (width() - leftWidth)));
+  const planLabel = usageScope !== undefined && usage ? usagePlanLabel(usage) : null;
+  const layout = layoutStatusLine(
+    columns,
+    statusLineLeftFacts({
+      segments,
+      mode,
+      swarm: swarmMode ? swarmStatusPresentation(runningAgents) : null,
+      shellCount,
+      runningAgents,
+    }),
+    statusLineRightFacts(statusLineUsageItems(contextPercent, cachePercent, segments.spend, costBasis, valueColor, usageScope,
+      planLabel), zdr, webSearch),
+    { wholeWords: usageScope?.swarm === true || planLabel !== null },
+  );
+  useLayoutEffect(() => {
+    onRowsChange?.(layout.rows);
+  }, [layout.rows, onRowsChange]);
+  if (layout.rows >= 2) {
+    return (
+      <Box flexDirection="column" paddingX={2} height={layout.rows} overflow="hidden" flexShrink={0}>
+        <Box flexDirection="row" height={1} overflow="hidden">
+          <StatusLineFacts facts={layout.left} />
+        </Box>
+        <Box flexDirection="row" height={1} overflow="hidden">
+          <Box flexGrow={1} />
+          <LedgerStatus />
+          <StatusLineFacts facts={layout.right} />
+        </Box>
+        {layout.rows === 3 ? (
+          <Box flexDirection="row" height={1} overflow="hidden">
+            <Box flexGrow={1} />
+            <StatusLineFacts facts={layout.rightSecond ?? []} />
+          </Box>
+        ) : null}
+      </Box>
+    );
   }
   return (
     <Box flexDirection="row" paddingX={2} height={1} overflow="hidden" flexShrink={0}>
-      <Box flexDirection="row" width={leftWidth} flexShrink={1} minWidth={0} overflow="hidden">
-        {items.map((item, index) => (
-          <React.Fragment key={item.key}>
-            {index > 0 ? <ThemedText color="text2">{' · '}</ThemedText> : null}
-            <ThemedText color={item.color} bold={item.bold} wrap="truncate-end">{item.label}</ThemedText>
-          </React.Fragment>
-        ))}
+      <Box flexDirection="row" flexShrink={1} minWidth={0} overflow="hidden">
+        <StatusLineFacts facts={layout.left} />
       </Box>
       <Box flexGrow={1} />
       <LedgerStatus />
-      {rightItems.map((item, index) => (
-        <React.Fragment key={item.key}>
-          {index > 0 ? <ThemedText color="text2">{' · '}</ThemedText> : null}
-          <Text wrap="truncate-end">
-            {item.spans.map((span, spanIndex) => (
-              <ThemedText key={spanIndex} color={span.color}>{span.text}</ThemedText>
-            ))}
-          </Text>
-        </React.Fragment>
-      ))}
+      <StatusLineFacts facts={layout.right} />
     </Box>
   );
 }

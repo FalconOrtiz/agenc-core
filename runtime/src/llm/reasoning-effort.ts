@@ -1,3 +1,4 @@
+import { isKimiK3Model } from "./registry/kimi-models.js";
 /** Provider-scoped effort contract shared by session validation and wire gating.
  * Registered models retain their catalog levels and defaults, except that a
  * DeepSeek model through a gateway defaults to DeepSeek's own high
@@ -5,10 +6,12 @@
  * model id names another vendor.
  */
 import { resolveNvidiaCurrentModel } from "./registry/nvidia-current-models.js";
+import { resolveQwenTokenPlanHostedModel } from "./registry/qwen-token-plan-models.js";
 import { supportsXaiReasoningEffortParam } from "./structured-output.js";
 import { isOpenAiReasoningFamilyModel } from "./registry/openai-reasoning-models.js";
 import { isAgenCDeepSeekModel, AGENC_DEEPSEEK_REASONING_LEVELS } from "./registry/agenc-deepseek.js";
 import { isNativeDeepSeekModel, DEEPSEEK_REASONING_LEVELS } from "./registry/deepseek-models.js";
+import { isOllamaGptOssModel, OLLAMA_GPT_OSS_REASONING_LEVELS } from "./registry/ollama-gpt-oss.js";
 import { anthropicEffortLevels } from "../utils/model/anthropicThinkingControl.js";
 import { normalizeProviderIdentity } from "../provider-identity.js";
 import { gatewayFamilyDefaultEffort } from "./model-family.js";
@@ -79,10 +82,12 @@ const META_REASONING_EFFORT_VALUES = new Set([
   "xhigh",
 ]);
 
-// Qwen3.8 exposes these values on both QwenCloud billing routes. Older
-// families use different thinking controls, so they stay fail-closed rather
-// than inheriting a field that their endpoint may reject.
+// Qwen3.8 Max and Flash expose these values on both QwenCloud billing routes
+// (`none` turns thinking off). Older families use different thinking controls,
+// so they stay fail-closed rather than inheriting a field that their endpoint
+// may reject.
 const QWEN_38_REASONING_EFFORT_VALUES = new Set([
+  "none",
   "low",
   "medium",
   "xhigh",
@@ -126,7 +131,7 @@ export function resolveReasoningEffort(input: {
   const isManagedDeepSeek = input.managedGateway === true && slug === "openrouter" && isAgenCDeepSeekModel(model);
   const isNativeDeepSeek = slug === "deepseek" && isNativeDeepSeekModel(model);
   const isZai = slug === "zai" || slug === "zai-coding-plan";
-  const isKimiK3 = slug === "kimi" && model?.trim().toLowerCase() === "kimi-k3";
+  const isKimiK3 = slug === "kimi" && isKimiK3Model(model);
   // Preserve the existing transport compatibility gates. OpenAI and Grok
   // family matching permits forwarding, but does not verify a session enum.
   let acceptsReasoningEffort = false;
@@ -145,14 +150,14 @@ export function resolveReasoningEffort(input: {
     const entry = resolveRegisteredModelCatalogEntry(input);
     reasoningEffortAllowedValues = new Set(entry?.supportedReasoningLevels ?? []);
     acceptsReasoningEffort = reasoningEffortAllowedValues.size > 0;
-  } else if (slug === "qwen") {
+  } else if (slug === "qwen" || (slug === "qwen-token-plan" && resolveQwenTokenPlanHostedModel(model) !== undefined)) {
     reasoningEffortAllowedValues = new Set(resolveRegisteredModelCatalogEntry(input)?.supportedReasoningLevels ?? []);
     acceptsReasoningEffort = reasoningEffortAllowedValues.size > 0;
   } else if (slug === "openai") {
     acceptsReasoningEffort = isUpstreamReasoningModel(model);
   } else if (slug === "grok") {
     acceptsReasoningEffort = supportsXaiReasoningEffortParam(model);
-  } else if (slug === "meta" && /(?:^|[/:])muse-(?:spark|wonder)-/i.test(model ?? "")) {
+  } else if (slug === "meta" && /(?:^|[/:])muse-(?:spark|wonder|ember)-/i.test(model ?? "")) {
     const entry = resolveRegisteredModelCatalogEntry({ provider: slug, model });
     reasoningEffortAllowedValues = entry !== undefined
       ? new Set(entry.supportedReasoningLevels)
@@ -189,6 +194,9 @@ export function resolveReasoningEffort(input: {
   ) {
     reasoningEffortAllowedValues =
       CEREBRAS_QWEN_GEMMA_REASONING_EFFORT_VALUES;
+    acceptsReasoningEffort = true;
+  } else if (slug === "ollama" && isOllamaGptOssModel(model)) {
+    reasoningEffortAllowedValues = new Set(OLLAMA_GPT_OSS_REASONING_LEVELS);
     acceptsReasoningEffort = true;
   } else if (slug === "ollama-cloud" || slug === "groq" || slug === "venice" || slug === "abliteration") {
     const entry = resolveRegisteredModelCatalogEntry({ provider: slug, model });

@@ -17,16 +17,22 @@ import { resolveAgentRuntimeOptions } from "../session/runtime-options.js";
 import { StateSqliteReader } from "../state/sqlite-driver.js";
 
 import { bootstrapLocalRuntimeSession } from "./bootstrap.js";
+import * as startupSelection from "../bin/startup-selection.js";
 import { readStartupCliFlags } from "../bin/startup-selection.js";
 import { defaultConfig } from "../config/schema.js";
 import { trustProjectSync } from "../permissions/trust/project-trust.js";
-import type { AuthBackend } from "../auth/backend.js";
-import { LocalAuthBackend } from "../auth/backends/local.js";
+import * as providerKeys from "../auth/provider-keys.js";
+import { captureSecureStorageIngress } from "../utils/secureStorage/home.js";
 import type { Tool } from "../tools/types.js";
 import type { RolloutItem } from "../session/rollout-item.js";
 import { RolloutStore } from "../session/rollout-store.js";
 import { Session } from "../session/session.js";
 import { buildAgenCToolUseContext } from "../session/agenc-tool-use-context.js";
+
+/** Save a provider key where bootstrap reads it back for this home. */
+function saveKey(home: string, provider: string, apiKey: string): void {
+  providerKeys.saveProviderKey(captureSecureStorageIngress(process.env, home).home, provider, apiKey);
+}
 import { ExecutionAdmissionKernel } from "../budget/execution-admission-kernel.js";
 import {
   _resetAgentRolesForTesting,
@@ -35,6 +41,7 @@ import {
 } from "../agents/role.js";
 import { findAgentDefinitionByType } from "../tools/AgentTool/loadAgentsDir.js";
 import { SidecarManager } from "../session/sidecar.js";
+import { FileHistorySidecar } from "../session/file-history.js";
 import { getCurrentRuntimeSession } from "./_deps/current-session.js";
 import {
   isSandboxExecutionBrokerDisposed,
@@ -2149,10 +2156,10 @@ describe("bootstrapLocalRuntimeSession", () => {
     );
     vi.spyOn(Session.prototype, "startMcpManager").mockResolvedValue(undefined);
     const readByokSpy = vi
-      .spyOn(LocalAuthBackend.prototype, "readByokKey")
-      .mockRejectedValue(
-        new Error("options.apiKey must prevent secure-storage reads"),
-      );
+      .spyOn(providerKeys, "readProviderKey")
+      .mockImplementation(() => {
+        throw new Error("options.apiKey must prevent secure-storage reads");
+      });
 
     let shutdown: (() => Promise<void>) | null = null;
     try {
@@ -2394,21 +2401,13 @@ describe("bootstrapLocalRuntimeSession", () => {
       GOOGLE_CLOUD_PROJECT: "captured-project",
       HOME: home,
     };
-    const authBackend: AuthBackend = {
-      login: () => ({ authenticated: true, provider: "local" }),
-      logout: () => ({ authenticated: false }),
-      whoami: () => ({ authenticated: true, provider: "local" }),
-      vendKey: () => {
-        throw new Error("vendKey should not run");
-      },
-      inferAgencModel: () => {
-        throw new Error("inferAgencModel should not run");
-      },
-      getSubscriptionTier: () => {
-        env.GEMINI_ACCESS_TOKEN = "mutated-after-snapshot";
-        return "free";
-      },
-    };
+    // Mutate the caller's environment in the middle of bootstrap, after the
+    // provider environment was captured.
+    const discover = startupSelection.resolveDiscoveredStartupDefault;
+    vi.spyOn(startupSelection, "resolveDiscoveredStartupDefault").mockImplementation(async (...args) => {
+      env.GEMINI_ACCESS_TOKEN = "mutated-after-snapshot";
+      return discover(...args);
+    });
     const providerMod = await import("../llm/provider.js");
     const createProviderSpy = vi
       .spyOn(providerMod, "createProvider")
@@ -2432,7 +2431,6 @@ describe("bootstrapLocalRuntimeSession", () => {
     let shutdown: (() => Promise<void>) | null = null;
     try {
       const boot = await bootstrapLocalRuntimeSession({
-        authBackend,
         env,
         fetchImpl: offlineFetchFixture(),
         argv: ["node", "agenc", "--provider", "gemini"],
@@ -2492,10 +2490,10 @@ describe("bootstrapLocalRuntimeSession", () => {
     );
     vi.spyOn(Session.prototype, "startMcpManager").mockResolvedValue(undefined);
     const readByokSpy = vi
-      .spyOn(LocalAuthBackend.prototype, "readByokKey")
-      .mockRejectedValue(
-        new Error("local no-auth providers must not probe BYOK secure storage"),
-      );
+      .spyOn(providerKeys, "readProviderKey")
+      .mockImplementation(() => {
+        throw new Error("local no-auth providers must not probe BYOK secure storage");
+      });
 
     let shutdown: (() => Promise<void>) | null = null;
     try {
@@ -2535,8 +2533,8 @@ describe("bootstrapLocalRuntimeSession", () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(fetchImpl);
     vi.spyOn(Session.prototype, "startMcpManager").mockResolvedValue(undefined);
     const readByokSpy = vi
-      .spyOn(LocalAuthBackend.prototype, "readByokKey")
-      .mockImplementation(async (provider) =>
+      .spyOn(providerKeys, "readProviderKey")
+      .mockImplementation((_home, provider) =>
         provider === "gemini" ? "saved-gemini-key" : undefined,
       );
 
@@ -2571,7 +2569,7 @@ describe("bootstrapLocalRuntimeSession", () => {
         model: "gemini-2.5-pro",
       });
       expect(readByokSpy).toHaveBeenCalledOnce();
-      expect(readByokSpy).toHaveBeenCalledWith("gemini");
+      expect(readByokSpy).toHaveBeenCalledWith(expect.anything(), "gemini");
       expect(boot.session.providerBinding.factoryOptions).toMatchObject({
         extra: {
           gemini: {
@@ -2629,10 +2627,10 @@ describe("bootstrapLocalRuntimeSession", () => {
     );
     vi.spyOn(Session.prototype, "startMcpManager").mockResolvedValue(undefined);
     const readByokSpy = vi
-      .spyOn(LocalAuthBackend.prototype, "readByokKey")
-      .mockRejectedValue(
-        new Error("explicit provider credentials must prevent secure-storage reads"),
-      );
+      .spyOn(providerKeys, "readProviderKey")
+      .mockImplementation(() => {
+        throw new Error("explicit provider credentials must prevent secure-storage reads");
+      });
 
     let shutdown: (() => Promise<void>) | null = null;
     try {
@@ -2665,33 +2663,10 @@ describe("bootstrapLocalRuntimeSession", () => {
     }
   });
 
-  it("defers managed-key vending until the first provider operation", async () => {
+  it("uses locally saved BYOK keys", async () => {
     const home = await mkdtemp(join(tmpdir(), "agenc-bootstrap-home-"));
     const workspace = await mkdtemp(join(tmpdir(), "agenc-bootstrap-ws-"));
-    const calls: string[] = [];
-    const authBackend: AuthBackend = {
-      login: () => ({ authenticated: true, provider: "local" }),
-      logout: () => ({ authenticated: false }),
-      whoami: () => ({ authenticated: true, provider: "local" }),
-      vendKey: (provider, sessionId) => {
-        calls.push(`vendKey:${provider}:${sessionId}`);
-        return {
-          kind: "api-key",
-          provider,
-          sessionId,
-          apiKey: "managed-key",
-          baseUrl: "https://llm.agenc.tech",
-        };
-      },
-      inferAgencModel: () => {
-        calls.push("inferAgencModel");
-        throw new Error("not expected");
-      },
-      getSubscriptionTier: ({ sessionId } = {}) => {
-        calls.push(`getSubscriptionTier:${sessionId ?? ""}`);
-        return "pro";
-      },
-    };
+    saveKey(home, "grok", "saved-xai-key");
 
     const providerMod = await import("../llm/provider.js");
     const createProviderSpy = vi
@@ -2712,153 +2687,11 @@ describe("bootstrapLocalRuntimeSession", () => {
           }) as never,
       );
     vi.spyOn(Session.prototype, "startMcpManager").mockResolvedValue(undefined);
+    const readByokSpy = vi.spyOn(providerKeys, "readProviderKey");
 
     let shutdown: (() => Promise<void>) | null = null;
     try {
       const boot = await bootstrapLocalRuntimeSession({
-        authBackend,
-        fetchImpl: offlineFetchFixture(),
-        conversationId: "conv-auth",
-        env: {
-          ...process.env,
-          AGENC_HOME: home,
-          AGENC_AUTH_MANAGED_KEYS_ENABLED: "true",
-          // Managed subscription vending is live for OpenRouter only
-          // (e4a54ec1 "route managed bootstrap through OpenRouter").
-          AGENC_MODEL: "x-ai/grok-4.3",
-          AGENC_PROVIDER: "openrouter",
-          AGENC_WORKSPACE: workspace,
-          HOME: home,
-          GROK_API_KEY: "",
-          OPENROUTER_API_KEY: "",
-          XAI_API_KEY: "",
-        },
-      });
-      shutdown = boot.shutdown;
-
-      expect(boot.authSubscriptionTier).toBe("pro");
-      expect(createProviderSpy).toHaveBeenCalledWith(
-        "openrouter",
-        expect.objectContaining({
-          model: "x-ai/grok-4.3",
-          extra: expect.objectContaining({
-            authBackend,
-            managedCredential: true,
-            maxTokens: 2_048,
-            sessionId: "conv-auth",
-            subscriptionTier: "pro",
-          }),
-        }),
-      );
-      const startupOptions = createProviderSpy.mock.calls[0]?.[1];
-      expect(startupOptions).not.toHaveProperty("apiKey");
-      expect(startupOptions).not.toHaveProperty("baseURL");
-      expect(calls).toEqual(["getSubscriptionTier:conv-auth"]);
-    } finally {
-      await shutdown?.().catch(() => {
-        /* best effort */
-      });
-      await rm(home, { recursive: true, force: true });
-      await rm(workspace, { recursive: true, force: true });
-    }
-  });
-
-  it("does not vend managed keys during provider startup unless enabled", async () => {
-    const home = await mkdtemp(join(tmpdir(), "agenc-bootstrap-home-"));
-    const workspace = await mkdtemp(join(tmpdir(), "agenc-bootstrap-ws-"));
-    const calls: string[] = [];
-    const authBackend: AuthBackend = {
-      login: () => ({ authenticated: true, provider: "local" }),
-      logout: () => ({ authenticated: false }),
-      whoami: () => ({ authenticated: true, provider: "local" }),
-      vendKey: (provider, sessionId) => {
-        calls.push(`vendKey:${provider}:${sessionId}`);
-        return {
-          kind: "api-key",
-          provider,
-          sessionId,
-          apiKey: "managed-key",
-        };
-      },
-      inferAgencModel: () => {
-        calls.push("inferAgencModel");
-        throw new Error("not expected");
-      },
-      getSubscriptionTier: ({ sessionId } = {}) => {
-        calls.push(`getSubscriptionTier:${sessionId ?? ""}`);
-        return "pro";
-      },
-    };
-
-    vi.spyOn(Session.prototype, "startMcpManager").mockResolvedValue(undefined);
-
-    try {
-      await expect(
-        bootstrapLocalRuntimeSession({
-          authBackend,
-          conversationId: "conv-auth-disabled",
-          env: {
-            ...process.env,
-            AGENC_HOME: home,
-            AGENC_WORKSPACE: workspace,
-            AGENC_AUTH_MANAGED_KEYS_ENABLED: "false",
-            // OpenRouter is the only provider with a live managed route, so
-            // it is the only one that can surface the managed-keys-disabled
-            // hint (other providers report "OpenRouter only" instead).
-            AGENC_PROVIDER: "openrouter",
-            HOME: home,
-            GROK_API_KEY: "",
-            OPENROUTER_API_KEY: "",
-            XAI_API_KEY: "",
-          },
-        }),
-      ).rejects.toThrow(/auth\.managedKeys\.enabled/);
-
-      expect(calls).toEqual(["getSubscriptionTier:conv-auth-disabled"]);
-    } finally {
-      await rm(home, { recursive: true, force: true });
-      await rm(workspace, { recursive: true, force: true });
-    }
-  });
-
-  it("uses locally saved BYOK keys before managed key vending", async () => {
-    const home = await mkdtemp(join(tmpdir(), "agenc-bootstrap-home-"));
-    const workspace = await mkdtemp(join(tmpdir(), "agenc-bootstrap-ws-"));
-    const authBackend = new LocalAuthBackend({ agencHome: home });
-    await authBackend.saveByokKey({
-      provider: "grok",
-      apiKey: "saved-xai-key",
-    });
-
-    const providerMod = await import("../llm/provider.js");
-    const createProviderSpy = vi
-      .spyOn(providerMod, "createProvider")
-      .mockImplementation(
-        () =>
-          ({
-            name: "stub",
-            chat: async () => ({
-              content: "ok",
-              toolCalls: [],
-              usage: {
-                promptTokens: 1,
-                completionTokens: 1,
-                totalTokens: 2,
-              },
-            }),
-          }) as never,
-      );
-    vi.spyOn(Session.prototype, "startMcpManager").mockResolvedValue(undefined);
-    const vendSpy = vi.spyOn(authBackend, "vendKey");
-    const readByokSpy = vi.spyOn(
-      LocalAuthBackend.prototype,
-      "readByokKey",
-    );
-
-    let shutdown: (() => Promise<void>) | null = null;
-    try {
-      const boot = await bootstrapLocalRuntimeSession({
-        authBackend,
         conversationId: "conv-local-byok",
         env: {
           ...process.env,
@@ -2880,9 +2713,8 @@ describe("bootstrapLocalRuntimeSession", () => {
           model: "grok-4.6",
         }),
       );
-      expect(vendSpy).not.toHaveBeenCalled();
       expect(readByokSpy).toHaveBeenCalledTimes(1);
-      expect(readByokSpy).toHaveBeenCalledWith("grok");
+      expect(readByokSpy).toHaveBeenCalledWith(expect.anything(), "grok");
     } finally {
       await shutdown?.().catch(() => {
         /* best effort */
@@ -2892,26 +2724,9 @@ describe("bootstrapLocalRuntimeSession", () => {
     }
   });
 
-  it("does not read stored BYOK or vend managed keys when an environment API key is provided", async () => {
+  it("does not read stored BYOK when an environment API key is provided", async () => {
     const home = await mkdtemp(join(tmpdir(), "agenc-bootstrap-home-"));
     const workspace = await mkdtemp(join(tmpdir(), "agenc-bootstrap-ws-"));
-    const calls: string[] = [];
-    const authBackend: AuthBackend = {
-      login: () => ({ authenticated: true, provider: "local" }),
-      logout: () => ({ authenticated: false }),
-      whoami: () => ({ authenticated: true, provider: "local" }),
-      vendKey: (provider, sessionId) => {
-        calls.push(`vendKey:${provider}:${sessionId}`);
-        throw new Error("vendKey should not run");
-      },
-      inferAgencModel: () => {
-        throw new Error("inferAgencModel should not run");
-      },
-      getSubscriptionTier: ({ sessionId } = {}) => {
-        calls.push(`getSubscriptionTier:${sessionId ?? ""}`);
-        return "pro";
-      },
-    };
 
     const providerMod = await import("../llm/provider.js");
     const createProviderSpy = vi
@@ -2933,13 +2748,14 @@ describe("bootstrapLocalRuntimeSession", () => {
       );
     vi.spyOn(Session.prototype, "startMcpManager").mockResolvedValue(undefined);
     const readByokSpy = vi
-      .spyOn(LocalAuthBackend.prototype, "readByokKey")
-      .mockRejectedValue(new Error("stored BYOK must not be read"));
+      .spyOn(providerKeys, "readProviderKey")
+      .mockImplementation(() => {
+        throw new Error("stored BYOK must not be read");
+      });
 
     let shutdown: (() => Promise<void>) | null = null;
     try {
       const boot = await bootstrapLocalRuntimeSession({
-        authBackend,
         conversationId: "conv-explicit-byok",
         env: {
           ...process.env,
@@ -2959,7 +2775,6 @@ describe("bootstrapLocalRuntimeSession", () => {
           apiKey: "explicit-xai-key",
         }),
       );
-      expect(calls).toEqual(["getSubscriptionTier:conv-explicit-byok"]);
       expect(readByokSpy).not.toHaveBeenCalled();
     } finally {
       await shutdown?.().catch(() => {
@@ -2973,10 +2788,7 @@ describe("bootstrapLocalRuntimeSession", () => {
   it("uses locally saved BYOK keys without an injected auth backend", async () => {
     const home = await mkdtemp(join(tmpdir(), "agenc-bootstrap-home-"));
     const workspace = await mkdtemp(join(tmpdir(), "agenc-bootstrap-ws-"));
-    await new LocalAuthBackend({ agencHome: home }).saveByokKey({
-      provider: "grok",
-      apiKey: "saved-default-xai-key",
-    });
+    saveKey(home, "grok", "saved-default-xai-key");
 
     const providerMod = await import("../llm/provider.js");
     const createProviderSpy = vi
@@ -3033,10 +2845,7 @@ describe("bootstrapLocalRuntimeSession", () => {
   it("preserves saved Gemini BYOK provenance in the canonical plan", async () => {
     const home = await mkdtemp(join(tmpdir(), "agenc-bootstrap-home-"));
     const workspace = await mkdtemp(join(tmpdir(), "agenc-bootstrap-ws-"));
-    await new LocalAuthBackend({ agencHome: home }).saveByokKey({
-      provider: "gemini",
-      apiKey: "saved-gemini-key",
-    });
+    saveKey(home, "gemini", "saved-gemini-key");
     const providerMod = await import("../llm/provider.js");
     const createProviderSpy = vi
       .spyOn(providerMod, "createProvider")
@@ -3101,30 +2910,10 @@ describe("bootstrapLocalRuntimeSession", () => {
     }
   });
 
-  it("ignores duck-typed BYOK readers and uses canonical local secure storage", async () => {
+  it("reads saved BYOK from canonical local secure storage", async () => {
     const home = await mkdtemp(join(tmpdir(), "agenc-bootstrap-home-"));
     const workspace = await mkdtemp(join(tmpdir(), "agenc-bootstrap-ws-"));
-    await new LocalAuthBackend({ agencHome: home }).saveByokKey({
-      provider: "grok",
-      apiKey: "canonical-saved-xai-key",
-    });
-    const rogueReadByokKey = vi.fn(() => "rogue-injected-key");
-    const authBackend = {
-      login: () => ({ authenticated: true, provider: "local" as const }),
-      logout: () => ({ authenticated: false as const }),
-      whoami: () => ({ authenticated: true, provider: "local" as const }),
-      vendKey: () => {
-        throw new Error("vendKey should not run");
-      },
-      inferAgencModel: () => {
-        throw new Error("inferAgencModel should not run");
-      },
-      getSubscriptionTier: () => "pro" as const,
-      readByokKey: rogueReadByokKey,
-    } as AuthBackend & {
-      readByokKey(provider: string): string | undefined;
-    };
-
+    saveKey(home, "grok", "canonical-saved-xai-key");
     const providerMod = await import("../llm/provider.js");
     const createProviderSpy = vi
       .spyOn(providerMod, "createProvider")
@@ -3144,15 +2933,11 @@ describe("bootstrapLocalRuntimeSession", () => {
           }) as never,
       );
     vi.spyOn(Session.prototype, "startMcpManager").mockResolvedValue(undefined);
-    const canonicalReadSpy = vi.spyOn(
-      LocalAuthBackend.prototype,
-      "readByokKey",
-    );
+    const canonicalReadSpy = vi.spyOn(providerKeys, "readProviderKey");
 
     let shutdown: (() => Promise<void>) | null = null;
     try {
       const boot = await bootstrapLocalRuntimeSession({
-        authBackend,
         conversationId: "conv-canonical-local-byok",
         env: {
           AGENC_HOME: home,
@@ -3170,278 +2955,11 @@ describe("bootstrapLocalRuntimeSession", () => {
         expect.objectContaining({ apiKey: "canonical-saved-xai-key" }),
       );
       expect(canonicalReadSpy).toHaveBeenCalledTimes(1);
-      expect(canonicalReadSpy).toHaveBeenCalledWith("grok");
-      expect(rogueReadByokKey).not.toHaveBeenCalled();
+      expect(canonicalReadSpy).toHaveBeenCalledWith(expect.anything(), "grok");
     } finally {
       await shutdown?.().catch(() => {
         /* best effort */
       });
-      await rm(home, { recursive: true, force: true });
-      await rm(workspace, { recursive: true, force: true });
-    }
-  });
-
-  it("keeps the hosted model shortcut behind the AgenC provider boundary", async () => {
-    const home = await mkdtemp(join(tmpdir(), "agenc-bootstrap-home-"));
-    const workspace = await mkdtemp(join(tmpdir(), "agenc-bootstrap-ws-"));
-    const calls: string[] = [];
-    const authBackend: AuthBackend = {
-      login: () => ({ authenticated: true, provider: "local" }),
-      logout: () => ({ authenticated: false }),
-      whoami: () => ({ authenticated: true, provider: "local" }),
-      vendKey: (provider, sessionId) => {
-        calls.push(`vendKey:${provider}:${sessionId}`);
-        return {
-          kind: "api-key",
-          provider,
-          sessionId,
-          apiKey: "managed-key",
-        };
-      },
-      inferAgencModel: ({ provider, requestedModel, subscriptionTier } = {}) => {
-        calls.push(
-          `inferAgencModel:${provider ?? ""}:${requestedModel ?? ""}:${subscriptionTier ?? ""}`,
-        );
-        // The concrete route seeds capability metadata, while the live
-        // provider remains the single hosted routing boundary.
-        return {
-          provider: "openrouter",
-          model: "x-ai/grok-4.3",
-          subscriptionTier,
-        };
-      },
-      getSubscriptionTier: ({ sessionId } = {}) => {
-        calls.push(`getSubscriptionTier:${sessionId ?? ""}`);
-        return "team";
-      },
-    };
-
-    const providerMod = await import("../llm/provider.js");
-    const createProviderSpy = vi
-      .spyOn(providerMod, "createProvider")
-      .mockImplementation(
-        () =>
-          ({
-            name: "stub",
-            chat: async () => ({
-              content: "ok",
-              toolCalls: [],
-              usage: {
-                promptTokens: 1,
-                completionTokens: 1,
-                totalTokens: 2,
-              },
-            }),
-          }) as never,
-      );
-    vi.spyOn(Session.prototype, "startMcpManager").mockResolvedValue(undefined);
-    const readByokSpy = vi
-      .spyOn(LocalAuthBackend.prototype, "readByokKey")
-      .mockRejectedValue(
-        new Error("hosted AgenC must not probe local BYOK secure storage"),
-      );
-
-    let shutdown: (() => Promise<void>) | null = null;
-    try {
-      const boot = await bootstrapLocalRuntimeSession({
-        authBackend,
-        fetchImpl: offlineFetchFixture(),
-        conversationId: "conv-hosted",
-        argv: ["node", "agenc", "--model", "agenc"],
-        env: {
-          ...process.env,
-          AGENC_HOME: home,
-          AGENC_AUTH_MANAGED_KEYS_ENABLED: "true",
-          AGENC_WORKSPACE: workspace,
-          HOME: home,
-          GROK_API_KEY: "",
-          OPENROUTER_API_KEY: "",
-          XAI_API_KEY: "",
-        },
-      });
-      shutdown = boot.shutdown;
-
-      expect(boot.authSubscriptionTier).toBe("team");
-      expect(boot.resolvedProvider).toBe("agenc");
-      expect(boot.model).toBe("x-ai/grok-4.3");
-      expect(createProviderSpy).toHaveBeenCalledWith(
-        "agenc",
-        expect.objectContaining({
-          model: "agenc",
-          extra: expect.objectContaining({
-            authBackend,
-            sessionId: "conv-hosted",
-            subscriptionTier: "team",
-          }),
-        }),
-      );
-      expect(calls).toEqual([
-        "getSubscriptionTier:conv-hosted",
-        "inferAgencModel:agenc:agenc:team",
-      ]);
-      expect(readByokSpy).not.toHaveBeenCalled();
-    } finally {
-      await shutdown?.().catch(() => {
-        /* best effort */
-      });
-      await rm(home, { recursive: true, force: true });
-      await rm(workspace, { recursive: true, force: true });
-    }
-  });
-
-  it("constructs the hosted AgenC provider as the normal routing boundary", async () => {
-    const home = await mkdtemp(join(tmpdir(), "agenc-bootstrap-home-"));
-    const workspace = await mkdtemp(join(tmpdir(), "agenc-bootstrap-ws-"));
-    await writeFile(
-      join(home, "config.toml"),
-      [
-        "config_version = 2",
-        "",
-        "[providers.grok]",
-        'base_url = "http://127.0.0.1:8000/v1"',
-        "",
-      ].join("\n"),
-      "utf8",
-    );
-    const calls: string[] = [];
-    const authBackend: AuthBackend = {
-      login: () => ({ authenticated: true, provider: "local" }),
-      logout: () => ({ authenticated: false }),
-      whoami: () => ({ authenticated: true, provider: "local" }),
-      vendKey: (provider, sessionId) => {
-        calls.push(`vendKey:${provider}:${sessionId}`);
-        return {
-          kind: "api-key",
-          provider,
-          sessionId,
-          apiKey: "managed-key",
-        };
-      },
-      inferAgencModel: ({ provider, requestedModel, subscriptionTier } = {}) => {
-        calls.push(
-          `inferAgencModel:${provider ?? ""}:${requestedModel ?? ""}:${subscriptionTier ?? ""}`,
-        );
-        return {
-          provider: "grok",
-          model: "grok-4.3",
-          subscriptionTier,
-        };
-      },
-      getSubscriptionTier: ({ sessionId } = {}) => {
-        calls.push(`getSubscriptionTier:${sessionId ?? ""}`);
-        return "team";
-      },
-    };
-
-    const providerMod = await import("../llm/provider.js");
-    const createProviderSpy = vi
-      .spyOn(providerMod, "createProvider")
-      .mockImplementation(
-        () =>
-          ({
-            name: "stub",
-            chat: async () => ({
-              content: "ok",
-              toolCalls: [],
-              usage: {
-                promptTokens: 1,
-                completionTokens: 1,
-                totalTokens: 2,
-              },
-            }),
-          }) as never,
-      );
-    vi.spyOn(Session.prototype, "startMcpManager").mockResolvedValue(undefined);
-
-    let shutdown: (() => Promise<void>) | null = null;
-    try {
-      const boot = await bootstrapLocalRuntimeSession({
-        authBackend,
-        fetchImpl: offlineFetchFixture(),
-        conversationId: "conv-agenc-provider",
-        argv: ["node", "agenc", "--provider", "agenc"],
-        env: {
-          ...process.env,
-          AGENC_HOME: home,
-          AGENC_WORKSPACE: workspace,
-          HOME: home,
-          GROK_API_KEY: "",
-          XAI_API_KEY: "",
-        },
-      });
-      shutdown = boot.shutdown;
-
-      expect(boot.resolvedProvider).toBe("agenc");
-      expect(boot.config.model).toBeTruthy();
-      expect(boot.modelInfo.slug).toBeTruthy();
-      expect(boot.ctx.modelInfo.slug).toBeTruthy();
-      expect(boot.initialState.sessionConfiguration.provider).toEqual({
-        slug: "agenc",
-      });
-      expect(
-        boot.initialState.sessionConfiguration.collaborationMode.model,
-      ).toBeTruthy();
-      expect(createProviderSpy).toHaveBeenCalledWith(
-        "agenc",
-        expect.objectContaining({
-          model: "agenc",
-          extra: expect.objectContaining({
-            authBackend,
-            sessionId: "conv-agenc-provider",
-            subscriptionTier: "team",
-          }),
-        }),
-      );
-      expect(createProviderSpy.mock.calls[0]?.[1]).not.toHaveProperty(
-        "baseURL",
-      );
-      expect(calls).toEqual([
-        "getSubscriptionTier:conv-agenc-provider",
-        "inferAgencModel:agenc:agenc:team",
-      ]);
-    } finally {
-      await shutdown?.().catch(() => {
-        /* best effort */
-      });
-      await rm(home, { recursive: true, force: true });
-      await rm(workspace, { recursive: true, force: true });
-    }
-  });
-
-  it("rejects hosted AgenC model inference responses with empty models", async () => {
-    const home = await mkdtemp(join(tmpdir(), "agenc-bootstrap-home-"));
-    const workspace = await mkdtemp(join(tmpdir(), "agenc-bootstrap-ws-"));
-    const authBackend: AuthBackend = {
-      login: () => ({ authenticated: true, provider: "local" }),
-      logout: () => ({ authenticated: false }),
-      whoami: () => ({ authenticated: true, provider: "local" }),
-      vendKey: () => {
-        throw new Error("vendKey should not run");
-      },
-      inferAgencModel: () => ({
-        provider: "grok",
-        model: "   ",
-      }),
-      getSubscriptionTier: () => "team",
-    };
-
-    try {
-      await expect(
-        bootstrapLocalRuntimeSession({
-          authBackend,
-          conversationId: "conv-empty-model",
-          argv: ["node", "agenc", "--provider", "agenc"],
-          env: {
-            ...process.env,
-            AGENC_HOME: home,
-            AGENC_WORKSPACE: workspace,
-            HOME: home,
-            GROK_API_KEY: "",
-            XAI_API_KEY: "",
-          },
-        }),
-      ).rejects.toThrow(/empty model/);
-    } finally {
       await rm(home, { recursive: true, force: true });
       await rm(workspace, { recursive: true, force: true });
     }
@@ -3875,6 +3393,115 @@ required = true
       });
       await rm(home, { recursive: true, force: true });
       await rm(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it("hands the session the file-history sidecar, so a tool call captures a file's state before it runs (#3436)", async () => {
+    const home = await mkdtemp(join(tmpdir(), "agenc-bootstrap-home-"));
+    const workspace = await mkdtemp(join(tmpdir(), "agenc-bootstrap-ws-"));
+    await installBootstrapProviderStub();
+    vi.spyOn(Session.prototype, "startMcpManager").mockResolvedValue(undefined);
+
+    let shutdown: (() => Promise<void>) | null = null;
+    try {
+      const boot = await bootstrapLocalRuntimeSession({
+        apiKey: "test-key",
+        env: {
+          ...process.env,
+          AGENC_HOME: home,
+          AGENC_WORKSPACE: workspace,
+          HOME: home,
+        },
+      });
+      shutdown = boot.shutdown;
+      const sidecar = boot.sidecarManager.getSidecar("file-history");
+      expect(sidecar).toBeInstanceOf(FileHistorySidecar);
+      const edited = join(await realpath(workspace), "notes.txt");
+      await writeFile(edited, "before the tool\n");
+
+      // The path as a model writes it: relative to the workspace.
+      const capture = boot.session.captureFileStateBeforeToolCall("Write", {
+        file_path: "notes.txt",
+        content: "after the tool\n",
+      });
+
+      expect(capture).toBeInstanceOf(Promise);
+      await capture;
+      const state = (sidecar as FileHistorySidecar).getSnapshotState();
+      expect([...state.trackedFiles]).toEqual([edited]);
+      const origin = state.snapshots.at(-1)?.trackedFileBackups[edited];
+      expect(origin?.version).toBe(1);
+      await expect(readFile(origin!.backupFileName!, "utf8")).resolves.toBe(
+        "before the tool\n",
+      );
+      // A call with nothing to capture does not wait.
+      expect(
+        boot.session.captureFileStateBeforeToolCall("FileRead", {
+          file_path: "notes.txt",
+        }),
+      ).toBeUndefined();
+    } finally {
+      await shutdown?.().catch(() => {
+        /* best effort */
+      });
+      await rm(home, { recursive: true, force: true });
+      await rm(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it("tells the file-history sidecar the session's working directory, so a relative system.move path is recorded where the tool resolves it (#3437)", async () => {
+    const home = await mkdtemp(join(tmpdir(), "agenc-bootstrap-home-"));
+    const workspace = await mkdtemp(join(tmpdir(), "agenc-bootstrap-ws-"));
+    const worktree = await mkdtemp(join(tmpdir(), "agenc-bootstrap-wt-"));
+    await installBootstrapProviderStub();
+    vi.spyOn(Session.prototype, "startMcpManager").mockResolvedValue(undefined);
+
+    let shutdown: (() => Promise<void>) | null = null;
+    try {
+      const boot = await bootstrapLocalRuntimeSession({
+        apiKey: "test-key",
+        env: {
+          ...process.env,
+          AGENC_HOME: home,
+          AGENC_WORKSPACE: workspace,
+          HOME: home,
+        },
+      });
+      shutdown = boot.shutdown;
+      const sidecar = boot.sidecarManager.getSidecar("file-history") as FileHistorySidecar;
+      const inWorkspace = join(await realpath(workspace), "notes.txt");
+      const inWorktree = join(await realpath(worktree), "notes.txt");
+      await writeFile(inWorkspace, "in the workspace\n");
+      await writeFile(inWorktree, "in the worktree\n");
+
+      // Entering a worktree moves the session's working directory. The
+      // filesystem tools read a relative path against it from then on.
+      boot.session.setPendingWorktreeState({
+        handle: { path: await realpath(worktree) },
+        baseCommit: null,
+        originalCwd: await realpath(workspace),
+      } as Parameters<Session["setPendingWorktreeState"]>[0]);
+      await boot.session.captureFileStateBeforeToolCall("system.delete", {
+        path: "notes.txt",
+      });
+      expect([...sidecar.getSnapshotState().trackedFiles]).toEqual([inWorktree]);
+
+      // Leaving it moves the working directory back.
+      boot.session.setPendingWorktreeState(null);
+      await boot.session.captureFileStateBeforeToolCall("system.delete", {
+        path: "notes.txt",
+      });
+      expect([...sidecar.getSnapshotState().trackedFiles]).toEqual([
+        inWorktree,
+        inWorkspace,
+      ]);
+    } finally {
+      await shutdown?.().catch(() => {
+        /* best effort */
+      });
+      await rm(home, { recursive: true, force: true });
+      await rm(workspace, { recursive: true, force: true });
+      await rm(worktree, { recursive: true, force: true });
     }
   });
 
@@ -4997,6 +4624,101 @@ describe("bootstrap private endpoint metadata reuse", () => {
     } finally {
       await rm(home, { recursive: true, force: true });
       await Promise.all(projects.map((path) => rm(path, { recursive: true, force: true })));
+    }
+  });
+});
+
+
+describe("resumed prompt cache and costs", () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("retains attachment positions, producer state and function item ids after shutdown", async () => {
+    const { OpenAIProvider } = await import("../llm/providers/openai/adapter.js");
+    const { getAttachmentTrackingState } = await import("../session/attachment-state.js");
+    const { recordRetainedAttachments, projectRetainedAttachments } = await import("../session/attachment-retention.js");
+    const providerModule = await import("../llm/provider.js");
+    const bodies: Record<string, unknown>[] = [];
+    vi.spyOn(providerModule, "createProvider").mockImplementation(() => new OpenAIProvider({
+      apiKey: "test", model: "gpt-6.1-terra", useResponsesApi: true,
+      fetchImpl: async (_url, init) => {
+        bodies.push(JSON.parse(String(init?.body)));
+        return jsonResponse({ id: "resp_test", model: "gpt-6.1-terra", output: [
+          { type: "function_call", id: "fc_issued", call_id: "call_one", name: "FileRead", arguments: "{}" },
+        ], usage: { input_tokens: 100, output_tokens: 10, total_tokens: 110 } });
+      },
+    }));
+    vi.spyOn(Session.prototype, "startMcpManager").mockResolvedValue(undefined);
+    const home = await mkdtemp(join(tmpdir(), "resume-cache-home-"));
+    const workspace = await mkdtemp(join(tmpdir(), "resume-cache-ws-"));
+    const opts = { apiKey: "test", conversationId: "resume-cache", costSummaryOnExit: false, fetchImpl: offlineFetchFixture(),
+      env: { ...process.env, HOME: home, AGENC_HOME: home, AGENC_WORKSPACE: workspace,
+        AGENC_PROVIDER: "openai", AGENC_MODEL: "gpt-6.1-terra" } };
+    let boot: Awaited<ReturnType<typeof bootstrapLocalRuntimeSession>> | undefined;
+    try {
+      boot = await bootstrapLocalRuntimeSession({ ...opts, resumeConversation: false });
+      const history = [{ role: "user" as const, content: "Read the file" }];
+      const tracking = getAttachmentTrackingState(boot.session);
+      tracking.lastEmittedDate = "2026-10-28";
+      tracking.lastDeferredToolsSet = new Set(["FileRead"]);
+      tracking.lastAgentListingSet = new Map([["explore", "Explore"]]);
+      tracking.listedSkillNames.add("example");
+      tracking.instructionHead = { workspaceText: "frozen instructions", memoryText: "memory" };
+      recordRetainedAttachments(tracking.retainedAttachments, history, 0, "before", [{
+        role: "user", content: "<system-reminder>tools</system-reminder>",
+        runtimeOnly: { mergeBoundary: "user_context", permissionModeReminder: "auto" },
+      }]);
+      const response = await boot.session.provider.chat(history);
+      const messages = [...history, { role: "assistant" as const, content: "", toolCalls: response.toolCalls },
+        { role: "tool" as const, content: "contents", toolCallId: "call_one", toolName: "FileRead" }];
+      const { llmMessageToResponseItem } = await import("../session/message-history-conversion.js");
+      for (const message of history) boot.rolloutStore.appendRollout({ type: "response_item", payload: llmMessageToResponseItem(message) });
+      boot.session.emit({ id: "completed", msg: { type: "turn_complete", payload: { turnId: "completed" } } });
+      const before = projectRetainedAttachments(messages, tracking.retainedAttachments, "acceptEdits").messages;
+      await boot.shutdown(); boot = undefined;
+      boot = await bootstrapLocalRuntimeSession(opts);
+      const restored = getAttachmentTrackingState(boot.session);
+      expect(projectRetainedAttachments(messages, restored.retainedAttachments, "acceptEdits").messages).toEqual(before);
+      expect(restored.lastEmittedDate).toBe("2026-10-28");
+      expect(restored.lastDeferredToolsSet).toEqual(new Set(["FileRead"]));
+      expect(restored.lastAgentListingSet).toEqual(new Map([["explore", "Explore"]]));
+      expect(restored.listedSkillNames).toEqual(new Set(["example"]));
+      expect(restored.instructionHead).toEqual(tracking.instructionHead);
+      await boot.session.provider.chat(messages);
+      expect((bodies.at(-1)?.input as { type?: string; id?: string }[]).find(item => item.type === "function_call")?.id).toBe("fc_issued");
+    } finally {
+      await boot?.shutdown();
+      await rm(home, { recursive: true, force: true });
+      await rm(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it("accumulates priced usage across three CLI bootstrap lifetimes", async () => {
+    await installBootstrapProviderStub();
+    vi.spyOn(Session.prototype, "startMcpManager").mockResolvedValue(undefined);
+    const home = await mkdtemp(join(tmpdir(), "resume-cost-home-"));
+    const workspace = await mkdtemp(join(tmpdir(), "resume-cost-ws-"));
+    const opts = { apiKey: "test", conversationId: "resume-cost", costSummaryOnExit: false,
+      env: { ...process.env, HOME: home, AGENC_HOME: home, AGENC_WORKSPACE: workspace } };
+    let boot: Awaited<ReturnType<typeof bootstrapLocalRuntimeSession>> | undefined;
+    try {
+      let previous = 0;
+      for (let turn = 1; turn <= 3; turn++) {
+        boot = await bootstrapLocalRuntimeSession({ ...opts, resumeConversation: turn > 1 });
+        const cost = boot.session.services.costSidecar!;
+        expect(cost.getTotalCostUsd()).toBeCloseTo(previous, 10);
+        boot.session.emit({ id: `usage-${turn}`, msg: { type: "token_count", payload: {
+          model: "gpt-6.1-terra", provider: "openai", promptTokens: 1000, completionTokens: 100,
+          totalTokens: 1100, cachedInputTokens: 200,
+        } } });
+        expect(cost.getSessionTotals().inputTokens).toBe(1000 * turn);
+        expect(cost.getTotalCostUsd()).toBeGreaterThan(previous);
+        previous = cost.getTotalCostUsd();
+        await boot.shutdown(); boot = undefined;
+      }
+    } finally {
+      await boot?.shutdown();
+      await rm(home, { recursive: true, force: true });
+      await rm(workspace, { recursive: true, force: true });
     }
   });
 });
