@@ -56,6 +56,7 @@ import type {
 } from "../tui/keybindings/types.js";
 import { isDynamicSessionCredentialEnvironmentKey } from "../session/environment.js";
 import { mcpServerNameValidationIssue } from "../mcp-client/server-name.js";
+import { mcpServerOriginValidationIssue } from "../mcp-server/origin.js";
 
 // ─────────────────────────────────────────────────────────────────────
 // Core enums / unions
@@ -162,6 +163,10 @@ export interface ShellEnvironmentPolicy {
 export interface ToolsConfig {
   /** Live WebSearch adapter selection; WEB_SEARCH_PROVIDER wins. Keys stay in env. */
   readonly web_search_provider?: string;
+  /** Explicit standalone fetch selection, independent of the reasoning provider. */
+  readonly web_fetch_provider?: "auto" | "local" | "deepseek";
+  /** Enables approval-gated FileRead extract_text requests. Default: local. */
+  readonly file_read_provider?: "local" | "deepseek";
   /**
    * Search backend URL after session-native search. With an explicitly named
    * provider, overrides its endpoint. `AGENC_WEB_SEARCH_ENDPOINT` env wins.
@@ -404,6 +409,12 @@ export interface McpServerModeConfig {
   readonly host?: string;
   /** Absolute workspace exposed by daemon-autostarted read-only MCP tools. */
   readonly workspace?: string;
+  /**
+   * Exact origins the SSE transport admits when a request carries an Origin
+   * header. Empty by default: only clients that send no Origin header are
+   * admitted, and every request still needs the bearer token.
+   */
+  readonly allowed_origins?: readonly string[];
 }
 
 export interface McpConfig {
@@ -593,7 +604,16 @@ export interface TuiConfig {
   readonly prStatusFooterEnabled?: boolean;
   readonly gitStatusEnabled?: boolean;
   readonly keybindings?: readonly TuiKeybindingConfig[];
+  /**
+   * Numbers under each finished turn. "brief" (default): the duration and,
+   * when there were several, the model calls. "full": also the input, cached
+   * share and output, plus a live calls and input line while a turn runs.
+   */
+  readonly turnStats?: TuiTurnStatsSetting;
 }
+
+export const TUI_TURN_STATS_SETTINGS = ["brief", "full"] as const;
+export type TuiTurnStatsSetting = (typeof TUI_TURN_STATS_SETTINGS)[number];
 
 export interface IdeConnectorConfig {
   readonly autoInstallExtension?: boolean;
@@ -675,6 +695,22 @@ export interface ProviderConfig {
    * this field (see docs/reference/providers.md).
    */
   readonly zero_data_retention?: boolean;
+  /**
+   * How streamed Responses calls travel. Accepted only under
+   * `providers.openai`: `http` (SSE) or `websocket`, one socket per session
+   * that sends only the new input items when the request continues the
+   * previous response and falls back to HTTP on any connect or protocol
+   * failure. Unset, Light sessions use `websocket` and everything else
+   * `http` (see docs/reference/providers.md).
+   */
+  readonly transport?: "http" | "websocket";
+  /**
+   * How apply_patch is declared on the Responses API. Accepted only under
+   * `providers.openai`: `freeform` sends OpenAI's custom tool form (plain
+   * patch text under a Lark grammar) to GPT-5 and later; `function`, the
+   * default, keeps the JSON function tool (see docs/reference/config.md).
+   */
+  readonly tool_format?: "function" | "freeform";
   readonly context_window_tokens?: number;
   readonly max_output_tokens?: number;
   /**
@@ -696,6 +732,8 @@ export interface ProviderConfig {
    * llm/providers/deepseek/web-fetch.ts). Rejected on every other table.
    */
   readonly web_fetch?: boolean;
+  /** DeepSeek Flash App server tools. Off by default; also requires session web mode on. */
+  readonly app_tools?: boolean;
   /** Grok-only native capabilities. Rejected on every other provider table. */
   readonly x_search?: boolean;
   readonly code_execution?: boolean;
@@ -764,12 +802,6 @@ export type GrokCapabilityConfig = Pick<
   | "collections"
   | "remote_mcp"
 >;
-
-export type AuthBackendConfigKind = "local" | "remote";
-
-export interface AuthConfig {
-  readonly backend?: AuthBackendConfigKind;
-}
 
 export interface LspServerConfigInput {
   readonly command: string;
@@ -891,6 +923,27 @@ export interface BudgetConfig {
 // Canonical AgenCConfig
 // ─────────────────────────────────────────────────────────────────────
 
+/** Independent parts of the native DeepSeek lean Light request. */
+export interface LightRequestOptions {
+  readonly short_system_prompt?: boolean;
+  readonly environment_in_system?: boolean;
+  readonly reminders?: boolean;
+  readonly compact_tool_results?: boolean;
+  readonly tool_result_markers?: boolean;
+  readonly core_tools_only?: boolean;
+  readonly tool_search?: boolean;
+  readonly process_tools?: boolean;
+  readonly compact_tool_definitions?: boolean;
+  readonly low_effort?: boolean;
+  /** Built-in system text under short_system_prompt: the short text or the minimal one. */
+  readonly system_text?: "short" | "minimal";
+  /**
+   * How the model edits files. tools: Write and apply_patch. shell: no Write and no apply_patch;
+   * files are written with exec_command. check: Write and apply_patch take a required check command.
+   */
+  readonly edit_mode?: "tools" | "shell" | "check";
+}
+
 export interface AgenCConfig {
   // ── Runtime fields ─────────────────────────────────────────────────
   readonly configVersion?: number;
@@ -910,7 +963,6 @@ export interface AgenCConfig {
   readonly personality?: Personality;
   readonly agent_max_threads?: number;
   readonly agent_max_depth?: number;
-  readonly auth?: AuthConfig;
   readonly profiles?: Readonly<Record<string, ProfileOverride>>;
   readonly providers?: Readonly<Record<string, ProviderConfig>>;
   readonly project_root_markers?: readonly string[];
@@ -923,8 +975,6 @@ export interface AgenCConfig {
   readonly mcp_servers?: Readonly<Record<string, McpServerConfig>>;
   readonly xaa_idp?: XaaIdpConfig;
   readonly daemon?: DaemonConfig;
-  /** Owner-only phone/browser relay capability. No environment or project authority. */
-  readonly remote_control?: { readonly enabled?: boolean };
   readonly gateway?: GatewayConfig;
   readonly protocol?: ProtocolConfig;
   readonly lsp_servers?: Readonly<Record<string, LspServerConfigInput>>;
@@ -1010,6 +1060,9 @@ export interface AgenCConfig {
    * keep the mode they started with.
    */
   readonly light_mode?: boolean;
+  /** Native DeepSeek Light request presentation. Defaults to full. */
+  readonly light_request?: "full" | "lean";
+  readonly light_request_options?: LightRequestOptions;
   /**
    * Load rarely needed built-in tools through system.searchTools instead of
    * sending them with every request. Unset: on for standard sessions, off for
@@ -1104,7 +1157,6 @@ export const KNOWN_CONFIG_KEYS: readonly string[] = Object.freeze([
   "personality",
   "agent_max_threads",
   "agent_max_depth",
-  "auth",
   "profiles",
   "providers",
   "project_root_markers",
@@ -1117,7 +1169,6 @@ export const KNOWN_CONFIG_KEYS: readonly string[] = Object.freeze([
   "mcp_servers",
   "xaa_idp",
   "daemon",
-  "remote_control",
   "gateway",
   "protocol",
   "lsp_servers",
@@ -1183,6 +1234,8 @@ export const KNOWN_CONFIG_KEYS: readonly string[] = Object.freeze([
   "agents",
   "stream_degenerate_guard",
   "light_mode",
+  "light_request",
+  "light_request_options",
   "defer_rare_tools",
   "web_search",
   "lean_system_prompt",
@@ -1236,9 +1289,6 @@ export function defaultConfig(): AgenCConfig {
     reasoning_cap_policy: "off" as const,
     approvals_reviewer: "user" as ApprovalsReviewer,
     agent_max_depth: 1,
-    auth: Object.freeze({
-      backend: "remote",
-    }) as AuthConfig,
     plugins: Object.freeze({
       enabled: false,
       allowlist: Object.freeze([]) as readonly string[],
@@ -1249,7 +1299,6 @@ export function defaultConfig(): AgenCConfig {
         transport: "stdio",
       }) as McpServerModeConfig,
     }) as McpConfig,
-    remote_control: Object.freeze({ enabled: false }),
     daemon: Object.freeze({
       autostart: true,
     }) as DaemonConfig,
@@ -1294,15 +1343,18 @@ export function defaultConfig(): AgenCConfig {
     // `autoUpdates` is intentionally not defaulted. An absent operator setting
     // means enabled; every consumer reads the effective ConfigStore snapshot.
     tui: Object.freeze({
-      // Owner choice for 0.19: olive, cream and wine. "dark" stays the
-      // classic black and purple theme for anyone who picks it.
-      theme: "olive",
+      // "auto" follows the terminal: the owner's olive, cream and wine on a
+      // dark terminal, light on a light one (a fixed olive default drew cream
+      // text on white terminals). "dark" stays the classic black and purple
+      // theme for anyone who picks it.
+      theme: "auto",
       showTurnDuration: true,
       terminalProgressBarEnabled: true,
       copyOnSelect: true,
       flickerFreeMode: true,
       prStatusFooterEnabled: true,
       gitStatusEnabled: true,
+      turnStats: "brief",
     }) as TuiConfig,
     ideConnector: Object.freeze({
       autoInstallExtension: true,
@@ -1457,12 +1509,6 @@ class InvalidNamedConfigError extends Error {
     super(`Invalid ${path}: ${detail}`);
     this.name = errorName;
     this.field = field;
-  }
-}
-
-export class InvalidAuthConfigError extends InvalidNamedConfigError {
-  constructor(field: string, detail: string) {
-    super("auth", "InvalidAuthConfigError", field, detail);
   }
 }
 
@@ -1666,33 +1712,6 @@ function optionalHttpStatusArray(
   return Object.freeze(out);
 }
 
-const AUTH_KEYS: ReadonlySet<string> = new Set(["backend", "managedKeys", "managed_keys"]);
-
-export function validateAuthConfig(raw: unknown): AuthConfig | undefined {
-  if (raw === undefined) return undefined;
-  const record = requirePlainObject(
-    raw,
-    "",
-    (field, detail) => new InvalidAuthConfigError(field, detail),
-  );
-  rejectUnknownFields(
-    record,
-    AUTH_KEYS,
-    (field, detail) => new InvalidAuthConfigError(field, detail),
-  );
-  const out: { -readonly [K in keyof AuthConfig]: AuthConfig[K] } = {};
-  if (record.backend !== undefined) {
-    if (record.backend !== "local" && record.backend !== "remote") {
-      throw new InvalidAuthConfigError(
-        "backend",
-        'expected "local" or "remote"',
-      );
-    }
-    out.backend = record.backend;
-  }
-  return Object.freeze(out as AuthConfig);
-}
-
 const PROVIDER_KEYS: ReadonlySet<string> = new Set([
   "base_url",
   "default_model",
@@ -1703,6 +1722,7 @@ const PROVIDER_KEYS: ReadonlySet<string> = new Set([
   "fallback",
   "web_search",
   "web_fetch",
+  "app_tools",
   "x_search",
   "code_execution",
   "enable_image_search",
@@ -1712,6 +1732,8 @@ const PROVIDER_KEYS: ReadonlySet<string> = new Set([
   "remote_mcp",
   "incremental_continuation",
   "zero_data_retention",
+  "transport",
+  "tool_format",
   "auth",
 ]);
 
@@ -2148,6 +2170,16 @@ function validateSingleProviderConfig(
     }
     out.web_fetch = webFetch;
   }
+  const appTools = optionalBoolean(
+    record.app_tools, fieldPath(providerId, "app_tools"),
+    (field, detail) => new InvalidProviderConfigError(field, detail),
+  );
+  if (appTools !== undefined) {
+    if (providerId !== "deepseek") throw new InvalidProviderConfigError(
+      fieldPath(providerId, "app_tools"), "app_tools is allowed only under providers.deepseek",
+    );
+    out.app_tools = appTools;
+  }
   const zeroDataRetention = optionalBoolean(
     record.zero_data_retention,
     fieldPath(providerId, "zero_data_retention"),
@@ -2161,6 +2193,32 @@ function validateSingleProviderConfig(
       );
     }
     out.zero_data_retention = zeroDataRetention;
+  }
+  if (record.transport !== undefined) {
+    const field = fieldPath(providerId, "transport");
+    if (providerId !== "openai") {
+      throw new InvalidProviderConfigError(
+        field,
+        "transport applies only under providers.openai, whose Responses API has a WebSocket mode",
+      );
+    }
+    if (record.transport !== "http" && record.transport !== "websocket") {
+      throw new InvalidProviderConfigError(field, "must be http or websocket");
+    }
+    out.transport = record.transport;
+  }
+  if (record.tool_format !== undefined) {
+    const field = fieldPath(providerId, "tool_format");
+    if (providerId !== "openai") {
+      throw new InvalidProviderConfigError(
+        field,
+        "tool_format applies only under providers.openai, whose Responses API has custom (freeform) tools",
+      );
+    }
+    if (record.tool_format !== "function" && record.tool_format !== "freeform") {
+      throw new InvalidProviderConfigError(field, "must be function or freeform");
+    }
+    out.tool_format = record.tool_format;
   }
   if (record.auth !== undefined) {
     const field = fieldPath(providerId, "auth");
@@ -2897,6 +2955,7 @@ const MCP_SERVER_MODE_KEYS: ReadonlySet<string> = new Set([
   "port",
   "host",
   "workspace",
+  "allowed_origins",
 ]);
 
 export function validateMcpServerModeConfig(
@@ -2964,6 +3023,23 @@ export function validateMcpServerModeConfig(
       );
     }
     out.workspace = workspace;
+  }
+  const allowedOrigins = optionalStringArray(
+    record.allowed_origins,
+    "allowed_origins",
+    (field, detail) => new InvalidMcpServerModeConfigError(field, detail),
+  );
+  if (allowedOrigins !== undefined) {
+    for (const origin of allowedOrigins) {
+      const issue = mcpServerOriginValidationIssue(origin);
+      if (issue !== undefined) {
+        throw new InvalidMcpServerModeConfigError(
+          "allowed_origins",
+          `origin ${JSON.stringify(origin)} ${issue}`,
+        );
+      }
+    }
+    out.allowed_origins = allowedOrigins;
   }
   return Object.freeze(out as McpServerModeConfig);
 }
@@ -3784,10 +3860,6 @@ export function validateAgenCConfigBlocks(config: AgenCConfig): AgenCConfig {
   }
   validateOperatorPreferences(config);
 
-  if (config.auth !== undefined) {
-    out.auth = validateAuthConfig(config.auth);
-    changed = true;
-  }
   if (config.permissions !== undefined) {
     out.permissions = validatePermissionsConfig(config.permissions);
     changed = true;
@@ -4007,9 +4079,16 @@ export function validateTuiConfig(raw: unknown): TuiConfig | undefined {
       "prStatusFooterEnabled",
       "gitStatusEnabled",
       "keybindings",
+      "turnStats",
     ]),
     (field, detail) => new InvalidTuiConfigError(field, detail),
   );
+  if (raw.turnStats !== undefined && !TUI_TURN_STATS_SETTINGS.includes(raw.turnStats as TuiTurnStatsSetting)) {
+    throw new InvalidTuiConfigError(
+      "turnStats",
+      `expected one of ${TUI_TURN_STATS_SETTINGS.join(", ")}`,
+    );
+  }
 
   const out: { -readonly [K in keyof TuiConfig]: TuiConfig[K] } = {};
   if (raw.theme !== undefined) {
@@ -4038,6 +4117,7 @@ export function validateTuiConfig(raw: unknown): TuiConfig | undefined {
   }
   const keybindings = validateTuiKeybindings(raw.keybindings);
   if (keybindings !== undefined) out.keybindings = keybindings;
+  if (raw.turnStats !== undefined) out.turnStats = raw.turnStats as TuiTurnStatsSetting;
   return Object.freeze(out as TuiConfig);
 }
 

@@ -1,3 +1,5 @@
+import { leanForegroundLimit, LEAN_PROCESS_REFUSAL } from "../../session/light-request/processes.js";
+import { resolveLightRequest } from "../../session/light-request/settings.js";
 import { sessionDurableMemoryDirectoriesOf } from "../../services/extractMemories/memory-paths.js";
 import { canonicalAuthorityPath, protectDesktopAuthority } from "../../sandbox/desktop-authority-protection.js";
 import { observationCapableShell } from "../side-effect-free-shell.js";
@@ -16,7 +18,9 @@ import {
   shellWorkspaceMutationPermission,
 } from "./shell-mutation-permission.js";
 import { preflightSelfTermination, preflightShellWorkspaceWritePolicy } from "./shell-preflight.js";
+import { foldDefaultSandboxPermission } from "./sandbox-permission-values.js";
 import { recordSessionRead, resolveSessionId } from "./filesystem.js";
+import { rememberShellSession, trackOwnShellChanges, type ShellCommandScope } from "./own-shell-changes.js";
 import { isCompletePrintedOutput, rememberPrintedOutput, stableWorkspaceText } from "./printed-read-proof.js";
 import type { BashToolConfig } from "./types.js";
 import { UnifiedExecError, UnifiedExecUnavailableError } from "../../unified-exec/types.js";
@@ -27,6 +31,7 @@ import {
 } from "./exec-unavailable.js";
 import { execCommandRunsConcurrently } from "../read-only-shell-concurrency.js";
 import type {
+  BusyWaitWake,
   ExecCommandToolOutput,
   UnifiedExecProcessManagerLike,
   UnifiedExecRuntimeSandbox,
@@ -64,7 +69,9 @@ import {
 import { buildRecoverableToolFailureMetadata } from "../result-metadata.js";
 import { nonEmptyString as asString } from "../../utils/stringUtils.js";
 import { createToolEffectDispositionEvidence } from "../effect-boundary.js";
-import { readToolRuntimeContext } from "../runtimes/context.js";
+import { readInvokingSession, readToolRuntimeContext } from "../runtimes/context.js";
+import { deepSeekSubshellBackgroundGuardEnabled } from "./subshell-background-mode.js";
+import { busyWaitWakeFor } from "./exec-wait-wake.js";
 import { localServerGuidance } from "./local-server-guidance.js";
 import { execProcessNamespaceNotice } from "./exec-process-namespace.js";
 import { execNetworkFailureNotice } from "./exec-network-failure.js";
@@ -95,6 +102,8 @@ import {
 
 export interface ExecCommandToolConfig extends BashToolConfig {
   readonly lightMode?: boolean;
+  /** Provider-scoped opt-in for smaller model-facing footers; structured results stay intact. */
+  readonly compactResults?: () => boolean;
   readonly allowedPaths?: readonly string[];
   readonly unifiedExecManager?: UnifiedExecProcessManagerLike;
   /** Advertise the continuation tool before a yielded handle reaches the model. */
@@ -118,6 +127,15 @@ export interface ExecCommandToolConfig extends BashToolConfig {
    * session.
    */
   readonly hardTimeout?: () => boolean;
+  /** Lean without process tools must not yield a session the model cannot poll. */
+  readonly foregroundOnly?: () => boolean;
+  /**
+   * Whether a Light command still using CPU at the end of its yield keeps
+   * the call waiting (`AGENC_EXEC_WAIT_WHILE_BUSY`, tools/system/exec-wait-mode.ts).
+   */
+  readonly waitWhileBusy?: () => boolean;
+  /** Opt-in DeepSeek guard for a literal subshell whose background job would be lost. */
+  readonly subshellBackgroundGuard?: () => boolean;
 }
 
 /**
@@ -151,6 +169,39 @@ const PLAIN_INTERACTIVE_SHELL_RE =
 export const LIGHT_DEFAULT_EXEC_YIELD_TIME_MS = 30_000;
 
 /**
+ * What ends this call's busy wait early, with the command still running: a
+ * prompt queued for its session, which the turn delivers after the tool
+ * phase, or the start of its run's deadline reserve
+ * (tools/system/exec-wait-wake.ts). Nothing without an invoking session.
+ */
+export function busyWaitWakeArg(
+  args: Readonly<Record<string, unknown>>,
+): { readonly busyWaitWake?: () => BusyWaitWake } {
+  const wake = busyWaitWakeFor(readInvokingSession(args));
+  return wake === undefined ? {} : { busyWaitWake: wake };
+}
+
+/**
+ * Whether a Light command still using CPU when its yield passes keeps this
+ * call waiting until it exits or stops using CPU, bounded (process manager
+ * `waitWhileBusy`), instead of returning a session_id the model polls with
+ * another model call. Only a foreground, non-tty command whose yield is the
+ * default or longer: `background: true`, tty, detach and a shorter explicit
+ * yield ask for control back early. Off with `AGENC_EXEC_WAIT_WHILE_BUSY=0`
+ * and in Standard sessions.
+ */
+function waitsWhileBusy(
+  config: ExecCommandToolConfig | undefined,
+  args: Readonly<Record<string, unknown>>,
+  launch: { readonly background: boolean; readonly tty: boolean | undefined },
+): boolean {
+  if (config?.lightMode !== true || config.waitWhileBusy?.() !== true) return false;
+  if (launch.background || launch.tty === true || args.detach === true) return false;
+  const requestedYield = asNumber(args.yield_time_ms);
+  return requestedYield === undefined || requestedYield >= LIGHT_DEFAULT_EXEC_YIELD_TIME_MS;
+}
+
+/**
  * How long `background: true` waits before returning the session: long
  * enough that a command which fails at once (not found, bad flag) reports its
  * error, short enough that the call returns while the job starts.
@@ -166,13 +217,21 @@ export const BACKGROUND_START_YIELD_TIME_MS = 1_000;
 function unwaitedBackgroundJobFailure(
   args: Readonly<Record<string, unknown>>,
   defaultShell: string,
+  config?: ExecCommandToolConfig,
 ): ToolPreflightFailure | null {
   if (args.detach === true || args.tty === true) return null;
   const cmd = asString(args.cmd);
   if (cmd === undefined) return null;
   const shell = asString(args.shell)?.trim() || defaultShell;
   if (!isPosixShell(shell)) return null;
-  const job = findUnwaitedBackgroundJob(cmd);
+  const invokingSession = readInvokingSession(args);
+  const includeSubshell = invokingSession === undefined
+    ? config?.subshellBackgroundGuard?.() === true
+    : deepSeekSubshellBackgroundGuardEnabled(
+        invokingSession.services?.provider?.name,
+        invokingSession.services?.providerEnvironment ?? {},
+      );
+  const job = findUnwaitedBackgroundJob(cmd, { includeSubshell });
   return job === undefined ? null : { code: "background-job", message: unwaitedBackgroundJobMessage(job) };
 }
 
@@ -1080,7 +1139,7 @@ export function createExecCommandTool(config?: ExecCommandToolConfig): Tool {
     },
     preflight(args) {
       const failure = validateExecCommandInput(args, config) ??
-        unwaitedBackgroundJobFailure(args, defaultShell);
+        unwaitedBackgroundJobFailure(args, defaultShell, config);
       if (failure !== null) return failure;
       const cmd = asString(args.cmd)!;
       if (args.tty === true && isPlainInteractiveShellCommand(cmd)) return null;
@@ -1092,6 +1151,10 @@ export function createExecCommandTool(config?: ExecCommandToolConfig): Tool {
         ...shellWorkspaceMutationPermission(args),
       });
     },
+    // A sandbox_permissions value that can only mean the default sandbox
+    // ("use_default", "none", "", null) runs as "default"; nothing is ever
+    // read as an escalation.
+    reshapeModelArgs: foldDefaultSandboxPermission,
     inputSchema: {
       type: "object",
       properties: {
@@ -1160,7 +1223,7 @@ export function createExecCommandTool(config?: ExecCommandToolConfig): Tool {
     async execute(rawArgs: Record<string, unknown>): Promise<ToolResult> {
       const args = rawArgs as Record<string, unknown> & ToolExecutionInjectedArgs;
       const failure = validateExecCommandInput(args, config) ??
-        unwaitedBackgroundJobFailure(args, defaultShell) ?? preflightSelfTermination(args);
+        unwaitedBackgroundJobFailure(args, defaultShell, config) ?? preflightSelfTermination(args);
       if (failure !== null) {
         return {
           content: safeStringify({ error: failure.message }),
@@ -1183,10 +1246,21 @@ export function createExecCommandTool(config?: ExecCommandToolConfig): Tool {
         requestedWorkdir !== undefined && requestedWorkdir.trim().length > 0
           ? resolve(config?.cwd ?? process.cwd(), requestedWorkdir)
           : undefined;
-      const timeoutMs = asNumber(args.timeoutMs);
+      // A delegated child runs its parent's tool object. The runtime's
+      // invoking session owns the request profile, not that tool's closure.
+      const invokingSession = readInvokingSession(args);
+      const foregroundOnly = invokingSession === undefined
+        ? config?.foregroundOnly?.() === true
+        : resolveLightRequest(invokingSession, invokingSession.services.provider?.name)?.process_tools === false;
+      const timeoutMs = foregroundOnly ? leanForegroundLimit(asNumber(args.timeoutMs)) : asNumber(args.timeoutMs);
       const tty = asBoolean(args.tty);
       const detach = asBoolean(args.detach) === true;
       const background = asBoolean(args.background) === true;
+      if (foregroundOnly && (background || detach || tty === true)) {
+        return { content: LEAN_PROCESS_REFUSAL, isError: true,
+          effectDisposition: confirmedNoEffectDisposition("tool:system.exec-command:foreground-only", LEAN_PROCESS_REFUSAL),
+        };
+      }
       // A read-only child launches in the cwd its trusted inspection resolved
       // against the child session, not the registry's workspace. Check, gate
       // and record that same directory.
@@ -1290,7 +1364,7 @@ export function createExecCommandTool(config?: ExecCommandToolConfig): Tool {
           ...(ownerBinding !== undefined ? { ownerBinding } : {}),
           cmd,
           callId: asString(args.__callId),
-          ...(asNumber(args.yield_time_ms) !== undefined
+          ...(foregroundOnly ? { yield_time_ms: 30_000 } : asNumber(args.yield_time_ms) !== undefined
             ? { yield_time_ms: asNumber(args.yield_time_ms) }
             : background
               ? { yield_time_ms: BACKGROUND_START_YIELD_TIME_MS }
@@ -1307,9 +1381,16 @@ export function createExecCommandTool(config?: ExecCommandToolConfig): Tool {
             ? { observer: config.execObserver }
             : {}),
         };
-        const output = detach
-          ? await manager.startDetachedProcess!({ ...commonRequest, ...shellRequest })
-          : await manager.execCommand({
+        // A read-only inspection or read-only shell runs in a sandbox without write
+        // access, which the scope carries like any other sandbox.
+        const shellScope: ShellCommandScope = {
+          command: cmd,
+          cwd: effectiveWorkdir ?? config?.cwd ?? process.cwd(),
+          runtimeSandbox,
+        };
+        const output = await trackOwnShellChanges(args, shellScope, () => detach
+          ? manager.startDetachedProcess!({ ...commonRequest, ...shellRequest })
+          : manager.execCommand({
               ...commonRequest,
               ...(inspection !== undefined
                 ? { directInvocation: inspection, workdir: inspection.cwd }
@@ -1317,15 +1398,21 @@ export function createExecCommandTool(config?: ExecCommandToolConfig): Tool {
                   ? { readOnlyShell, workdir: readOnlyShell.cwd }
                   : { ...shellRequest, ...(tty !== undefined ? { tty } : {}) }),
               ...(timeoutMs !== undefined
-                ? { timeoutMs, onTimeout: config?.hardTimeout?.() === true ? "kill" as const : "background" as const }
+                ? { timeoutMs, onTimeout: foregroundOnly || config?.hardTimeout?.() === true ? "kill" as const : "background" as const }
                 : {}),
               ...(background ? { startInBackground: true } : {}),
+              ...(waitsWhileBusy(config, args, { background, tty })
+                ? { waitWhileBusy: true, ...busyWaitWakeArg(args) }
+                : {}),
               ...(args.__onProgress !== undefined
                 ? { __onProgress: args.__onProgress }
                 : {}),
               ...(runtimeSandbox !== undefined ? { runtimeSandbox } : {}),
               ...(ownerId !== undefined ? { ownerId } : {}),
-            });
+            }));
+        if (output.exitCode === null) {
+          rememberShellSession(args, output.session_id ?? output.process_id, shellScope);
+        }
         // Commands were paused after an unproven cleanup and this call found
         // that cleanup proven: say so once, with the output.
         const admissionResumed = manager.takeAdmissionResumedNotice?.();
@@ -1379,7 +1466,7 @@ export function createExecCommandTool(config?: ExecCommandToolConfig): Tool {
         const noteSessionId = resolveSessionId(args as Record<string, unknown>);
         const serverChecksDescribed = config?.serverChecksDescribed?.() === true;
         const execContent = residualNoteOncePerSession(
-          formatUnifiedExecToolContent(output, config?.lightMode === true),
+          formatUnifiedExecToolContent(output, config?.lightMode === true, config?.compactResults?.() === true),
           noteSessionId,
           serverChecksDescribed,
         );

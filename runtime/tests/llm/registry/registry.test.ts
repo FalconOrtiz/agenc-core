@@ -36,6 +36,8 @@ const EXTENDED_REASONING_MODEL_IDS = Object.freeze([
   "gpt-5.6-terra",
   "gpt-5.6-luna",
   "gpt-6-astra",
+  "gpt-6.2-astra",
+  "gpt-6.2-sol",
   "gpt-6.1-sol",
   "gpt-6.1-terra",
   "gpt-6-sol",
@@ -73,11 +75,8 @@ describe("LLM registry", () => {
       },
     });
 
-    expect(resolveBuiltInProviderInfo("agenc")).toMatchObject({
-      id: "agenc",
-      name: "AgenC",
-      onboarding: { access: "retired" },
-    });
+    // The AgenC account provider is retired with the account sign-in.
+    expect(resolveBuiltInProviderInfo("agenc")).toBeUndefined();
     expect(resolveBuiltInProviderInfo("anthropic")).toMatchObject({
       baseURL: "https://api.anthropic.com/v1",
     });

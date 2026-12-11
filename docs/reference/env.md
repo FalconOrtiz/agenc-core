@@ -28,6 +28,7 @@ Boolean-like values that go through `applyEnvOverrides` treat
 | `AGENC_MODEL` | Session model (`grok-4.6` when unset and config is fresh) |
 | `AGENC_PROVIDER` | Canonical provider slug. Retired selector spellings are rejected; use `grok` and `openai-compatible` directly |
 | `AGENC_EFFORT_LEVEL` | Reasoning effort captured into canonical session config: `minimal`, `low`, `medium`, `high`, `xhigh`, or `none`; other values are rejected |
+| `AGENC_LIGHT_REQUEST` | Native DeepSeek Light request: `full` (default) or `lean`. Overrides `light_request` in the session config. Lean uses shorter prose, system-side environment facts, compact results, shell edits, read and process tools, and low effort when none was chosen. Set `light_request_options.edit_mode = "tools"` to restore Write and apply_patch. Applies to interactive and headless Light; other providers and standard sessions are unchanged. See [config.md](config.md) for component switches and capability differences. |
 | `AGENC_PROFILE` | Named config profile (`--profile`) |
 | `AGENC_AUTONOMOUS` | Truthy enables autonomous tick mode |
 | `AGENC_MAX_OUTPUT_TOKENS` | Positive integer output-token budget. Max-output-tokens escalation runs only with no explicit budget (`max_output_tokens`, `AGENC_MAX_OUTPUT_TOKENS` or `providers.<provider>.max_output_tokens`). It does not change the 3-retry continuation limit or the 64_000 escalate target. See [daemon.md](daemon.md#max-output-tokens-recovery) |
@@ -75,7 +76,7 @@ Credential values are not written into the canonical config snapshot.
 | GitHub | `GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_BASE_URL` |
 | Ollama | `OLLAMA_BASE_URL` (session wire and `/api/show` metadata probe); `OLLAMA_API_KEY` for Ollama Cloud models |
 | Amazon Bedrock | access (required): `AWS_BEDROCK_ACCESS_KEY_ID`, then `AWS_ACCESS_KEY_ID`; secret (required): `AWS_BEDROCK_SECRET_ACCESS_KEY`, then `AWS_SECRET_ACCESS_KEY`; session token (optional): `AWS_BEDROCK_SESSION_TOKEN`, then `AWS_SESSION_TOKEN`; endpoint: `AWS_BEDROCK_BASE_URL`; region: `AWS_BEDROCK_REGION`, then `AWS_REGION`, then `AWS_DEFAULT_REGION` |
-| AgenC managed auth | `AGENC_API_KEY`, `AGENC_ACCOUNT_ID`, `AGENC_BASE_URL`; descriptor variants `AGENC_API_KEY_FILE_DESCRIPTOR`, `AGENC_OAUTH_TOKEN_FILE_DESCRIPTOR`; OAuth/session vars are cataloged below. `AGENC_API_KEY` authenticates managed AgenC APIs and is not a provider BYOK key alias |
+| AgenC managed auth | `AGENC_API_KEY`, `AGENC_ACCOUNT_ID`; descriptor variants `AGENC_API_KEY_FILE_DESCRIPTOR`, `AGENC_OAUTH_TOKEN_FILE_DESCRIPTOR`; OAuth/session vars are cataloged below. `AGENC_API_KEY` authenticates managed AgenC APIs and is not a provider BYOK key alias |
 
 Aliases in a row are evaluated from left to right after trimming empty values.
 They do not cross provider boundaries unless the row explicitly lists the
@@ -128,12 +129,13 @@ OAuth sign-in. Neither explicit selection silently obtains managed credentials.
 These values are captured with the session environment and do not delete saved
 credentials or change another session's selection.
 
-`AGENC_DEEPSEEK_REASONING_ONLY_REPLAY` (boolean-like, off by default)
+`AGENC_DEEPSEEK_REASONING_ONLY_REPLAY` (boolean-like, on by default)
 preserves matching native DeepSeek reasoning-only assistant messages when
-tools are available and thinking is enabled. This includes output-cap
-reasoning after thinking-off recovery. It increases replay input, is included in token
+tools are available. This includes output-cap reasoning during and after
+thinking-off recovery. It increases replay input, is included in token
 admission, and can change model strategy or reach a task budget sooner.
-See [Direct DeepSeek](../providers/deepseek-direct.md) for the experiment.
+Set it to `0` to disable retention for diagnostics.
+See [Direct DeepSeek](../providers/deepseek-direct.md) for the replay contract.
 
 `AGENC_WEB_SEARCH` accepts `auto` or `on` and overrides the saved top-level
 `web_search` setting controlled by the Web search row in `/model` and
@@ -143,6 +145,15 @@ DeepSeek Search for DeepSeek sessions, including proxy routes. An explicit
 `AGENC_DEEPSEEK_WEB_SEARCH` value still takes priority. In measured DeepSeek
 requests, On adds about 279 input tokens per request in Light and 263 in
 standard mode; other providers can tokenize the tools differently.
+
+`AGENC_DEEPSEEK_APP_TOOLS` overrides `[providers.deepseek] app_tools` for
+native DeepSeek Flash sessions. `on`, `true`, or `1` enables the opt-in;
+`off`, `false`, or `0` disables it. Unset or any other value uses the saved
+setting, which defaults off. App tools also require Web search On and both
+web tools to be available without explicit ask/deny or domain web rules.
+Full and lean requests then use DeepSeek's server-side search and URL reading
+while retaining local coding functions. See
+[Direct DeepSeek](../providers/deepseek-direct.md#app-server-web-tools).
 
 `AGENC_DEEPSEEK_WEB_SEARCH` (boolean-like) chooses whether the WebSearch tool
 of a `deepseek` session searches through DeepSeek's Search API. `1` turns it on
@@ -165,6 +176,46 @@ host; set `0` when those controls must apply to page fetches. Only public DNS
 names that pass the local fetcher's own checks are sent. Each successful fetch
 costs $0.00075 ($0.75 per 1,000). See
 [Direct DeepSeek](../providers/deepseek-direct.md#web-fetch).
+
+`AGENC_OPENAI_TOOL_FORMAT` (`function` or `freeform`) overrides
+`[providers.openai] tool_format` for a session. `freeform` makes the `openai` provider declare
+`apply_patch` to GPT-5 and later models as an OpenAI custom (freeform) tool
+on the Responses API: the model writes the patch as plain text under a Lark
+grammar instead of a JSON string argument. The tool, its validation and its
+results are unchanged. Unset or `function` keeps the JSON function tool; any
+other value is ignored, and no other provider reads it.
+
+`AGENC_OPENAI_LIGHT_OUTPUT` (comma-separated names) selects the output savers
+of Light sessions on the `openai` provider, on the platform API and with
+ChatGPT sign-in. `exec-args` is on by default: `exec_command` is shown to the
+model with `cmd` and `timeoutMs` only, so the model stops writing the
+workspace path and `background: false` on every call; the command runs in the
+workspace root and the other fields still work. `no-summary` is opt-in: no
+reasoning summary is requested unless one is configured. Names add to the
+default, so `no-summary` gives both. Two further names are opt-in:
+`exec-timeout` hides `timeoutMs` from the lean `exec_command` declaration
+(it stays accepted and loads with the full schema); `exec-results` removes
+timing/token telemetry and one added blank line from Light `exec_command`
+and `write_stdin` text results. Command output, status, session handles,
+truncation indicators, warnings and data boundaries stay intact, as does
+structured telemetry. `all` gives every saver, including these experiments. `off` turns
+the default off: `AGENC_OPENAI_LIGHT_OUTPUT=off` sends the 0.19.35 requests,
+and `off,no-summary` gives `no-summary` alone. Unknown names are ignored, and
+other modes and other providers never read the variable. See
+[providers.md](providers.md#shorter-exec_command-arguments-in-light-sessions).
+
+`AGENC_OPENAI_TRANSPORT` (`http` or `websocket`) overrides
+`[providers.openai] transport` for a session: `websocket` sends streamed
+Responses calls of the `openai` provider over one WebSocket per session and
+`http` keeps Server-Sent Events. Unset, Light sessions use the WebSocket and
+all other calls HTTP, so `http` is the opt-out. Any other value is ignored. See
+[providers.md](providers.md#responses-over-websocket).
+
+`AGENC_OPENAI_PRINT_PRECONNECT` set to `1` starts the OpenAI Responses socket as soon as
+the print-mode provider is constructed, overlapping model metadata and session
+setup. Unset or any other value preserves the existing session-ready pre-connect.
+The HTTP transport opt-out and all transport fallbacks still apply. No other
+provider uses this switch. Failed or cancelled startup closes the early socket.
 
 `AGENC_OPENAI_REASONING_REPLAY` (boolean-like, on by default) controls whether
 the `openai` provider keeps encrypted reasoning from Responses reasoning calls
@@ -253,15 +304,16 @@ TLS trust configuration is captured with the session environment as well:
 and Python Requests helpers. These variables change certificate trust only;
 they do not select a provider or endpoint.
 
-Auth backend:
+Retired AgenC account (see [the retired sign-in](../agenc-account-model-access.md)):
 
 | Var | Effect |
 | --- | --- |
-| `AGENC_AUTH_BACKEND` | `local` or `remote` |
+| `AGENC_AUTH_BACKEND` | Retired and ignored. Older clients still send it in their environment snapshot. |
 | `AGENC_AUTH_MANAGED_KEYS_ENABLED` | Retired and ignored. AgenC accounts do not provide models. |
-| `AGENC_REMOTE_AUTH_TOKEN` | Explicit process/session remote bearer. Overrides a stored native secure storage bearer and is never persisted to `auth.json` |
+| `AGENC_BASE_URL` | Retired and ignored with the AgenC account provider. Older clients still send it. |
+| `AGENC_REMOTE_AUTH_TOKEN` | Retired and ignored. Child processes still do not receive it. |
 
-Persisted local-login tokens, saved BYOK keys, remote bearers, and remote
+Saved BYOK keys and remote
 subprocess credentials live only in the home-scoped native OS credential
 secure storage. Descriptor variables are transient ingress; after a successful read,
 child-process continuity uses the native secure storage rather than a token file.
@@ -310,7 +362,7 @@ still works. `amazon-bedrock` uses AWS SigV4 aliases and does not read
 | Symptom | Cause |
 | --- | --- |
 | Grok or openai-compatible reports missing credentials while `ANTHROPIC_API_KEY` is set | That variable is Anthropic-only. Use `XAI_API_KEY` / `GROK_API_KEY`, or `OPENAI_COMPATIBLE_API_KEY` |
-| TUI shows the login footer when Grok was intended | The active session is on a first-party provider | Run `/provider` and select `grok`, then use `/grok-login` or a Grok BYOK key if credentials are missing. `/login` is the AgenC account, not xAI |
+| TUI shows the login footer when Grok was intended | The active session is on a first-party provider | Run `/provider` and select `grok`, then use `/grok-login` or a Grok BYOK key if credentials are missing |
 | `ANTHROPIC_UNIX_SOCKET` is set but grok ignores the ssh proxy | The proxy path is Anthropic-only; provider identity is decided first |
 
 ## Daemon
@@ -329,7 +381,6 @@ still works. `amazon-bedrock` uses AWS SigV4 aliases and does not read
 | `AGENC_DAEMON_WEBSOCKET_PORT` | Port (default 7766) |
 | `AGENC_DAEMON_WEBSOCKET_PATH` | Path (default `/`) |
 | `AGENC_DAEMON_WEBSOCKET_ALLOW_NONLOOPBACK` | `1` allows a non-loopback bind |
-| `AGENC_DAEMON_URL` | Explicit remote daemon endpoint |
 
 Autostart retry cap, hard-kill connectability readiness, hydrating
 `daemon start`, and the TUI 10 s lost-turn probe:
@@ -374,7 +425,7 @@ These have their own pages. Short map:
 | `NO_COLOR` | A nonempty value disables TUI colors and text styling, including terminal-specific color-depth overrides |
 
 
-## Gateway and remote
+## Gateway
 
 Channel tokens live in env, not in TOML:
 
@@ -385,9 +436,9 @@ Channel tokens live in env, not in TOML:
 | `AGENC_SLACK_BOT_TOKEN`, `AGENC_SLACK_APP_TOKEN` | One-shot Slack credentials; onboarding persists them only in the home-bound native secure storage |
 | `AGENC_WEBCHAT_TOKEN` | One-shot WebChat bearer override; generated persistent tokens live only in the native secure storage |
 | `AGENC_HOOKS_TOKEN` | One-shot gateway hooks bearer override. Persistent generated tokens live only in the native secure storage. |
-| `AGENC_REMOTE_FULL_CONTROL` | Per-run phone full-control consent, only after the owner sets `[remote_control] enabled = true` in home/managed config. Ignored with a warning while disabled; never enables the capability. |
+| `AGENC_MCP_SERVER_TOKEN` | Bearer token of the inbound MCP SSE server (`agenc mcp serve --transport sse` and daemon `[mcp.server]` autostart). At least 16 characters; a shorter value is ignored. Without it one generated token per AgenC home lives only in the native secure storage, and a host with neither does not start the SSE server. [mcp.md](mcp.md#sse-bearer-token-and-origins) |
 
-[gateway.md](../gateway.md), [remote-control.md](../remote-control.md).
+[gateway.md](../gateway.md).
 
 ## Feature switches operators actually set
 
@@ -402,7 +453,7 @@ Defaults are "feature on unless the disable var is set" unless noted.
 | `AGENC_COMPLETION_CONTRACT_COHERENT` | Set to `1` so a session that receives the completion contract leaves out three default lines that contradict it: "Try the simplest approach first without going in circles. Do not overdo it.", "or re-verify things you already checked", and the advice to escalate with the ask-user-question tool. A measurement switch; sessions without the contract are unchanged |
 | `AGENC_LEAN_SYSTEM_PROMPT` | Selects the lean static head of the system prompt: the same product knowledge and safety rules as plain descriptions, about half as long. OpenAI and Grok sessions get it by default; `1` selects it for every provider and `0` keeps the standard head everywhere, overriding config.toml `lean_system_prompt`. The headless completion contract and the auto memory section are the same in both heads |
 | `AGENC_LIGHT_TASK_LIMITS` | Light mode only. `1` adds the scope and short-report limits to Light's finishing guidance (do what was asked and no more, read the check output, report the outcome in one or two sentences); `0` keeps the shorter guidance. Unset: on for DeepSeek models (DeepSeek's own API, or a DeepSeek model id on OpenRouter, Ollama Cloud or Venice) and for QwenCloud Qwen3.8 Max and Flash (Pay-As-You-Go or Token Plan, where the limits keep the rule to compute numeric answers with a command), off for other models. Unattended Light sessions (`agenc -p` and other non-interactive runs) always get these limits and an acceptance review; there `1` only drops the rule to compute numeric answers with a command. |
-| `AGENC_CONTEXT_IMAGE_BUDGET_BYTES` | Bytes of inline images (base64 data URLs from screenshots, image reads, pasted images) kept in the request. Default 6 MiB. Keeps a contiguous suffix of the newest inline images. When the images exceed the budget, the oldest are replaced on the wire by placeholders in one batch, down to half the budget (warning `context_images_omitted`); the newest image stays when it fits the budget by itself. Later images fill the budget again before the next batch, so the images kept, and the provider's cached prefix, change once per batch instead of with every new image. An image that exceeds the limit by itself is replaced together with every older image, and its placeholder requests resizing or a smaller capture. The durable history keeps every image. `0` disables the bound. The compaction shrink measurement applies the same budget to the before and after histories it compares, so a screenshot-heavy history can still compact; a disabled or cap-sized value measures with the 6 MiB default |
+| `AGENC_CONTEXT_IMAGE_BUDGET_BYTES` | Bytes of inline images (base64 data URLs from screenshots, image reads, pasted images) kept in the request. Native `deepseek` defaults to 24 MiB (25165824 bytes); every other provider defaults to 6 MiB (6291456 bytes), including DeepSeek models routed through `openai-compatible` or `openrouter`. A valid value overrides either default; unset or malformed values use the selected provider's default. Images are normalized once at ingestion. Images are admitted in order and stay unchanged while they fit. When a new image does not fit, the oldest images are replaced on the wire by placeholders in one batch (warning `context_images_omitted`), and the new image is sent. Later images fill the budget again before the next batch, so the images kept, and the provider's cached prefix, change once per batch instead of with every new image. On providers whose cached prompt depends on unchanged earlier content (`deepseek`, `openai`, `openai-compatible`, `openrouter`, `anthropic`, `gemini`, `grok`), batches aim to retain one tenth of the budget. The current turn's images (those sent with the request that started the turn and those of the latest tool results) are left out last and stay while they fit the budget together; other providers batch down to half the budget and keep a contiguous suffix of the newest images, and the newest image stays when it fits the budget by itself. An image that exceeds the limit by itself is replaced together with every older image outside the current turn, and its placeholder requests resizing or a smaller capture. Image pressure alone does not trigger compaction. The durable history keeps every image. `0` disables image eviction, but accounting byte limits still apply. Native DeepSeek accounting allows up to 24 MiB of inline images separately from its 16 MiB text, tools and metadata limit. Other providers retain the 16 MiB aggregate accounting limit. The compaction shrink measurement applies the same budget and policy to the before and after histories it compares, so a screenshot-heavy history can still compact; a disabled value or one above the measurement cap uses 6 MiB for measurement. That cap is 24 MiB for native DeepSeek and 8 MiB for other providers |
 | `AGENC_SPARSE_LINE_NUMBERS` | Set to `1` so FileRead numbers only the first line of a read, every tenth line and the last line instead of every line (about 15% fewer FileRead tokens). The FileRead and Edit descriptions say which lines carry a number. Off by default; captured with the session environment when the session's tools are built |
 | `AGENC_DISABLE_COMPACT` | Make `autoCompactIfNeeded` return without compacting. This does not disable `/compact` or the mid-turn outer gate. A resulting `compact_failed` stop emits canonical `turn_failed` and makes daemon-backed `--print` / `--no-tui` exit 1 once the print-mode continuation retry (`AGENC_ONE_SHOT_COMPACT_RETRIES`) is exhausted. Keep-alive sessions stay promptable, but the compatibility `runAgent` path with `keepAlive: false` fails. See [daemon.md](daemon.md#compact-skip-stays-per-turn) |
 | `AGENC_ONE_SHOT_COMPACT_RETRIES` | How many times `agenc -p` (and headless `-c` / `--resume`) re-enters the session with a runtime-authored continuation turn after a `compact_failed` stop. Default `1`; `0` disables; values above `3` are clamped. The continuation turn's pre-sampling compaction runs the degraded ladder (`compaction.emergency_mode` in [config.md](config.md)). The exit code is the last turn's outcome: a run that still ends in `compact_failed` exits 1, and text mode prints an `agenc: compaction failed mid-turn … (retry N/M)` notice to stderr. Structured output carries `compactFailedRetries` on the result record |
@@ -413,6 +464,7 @@ Defaults are "feature on unless the disable var is set" unless noted.
 | `AGENC_LSP_EDIT_FEEDBACK_MS` | How long Edit, MultiEdit and Write wait for the language server's diagnostics on the edited file before returning (default `1500`, max `30000`; `0` disables the same-turn feedback, diagnostics then arrive as the next turn's attachment) |
 | `AGENC_DISABLE_CRON` | Disable CronCreate/List/Delete and the in-session scheduler. Delivery-routed jobs still need `agenc gateway run`; their webhook destinations are public-only and address-pinned ([autonomy.md](autonomy.md#webhook-destinations-pinned-fail-closed)) |
 | `AGENC_DISABLE_BACKGROUND_TASKS` | Block background tasks |
+| `AGENC_EDIT_THEN_RUN` | Light sessions only. `1` adds an optional `check` shell command to apply_patch, Write, Edit and MultiEdit. It runs after a successful edit through the normal exec_command permissions, approvals, sandbox, timeout and output limits. `0` or unset: off, preserving the existing schemas. Captured with the session environment. |
 | `AGENC_CODE_MODE` | `1`/`true`/`on` plus resolvable `quickjs-emscripten` registers LIVE `exec`/`wait` |
 | `AGENC_SHELL` | Absolute executable path whose filename is `bash` or `zsh`; an unsupported or non-executable explicit path fails instead of falling back |
 | `AGENC_SHELL_PREFIX` | Wrap bash/hook command argv (POSIX) |
@@ -422,13 +474,18 @@ Defaults are "feature on unless the disable var is set" unless noted.
 | `AGENC_ALLOW_UNTRUSTED_HOOKS` | Permit command hook effects in an untrusted workspace; captured once at runtime ingress; see below |
 | `AGENC_ENABLE_TASKS` | TUI task-board pool only. LIVE Task* tools are always registered and deferred |
 | `AGENC_DEFER_RARE_TOOLS` | On by default in standard sessions: built-in tools most sessions never call load through tool search instead of being sent with every request. They are the delegation tools (`select:spawn_agent` loads spawn_agent with wait_agent, send_message, assign_task, close_agent and list_agents), TodoWrite, Orient, web_fetch, WebSearch, report_agent_job_result (a CSV job loads it for its workers), ImagineImage, ImagineVideo, XSearch, LSP, NotebookRead, the three Ledger tools, VerifyPlanExecution and SendUserMessage; write_stdin, kill_process and list_processes load by themselves when exec_command leaves a session running. The tool search description names them so the model knows they exist, and a loaded tool joins the end of the tool list so the cached prompt prefix before it stays valid. `0` advertises every tool again. Light sessions keep their own initial tool set and defer only the rare tools, and only with `1`. A policy without system.searchTools advertises them all. Overrides config.toml `defer_rare_tools`. Captured with the session environment, so a client sets it per session |
+| `AGENC_READ_RANGE_NOTE` | Boolean-like, default on. Partial text and rendered notebook reads append their line range and total. Text reads over the byte or token cap return a window of complete lines when one fits. Off preserves legacy result bytes and cap errors. Malformed values use on |
+| `AGENC_READ_DEDUP` | Boolean-like, default off. In each model request, repeat text reads with the same file identity, timestamps, range and snapshot bytes use a one-line reference to an intact earlier read in that request. Full history is retained; shortened or missing results and compaction boundaries prevent reuse. Malformed values use off |
+| `AGENC_EXEC_OUTPUT_KEEP` | `headtail` (default) preserves legacy command results. `log` saves full streamed exec output in the session temp root before live-buffer truncation, keeps failure lines and final summaries, collapses exact repeats and carriage-return progress, and names the full log when output is reduced. Successful commands use at most 2,000 tokens; failures retain the requested budget up to 25,000. Unset or malformed values use `headtail` |
+| `AGENC_DEEPSEEK_SUBSHELL_BACKGROUND_GUARD` | Opt-in (`1`) for DeepSeek only. Refuse a simple unwaited background job inside one literal subshell before it starts, when no subsequent work needs it. This prevents command cleanup from discarding the job. The result directs the model to `background: true`; sandbox, detached-process, tool-schema and other provider behavior stay unchanged. Off by default; captured per session |
 | `AGENC_EXEC_HARD_TIMEOUT` | `1` restores exec_command's hard timeout: a command that reaches its `timeoutMs` is stopped and the result says `timed_out=true`, as before 0.19.26, and the exec_command schema describes timeoutMs as a hard timeout. Unset or `0`: the command keeps running as a tracked session. Overrides config.toml `exec_hard_timeout`. Captured with the session environment, so a client sets it per session |
+| `AGENC_EXEC_WAIT_WHILE_BUSY` | On by default in Light sessions: an `exec_command` whose yield passes (the default 30 s or longer; not `background`, `tty` or `detach`), or an empty `write_stdin` poll whose yield passes (no yield or at least 30 s, of a session not started with `background`), keeps waiting while the command's processes still use at least a quarter of a CPU core, until it exits, goes idle, its `timeoutMs` passes or 240 s after the call started, so the model gets the result without polling it. `0` returns every wait to its yield. Standard sessions never wait past the yield. Captured with the session environment, so a client sets it per session |
 | `AGENC_USE_NATIVE_FILE_SEARCH` | Native fuzzy file index path |
 | `AGENC_DISABLE_LANDLOCK_FALLBACK` | Do not use the Landlock helper when bubblewrap cannot run |
 | `AGENC_LINUX_SANDBOX_EXE` | Override the Linux sandbox helper path |
 | `AGENC_DISABLE_EXTRACT_MEMORIES` | Skip turn-end memory extraction |
+| `AGENC_SQLITE_BACKEND` | SQLite engine for the state, logs, memory and file-index databases. `node` uses Node's built-in `node:sqlite`; `native` uses the better-sqlite3 addon. Unset: `node` on Windows, where Smart App Control refuses the unsigned addon, and `native` elsewhere, falling back to `node` when the addon cannot load. Both read and write the same database files |
 | `AGENC_SKILL_CANDIDATES` | `0` stops the memory-extraction child from proposing draft skills under `$AGENC_HOME/skill-candidates/`. Drafts are never active until `agenc skills candidates accept <name>`; see [skills-plugins.md](skills-plugins.md#skill-candidates) |
-| `AGENC_POLICY_LIMITS_URL` | Override hosted policy-limits URL (default `https://id.agenc.ag/v1/policy-limits`) |
 | `AGENC_TOOL_TIMINGS_FILE` | Diagnostics only. Path of a JSONL file that receives one record per completed tool call: per-stage milliseconds (permission and policy, hooks, admission, sandbox and broker, execution, result sealing, persistence, UI fan-out) and whether the call took the read-only path. Records hold the call id and tool name, never arguments, paths, output or credentials. Unset (the default) records nothing |
 
 Every CLI runtime ingress captures `AGENC_ALLOW_UNTRUSTED_HOOKS` once as
@@ -455,7 +512,7 @@ The sections above explain the common operator controls. The index below makes t
 
 ### AGENC_B*
 
-`AGENC_BACKEND_URL`, `AGENC_BASE_REF`, `AGENC_BASH_MAINTAIN_PROJECT_WORKING_DIR`, `AGENC_BASH_SANDBOX_SHOW_INDICATOR`, `AGENC_BLOCKING_LIMIT_OVERRIDE`, `AGENC_BRIEF`, `AGENC_BUBBLEWRAP`, `AGENC_BUILD_COMMIT`, `AGENC_BUILD_ID`.
+`AGENC_BASE_REF`, `AGENC_BASH_MAINTAIN_PROJECT_WORKING_DIR`, `AGENC_BASH_SANDBOX_SHOW_INDICATOR`, `AGENC_BLOCKING_LIMIT_OVERRIDE`, `AGENC_BRIEF`, `AGENC_BUBBLEWRAP`, `AGENC_BUILD_COMMIT`, `AGENC_BUILD_ID`.
 
 ### AGENC_C*
 
@@ -476,7 +533,7 @@ autostart. Ordinary startup leaves it unset.
 
 ### AGENC_E*
 
-`AGENC_EMIT_TOOL_USE_SUMMARIES`, `AGENC_ENABLE_EXTENDED_KEYS`, `AGENC_ENABLE_SESSION_MEMORY_COMPACT`, `AGENC_ENABLE_TOKEN_USAGE_ATTACHMENT`, `AGENC_ENABLE_XAA`, `AGENC_ENTRYPOINT`, `AGENC_ENVIRONMENT_KIND`, `AGENC_EXEC_HARD_TIMEOUT`, `AGENC_EXPERIMENTAL_AGENT_TEAMS`.
+`AGENC_EDIT_THEN_RUN`, `AGENC_EMIT_TOOL_USE_SUMMARIES`, `AGENC_ENABLE_EXTENDED_KEYS`, `AGENC_ENABLE_SESSION_MEMORY_COMPACT`, `AGENC_ENABLE_TOKEN_USAGE_ATTACHMENT`, `AGENC_ENABLE_XAA`, `AGENC_ENTRYPOINT`, `AGENC_ENVIRONMENT_KIND`, `AGENC_EXEC_HARD_TIMEOUT`, `AGENC_EXEC_OUTPUT_KEEP`, `AGENC_EXEC_WAIT_WHILE_BUSY`, `AGENC_EXPERIMENTAL_AGENT_TEAMS`.
 
 ### AGENC_F*
 
@@ -500,7 +557,7 @@ autostart. Ordinary startup leaves it unset.
 
 ### AGENC_L*
 
-`AGENC_LEAN_SYSTEM_PROMPT`, `AGENC_LINUX_SANDBOX_ACTIVE`, `AGENC_LOCAL_OAUTH_API_BASE`, `AGENC_LOCAL_OAUTH_APPS_BASE`, `AGENC_LOCAL_OAUTH_CONSOLE_BASE`, `AGENC_LOGIN_NO_TUI`.
+`AGENC_LEAN_SYSTEM_PROMPT`, `AGENC_LINUX_SANDBOX_ACTIVE`, `AGENC_LOCAL_OAUTH_API_BASE`, `AGENC_LOCAL_OAUTH_APPS_BASE`, `AGENC_LOCAL_OAUTH_CONSOLE_BASE`.
 
 ### AGENC_M*
 
@@ -508,19 +565,19 @@ autostart. Ordinary startup leaves it unset.
 
 ### AGENC_O*
 
-`AGENC_OAUTH_CLIENT_ID`, `AGENC_OAUTH_DEV_ENDPOINTS` (test-only switch that points the local OAuth flows at the development endpoints), `AGENC_OAUTH_TOKEN`, `AGENC_ONBOARDING`, `AGENC_ONE_SHOT_COMPACT_RETRIES`, `AGENC_OPENAI_CONTEXT_WINDOWS`, `AGENC_OPENAI_FALLBACK_CONTEXT_WINDOW`, `AGENC_OPENAI_MAX_OUTPUT_TOKENS`, `AGENC_OPENAI_REASONING_REPLAY`, `AGENC_ORGANIZATION_UUID`, `AGENC_OVERRIDE_DATE`.
+`AGENC_OAUTH_CLIENT_ID`, `AGENC_OAUTH_DEV_ENDPOINTS` (test-only switch that points the local OAuth flows at the development endpoints), `AGENC_OAUTH_TOKEN`, `AGENC_ONBOARDING`, `AGENC_ONE_SHOT_COMPACT_RETRIES`, `AGENC_OPENAI_CONTEXT_WINDOWS`, `AGENC_OPENAI_FALLBACK_CONTEXT_WINDOW`, `AGENC_OPENAI_LIGHT_OUTPUT`, `AGENC_OPENAI_MAX_OUTPUT_TOKENS`, `AGENC_OPENAI_REASONING_REPLAY`, `AGENC_OPENAI_TOOL_FORMAT`, `AGENC_OPENAI_TRANSPORT`, `AGENC_ORGANIZATION_UUID`, `AGENC_OVERRIDE_DATE`.
 
 ### AGENC_P*
 
-`AGENC_PERMISSION_TIMEOUT_MS`, `AGENC_PLAN_MODE_INTERVIEW_PHASE`, `AGENC_PLAN_MODE_REQUIRED`, `AGENC_PLAN_V2_AGENT_COUNT`, `AGENC_PLAN_V2_EXPLORE_AGENT_COUNT`, `AGENC_PLUGIN_DATA`, `AGENC_PLUGIN_GIT_TIMEOUT_MS`, `AGENC_PLUGIN_MCP_SERVER`, `AGENC_PLUGIN_NAME`, `AGENC_PLUGIN_ROOT`, `AGENC_PLUGIN_SANDBOX`, `AGENC_POST_FOR_SESSION_INGRESS`, `AGENC_POST_FOR_SESSION_INGRESS_V2`, `AGENC_PROJECT_DIR`, `AGENC_PROVIDER_MANAGED_BY_HOST`, `AGENC_PROXY_READY`, `AGENC_PROXY_RESOLVES_HOSTS`, `AGENC_PWSH_PARSE_TIMEOUT_MS`.
+`AGENC_PERMISSION_TIMEOUT_MS`, `AGENC_PLAN_ACCOUNTING`, `AGENC_PLAN_MODE_INTERVIEW_PHASE`, `AGENC_PLAN_MODE_REQUIRED`, `AGENC_PLAN_V2_AGENT_COUNT`, `AGENC_PLAN_V2_EXPLORE_AGENT_COUNT`, `AGENC_PLUGIN_DATA`, `AGENC_PLUGIN_GIT_TIMEOUT_MS`, `AGENC_PLUGIN_MCP_SERVER`, `AGENC_PLUGIN_NAME`, `AGENC_PLUGIN_ROOT`, `AGENC_PLUGIN_SANDBOX`, `AGENC_POST_FOR_SESSION_INGRESS`, `AGENC_POST_FOR_SESSION_INGRESS_V2`, `AGENC_PRINT_STALL_RECOVERY`, `AGENC_PROJECT_DIR`, `AGENC_PROVIDER_MANAGED_BY_HOST`, `AGENC_PROXY_READY`, `AGENC_PROXY_RESOLVES_HOSTS`, `AGENC_PWSH_PARSE_TIMEOUT_MS`.
 
 ### AGENC_R*
 
-`AGENC_REMOTE`, `AGENC_REMOTE_AUTH_LOGIN_POLL_URL`, `AGENC_REMOTE_AUTH_LOGIN_START_URL`, `AGENC_REMOTE_AUTH_ME_URL`, `AGENC_REMOTE_AUTH_TIER_URL`, `AGENC_REMOTE_AUTH_TOKEN`, `AGENC_REMOTE_DEBUG`, `AGENC_REMOTE_FULL_CONTROL`, `AGENC_REMOTE_MEMORY_DIR`, `AGENC_REMOTE_SESSION_ID`, `AGENC_ROLLOUT_TRACE_ROOT`.
+`AGENC_READ_DEDUP`, `AGENC_READ_RANGE_NOTE`, `AGENC_REMOTE`, `AGENC_REMOTE_MEMORY_DIR`, `AGENC_REMOTE_SESSION_ID`, `AGENC_ROLLOUT_TRACE_ROOT`.
 
 ### AGENC_S*
 
-`AGENC_SANDBOX_DEVICE_BINDS`, `AGENC_SAVE_HOOK_ADDITIONAL_CONTEXT`, `AGENC_SESSIONEND_HOOKS_TIMEOUT_MS`, `AGENC_SESSION_ACCESS_TOKEN`, `AGENC_SESSION_KIND`, `AGENC_SESSION_LOG`, `AGENC_SESSION_NAME`, `AGENC_SHARED_PREFIX_TAIL`, `AGENC_SKILL_CANDIDATES`, `AGENC_SKIP_PROMPT_HISTORY`, `AGENC_SLACK_GROUP_ADDRESSING`, `AGENC_SLOW_OPERATION_THRESHOLD_MS`, `AGENC_SPARSE_LINE_NUMBERS`, `AGENC_SSE_PORT`, `AGENC_STALL_TIMEOUT_MS_FOR_TESTING`, `AGENC_SUBPROCESS_ENV_NO_SCRUB`, `AGENC_SYNTAX_HIGHLIGHT`.
+`AGENC_SANDBOX_DEVICE_BINDS`, `AGENC_SAVE_HOOK_ADDITIONAL_CONTEXT`, `AGENC_SESSIONEND_HOOKS_TIMEOUT_MS`, `AGENC_SESSION_ACCESS_TOKEN`, `AGENC_SESSION_KIND`, `AGENC_SESSION_LOG`, `AGENC_SESSION_NAME`, `AGENC_SHARED_PREFIX_TAIL`, `AGENC_SKILL_CANDIDATES`, `AGENC_SKIP_PROMPT_HISTORY`, `AGENC_SLACK_GROUP_ADDRESSING`, `AGENC_SLOW_OPERATION_THRESHOLD_MS`, `AGENC_SPARSE_LINE_NUMBERS`, `AGENC_SPAWN_RESPONSIVENESS`, `AGENC_SQLITE_BACKEND`, `AGENC_SSE_PORT`, `AGENC_STALL_TIMEOUT_MS_FOR_TESTING`, `AGENC_SUBPROCESS_ENV_NO_SCRUB`, `AGENC_SYNTAX_HIGHLIGHT`.`
 
 ### AGENC_T*
 
@@ -687,3 +744,20 @@ Explicit `keenable` also runs without `KEENABLE_API_KEY`, on Keenable's keyless
 tier; `auto` uses Keenable only when the key is set.
 See [Web Search Providers](../../runtime/src/tools/WebSearchTool/README_SEARCH_PROVIDERS.md#live-agent-websearch)
 for endpoint overrides, legacy differences, billing limitations and examples.
+
+### Spawn and resident print responsiveness
+
+`AGENC_SPAWN_RESPONSIVENESS=off` restores the old repeated OpenRouter keychain
+reads during model picker construction. By default an existing catalog reuses
+its captured credential, avoiding hundreds of redundant synchronous reads at
+sub-agent spawn. Set this in the daemon environment for diagnostic comparisons.
+It does not change provider request serialization.
+
+`AGENC_PRINT_STALL_RECOVERY=off` restores the ordinary RPC timeout for resident
+print admission and output acknowledgements. By default these requests wait up
+to 30 seconds (or the configured daemon RPC timeout if longer), while sending
+`health.ping` on the same socket. Checks continue during admitted invocations
+with no output, with at most one heartbeat pending and the same response budget.
+A heartbeat never extends an admission or output acknowledgement deadline. A
+socket disconnect fails immediately, without replaying the invocation. Timeout,
+disconnect and protocol errors have distinct diagnostics on stderr.

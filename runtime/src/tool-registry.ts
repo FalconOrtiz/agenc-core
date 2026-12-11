@@ -1,3 +1,6 @@
+import { leanEditMode, resolveLightRequest } from "./session/light-request/settings.js";
+import { openAiLightOutputEnabled } from "./llm/openai-light-output.js";
+import { editThenRunEnabled, withEditThenRun } from "./tools/edit-then-run.js";
 import { suggestToolForUnknownName } from "./tools/tool-name-suggestion.js";
 import { unknownToolResult } from "./tools/results.js";
 import { oneShotFastModeActive } from "./one-shot-fast-mode.js";
@@ -30,8 +33,10 @@ import { prepareModelToolArgs, validateToolPreflight } from "./tools/execution.j
 import type { LLMTool, LLMToolCall } from "./llm/types.js";
 import { lightPresentation, standardPresentation, withHardTimeoutWording } from "./tools/light-presentation.js";
 import { execHardTimeoutEnabled } from "./tools/system/exec-timeout-mode.js";
+import { execWaitWhileBusyEnabled } from "./tools/system/exec-wait-mode.js";
+import { deepSeekSubshellBackgroundGuardEnabled } from "./tools/system/subshell-background-mode.js";
 import { WEB_SEARCH_INITIAL_TOOLS } from "./tools/web-search-mode.js";
-import { LIGHT_APPLY_PATCH_INITIAL_TOOL_NAMES, LIGHT_INITIAL_TOOL_NAMES, lightEditsWithApplyPatch, lightUsesBatchEdit, lightUsesGlmTuning } from "./tools/light-profile.js";
+import { COMPACT_CORE_SWITCH_DISCOVERIES, COMPACT_CORE_TOOL_NAMES, LIGHT_APPLY_PATCH_INITIAL_TOOL_NAMES, LIGHT_INITIAL_TOOL_NAMES, lightEditsWithApplyPatch, lightUsesBatchEdit, lightUsesDeepSeekWrite, lightUsesGlmTuning } from "./tools/light-profile.js";
 import type { FunctionCallOutputContentItem } from "./tools/context.js";
 import type {
   Tool,
@@ -183,6 +188,39 @@ export interface ToolRegistry {
     toolCall: CodeModeNestedToolDispatch,
   ): Promise<ToolDispatchResult>;
   getDiscoveredToolNames?(): ReadonlySet<string>;
+  /**
+   * Discovered tools that the request carries only because they were
+   * discovered; the deferred-tools notice announces these. A tool the request
+   * already carries without discovery (native DeepSeek Light's stable core
+   * catalog) stays out even after a search, exec yield or escalation loads it.
+   * Callers without it fall back to getDiscoveredToolNames.
+   */
+  getLoadedDeferredToolNames?(): ReadonlySet<string>;
+  /**
+   * Tools every request carries without discovery (native DeepSeek Light's
+   * stable core catalog), so loading one is not announced; empty elsewhere. A
+   * Light child keeps these in the form its parent presented when it spawned
+   * the child, until the child's own core switch moves the compact ones to the
+   * parent's full core schemas (toExpandedCoreLLMTools), and does not announce
+   * them either.
+   */
+  getStableCatalogToolNames?(): ReadonlySet<string>;
+  /**
+   * Whether native DeepSeek Light's compact core catalog has switched to the
+   * full core schemas (a selection of a compact core tool, an escalation
+   * notice, or a restored or inherited switch). The session persists it with
+   * its prompt cache state, so a resumed or restarted conversation keeps the
+   * catalog it last sent.
+   */
+  isCoreCatalogExpanded?(): boolean;
+  /** Present the full core schemas from now on: a switch restored with the conversation or inherited at spawn. */
+  expandCoreCatalog?(): void;
+  /**
+   * The tool list as the registry presents it with the full core schemas,
+   * whatever its own switch state. A Light child of a compact DeepSeek parent
+   * switches to these forms.
+   */
+  toExpandedCoreLLMTools?(): LLMTool[];
   discoverToolNames?(toolNames: readonly string[]): void;
   /**
    * Catalog tools a request does not carry until system.searchTools (or the
@@ -743,6 +781,10 @@ export function buildToolRegistry(
     options.unifiedExecManager ??
     new UnifiedExecProcessManager({ cwd: options.workspaceRoot });
   const discoveredToolNames = new Set<string>();
+  // Native DeepSeek Light's compact core catalog has switched to the full core
+  // schemas through a selection of a compact core tool, or the switch was
+  // restored with the conversation or inherited at spawn (expandCoreCatalog).
+  let coreCatalogExpanded = false;
   // Standard sessions defer the tools most sessions never call (see
   // tools/rare-tool-deferral.ts); Light keeps its own initial tool set.
   const deferRareTools = options.deferRareTools === true;
@@ -782,7 +824,12 @@ export function buildToolRegistry(
           spec.tool,
           isDeferredSpec(spec) ? { ...spec, deferred: true } : spec,
         )),
-    onDiscoverTools: markDiscovered,
+    onDiscoverTools: (toolNames) => {
+      markDiscovered(toolNames);
+      // Selecting a compact core tool loads its full schema, so the search
+      // result's "loaded" is true there too: the core schemas switch to full.
+      if (toolNames.some((name) => COMPACT_CORE_TOOL_NAMES.has(name))) coreCatalogExpanded = true;
+    },
     ...(options.lightMode === true ? { compactResults: true } : {}),
     ...(options.mcpToolsProvider?.primeCatalogs !== undefined
       ? { onBeforeSearch: () => options.mcpToolsProvider!.primeCatalogs!() }
@@ -792,9 +839,12 @@ export function buildToolRegistry(
   // loads exec_command's full schema for the next request: the lean schema
   // Light and deferred standard sessions present hides that field.
   const onEscalationAdvised = (): void => markDiscovered(["exec_command"]);
+  const compactOpenAiExecResults = (): boolean => options.lightMode === true && openAiLightOutputEnabled(
+    options.getSession?.()?.services?.providerEnvironment, sessionModelIdentity().provider, "exec-results");
   const shellTools = [
     createExecCommandTool({
       lightMode: options.lightMode,
+      compactResults: compactOpenAiExecResults,
       cwd: options.workspaceRoot,
       allowedPaths: [options.workspaceRoot],
       unifiedExecManager,
@@ -808,16 +858,27 @@ export function buildToolRegistry(
           : {}),
       onEscalationAdvised,
       hardTimeout: () => execHardTimeout(),
+      foregroundOnly: () => {
+        const session = options.getSession?.();
+        return session != null && resolveLightRequest(session, session.services.provider?.name)?.process_tools === false;
+      },
+      waitWhileBusy: () => execWaitWhileBusy(),
+      subshellBackgroundGuard: () => {
+        const services = options.getSession?.()?.services;
+        return deepSeekSubshellBackgroundGuardEnabled(services?.provider?.name, services?.providerEnvironment ?? {});
+      },
       ...(options.bashExecObserver !== undefined
         ? { execObserver: options.bashExecObserver }
         : {}),
     }),
     createWriteStdinTool({
       lightMode: options.lightMode,
+      compactResults: compactOpenAiExecResults,
       cwd: options.workspaceRoot,
       allowedPaths: [options.workspaceRoot],
       unifiedExecManager,
       onEscalationAdvised,
+      waitWhileBusy: () => execWaitWhileBusy(),
     }),
     createKillProcessTool({
       cwd: options.workspaceRoot,
@@ -854,6 +915,8 @@ export function buildToolRegistry(
   } as const;
   const firstClassFileTools = [
     createFileReadTool({
+      deepseekExtraction: options.toolsConfig?.file_read_provider === "deepseek",
+      getSession: options.getSession,
       lightMode: options.lightMode,
       allowedPaths: [options.workspaceRoot],
       ...((options.lightMode || options.sparseLineNumbers === true) ? { sparseLineNumbers: true } : {}),
@@ -1144,6 +1207,38 @@ export function buildToolRegistry(
     }
     return { provider, model };
   }
+  /**
+   * DeepSeek renders the tool catalog before conversation history. Expanding
+   * exec's schema or adding its process companions invalidated 230K-token
+   * prompts in a long session. Publish these small core schemas once; actual
+   * tool availability and execution still follow the configured policy.
+   */
+  function stableDeepSeekCoreCatalog(): boolean {
+    return options.lightMode === true && sessionModelIdentity().provider?.trim().toLowerCase() === "deepseek";
+  }
+  /**
+   * Whether the session has switched to the full core schemas: a selection of
+   * a compact core tool, a discovery of exec_command (a sandbox notice that
+   * advises escalation), FileRead or system.searchTools, or a switch restored
+   * with the conversation or inherited at spawn. Discovery only grows, so the
+   * switch happens once.
+   */
+  function coreSchemasExpanded(): boolean {
+    return coreCatalogExpanded || COMPACT_CORE_SWITCH_DISCOVERIES.some((name) => discoveredToolNames.has(name));
+  }
+  /**
+   * The stable catalog starts compact: exec_command and write_stdin with the
+   * fields process sessions and approvals use, kill_process with shorter text,
+   * and the lean FileRead and system.searchTools (light-presentation.ts
+   * COMPACT_EXEC_FIELDS). A yield, a poll or a kill leaves it unchanged; a
+   * switch (coreSchemasExpanded) presents the full core schemas from then on,
+   * and the session keeps it across a resume or restart (the rollout saves it
+   * when it happens, prompt-cache-state.ts coreCatalogSwitchItem). The compact
+   * form needs system.searchTools to load the rest.
+   */
+  function compactDeepSeekCoreCatalog(searchVisible: boolean): boolean {
+    return searchVisible && stableDeepSeekCoreCatalog() && !coreSchemasExpanded();
+  }
   function usesBatchEdit(): boolean {
     if (options.lightMode !== true) return false;
     const identity = sessionModelIdentity();
@@ -1174,6 +1269,14 @@ export function buildToolRegistry(
       configured = undefined;
     }
     return execHardTimeoutEnabled(services?.providerEnvironment ?? {}, configured);
+  }
+  /**
+   * Whether a Light wait continues while its command is busy: on unless the
+   * session's AGENC_EXEC_WAIT_WHILE_BUSY turns it off
+   * (tools/system/exec-wait-mode.ts).
+   */
+  function execWaitWhileBusy(): boolean {
+    return execWaitWhileBusyEnabled(options.getSession?.()?.services?.providerEnvironment ?? {});
   }
   // Direct shell RPCs select one daemon-owned builtin by name. Reserve both
   // names even when the canonical tool is disabled or unavailable so an
@@ -1277,6 +1380,19 @@ export function buildToolRegistry(
     | { readonly inputs: readonly (readonly unknown[])[]; readonly router: ToolRouter }
     | undefined;
 
+  /** The session's captured lean edit_mode, once it has a provider. */
+  function editMode(): string | undefined {
+    const session = options.getSession?.();
+    return leanEditMode(session, session?.services?.provider?.name);
+  }
+
+  /** The lean edit_mode "check" turns edit-then-run on with a required check. */
+  function editThenRun(): { readonly enabled: boolean; readonly required: boolean } {
+    const mode = editMode();
+    return { enabled: editThenRunEnabled(options.lightMode, options.getSession?.()?.services.providerEnvironment, mode),
+      required: mode === "check" };
+  }
+
   function routerInputs(): readonly (readonly unknown[])[] {
     const parallel = options.parallelMcpServerNames;
     return [
@@ -1289,7 +1405,7 @@ export function buildToolRegistry(
       // The supplied TOML policy is live, including nested per-tool defaults.
       // Snapshot its value rather than its object identity or array references.
       [JSON.stringify(options.toolsConfig)],
-      [usesBatchEdit()],
+      [usesBatchEdit(), editThenRun().enabled, editThenRun().required],
     ];
   }
 
@@ -1338,9 +1454,11 @@ export function buildToolRegistry(
     );
     const withoutManagedMcpCollisions = (tools: readonly Tool[]): Tool[] =>
       preserveTrustedRuntimeOwnedTools(tools).filter(tool => !managedMcpNames.has(tool.name));
-    const baseSpecs = withoutManagedMcpCollisions(staticTools.map(tool =>
-      usesBatchEdit() && tool === legacyBuiltinEdit && batchBuiltinEdit !== undefined ? batchBuiltinEdit : tool,
-    )).map(specForTool);
+    const edits = editThenRun();
+    const baseSpecs = withoutManagedMcpCollisions(staticTools.map(tool => {
+      const selected = usesBatchEdit() && tool === legacyBuiltinEdit && batchBuiltinEdit !== undefined ? batchBuiltinEdit : tool;
+      return edits.enabled ? withEditThenRun(selected, edits.required) : selected;
+    })).map(specForTool);
     const directMcpTools = mcpTools.filter(
       (tool) => tool.metadata?.deferred !== true,
     );
@@ -1403,7 +1521,7 @@ export function buildToolRegistry(
     return available;
   }
 
-  function visibleSpecs(router?: ToolRouter): readonly ConfiguredToolSpec[] {
+  function visibleSpecs(router?: ToolRouter, includeDiscovered = true): readonly ConfiguredToolSpec[] {
     const specs = (router?.getSpecs() ?? allSpecs()).filter((spec) => spec.unavailable !== true);
     // A restrictive policy may remove discovery itself. Keep its remaining
     // capabilities callable instead of stranding them behind an absent tool.
@@ -1411,11 +1529,14 @@ export function buildToolRegistry(
       return specs;
     }
     const lightIdentity = options.lightMode === true ? sessionModelIdentity() : { provider: undefined, model: undefined };
+    const stableCore = stableDeepSeekCoreCatalog();
     return specs.filter(
       (spec) =>
         manualWebTool(spec.tool.name) || (options.lightMode === true
           ? (lightEditsWithApplyPatch(lightIdentity.provider, lightIdentity.model)
             ? LIGHT_APPLY_PATCH_INITIAL_TOOL_NAMES : LIGHT_INITIAL_TOOL_NAMES).has(spec.tool.name) ||
+            (spec.tool.name === "Write" && lightUsesDeepSeekWrite(lightIdentity.provider, lightIdentity.model)) ||
+            (stableCore && (spec.tool.name === "write_stdin" || spec.tool.name === "kill_process")) ||
             (spec.tool.name === "StructuredOutput" && options.outputSchema !== undefined) ||
             // The plan-mode reminder ends planning with AskUserQuestion or
             // ExitPlanMode, so a session in plan mode sees both, as in standard.
@@ -1424,8 +1545,22 @@ export function buildToolRegistry(
             // tools in front of the model with no search step; Light mode is
             // the small-model profile that most needs that.
             (deferMcpTools === false && spec.tool.metadata?.source === "mcp" && !isDeferredSpec(spec))
-          : !isDeferredSpec(spec)) || discoveredToolNames.has(spec.tool.name),
+          : !isDeferredSpec(spec)) || (includeDiscovered && discoveredToolNames.has(spec.tool.name)),
     );
+  }
+
+  /**
+   * What a stable DeepSeek catalog request carries without discovery; empty
+   * elsewhere. MCP tools that a policy presents without search (deferMcpTools
+   * = false, or no system.searchTools) stay out: as on other providers, the
+   * notice announces one the user names, with its call-it-directly nudge, and
+   * its removal when its server disconnects.
+   */
+  function stableCatalogToolNames(): ReadonlySet<string> {
+    if (!stableDeepSeekCoreCatalog()) return new Set();
+    return new Set(visibleSpecs(buildRouter(), false)
+      .filter((spec) => spec.tool.metadata?.source !== "mcp")
+      .map((spec) => spec.tool.name));
   }
 
   async function executeConfiguredTool(
@@ -1520,20 +1655,33 @@ export function buildToolRegistry(
     })];
   }
 
-  let presentationMemo: { router: ToolRouter; discovered: readonly string[];
+  let presentationMemo: { router: ToolRouter; discovered: readonly string[]; coreExpanded: boolean;
     provider: string | undefined; planMode: boolean; webSearch: boolean; hardTimeout: boolean; tools: LLMTool[] } | undefined;
-  function buildPresentedTools(router: ToolRouter): LLMTool[] {
+  /** `fullCore` presents the full core schemas whatever the switch state (a Light child's switch). */
+  function buildPresentedTools(router: ToolRouter, fullCore = false): LLMTool[] {
+      const identity = sessionModelIdentity();
       const visible = standardDeferral ? loadOrderedSpecs(visibleSpecs(router)) : visibleSpecs(router);
       const searchVisible = visible.some(spec => spec.tool.name === SYSTEM_SEARCH_TOOLS_NAME);
-      const leanExec = searchVisible && !discoveredToolNames.has("exec_command");
+      const stableCore = stableDeepSeekCoreCatalog();
+      const compactCore = !fullCore && compactDeepSeekCoreCatalog(searchVisible);
+      const leanExec = !stableCore && searchVisible && !discoveredToolNames.has("exec_command");
+      const shortExecArgs = leanExec && openAiLightOutputEnabled(
+        options.getSession?.()?.services?.providerEnvironment, identity.provider, "exec-args");
+      const omitExecTimeout = leanExec && openAiLightOutputEnabled(
+        options.getSession?.()?.services?.providerEnvironment, identity.provider, "exec-timeout");
       const leanGrep = searchVisible && !discoveredToolNames.has("Grep");
-      const leanSearch = !discoveredToolNames.has(SYSTEM_SEARCH_TOOLS_NAME);
-      const leanRead = searchVisible && !discoveredToolNames.has("FileRead");
+      const leanSearch = (compactCore || !stableCore) && !discoveredToolNames.has(SYSTEM_SEARCH_TOOLS_NAME);
+      const leanRead = (compactCore || (!stableCore && searchVisible)) && !discoveredToolNames.has("FileRead");
+      // Native Flash's Write points to apply_patch for partial changes; a tool
+      // policy without apply_patch gets the Light Write that Edit sessions use.
+      const writeWithApplyPatch = lightUsesDeepSeekWrite(identity.provider, identity.model) &&
+        router.getSpecs().some((spec) => spec.tool.name === "apply_patch" && spec.unavailable !== true);
       const presentBuiltin = (spec: ConfiguredToolSpec): LLMTool => {
         const tool = toolToLLMTool(spec.tool);
         if (spec.tool.metadata?.source !== "builtin") return tool;
         if (options.lightMode === true) {
-          return lightPresentation(tool, { leanExec, leanSearch, leanRead, lightSession: true,
+          return lightPresentation(tool, { leanExec, leanSearch, leanRead, compactCore, lightSession: true,
+            writeWithApplyPatch, shortExecArgs, omitExecTimeout,
             glmServerChecks: describesServerChecks() });
         }
         // Standard sessions with the default deferral send compact wording for
@@ -1576,17 +1724,42 @@ export function buildToolRegistry(
       const planMode = planModeActive();
       const webSearch = options.webSearchEnabled?.() === true;
       const hardTimeout = execHardTimeout();
+      const coreExpanded = coreCatalogExpanded;
       const memo = presentationMemo;
       if (memo?.router === router && memo.provider === provider && memo.planMode === planMode && memo.webSearch === webSearch &&
-          memo.hardTimeout === hardTimeout &&
+          memo.hardTimeout === hardTimeout && memo.coreExpanded === coreExpanded &&
           memo.discovered.length === discovered.length &&
           memo.discovered.every((name, i) => name === discovered[i])) return memo.tools;
       const tools = buildPresentedTools(router);
-      presentationMemo = { router, provider, planMode, webSearch, hardTimeout, discovered, tools };
+      presentationMemo = { router, provider, planMode, webSearch, hardTimeout, coreExpanded, discovered, tools };
       return tools;
+    },
+    toExpandedCoreLLMTools(): LLMTool[] {
+      return buildPresentedTools(buildRouter(), true);
+    },
+    isCoreCatalogExpanded(): boolean {
+      return coreSchemasExpanded();
+    },
+    expandCoreCatalog(): void {
+      coreCatalogExpanded = true;
     },
     getDiscoveredToolNames(): ReadonlySet<string> {
       return discoveredToolNames;
+    },
+    getLoadedDeferredToolNames(): ReadonlySet<string> {
+      // Elsewhere a discovered initial tool changes form (a lean schema expands),
+      // so its discovery is still announced. The stable DeepSeek catalog carries
+      // its core tools from the first request: loading one is not announced, and
+      // neither is the switch from its compact to its full core schemas, since
+      // the selection result or the sandbox notice that caused it already tells
+      // the model. Discovery itself is kept, so a later provider switch still
+      // carries the tools.
+      if (!stableDeepSeekCoreCatalog()) return discoveredToolNames;
+      const presented = stableCatalogToolNames();
+      return new Set([...discoveredToolNames].filter((name) => !presented.has(name)));
+    },
+    getStableCatalogToolNames(): ReadonlySet<string> {
+      return stableCatalogToolNames();
     },
     getDeferredToolNames(): ReadonlySet<string> {
       return new Set(allSpecs()

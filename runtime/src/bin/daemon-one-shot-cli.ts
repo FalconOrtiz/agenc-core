@@ -1,3 +1,4 @@
+import { isBuiltInCommandName } from "../commands/builtin-command-names.js";
 import "../bootstrap/node-env.js";
 import { readDaemonDisconnectEvidence } from "../app-server/daemon-disconnect-evidence.js";
 import { readLocalByokCredential } from "../auth/native-credentials.js";
@@ -578,6 +579,49 @@ function writeOneShotJsonLine(value: unknown, io: OneShotIo): void {
   io.stdout.write(`${JSON.stringify(value)}\n`);
 }
 
+/**
+ * The run's totals from one `session_usage` event, in the shape of the
+ * result's `tokenUsage`. That event is the admission ledger's own summary:
+ * every model call the run paid for, auxiliary and tool calls included, at
+ * the price the ledger settled. Null for any other event, for another
+ * agent's event, and for a payload that is not a complete summary.
+ */
+function oneShotSessionUsage(
+  event: unknown,
+  agentId: string,
+): JsonObject | null {
+  const params = daemonEventParams(event);
+  if (params === null) return null;
+  if (typeof params.agentId === "string" && params.agentId !== agentId) return null;
+  const nested = isJsonRecord(params.event) ? params.event : null;
+  if (nested?.type !== "session_usage" || !isJsonRecord(nested.payload)) return null;
+  const { inputTokens, outputTokens, totalTokens, costUsd, hasUnknownCost, costEstimated } = nested.payload;
+  const counts = [inputTokens, outputTokens, totalTokens, costUsd];
+  if (!counts.every((value) => typeof value === "number" && Number.isFinite(value) && value >= 0)) return null;
+  if (typeof hasUnknownCost !== "boolean") return null;
+  return {
+    inputTokens,
+    outputTokens,
+    totalTokens,
+    costUsd,
+    costKnown: !hasUnknownCost,
+    ...(costEstimated === true ? { costEstimated: true } : {}),
+    // What the status line and /cost show next to the accounting cost: the
+    // billed estimate (off-peak hours applied) and the plan calls, which
+    // costUsd leaves out, with their API-equivalent reference value.
+    ...(isUsageAmount(nested.payload.billedEstimateUsd) ? { billedEstimateUsd: nested.payload.billedEstimateUsd } : {}),
+    ...(Number.isSafeInteger(nested.payload.planCalls) && (nested.payload.planCalls as number) > 0
+      ? { planCalls: nested.payload.planCalls,
+        ...(isUsageAmount(nested.payload.apiEquivalentUsd) && nested.payload.apiEquivalentUsd > 0 ? { apiEquivalentUsd: nested.payload.apiEquivalentUsd } : {}),
+        ...(nested.payload.apiEquivalentUnknown === true ? { apiEquivalentUnknown: true } : {}) }
+      : {}),
+  } as JsonObject;
+}
+
+function isUsageAmount(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
 function oneShotSnapshotFields(
   snapshot: unknown,
 ): Pick<OneShotJsonResult, "tokenUsage"> {
@@ -943,6 +987,10 @@ export async function awaitDaemonOneShotRun(params: {
   // complete message so the two are never written twice.
   let streamedMessage = "";
   const collectedEvents: unknown[] = [];
+  // The latest ledger summary of this run. The result reports it, so its
+  // totals are the ones the events before it carried. The snapshot's counter
+  // covers only the main loop and is priced apart from the ledger.
+  let sessionUsage: JsonObject | undefined;
   const printedCompletionWarnings = new Set<string>();
   // In continue mode the stream id we choose is the daemon's turn id, so
   // terminal events of any other turn (a replayed history item, an unrelated
@@ -991,6 +1039,7 @@ export async function awaitDaemonOneShotRun(params: {
         Pick<OneShotJsonResult, "tokenUsage">
       > => {
         if (outputFormat === "text") return {};
+        if (sessionUsage !== undefined) return { tokenUsage: sessionUsage };
         try {
           return oneShotSnapshotFields(
             await daemonClient.request("session.snapshot", { sessionId }),
@@ -1172,7 +1221,9 @@ export async function awaitDaemonOneShotRun(params: {
               ...(params.deadlineAt !== undefined ? { remainingDeadlineMs: Math.max(0, params.deadlineAt - Date.now()) } : {}),
               daemonEvidence: evidence };
             if (outputFormat !== "text") writeOneShotJsonLine(diagnostic, io);
-            io.stderr.write(`agenc: daemon disconnect evidence ${JSON.stringify(evidence)}\n`);
+            io.stderr.write(outputFormat === "text"
+              ? "Connection to AgenC closed before the answer finished.\n"
+              : `agenc: daemon disconnect evidence ${JSON.stringify(evidence)}\n`);
             settle({
               error: new Error(state.message ?? "daemon connection closed"),
             });
@@ -1215,6 +1266,8 @@ export async function awaitDaemonOneShotRun(params: {
               });
             return;
           }
+
+          sessionUsage = oneShotSessionUsage(event, params.agentId) ?? sessionUsage;
 
           const chunk = daemonOneShotMessageChunk(event);
           if (chunk !== null) {
@@ -1719,6 +1772,13 @@ export async function oneShotCLI(
         ? userMessage
         : await resolveUserMessage(signal, oneShotArgv, invocation?.stdin ?? process.stdin);
     throwIfAborted("resolveUserMessage");
+    // Built-in UI commands must never become paid model prompts, including
+    // continued sessions and stream-json stdin. /goal has its own print route.
+    const slashName = /^\s*\/([a-zA-Z][a-zA-Z0-9:_-]*)(?:\(MCP\))?(?:\s|$)/u.exec(resolvedUserMessage)?.[1];
+    if (slashName !== undefined && slashName !== "goal" && isBuiltInCommandName(slashName)) {
+      io.stderr.write(`agenc: /${slashName} is only available in the TUI; open agenc interactively to run it.\n`);
+      return 1;
+    }
 
     const cliCwd = resolveCliCwdForStartup(sessionEnv, { cwdFn: cwd });
     if (!cliCwd.ok) {

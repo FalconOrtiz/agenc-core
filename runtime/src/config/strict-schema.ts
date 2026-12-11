@@ -1,3 +1,4 @@
+import { LEAN_REQUEST_DEFAULTS } from "../session/light-request/settings.js";
 import type {
   AgenCConfig,
   ToolsConfig,
@@ -205,8 +206,16 @@ export function validateToolsConfig(
     if (key === "web_search_provider") {
       optionalEnum(item, path, [
         "auto", "firecrawl", "tavily", "exa", "you", "jina", "bing",
-        "mojeek", "linkup", "keenable", "custom", "ddg", "native",
+        "mojeek", "linkup", "keenable", "custom", "ddg", "native", "deepseek",
       ]);
+      continue;
+    }
+    if (key === "web_fetch_provider") {
+      optionalEnum(item, path, ["auto", "local", "deepseek"]);
+      continue;
+    }
+    if (key === "file_read_provider") {
+      optionalEnum(item, path, ["local", "deepseek"]);
       continue;
     }
     if (key === "web_search_endpoint") {
@@ -609,7 +618,6 @@ const ROOT_FIELD_VALIDATORS = {
   personality: enumValidator("personality", ["none", "friendly", "pragmatic"]),
   agent_max_threads: fieldValidator("agent_max_threads", optionalPositiveInteger),
   agent_max_depth: fieldValidator("agent_max_depth", optionalNonNegativeInteger),
-  auth: delegatedObjectValidator("auth"),
   profiles: delegatedObjectValidator("profiles"),
   providers: delegatedObjectValidator("providers"),
   project_root_markers: fieldValidator("project_root_markers", optionalStringArray),
@@ -621,12 +629,6 @@ const ROOT_FIELD_VALIDATORS = {
   mcp: delegatedObjectValidator("mcp"),
   mcp_servers: delegatedObjectValidator("mcp_servers"),
   daemon: validateDaemon,
-  remote_control: (value) => {
-    if (value === undefined) return;
-    const record = requirePlainObject(value, "remote_control");
-    rejectUnknownFields(record, new Set(["enabled"]), "remote_control");
-    optionalBoolean(record.enabled, "remote_control.enabled");
-  },
   gateway: validateGateway,
   protocol: delegatedObjectValidator("protocol"),
   lsp_servers: validateLspServers,
@@ -697,6 +699,17 @@ const ROOT_FIELD_VALIDATORS = {
   compaction: validateCompaction,
   stream_degenerate_guard: fieldValidator("stream_degenerate_guard", optionalBoolean),
   light_mode: fieldValidator("light_mode", optionalBoolean),
+  light_request: enumValidator("light_request", ["full", "lean"]),
+  light_request_options: (value) => {
+    if (value === undefined) return;
+    const record = requirePlainObject(value, "light_request_options");
+    rejectUnknownFields(record, new Set(Object.keys(LEAN_REQUEST_DEFAULTS)), "light_request_options");
+    for (const [key, item] of Object.entries(record)) {
+      if (key === "system_text") optionalEnum(item, "light_request_options.system_text", ["short", "minimal"]);
+      else if (key === "edit_mode") optionalEnum(item, "light_request_options.edit_mode", ["tools", "shell", "check"]);
+      else optionalBoolean(item, `light_request_options.${key}`);
+    }
+  },
   defer_rare_tools: fieldValidator("defer_rare_tools", optionalBoolean),
   web_search: enumValidator("web_search", ["auto", "on"]),
   lean_system_prompt: fieldValidator("lean_system_prompt", optionalBoolean),

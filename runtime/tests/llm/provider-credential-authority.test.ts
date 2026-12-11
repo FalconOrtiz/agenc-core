@@ -127,7 +127,7 @@ describe("provider credential authority", () => {
     });
     const pending = service.prepareChild({ provider: "grok", model: "grok-4.6" },
       { model: "grok-4.6", credentialHome: home, extra: { fetchImpl: wire } },
-      { signal: stop.signal }, true, undefined,
+      { signal: stop.signal }, true,
       { endpoint: "https://api.x.ai/v1", authProfile: "sign_in", billingSource: "sign_in" });
     await vi.waitFor(() => expect(wire).toHaveBeenCalledOnce());
     stop.abort("child stopped");
@@ -247,7 +247,7 @@ describe("provider credential authority", () => {
     const prepared = await service.prepareChild(
       { provider: "openai", model: "gpt-6-luna" },
       { model: "gpt-6-luna", credentialHome: home, extra: { fetchImpl: wire } },
-      {}, true, undefined,
+      {}, true,
       { endpoint: "https://chatgpt.com/backend-api/codex",
         authProfile: "sign_in", billingSource: "sign_in" },
     );
@@ -296,7 +296,7 @@ describe("provider credential authority", () => {
     expect(approved).toMatchObject({ endpoint: "https://api.openai.com/v1",
       authProfile: "api_key", billingSource: "byok" });
     configuredApiKey = undefined;
-    await expect(service.prepareChild(selection, undefined, {}, true, undefined, approved))
+    await expect(service.prepareChild(selection, undefined, {}, true, approved))
       .rejects.toThrow(/authority differs|new consent/u);
     expect(wire).not.toHaveBeenCalled();
   });
@@ -677,7 +677,7 @@ describe("provider credential authority", () => {
     });
     const prepared = await service.prepareChild(
       { provider: "grok", model: "grok-4.6" },
-      { model: "grok-4.6", credentialHome: home }, {}, true, undefined,
+      { model: "grok-4.6", credentialHome: home }, {}, true,
       { endpoint: "https://api.x.ai/v1", authProfile: "api_key", billingSource: "byok" },
     );
     expect(prepared.authProfile).toBe("api_key");
@@ -707,7 +707,7 @@ describe("provider credential authority", () => {
     const prepared = await service.prepareChild(
       { provider: "grok", model: "grok-4.6" },
       { model: "grok-4.6", credentialHome: home, extra: { fetchImpl: wire } },
-      {}, true, undefined,
+      {}, true,
       { endpoint: "https://api.x.ai/v1", authProfile: "sign_in", billingSource: "sign_in" },
     );
     xaiCredentials.clearXaiOauthCredentials(home);
@@ -1406,6 +1406,41 @@ describe("provider credential authority", () => {
       authMode: "oauth",
       chatgptBackend: true,
     });
+  });
+
+  test("keeps the Responses WebSocket default off when an HTTP proxy applies to the final OpenAI endpoint", async () => {
+    const { providerOptions, openAiCredentials } = await loadCredentialModules();
+    const transport = (
+      provider: "openai" | "deepseek",
+      requested: Record<string, unknown>,
+      env: Record<string, string>,
+    ) => providerOptions.resolveProviderCredentialAuthority(provider, { model: "m", ...requested }, env)
+      .factoryOptions.extra?.responsesTransport;
+    const proxy = { HTTPS_PROXY: "http://proxy.internal:3128" };
+    const key = { apiKey: "sk-test" };
+
+    // Platform API key: the endpoint is api.openai.com.
+    expect(transport("openai", key, {})).toBeUndefined();
+    expect(transport("openai", key, proxy)).toBe("http");
+    expect(transport("openai", key, { ...proxy, NO_PROXY: "api.openai.com" })).toBeUndefined();
+    expect(transport("openai", { ...key, baseURL: "http://127.0.0.1:8080/v1" }, { ...proxy, NO_PROXY: "127.0.0.1" })).toBeUndefined();
+    // A configured transport is the user's choice either way.
+    expect(transport("openai", { ...key, extra: { responsesTransport: "websocket" } }, proxy)).toBe("websocket");
+    expect(transport("deepseek", key, proxy)).toBeUndefined();
+
+    // ChatGPT sign-in moves the endpoint to chatgpt.com after the request was
+    // built: a bypass for api.openai.com does not cover it.
+    const home = await createHome("openai-chatgpt-proxy");
+    expect(
+      openAiCredentials.saveOpenAiOauthCredentials(home, {
+        accessToken: "chatgpt-access-token",
+        accountId: "chatgpt-account",
+      }).success,
+    ).toBe(true);
+    const signedIn = { credentialHome: home };
+    expect(transport("openai", signedIn, {})).toBeUndefined();
+    expect(transport("openai", signedIn, { ...proxy, NO_PROXY: "api.openai.com" })).toBe("http");
+    expect(transport("openai", signedIn, { ...proxy, NO_PROXY: "chatgpt.com" })).toBeUndefined();
   });
 
   test("recognizes a stored OpenAI platform key", async () => {

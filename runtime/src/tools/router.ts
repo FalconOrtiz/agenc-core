@@ -129,6 +129,7 @@ import {
   readToolRuntimeContext,
   type ToolRuntimeAttemptContext,
 } from "./runtimes/context.js";
+import { observeBoundTargets, withBoundTargets } from "./bound-targets.js";
 import {
   approvalRootForDispatch,
   filesystemRootsForDispatch,
@@ -596,6 +597,7 @@ export class ToolRouter {
       const initialPreflight = preflightToolCall(spec.tool, executionArgs, invocation);
       if (initialPreflight !== null) return initialPreflight;
       let forcedApprovalReason: string | undefined;
+      let safetyCheckAsk = false;
       let permissionAlreadyAllowed = false;
       if (
         opts.canUseTool !== undefined &&
@@ -618,6 +620,7 @@ export class ToolRouter {
           executionArgs = permissionDecision.args;
           forcedApprovalReason =
             permissionDecision.message ?? "permission mode requested approval";
+          safetyCheckAsk = permissionDecision.decisionReason?.type === "safetyCheck";
         } else if (permissionDecision.kind === "allow") {
           executionArgs = permissionDecision.args;
           permissionAlreadyAllowed = true;
@@ -630,6 +633,9 @@ export class ToolRouter {
         nameDisplay(invocation.toolName),
         executionArgs,
       );
+      // Also before any prompt: the files this call reads or changes, so the
+      // tool acts only on the ones it was checked against.
+      const boundTargets = observeBoundTargets(spec.tool, executionArgs);
       const effectiveApprovalPolicy = permissionAlreadyAllowed
         ? "never"
         : forcedApprovalReason !== undefined
@@ -676,6 +682,7 @@ export class ToolRouter {
           ...(forcedApprovalReason !== undefined
             ? { retryReason: forcedApprovalReason }
             : {}),
+          ...(safetyCheckAsk ? { safetyCheck: true } : {}),
           ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
         },
         ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
@@ -716,7 +723,7 @@ export class ToolRouter {
           directDispatchAttempt += 1;
           const executionPreflight = preflightToolCall(spec.tool, executionArgs, invocation);
           if (executionPreflight !== null) return executionPreflight;
-          const dispatchArgs = filesystemRootsForDispatch(
+          const dispatchArgs = withBoundTargets(filesystemRootsForDispatch(
             nameDisplay(invocation.toolName),
             executionArgs,
             {
@@ -725,7 +732,7 @@ export class ToolRouter {
               sandboxMode: sandbox,
               session: invocation.session,
             },
-          );
+          ), boundTargets);
           const dispatchPayload =
             dispatchArgs === executionArgs
               ? executionPayload
@@ -964,6 +971,7 @@ export class ToolRouter {
     const initialPreflight = preflightToolCall(spec.tool, executionArgs, invocation, opts);
     if (initialPreflight !== null) return initialPreflight;
     let forcedApprovalReason: string | undefined;
+    let safetyCheckAsk = false;
     let preHookPermissionDecision: MergedHookPermissionDecision | undefined;
     let hookPermissionResult: HookPermissionResult | undefined;
     let prePreventContinuation: { readonly stopReason?: string } | undefined;
@@ -1122,6 +1130,8 @@ export class ToolRouter {
           forcedApprovalReason =
             guardianPermissionDecision.message ??
             "permission mode requested approval";
+          safetyCheckAsk =
+            guardianPermissionDecision.decisionReason?.type === "safetyCheck";
           if (guardianPermissionDecision.source === "pre-tool-use-hook") {
             emitWarningEvent(
               opts.session.eventLog,
@@ -1149,6 +1159,9 @@ export class ToolRouter {
     if (approvalPreflight !== null) return approvalPreflight;
     // Fixed before any prompt: an approval grants this root and no other.
     const approvalRoot = approvalRootForDispatch(toolCall.name, executionArgs);
+    // Also before any prompt: the files this call reads or changes, so the
+    // tool acts only on the ones it was checked against.
+    const boundTargets = observeBoundTargets(spec.tool, executionArgs);
     const executionPayload = buildPayloadForArgs(routed.payload, executionArgs);
     const executionInvocation: ToolInvocation = {
       ...invocation,
@@ -1183,6 +1196,7 @@ export class ToolRouter {
       ...(forcedApprovalReason !== undefined
         ? { retryReason: forcedApprovalReason }
         : {}),
+      ...(safetyCheckAsk ? { safetyCheck: true } : {}),
     };
 
     const toolAbortController = new AbortController();
@@ -1303,7 +1317,7 @@ export class ToolRouter {
           orchestrateDispatchAttempt += 1;
           const executionPreflight = preflightToolCall(spec.tool, executionArgs, invocation, opts);
           if (executionPreflight !== null) return executionPreflight;
-          const dispatchArgs = filesystemRootsForDispatch(
+          const dispatchArgs = withBoundTargets(filesystemRootsForDispatch(
             toolCall.name,
             executionArgs,
             {
@@ -1312,7 +1326,7 @@ export class ToolRouter {
               sandboxMode: sandbox,
               session: opts.session,
             },
-          );
+          ), boundTargets);
           const dispatchPayload =
             dispatchArgs === executionArgs
               ? executionPayload

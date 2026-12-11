@@ -7,6 +7,7 @@ import { once } from "node:events";
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import {
+  chmodSync,
   existsSync,
   fstatSync,
   mkdirSync,
@@ -46,7 +47,10 @@ import {
 } from "../session/runtime-options.js";
 import type { PendingProviderSwitch, Session } from "../session/session.js";
 import { createAgenCJsonLineDaemonRequestClient } from "./agent-cli.js";
-import { AGENC_DAEMON_PROTOCOL_VERSION, type JsonObject } from "./protocol/index.js";
+import {
+  AGENC_DAEMON_PROTOCOL_VERSION,
+  type JsonObject,
+} from "./protocol/index.js";
 import { AgenCDaemonSessionManager } from "./session-lifecycle.js";
 import { AgenCDaemonAgentManager } from "./agent-lifecycle.js";
 import { AgenCDaemonClientMultiplexer } from "./client-multiplexer.js";
@@ -104,6 +108,14 @@ import {
   type AgenCBootstrapFunction,
   type AgenCEnsureAgentControlFunction,
 } from "./background-agent-runner.js";
+import { McpHttpSseServerTransport } from "../../src/mcp-server/http-sse.js";
+import { resolveHomeContext } from "../../src/config/home.js";
+import {
+  getSecureStorage,
+  type SecureStorage,
+} from "../../src/utils/secureStorage/index.js";
+import { readNativeSecureStorage } from "../../src/utils/secureStorage/native.js";
+import { SecureStorageUnavailableError } from "../../src/utils/secureStorage/unavailable.js";
 import { createEmptyToolPermissionContext } from "../permissions/types.js";
 import { PermissionModeRegistry } from "../permissions/permission-mode.js";
 import { ConfigStore } from "../config/store.js";
@@ -134,7 +146,6 @@ import {
   type RealtimeTransportRequest,
   type RealtimeWriter,
 } from "../conversation/realtime/conversation.js";
-import type { AuthBackend } from "../auth/backend.js";
 import type { AgenCRealtimeHeadersProvider } from "./realtime-transport.js";
 import {
   daemonInstanceIdentityFromRuntimeInfo,
@@ -893,12 +904,38 @@ async function availableLoopbackPort(): Promise<number> {
   return port;
 }
 
-function mcpHttpHeaders(sessionId?: string): Record<string, string> {
+/** Explicit MCP SSE bearer token a case hands its daemon through host.env. */
+const MCP_SSE_TEST_TOKEN = "daemon-contract-mcp-token-0123456789";
+
+function mcpHttpHeaders(
+  sessionId?: string,
+  token: string | null = MCP_SSE_TEST_TOKEN,
+): Record<string, string> {
   return {
     accept: "application/json, text/event-stream",
     "content-type": "application/json",
+    ...(token === null ? {} : { authorization: `Bearer ${token}` }),
     ...(sessionId === undefined ? {} : { "mcp-session-id": sessionId }),
   };
+}
+
+/** Regular files below `root` whose bytes contain `needle`. */
+async function filesContaining(root: string, needle: string): Promise<string[]> {
+  const found: string[] = [];
+  const visit = async (directory: string): Promise<void> => {
+    for (const entry of await fsPromises.readdir(directory, {
+      withFileTypes: true,
+    })) {
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) {
+        await visit(path);
+      } else if (entry.isFile() && (await readFile(path)).includes(needle)) {
+        found.push(path);
+      }
+    }
+  };
+  await visit(root);
+  return found.sort();
 }
 
 async function initializeMcpHttpSession(url: string): Promise<string> {
@@ -1030,46 +1067,21 @@ async function waitForSocketClose(socket: Socket): Promise<"closed" | "open"> {
   ]);
 }
 
-function expectSameUserDaemonSocketIdentity(identity: unknown): void {
-  const currentUid =
-    typeof process.getuid === "function" ? process.getuid() : null;
-  if (currentUid === null) {
-    expect(identity).toEqual({
-      transport: "daemon",
-      verifiedBy: "cookie",
-      cookie: "verified",
-      peerUid: null,
-    });
-    return;
-  }
-
-  expect(identity).toMatchObject({ transport: "daemon" });
-  const daemonIdentity = identity as {
-    readonly peerUid?: number | null;
-    readonly privateSocketOwnerUid?: number | null;
-    readonly verifiedBy?: string;
-  };
-  if (daemonIdentity.verifiedBy === "peerUid") {
-    expect(daemonIdentity.peerUid).toBe(currentUid);
-    return;
-  }
-  if (process.platform !== "linux") {
-    // Private socket ownership is proven only on Linux; elsewhere, without a
-    // native peer uid, the cookie is the proof.
-    expect(daemonIdentity).toEqual({
-      transport: "daemon",
-      verifiedBy: "cookie",
-      cookie: "verified",
-      peerUid: null,
-    });
-    return;
-  }
-  expect(daemonIdentity).toEqual({
-    transport: "daemon",
-    verifiedBy: "privateSocketOwner",
-    peerUid: null,
-    privateSocketOwnerUid: currentUid,
-  });
+/** The pairing file an older Core wrote for a paired phone. */
+function writeRetiredPhonePairing(agencHome: string): void {
+  mkdirSync(join(agencHome, "remote"), { recursive: true, mode: 0o700 });
+  writeFileSync(
+    join(agencHome, "remote", "pair.json"),
+    `${JSON.stringify({
+      pairingId: "legacy-pairing",
+      hostSecret: "legacy-secret-fixture",
+      machineName: "fixture",
+      relayUrl: "wss://relay.invalid",
+      backendUrl: "https://backend.invalid",
+      createdAt: "2026-11-01T00:00:00.000Z",
+    })}\n`,
+    { mode: 0o600 },
+  );
 }
 
 function readWebSocketMessage(
@@ -1244,22 +1256,6 @@ describe("AgenC daemon CLI", () => {
   });
 
   it("configures daemon realtime provider base URL and auth headers", async () => {
-    const authBackend: AuthBackend = {
-      login: vi.fn(() => ({ authenticated: true, provider: "local" })),
-      logout: vi.fn(() => ({ authenticated: false })),
-      whoami: vi.fn(() => ({ authenticated: true, provider: "local" })),
-      vendKey: vi.fn((provider, sessionId) => ({
-        kind: "api-key",
-        provider: String(provider),
-        sessionId,
-        apiKey: `managed-${sessionId}`,
-      })),
-      inferAgencModel: vi.fn(() => ({
-        provider: "agenc",
-        model: "agenc:grok",
-      })),
-      getSubscriptionTier: vi.fn(() => "pro"),
-    };
     const session = buildRealtimeSessionConfig({
       conversationId: "thread-realtime",
       outputModality: "audio",
@@ -1282,7 +1278,7 @@ describe("AgenC daemon CLI", () => {
 
     await expect(
       resolveRealtimeHeadersForTest(
-        createAgenCDaemonRealtimeHeaderResolver(authBackend, {
+        createAgenCDaemonRealtimeHeaderResolver({
           OPENAI_API_KEY: "sk-env",
         }),
         session,
@@ -1290,11 +1286,10 @@ describe("AgenC daemon CLI", () => {
     ).resolves.toEqual({ authorization: "Bearer sk-env" });
     await expect(
       resolveRealtimeHeadersForTest(
-        createAgenCDaemonRealtimeHeaderResolver(authBackend, {}),
+        createAgenCDaemonRealtimeHeaderResolver({}),
         session,
       ),
     ).rejects.toThrow("OpenAI realtime requires your own OPENAI_API_KEY");
-    expect(authBackend.vendKey).not.toHaveBeenCalled();
   });
 
   it("pins daemon websocket defaults and trusted browser origins", () => {
@@ -1980,7 +1975,7 @@ describe("AgenC daemon CLI", () => {
     // status command's two requests back to back.
   }, loadedDaemonCaseTimeoutMs({ milestones: 1, requests: 2 }));
 
-  it("starts with remote auth backend before remote key vending is configured", async () => {
+  it("starts with a retired [auth] table in config.toml", async () => {
     const agencHome = await tempAgencHome();
     const host = createHost(agencHome);
     const io = createIo();
@@ -4265,17 +4260,14 @@ describe("AgenC daemon CLI", () => {
         authCookie,
         timeoutMs: 1000,
       });
-      await expect(client.request("auth.whoami")).resolves.toMatchObject({
-        authenticated: false,
+      await expect(client.request("health.ready", {})).resolves.toMatchObject({
+        ready: true,
       });
 
       await writeFile(
         join(agencHome, "config.toml"),
         `
 config_version = 2
-
-[auth]
-backend = "remote"
 
 [mcp.server]
 enabled = true
@@ -4297,18 +4289,9 @@ token_cap = 123
       expect(io.stdoutText()).toContain(
         "AgenC daemon reloaded configuration (pid 4100)",
       );
-      const reloadedWhoami = await client.request("auth.whoami");
-      expect(reloadedWhoami).toMatchObject({
-        authenticated: false,
-        provider: "remote",
+      await expect(client.request("health.ready", {})).resolves.toMatchObject({
+        ready: true,
       });
-      expectSameUserDaemonSocketIdentity(
-        (
-          reloadedWhoami as {
-            readonly identity?: { readonly daemon?: unknown };
-          }
-        ).identity?.daemon,
-      );
       expect(io.stderrText()).toMatch(
         /AgenC MCP server listening on http:\/\/127\.0\.0\.1:\d+\/mcp/,
       );
@@ -4320,8 +4303,8 @@ token_cap = 123
       expect(updateRuntimeConfig.mock.calls.at(-1)?.[0]).not.toHaveProperty(
         "agentBudget",
       );
-      expect(updateRuntimeConfig.mock.calls.at(-1)?.[0].authBackend?.kind).toBe(
-        "remote",
+      expect(updateRuntimeConfig.mock.calls.at(-1)?.[0]).not.toHaveProperty(
+        "authBackend",
       );
       expect(io.stderrText()).toContain("AgenC daemon config reloaded");
 
@@ -4339,6 +4322,77 @@ token_cap = 123
     // Starts a real daemon and reloads its config; on a loaded runner that
     // does not fit in the shared 30s default. DEFAULT_DAEMON_READY_TIMEOUT_MS
     // is already >= 30s on its own, so the test bound has to clear it.
+  }, 90_000);
+
+  it("revokes a phone pairing left by an older Core when it starts", async () => {
+    const agencHome = await tempAgencHome();
+    const host = createHost(agencHome);
+    const io = createIo();
+    const signalProcess = createSignalProcess();
+    const pidPath = resolveAgenCDaemonPidPath(host.env, host.userHome);
+    host.runningPids.add(host.pid);
+    // A connector an older Core started sends only the daemon cookie, so the
+    // daemon cannot tell it from a local client. It stops when the stop
+    // marker changes or pair.json disappears.
+    writeRetiredPhonePairing(agencHome);
+    writeFileSync(join(agencHome, "remote", "stopped"), "connector-activation", { mode: 0o600 });
+
+    const running = runAgenCDaemonCli(
+      { kind: "command", action: "run" },
+      { host, io, signalProcess },
+    );
+    let stopped = false;
+    try {
+      await expect(waitForPid(pidPath)).resolves.toBe(4100);
+      expect(existsSync(join(agencHome, "remote", "pair.json"))).toBe(false);
+      // Nothing else was in the folder, so it is gone too.
+      expect(existsSync(join(agencHome, "remote"))).toBe(false);
+
+      signalProcess.emit("SIGTERM");
+      stopped = true;
+      await expect(running).resolves.toBe(0);
+    } finally {
+      if (!stopped) {
+        signalProcess.emit("SIGTERM");
+        await running.catch(() => {});
+      }
+      await rm(agencHome, { recursive: true, force: true });
+    }
+  }, 90_000);
+
+  it("does not start when a phone pairing left by an older Core cannot be revoked", async () => {
+    const agencHome = await tempAgencHome();
+    const host = createHost(agencHome);
+    const io = createIo();
+    const signalProcess = createSignalProcess();
+    const pidPath = resolveAgenCDaemonPidPath(host.env, host.userHome);
+    host.runningPids.add(host.pid);
+    writeRetiredPhonePairing(agencHome);
+    // In a read-only folder neither the stop marker nor pair.json can change.
+    chmodSync(join(agencHome, "remote"), 0o500);
+    const running = runAgenCDaemonCli(
+      { kind: "command", action: "run" },
+      { host, io, signalProcess },
+    );
+    let settled = false;
+    try {
+      const started = await waitForPid(pidPath, DAEMON_MILESTONE_BUDGET_MS, {
+        running,
+        stderrText: io.stderrText,
+      }).then(() => true, () => false);
+      expect(started, io.stderrText()).toBe(false);
+      await expect(running).resolves.toBe(1);
+      settled = true;
+      expect(io.stderrText()).toContain("the retired phone remote pairing could not be revoked");
+      expect(existsSync(join(agencHome, "remote", "pair.json"))).toBe(true);
+    } finally {
+      chmodSync(join(agencHome, "remote"), 0o700);
+      if (!settled) {
+        signalProcess.emit("SIGTERM");
+        await running.catch(() => {});
+      }
+      await rm(agencHome, { recursive: true, force: true });
+    }
   }, 90_000);
 
   it("reload gives open sessions their new cross-provider settings and keeps the rest of their config", async () => {
@@ -4496,6 +4550,8 @@ token_cap = 123
     host.env[AGENC_DAEMON_REQUEST_TIMEOUT_MS_ENV] = String(
       LOADED_DAEMON_REQUEST_TIMEOUT_MS,
     );
+    // Every MCP request below carries this token in its Authorization header.
+    host.env.AGENC_MCP_SERVER_TOKEN = MCP_SSE_TEST_TOKEN;
     const io = createIo();
     const signalProcess = createSignalProcess();
     const pidPath = resolveAgenCDaemonPidPath(host.env, host.userHome);
@@ -4589,6 +4645,245 @@ workspace = ${JSON.stringify(workspaceB)}
     // reload's two requests back to back.
   }, loadedDaemonCaseTimeoutMs({ milestones: 1, requests: 2 }));
 
+  it.each(["generated", "environment"] as const)(
+    "requires the %s MCP SSE token and keeps it out of output, payloads, config and files",
+    async (source) => {
+      const agencHome = await tempAgencHome();
+      const workspace = await mkdtemp(join(tmpdir(), "agenc-mcp-token-"));
+      const port = await availableLoopbackPort();
+      const url = `http://127.0.0.1:${port}/mcp`;
+      const allowedOrigin = "http://localhost:5173";
+      const host = createHost(agencHome);
+      host.env[AGENC_DAEMON_REQUEST_TIMEOUT_MS_ENV] = String(
+        LOADED_DAEMON_REQUEST_TIMEOUT_MS,
+      );
+      if (source === "environment") {
+        host.env.AGENC_MCP_SERVER_TOKEN = MCP_SSE_TEST_TOKEN;
+      }
+      const io = createIo();
+      const reloadIo = createIo();
+      const statusIo = createIo();
+      const signalProcess = createSignalProcess();
+      const pidPath = resolveAgenCDaemonPidPath(host.env, host.userHome);
+      const socketPath = resolveAgenCDaemonSocketPath(host.env, host.userHome);
+      const cookiePath = resolveAgenCDaemonCookiePath(host.env, host.userHome);
+      const configPath = join(agencHome, "config.toml");
+      host.runningPids.add(host.pid);
+      const config = (extra = "") => `
+config_version = 2
+
+[mcp.server]
+enabled = true
+transport = "sse"
+host = "127.0.0.1"
+port = ${port}
+workspace = ${JSON.stringify(workspace)}
+${extra}
+      `;
+      const initialize = (
+        token: string | null,
+        origin?: string,
+      ): Promise<number> =>
+        fetch(url, {
+          method: "POST",
+          headers: {
+            ...mcpHttpHeaders(undefined, token),
+            ...(origin === undefined ? {} : { origin }),
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" }),
+        }).then(async (response) => {
+          await response.text();
+          return response.status;
+        });
+      await writeFile(configPath, config());
+
+      const running = runAgenCDaemonCli(
+        { kind: "command", action: "run" },
+        { host, io, signalProcess },
+      );
+      let stopped = false;
+      try {
+        await expect(waitForLoadedDaemonPid(pidPath, running, io)).resolves.toBe(4100);
+        const stored = readNativeSecureStorage(
+          resolveHomeContext({ AGENC_HOME: agencHome }),
+        ).mcpServer?.token;
+        if (source === "environment") expect(stored).toBeUndefined();
+        const token = source === "environment" ? MCP_SSE_TEST_TOKEN : stored;
+        if (token === undefined) throw new Error("the daemon resolved no MCP token");
+        expect(token.length).toBeGreaterThanOrEqual(16);
+
+        // The listener the daemon started needs the token on every request.
+        await expect(initialize(null)).resolves.toBe(401);
+        await expect(initialize(`${token}x`)).resolves.toBe(401);
+        await expect(initialize(token)).resolves.toBe(200);
+        await expect(initialize(token, allowedOrigin)).resolves.toBe(403);
+
+        const authCookie = (await readFile(cookiePath, "utf8")).trim();
+        const client = createAgenCJsonLineDaemonRequestClient({
+          socketPath,
+          authCookie,
+          timeoutMs: LOADED_DAEMON_REQUEST_TIMEOUT_MS,
+        });
+        const reloaded = await client.request("daemon.reload");
+        expect(reloaded).toMatchObject({
+          reloaded: true,
+          mcpServer: { status: "listening", url },
+        });
+        expect(
+          Object.keys((reloaded as { mcpServer: object }).mcpServer).sort(),
+        ).toEqual(["status", "url"]);
+
+        // A reload that only changes the origin list reaches the live listener.
+        await writeFile(
+          configPath,
+          config(`allowed_origins = ${JSON.stringify([allowedOrigin])}`),
+        );
+        await expect(
+          runAgenCDaemonCli(
+            { kind: "command", action: "reload" },
+            { host, io: reloadIo },
+          ),
+        ).resolves.toBe(0);
+        await expect(initialize(token, allowedOrigin)).resolves.toBe(200);
+        await expect(initialize(token, "http://localhost:5174")).resolves.toBe(403);
+        await expect(initialize(null, allowedOrigin)).resolves.toBe(401);
+        expect(
+          io.stderrText().match(/AgenC MCP server listening/g) ?? [],
+        ).toHaveLength(1);
+
+        await expect(
+          runAgenCDaemonCli(
+            { kind: "command", action: "status" },
+            { host, io: statusIo },
+          ),
+        ).resolves.toBe(0);
+        const health = [
+          await client.request("health.stats"),
+          await client.request("health.ready"),
+        ];
+
+        signalProcess.emit("SIGTERM");
+        stopped = true;
+        await expect(running).resolves.toBe(0);
+
+        // The daemon says where the token is shown and never shows it.
+        expect(io.stderrText()).toContain("agenc mcp serve --print-token");
+        const published = [
+          io.stdoutText(),
+          io.stderrText(),
+          reloadIo.stdoutText(),
+          reloadIo.stderrText(),
+          statusIo.stdoutText(),
+          statusIo.stderrText(),
+          JSON.stringify([reloaded, health]),
+        ].join("\n");
+        expect(statusIo.stdoutText()).toContain("AgenC daemon running");
+        expect(published).not.toContain(token);
+        expect(await readFile(configPath, "utf8")).not.toContain(token);
+        await expect(filesContaining(agencHome, token)).resolves.toEqual([]);
+      } finally {
+        if (!stopped) {
+          signalProcess.emit("SIGTERM");
+          await running.catch(() => {});
+        }
+        await Promise.all([
+          rm(agencHome, { recursive: true, force: true }),
+          rm(workspace, { recursive: true, force: true }),
+        ]);
+      }
+      // Nothing here times the daemon. The bound clears the pid wait, the
+      // reload command's two requests and this case's own daemon requests.
+    },
+    loadedDaemonCaseTimeoutMs({ milestones: 1, requests: 7 }),
+  );
+
+  it("does not start with an enabled MCP SSE server and no token source, then starts on the environment token", async () => {
+    const agencHome = await tempAgencHome();
+    const workspace = await mkdtemp(join(tmpdir(), "agenc-mcp-no-token-"));
+    const port = await availableLoopbackPort();
+    const url = `http://127.0.0.1:${port}/mcp`;
+    await writeFile(
+      join(agencHome, "config.toml"),
+      `
+config_version = 2
+
+[mcp.server]
+enabled = true
+transport = "sse"
+host = "127.0.0.1"
+port = ${port}
+workspace = ${JSON.stringify(workspace)}
+      `,
+    );
+    // A host with no native secure storage: nothing can keep a generated
+    // token, so only AGENC_MCP_SERVER_TOKEN can supply one.
+    const unavailable = (): never => {
+      throw new SecureStorageUnavailableError(
+        "Secret Service is unavailable: no session message bus",
+      );
+    };
+    const absentBackend: SecureStorage = {
+      name: "absent-libsecret",
+      read: unavailable,
+      readFresh: unavailable,
+      readAsync: async () => unavailable(),
+      update: () => ({ success: false, warning: "no backend" }),
+      delete: () => true,
+    };
+    const getSecureStorageMock = vi.mocked(getSecureStorage);
+    const hermeticStorage = getSecureStorageMock.getMockImplementation();
+    getSecureStorageMock.mockReturnValue(absentBackend);
+    const signalProcess = createSignalProcess();
+    let running: Promise<number> | undefined;
+    let stopped = false;
+    try {
+      const refusedHost = createHost(agencHome);
+      const refusedIo = createIo();
+      refusedHost.runningPids.add(refusedHost.pid);
+      await expect(
+        runAgenCDaemonCli(
+          { kind: "command", action: "run" },
+          { host: refusedHost, io: refusedIo, signalProcess: createSignalProcess() },
+        ),
+      ).resolves.toBe(1);
+      expect(refusedIo.stderrText()).toContain(
+        "agenc: daemon MCP server start failed: MCP SSE server has no bearer token: set AGENC_MCP_SERVER_TOKEN to at least 16 characters",
+      );
+      expect(refusedIo.stderrText()).not.toContain("AgenC MCP server listening");
+      await expect(fetch(url)).rejects.toThrow();
+
+      const host = createHost(agencHome);
+      host.env.AGENC_MCP_SERVER_TOKEN = MCP_SSE_TEST_TOKEN;
+      const io = createIo();
+      const pidPath = resolveAgenCDaemonPidPath(host.env, host.userHome);
+      host.runningPids.add(host.pid);
+      running = runAgenCDaemonCli(
+        { kind: "command", action: "run" },
+        { host, io, signalProcess },
+      );
+      await expect(waitForLoadedDaemonPid(pidPath, running, io)).resolves.toBe(4100);
+      expect(io.stderrText()).toContain(`AgenC MCP server listening on ${url}`);
+      await expect(initializeMcpHttpSession(url)).resolves.toEqual(
+        expect.any(String),
+      );
+
+      signalProcess.emit("SIGTERM");
+      stopped = true;
+      await expect(running).resolves.toBe(0);
+    } finally {
+      if (running !== undefined && !stopped) {
+        signalProcess.emit("SIGTERM");
+        await running.catch(() => {});
+      }
+      if (hermeticStorage) getSecureStorageMock.mockImplementation(hermeticStorage);
+      await Promise.all([
+        rm(agencHome, { recursive: true, force: true }),
+        rm(workspace, { recursive: true, force: true }),
+      ]);
+    }
+    // Nothing here times the daemon. The bound clears the pid wait.
+  }, loadedDaemonCaseTimeoutMs({ milestones: 2, requests: 1 }));
+
   it("reload failure preserves active auth and mcp.server state", async () => {
     const agencHome = await tempAgencHome();
     const host = createHost(agencHome);
@@ -4603,17 +4898,10 @@ workspace = ${JSON.stringify(workspaceB)}
     const socketPath = resolveAgenCDaemonSocketPath(host.env, host.userHome);
     const cookiePath = resolveAgenCDaemonCookiePath(host.env, host.userHome);
     host.runningPids.add(host.pid);
-    // Pin the local auth backend explicitly: since 97f1baf8 ("add Google
-    // login flow") the default backend is "remote", which would make the
-    // active-vs-reloaded auth state indistinguishable below (and route
-    // auth requests at the hosted identity service).
     await writeFile(
       join(agencHome, "config.toml"),
       `
 config_version = 2
-
-[auth]
-backend = "local"
 
 [mcp.server]
 enabled = true
@@ -4636,17 +4924,9 @@ workspace = ${JSON.stringify(process.cwd())}
         authCookie,
         timeoutMs: LOADED_DAEMON_REQUEST_TIMEOUT_MS,
       });
-      const beforeFailedReloadWhoami = await client.request("auth.whoami");
-      expect(beforeFailedReloadWhoami).toMatchObject({
-        authenticated: false,
+      await expect(client.request("health.ready", {})).resolves.toMatchObject({
+        ready: true,
       });
-      expectSameUserDaemonSocketIdentity(
-        (
-          beforeFailedReloadWhoami as {
-            readonly identity?: { readonly daemon?: unknown };
-          }
-        ).identity?.daemon,
-      );
       expect(
         io.stderrText().match(/AgenC MCP server listening/g) ?? [],
       ).toHaveLength(1);
@@ -4655,9 +4935,6 @@ workspace = ${JSON.stringify(process.cwd())}
         join(agencHome, "config.toml"),
         `
 config_version = 2
-
-[auth]
-backend = "remote"
 
 [mcp.server]
 enabled = true
@@ -4673,18 +4950,9 @@ workspace = ${JSON.stringify(process.cwd())}
       ).resolves.toBe(1);
 
       expect(io.stderrText()).toContain("agenc: daemon reload failed");
-      const afterFailedReloadWhoami = await client.request("auth.whoami");
-      expect(afterFailedReloadWhoami).toMatchObject({
-        authenticated: false,
+      await expect(client.request("health.ready", {})).resolves.toMatchObject({
+        ready: true,
       });
-      expectSameUserDaemonSocketIdentity(
-        (
-          afterFailedReloadWhoami as {
-            readonly identity?: { readonly daemon?: unknown };
-          }
-        ).identity?.daemon,
-      );
-      expect(afterFailedReloadWhoami).toEqual(beforeFailedReloadWhoami);
       expect(
         io.stderrText().match(/AgenC MCP server listening/g) ?? [],
       ).toHaveLength(1);
@@ -4702,7 +4970,7 @@ workspace = ${JSON.stringify(process.cwd())}
       await rm(agencHome, { recursive: true, force: true });
     }
     // Nothing here times the daemon. The bound clears the pid wait, the two
-    // whoami requests and the reload's two requests back to back.
+    // readiness requests and the reload's two requests back to back.
   }, loadedDaemonCaseTimeoutMs({ milestones: 1, requests: 4 }));
 
   it("reload fails when the control socket is not ready and leaves the daemon running", async () => {
@@ -5338,7 +5606,7 @@ workspace = ${JSON.stringify(process.cwd())}
     loadedDaemonCaseTimeoutMs({ milestones: 3, requests: 0 }),
   );
 
-  it("foreground daemon instantiates AuthBackend for auth requests", async () => {
+  it("foreground daemon authenticates socket clients by cookie or same-user proof", async () => {
     const agencHome = await tempAgencHome();
     const host = createHost(agencHome);
     const io = createIo();
@@ -5346,20 +5614,6 @@ workspace = ${JSON.stringify(process.cwd())}
     const pidPath = resolveAgenCDaemonPidPath(host.env, host.userHome);
     const socketPath = resolveAgenCDaemonSocketPath(host.env, host.userHome);
     const cookiePath = resolveAgenCDaemonCookiePath(host.env, host.userHome);
-    // Pin the local auth backend: since 97f1baf8 ("add Google login flow")
-    // the default is "remote", whose auth.login performs a real device-code
-    // flow against the hosted identity service — a live network dependency
-    // this offline contract test must not have.
-    await writeFile(
-      join(agencHome, "config.toml"),
-      `
-config_version = 2
-
-[auth]
-backend = "local"
-      `,
-    );
-
     const running = runAgenCDaemonCli(
       { kind: "command", action: "run" },
       {
@@ -5387,14 +5641,11 @@ backend = "local"
       timeoutMs: 1000,
     });
     if (sameUserProofAvailable) {
-      const whoami = await sameUserClient.request("auth.whoami");
-      expect(whoami).toMatchObject({ authenticated: false });
-      expectSameUserDaemonSocketIdentity(
-        (whoami as { readonly identity?: { readonly daemon?: unknown } })
-          .identity?.daemon,
-      );
+      await expect(sameUserClient.request("health.ready", {})).resolves.toMatchObject({
+        ready: true,
+      });
     } else {
-      await expect(sameUserClient.request("auth.whoami")).rejects.toThrow(
+      await expect(sameUserClient.request("health.ready", {})).rejects.toThrow(
         "daemon connection authentication failed",
       );
     }
@@ -5468,44 +5719,14 @@ backend = "local"
       authCookie,
       timeoutMs: 1000,
     });
-    const beforeLoginWhoami = await client.request("auth.whoami");
-    expect(beforeLoginWhoami).toMatchObject({ authenticated: false });
-    expectSameUserDaemonSocketIdentity(
-      (
-        beforeLoginWhoami as {
-          readonly identity?: { readonly daemon?: unknown };
-        }
-      ).identity?.daemon,
-    );
-    await expect(client.request("auth.login")).resolves.toMatchObject({
-      authenticated: true,
-      provider: "local",
+    await expect(client.request("health.ready", {})).resolves.toMatchObject({
+      ready: true,
     });
-    const persistedAuth = JSON.parse(
-      await readFile(join(agencHome, "auth.json"), "utf8"),
-    ) as Record<string, unknown>;
-    expect(persistedAuth).toMatchObject({
-      version: 1,
-      provider: "local",
-      identity: {
-        accountId: "local",
-        displayName: "Local AgenC user",
-        plan: "free",
-      },
-    });
-    expect(persistedAuth).not.toHaveProperty("token");
-    const afterLoginWhoami = await client.request("auth.whoami");
-    expect(afterLoginWhoami).toMatchObject({
-      authenticated: true,
-      provider: "local",
-    });
-    expectSameUserDaemonSocketIdentity(
-      (
-        afterLoginWhoami as {
-          readonly identity?: { readonly daemon?: unknown };
-        }
-      ).identity?.daemon,
-    );
+    // The AgenC account methods are gone; an older client asking for them
+    // gets an unknown method, and nothing is written to the home.
+    await expect(client.request("auth.whoami")).rejects.toThrow();
+    await expect(client.request("auth.login")).rejects.toThrow();
+    expect(existsSync(join(agencHome, "auth.json"))).toBe(false);
 
     signalProcess.emit("SIGTERM");
     await expect(running).resolves.toBe(0);
@@ -5806,6 +6027,72 @@ backend = "local"
     // URL waits back to back.
   }, loadedDaemonCaseTimeoutMs({ milestones: 2, requests: 0 }));
 
+  it("refuses a phone bridge connection and keeps serving local clients", async () => {
+    const agencHome = await tempAgencHome();
+    const host = createHost(agencHome);
+    const io = createIo();
+    const signalProcess = createSignalProcess();
+    const pidPath = resolveAgenCDaemonPidPath(host.env, host.userHome);
+    const cookiePath = resolveAgenCDaemonCookiePath(host.env, host.userHome);
+    host.runningPids.add(host.pid);
+
+    const running = runAgenCDaemonCli(
+      { kind: "command", action: "run" },
+      { host, io, signalProcess },
+    );
+    const sockets: WebSocket[] = [];
+    try {
+      await expect(waitForLoadedDaemonPid(pidPath, running, io)).resolves.toBe(4100);
+      const webSocketUrl = await waitForDaemonWebSocketUrl(
+        io,
+        LOADED_DAEMON_MILESTONE_BUDGET_MS,
+        { running, stderrText: io.stderrText },
+      );
+      const authCookie = (await readFile(cookiePath, "utf8")).trim();
+      const initialize = async (id: string, extra: Record<string, unknown>) => {
+        const socket = new WebSocket(webSocketUrl);
+        sockets.push(socket);
+        await once(socket, "open");
+        socket.send(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id,
+            method: "initialize",
+            params: {
+              protocol: { version: AGENC_DAEMON_PROTOCOL_VERSION },
+              authCookie,
+              capabilities: {},
+              ...extra,
+            },
+          }),
+        );
+        return { socket, answer: await readWebSocketMessage(socket) };
+      };
+      const bridge = await initialize("bridge", { remoteControlBridge: true });
+      expect(bridge.answer).toMatchObject({
+        id: "bridge",
+        error: {
+          message: "Phone remote control is no longer available",
+          data: { code: "REMOTE_CONTROL_DISABLED" },
+        },
+      });
+      expect(bridge.answer).not.toHaveProperty("result");
+
+      const local = await initialize("local", {});
+      expect(local.answer).toMatchObject({ id: "local", result: { type: "initialized" } });
+      local.socket.send(JSON.stringify({ jsonrpc: "2.0", id: "ready", method: "health.ready" }));
+      await expect(readWebSocketMessage(local.socket)).resolves.toMatchObject({
+        id: "ready",
+        result: { ready: true },
+      });
+    } finally {
+      for (const socket of sockets) socket.terminate();
+      signalProcess.emit("SIGTERM");
+      await running.catch(() => {});
+      await rm(agencHome, { recursive: true, force: true });
+    }
+  }, 90_000);
+
   it("foreground daemon serves read-only state stats to daemon clients", async () => {
     const agencHome = await tempAgencHome();
     const host = createHost(agencHome);
@@ -6094,7 +6381,7 @@ backend = "local"
     await rm(agencHome, { recursive: true, force: true });
   });
 
-  it("foreground daemon starts with remote auth backend before remote login flow lands", async () => {
+  it("foreground daemon starts with a retired [auth] table in config.toml", async () => {
     const agencHome = await tempAgencHome();
     const host = createHost(agencHome);
     const io = createIo();
