@@ -13,7 +13,6 @@ describe("providerFundsMessage", () => {
     ["deepseek", "DeepSeek"],
     ["openrouter", "OpenRouter"],
     ["gemini", "Gemini"],
-    ["agenc", "AgenC"],
     ["custom", "custom"],
   ])("uses a fixed billing sentence for %s", (provider, displayName) => {
     expect(providerFundsMessage(provider, { status: 403, body: { error: "Insufficient credits." } })).toBe(
@@ -27,6 +26,18 @@ describe("providerFundsMessage", () => {
     { status: 429, body: { error: { message: "Insufficient credits." } } },
   ])("keeps the original message without explicit credit evidence: %j", (error) => {
     expect(providerFundsMessage("openai", error)).toBeUndefined();
+  });
+
+  it("tells a Gemini user that the Prepay credits ran out on any 402", () => {
+    const message = "Gemini says the Prepay credit balance is used up. Add credits to the billing account or turn on auto-reload, then try again.";
+    expect(providerFundsMessage("gemini", { status: 402 })).toBe(message);
+    expect(providerFundsMessage("gemini", {
+      name: "Wrapper",
+      cause: { status: 402, body: { error: { code: 402, status: "RESOURCE_EXHAUSTED", message: "x" } } },
+    })).toBe(message);
+    // Other providers keep their own 402 wording.
+    expect(providerFundsMessage("openai", { status: 402 })).toBeUndefined();
+    expect(providerFundsMessage("gemini", { status: 429 })).toBeUndefined();
   });
 
   it("keeps the existing default for directly constructed funds errors", () => {
@@ -68,6 +79,8 @@ describe("isProviderFundsFailure", () => {
 
   it("classifies provider-specific billing refusals and leaves throttling alone", () => {
     expect(isProviderFundsFailure("DeepSeek", { status: 402 })).toBe(true);
+    // Gemini answers 402 only when the Prepay credit balance is depleted.
+    expect(isProviderFundsFailure("gemini", { status: 402 })).toBe(true);
     expect(isProviderFundsFailure("unknown", { status: 402 })).toBe(false);
     expect(isProviderFundsFailure("openai", { status: 429, error: { code: "insufficient_quota" } })).toBe(true);
     expect(isProviderFundsFailure("openai", { status: 429, error: { code: "rate_limit_exceeded" } })).toBe(false);

@@ -6,7 +6,8 @@
  * layout and per-call output default. That tuning is keyed on the native
  * provider (`deepseek`, `openai`), so the same model reached through a gateway
  * that serves it under its own id (OpenRouter, Ollama Cloud, Venice) used to
- * miss it. This module maps those gateway ids back to the family.
+ * miss it. This module maps those gateway ids and known abliteration builds
+ * back to the family.
  *
  * The managed AgenC route and custom OpenAI-compatible endpoints are not
  * gateways here: the managed route carries its own reviewed contract and a
@@ -17,13 +18,14 @@
 
 import { normalizeProviderMetadataIdentity } from "../provider-identity.js";
 
-export type ModelFamily = "deepseek" | "openai";
+export type ModelFamily = "deepseek" | "openai" | "kimi";
 
-/** Gateways that serve other vendors' models under ids that name the model. */
+/** Gateways with model ids whose underlying family is known. */
 export const MODEL_FAMILY_GATEWAYS: ReadonlySet<string> = new Set([
   "openrouter",
   "ollama-cloud",
   "venice",
+  "abliteration",
 ]);
 
 // GPT-5 and later, the o-series and Codex: the hosted reasoning models whose
@@ -45,6 +47,11 @@ export function gatewayModelFamily(
 ): ModelFamily | undefined {
   const slug = normalizeProviderMetadataIdentity(provider);
   if (slug === undefined || !MODEL_FAMILY_GATEWAYS.has(slug) || model === undefined) return undefined;
+  if (slug === "abliteration") {
+    // This exact build is based on DeepSeek-V4.1-Flash-1017. Other
+    // abliteration ids do not establish a model family.
+    return model.trim().toLowerCase() === "abliterated-model-large-flash" ? "deepseek" : undefined;
+  }
   const id = modelSlug(model);
   if (id.length === 0) return undefined;
   if (slug === "openrouter") {
@@ -52,6 +59,7 @@ export function gatewayModelFamily(
     if (slash <= 0) return undefined;
     const author = id.slice(0, slash);
     const name = id.slice(slash + 1);
+    if (author === "moonshotai" && /^kimi-(?:k[23](?:$|[-.:])|latest$)/u.test(name)) return "kimi";
     if (author === "deepseek") return "deepseek";
     if (author === "openai" && OPENAI_HOSTED_GPT.test(name) && !name.startsWith("gpt-oss")) return "openai";
     return undefined;
@@ -68,6 +76,7 @@ export function gatewayModelFamily(
   }
   // Ollama Cloud: `deepseek-v4.1-flash:1017`, `deepseek-v4-pro:0813`. Its only
   // OpenAI models are open-weight gpt-oss builds.
+  if (/^kimi-k[23](?:$|[-.:])/u.test(id)) return "kimi";
   return DEEPSEEK.test(id) ? "deepseek" : undefined;
 }
 
@@ -105,5 +114,6 @@ export function modelFamilyFor(
   const slug = normalizeProviderMetadataIdentity(provider);
   if (slug === "deepseek") return "deepseek";
   if (slug === "openai") return "openai";
+  if (slug === "kimi") return "kimi";
   return gatewayModelFamily(slug, model);
 }

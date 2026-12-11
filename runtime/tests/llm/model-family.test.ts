@@ -12,6 +12,13 @@ describe("model family behind a provider/model pair", () => {
     ["ollama-cloud", "deepseek-v4-pro:0813", "deepseek"],
     ["venice", "deepseek-v4-1-flash-1017", "deepseek"],
     ["venice", "deepseek-v4-pro-0813", "deepseek"],
+    ["abliteration", "abliterated-model-large-flash", "deepseek"],
+    ["abliteration", " ABLITERATED-MODEL-LARGE-FLASH ", "deepseek"],
+    ["openrouter", "moonshotai/kimi-k3", "kimi"],
+    ["openrouter", "moonshotai/kimi-k3:batch", "kimi"],
+    ["openrouter", "moonshotai/kimi-k2.7-code:nitro", "kimi"],
+    ["openrouter", "~moonshotai/kimi-latest", "kimi"],
+    ["ollama-cloud", "kimi-k3", "kimi"],
     // GPT-6 Luna and other hosted GPT reasoning models.
     ["openrouter", "openai/gpt-6-luna", "openai"],
     ["openrouter", "~openai/gpt-luna-latest", undefined],
@@ -31,10 +38,17 @@ describe("model family behind a provider/model pair", () => {
     ["openrouter", "x-ai/grok-4.7"],
     ["openrouter", "deepseek-v4.1-flash"],
     ["ollama-cloud", "gpt-oss:120b"],
-    ["ollama-cloud", "kimi-k3"],
+    ["openrouter", "other/kimi-k3"],
     ["venice", "openai-gpt-oss-120b"],
     ["venice", "openai-gpt-4o-2024-11-20"],
     ["venice", "zai-org-glm-5-2"],
+    ["abliteration", "abliterated-model"],
+    ["abliteration", "abliterated-model-large"],
+    ["abliteration", "abliterated-model-large-v2"],
+    ["abliteration", "abliterated-model-large-flash-next"],
+    ["abliteration", "abliterated-model-large-flash:free"],
+    ["abliteration", "deepseek-v4.1-flash"],
+    ["openai-compatible", "abliterated-model-large-flash"],
     // Not gateways: the managed route and custom endpoints keep their own contracts.
     ["agenc", "deepseek/deepseek-v4.1-flash"],
     ["openai-compatible", "deepseek-v4-flash"],
@@ -47,6 +61,7 @@ describe("model family behind a provider/model pair", () => {
   test("native providers are their own family whatever the model id", () => {
     expect(modelFamilyFor("deepseek", "deepseek-flash")).toBe("deepseek");
     expect(modelFamilyFor("deepseek", undefined)).toBe("deepseek");
+    expect(modelFamilyFor("kimi", "kimi-k3.1-pro")).toBe("kimi");
     expect(modelFamilyFor("openai", "gpt-6-luna")).toBe("openai");
     expect(modelFamilyFor("OpenAI", undefined)).toBe("openai");
     expect(gatewayModelFamily("deepseek", "deepseek-flash")).toBeUndefined();

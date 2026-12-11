@@ -1,3 +1,4 @@
+import { hasRuntimeHistoryWrapper, userFacingHistoryText } from "../session/user-facing-history-text.js";
 import { setSessionTaskTokenBudget } from "../session/task-budget.js";
 import { TASK_BUDGET_LEVELS, isTaskBudgetLevel, taskBudgetLabel } from "../config/task-budget.js";
 import { promoteOneShotRun, selectRelaxedOneShot } from "../durability/one-shot-durability.js";
@@ -22,7 +23,8 @@ import {
   completedEventReplayRequired,
 } from "./background-agent-runner/completed-event-cache.js";
 import { roughTokenCountEstimation } from "../llm/token-estimation.js";
-import { modelContextWindow } from "../session/turn-context.js";
+import { modelContextWindow, type TurnContext } from "../session/turn-context.js";
+import type { SkillInvocationSettings } from "../session/skill-invocation.js";
 import { readPreparedContextPressure, clearPreparedContextPressure } from "../session/prepared-context-pressure.js";
 import { readCompactionProgress, subscribeToCompactionProgress } from "../services/compact/progress.js";
 import { estimateMessagesTokens } from "../services/compact/_deps/runtime.js";
@@ -50,7 +52,6 @@ import type { AgentPath } from "../agents/registry.js";
 import type { ManagedThread } from "../agents/thread-manager.js";
 import { ConversationThreadManager, withoutSyntheticProcessKilledAborts } from "../conversation/thread-manager.js";
 import type { RunAgentProgressEvent } from "../agents/run-agent.js";
-import type { AuthBackend } from "../auth/backend.js";
 import type { LLMContentPart, LLMMessage } from "../llm/types.js";
 import { routerFromRegistry } from "../tools/router.js";
 import { buildLiveToolDispatchOptions } from "../phases/execute-tools.js";
@@ -120,6 +121,7 @@ import {
   readSessionSelection,
   resolveProviderModelSelection,
 } from "../session/provider-model-selection.js";
+import { readSessionCachedLiveModelList } from "../session/cached-live-model-list.js";
 import { applyProviderSwitch } from "../commands/provider.js";
 import { resolveProfile } from "../config/profiles.js";
 import {
@@ -172,7 +174,9 @@ import type {
   SessionGoalResult,
   SessionStatusLineExecuteParams,
   SessionStatusLineExecuteResult,
+  ElicitationPendingResult,
 } from "./protocol/index.js";
+import type { ElicitationOccurrence } from "../elicitation/types.js";
 import type { AgenCRealtimeThreadBinding } from "./realtime.js";
 import type { AgenCRealtimeCallClientLike } from "./realtime-transport.js";
 import type {
@@ -181,10 +185,6 @@ import type {
 import type {
   RealtimeStartupContextSessionLike,
 } from "../conversation/realtime/context.js";
-import {
-  createAgenCDaemonRuntimeAuthBackend,
-  type AgenCDaemonRuntimeAuthBackend,
-} from "./provider-key-vending.js";
 import type {
   ExecutionAdmissionKernel,
 } from "../budget/execution-admission-kernel.js";
@@ -327,6 +327,12 @@ import {
   messageContentDisplayText,
 } from "./background-agent-runner/turn-lifecycle.js";
 import {
+  admitSkillInvocation,
+  emitSkillGrantsWithheld,
+  resumeSkillInvocationTurn,
+  SkillInvocationRejectedError,
+} from "./background-agent-runner/skill-invocation.js";
+import {
   replayRecoveredToolCalls,
   hydrateRecoveredSessionHistory,
   resolvePermissionDecisionTimeoutMs,
@@ -460,7 +466,6 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
   readonly #bootstrap: AgenCBootstrapFunction;
   readonly #requireSandboxReadyAtStartup: boolean;
   readonly #ensureAgentControl: AgenCEnsureAgentControlFunction;
-  #authBackend: AgenCDaemonRuntimeAuthBackend | undefined;
   readonly #env: NodeJS.ProcessEnv | undefined;
   readonly #executionAdmissionKernel: ExecutionAdmissionKernel | undefined;
   readonly #csvAgentJobsRepositories:
@@ -496,7 +501,6 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
     this.#bootstrap = options.bootstrap ?? bootstrapLocalRuntimeSession;
     this.#requireSandboxReadyAtStartup = options.bootstrap === undefined;
     this.#ensureAgentControl = options.ensureAgentControl ?? ensureAgentControl;
-    this.updateAuthBackend(options.authBackend);
     this.#executionAdmissionKernel = options.executionAdmissionKernel;
     this.#csvAgentJobsRepositories = options.csvAgentJobsRepositories;
     this.#env = options.env;
@@ -520,22 +524,9 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
   updateRuntimeConfig(
     options: AgenCDelegateBackgroundAgentRunnerRuntimeConfig,
   ): void {
-    this.updateAuthBackend(options.authBackend);
     this.#realtimeCallClient = options.realtimeCallClient;
     this.#realtimeConnectTransport =
       options.realtimeConnectTransport ?? unavailableRealtimeTransport;
-  }
-
-  updateAuthBackend(authBackend: AuthBackend | undefined): void {
-    if (authBackend === undefined) {
-      this.#authBackend = undefined;
-      return;
-    }
-    if (this.#authBackend === undefined) {
-      this.#authBackend = createAgenCDaemonRuntimeAuthBackend(authBackend);
-      return;
-    }
-    this.#authBackend.replaceBackend(authBackend);
   }
 
   async startAgent(
@@ -578,9 +569,6 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
           this.#bootstrap({
       ...(params.signal !== undefined ? { signal: params.signal } : {}),
       ...(mergedEnv !== undefined ? { env: mergedEnv } : {}),
-      ...(this.#authBackend !== undefined
-        ? { authBackend: this.#authBackend }
-        : {}),
       argv: buildBootstrapArgv(params, this.#argv),
       runtimeOptions,
       ...(params.toolPolicy !== undefined
@@ -1129,9 +1117,6 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
               this.#bootstrap({
           ...(params.signal !== undefined ? { signal: params.signal } : {}),
           ...(mergedEnv !== undefined ? { env: mergedEnv } : {}),
-          ...(this.#authBackend !== undefined
-            ? { authBackend: this.#authBackend }
-            : {}),
           conversationId: params.agentId,
           runtimeOptions: restoreRuntimeOptions,
           ...(toolPolicy !== undefined
@@ -1407,12 +1392,16 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
         }
         if (active.runtimeSettings !== undefined) {
           const restoredBaseline = active.runtimeSettings;
+          const restoredSession = bootstrap.session;
           const restoreOverrides = runtimeSettingsWithRestoreOverrides(
             restoredBaseline,
             params,
             runtimeWorkspaceRoot(bootstrap),
             bootstrap.configStore.current(),
-            bootstrap.session.services.providerEnvironment,
+            restoredSession.services.providerEnvironment,
+            // A model given with --resume is checked here. This process may
+            // not have read the provider's list: the home's cache may hold it.
+            (provider) => readSessionCachedLiveModelList(restoredSession, provider),
           );
           if (!runtimeSettingsEqual(restoreOverrides, restoredBaseline)) {
             const previousSettings = restoredBaseline;
@@ -1689,7 +1678,6 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
       this.#pendingEvents.delete(agentId);
       this.#assistantTextByAgent.delete(agentId);
     }
-    this.#authBackend?.clearVendedKeysForSession(agentId);
 
     const errors: unknown[] = [];
     try {
@@ -1860,10 +1848,6 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
     active.unsubscribeElicitationEvents?.();
     active.unsubscribePhaseEvents?.();
     active.unsubscribeMcpSurfaceInvalidations?.();
-    // gaphunt3 #48: the agentId is the session/conversationId used as the
-    // vended-key cache key, so evict this session's entries on stop —
-    // otherwise non-expiring keys leak for the daemon's lifetime.
-    this.#authBackend?.clearVendedKeysForSession(agentId);
     if (stopError !== undefined) {
       active.status = "error";
       active.lastActiveAt = this.#now();
@@ -2019,7 +2003,6 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
     active.unsubscribePhaseEvents?.();
     active.unsubscribeMcpSurfaceInvalidations?.();
     this.#abortPendingToolDecisions(agentId);
-    this.#authBackend?.clearVendedKeysForSession(agentId);
     if (shutdownErrors.length > 0) {
       active.status = "error";
       active.lastActiveAt = this.#now();
@@ -2907,7 +2890,24 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
     // user_message or the durable idempotency marker. A refusal leaves the
     // client's existing draft/attachment rollback path intact.
     await consumeDaemonPendingProviderSwitches(active.bootstrap.session, active.bootstrap.configStore);
-    await active.bootstrap.session.assertUserPromptFits?.(input);
+    // A skill setting the session cannot honor refuses the message before
+    // anything is published, so the user's draft comes back. The prompt is
+    // then sized for the turn it starts: the skill's model, if it has one.
+    const admittedSkill = params.skillInvocation === undefined
+      ? undefined
+      : await admitDaemonSkillInvocation(
+          active.bootstrap.session,
+          active.bootstrap.configStore,
+          params.skillInvocation,
+        );
+    if (admittedSkill === undefined) {
+      await active.bootstrap.session.assertUserPromptFits?.(input);
+    } else {
+      await active.bootstrap.session.assertUserPromptFits?.(
+        input,
+        admittedSkill.overrides,
+      );
+    }
     commitDurableRunStartupActivation(active, agentId, this.#now());
     active.lastActiveAt = this.#now();
     if (params.displayUserMessage === null) {
@@ -2951,6 +2951,9 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
     const submitOptions: DaemonHumanSessionSubmitOptions = {
       clientMessageId: params.messageId,
       ...(params.exactOutput !== undefined ? { exactOutput: params.exactOutput } : {}),
+      ...(params.skillInvocation !== undefined
+        ? { skillInvocation: params.skillInvocation }
+        : {}),
       [DAEMON_USER_STOP_GENERATION]: userStopGenerationToRelease,
       [DAEMON_LOCAL_MCP_ACCESS]: params.localMcpAccess === true,
       [DAEMON_USER_PROMPT_PREPARED]: true as const,
@@ -3460,6 +3463,10 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
           .filter((s) => s.length > 0)
           .join("");
       }
+      // History holds what the model read. A user item can be a prompt
+      // wrapped in <system-reminder> or a runtime-written message; clients
+      // show these rows as the user's own words.
+      if (item.role === "user" && hasRuntimeHistoryWrapper(text)) text = userFacingHistoryText(text);
       if (text.length > 0) messages.push({ role: item.role, text });
     }
     return { sessionId: params.sessionId, messages };
@@ -5214,6 +5221,28 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
     return { cancelled: true, activeTurnId: expectedTurnId };
   }
 
+  async pendingElicitations(
+    agentId: string,
+  ): Promise<{
+    readonly asOfSequence: ElicitationPendingResult["asOfSequence"];
+    readonly pending: ElicitationPendingResult["pending"];
+  } | null> {
+    const active = this.#active.get(agentId);
+    if (active === undefined || !isRunnableActiveAgent(active)) return null;
+    const session = active.bootstrap.session as {
+      readonly pendingElicitationSnapshot?: () => {
+        readonly asOfSequence: number;
+        readonly pending: readonly ElicitationOccurrence[];
+      };
+    };
+    const snapshot = session.pendingElicitationSnapshot?.();
+    if (snapshot === undefined) return null;
+    return {
+      asOfSequence: snapshot.asOfSequence,
+      pending: snapshot.pending.map((occurrence) => ({ ...occurrence })),
+    };
+  }
+
   async respondToElicitation(
     agentId: string,
     params: AgenCBackgroundAgentElicitationResponseParams,
@@ -5308,7 +5337,11 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
               session.conversationId,
               this.#now(),
             );
-          })).resumed === true;
+          }, (_session, turn) => resumeDaemonSkillInvocationTurn(
+            session,
+            active.bootstrap.configStore,
+            turn,
+          ))).resumed === true;
         } catch {
           // The resume is best-effort and already records its own failure on
           // the conversation thread record.
@@ -5698,10 +5731,6 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
         active.unsubscribeElicitationEvents?.();
         active.unsubscribePhaseEvents?.();
         active.unsubscribeMcpSurfaceInvalidations?.();
-        // gaphunt3 #48: the agentId is the session/conversationId used as the
-        // vended-key cache key, so evict this session's entries on terminal
-        // cleanup — otherwise non-expiring keys leak for the daemon's lifetime.
-        this.#authBackend?.clearVendedKeysForSession(agentId);
       })
       .catch(() => {});
   }
@@ -6196,6 +6225,59 @@ function prepareDaemonUserPrompt(params: {
   );
 }
 
+function admitDaemonSkillInvocation(
+  session: LocalRuntimeBootstrap["session"],
+  configStore: LocalRuntimeBootstrap["configStore"],
+  settings: SkillInvocationSettings,
+): ReturnType<typeof admitSkillInvocation> {
+  return runWithCurrentRuntimeSession(session, () =>
+    runWithCanonicalSettingsAuthority(configStore, async () => {
+      try {
+        return await admitSkillInvocation(session, configStore, settings);
+      } catch (error) {
+        if (error instanceof SkillInvocationRejectedError) {
+          throw new AgenCBackgroundAgentMessageError(
+            "INVALID_ARGUMENT",
+            error.message,
+          );
+        }
+        throw error;
+      }
+    }),
+  );
+}
+
+/**
+ * The context of a turn started by invoking a skill. Admission ran when the
+ * message arrived; it runs again here because a provider switch may have been
+ * applied since, and a grant the managed-only policy withholds is reported.
+ */
+async function skillInvocationTurn(
+  session: LocalRuntimeBootstrap["session"],
+  configStore: LocalRuntimeBootstrap["configStore"],
+  settings: SkillInvocationSettings,
+): Promise<TurnContext> {
+  const admitted = await admitDaemonSkillInvocation(session, configStore, settings);
+  emitSkillGrantsWithheld(session, admitted);
+  return session.newSkillInvocationTurn(admitted.overrides);
+}
+
+/**
+ * The context a durable resume continues a skill turn with: the skill's
+ * settings when the skill registry and policy still allow them, otherwise
+ * none (the session's settings, with a warning saying why).
+ */
+function resumeDaemonSkillInvocationTurn(
+  session: LocalRuntimeBootstrap["session"],
+  configStore: LocalRuntimeBootstrap["configStore"],
+  turn: { readonly turnId: string; readonly skillInvocation?: unknown },
+): Promise<TurnContext | undefined> {
+  return runWithCurrentRuntimeSession(session, () =>
+    runWithCanonicalSettingsAuthority(configStore, () =>
+      resumeSkillInvocationTurn(session, configStore, turn)),
+  );
+}
+
 async function consumeDaemonPendingProviderSwitches(
   session: LocalRuntimeBootstrap["session"],
   configStore: LocalRuntimeBootstrap["configStore"],
@@ -6352,10 +6434,13 @@ function installDaemonTurnDriverHooks(
       // mid-turn switches, so omitting this boundary would make the kernel see
       // the staged switch and close this user turn without sampling.
       await consumeDaemonPendingProviderSwitches(session, configStore);
-      const baseCtx = (
-        session as unknown as { newDefaultTurn: () => unknown }
-      ).newDefaultTurn();
-      const ctx = baseCtx;
+      // A turn the user started with a skill runs on the skill's settings;
+      // every other turn, including the next one, on the session's.
+      const ctx = opts?.skillInvocation !== undefined
+        ? await skillInvocationTurn(session, configStore, opts.skillInvocation)
+        : (
+            session as unknown as { newDefaultTurn: () => unknown }
+          ).newDefaultTurn();
       const rootHumanTurnText =
         opts?.source !== "autonomous_tick" && opts?.displayUserMessage !== null
           ? (opts?.userPromptText ?? opts?.displayUserMessage ?? promptDisplayText)

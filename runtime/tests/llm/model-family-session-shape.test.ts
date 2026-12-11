@@ -24,6 +24,7 @@ describe("DeepSeek per-call output default through gateways", () => {
     ["openrouter", "deepseek/deepseek-v4-pro-0813", 393_216],
     ["ollama-cloud", "deepseek-v4-pro:0813", 393_216],
     ["ollama-cloud", "deepseek-v4.1-flash", 393_216],
+    ["abliteration", "abliterated-model-large-flash", 262_144],
   ] as const)("%s %s reserves 64k a call; the route limit stays the ceiling", (provider, model, ceiling) => {
     const resolved = new ModelMetadataResolver({ env: {} }).resolveSync({ provider, model, config: EMPTY_CONFIG });
     expect(resolved).toMatchObject({ maxOutputTokens: 64_000, maxOutputTokensUpperLimit: ceiling, maxOutputTokensCappedDefault: true });
@@ -37,11 +38,12 @@ describe("DeepSeek per-call output default through gateways", () => {
     expect(resolved.maxOutputTokensCappedDefault).toBe(false);
   });
 
-  test("models outside the family keep their route's default", () => {
+  test("other OpenRouter families use the bounded gateway default", () => {
     const glm = new ModelMetadataResolver({ env: {} }).resolveSync({ provider: "ollama-cloud", model: "glm-5.3", config: EMPTY_CONFIG });
     expect(glm.maxOutputTokens).toBe(16_384);
     const luna = new ModelMetadataResolver({ env: {} }).resolveSync({ provider: "openrouter", model: "openai/gpt-6-luna", config: EMPTY_CONFIG });
-    expect(luna.maxOutputTokens).toBe(128_000);
+    expect(luna.maxOutputTokens).toBe(32_000);
+    expect(luna.maxOutputTokensUpperLimit).toBe(128_000);
   });
 });
 
@@ -50,6 +52,7 @@ describe("DeepSeek default effort shown for gateways", () => {
     ["ollama-cloud", "deepseek-v4-pro:0813"],
     ["ollama-cloud", "deepseek-v4.1-flash"],
     ["openrouter", "deepseek/deepseek-v4-pro-0813"],
+    ["abliteration", "abliterated-model-large-flash"],
   ])("%s %s defaults to high like DeepSeek's own API", (provider, model) => {
     const registry = new ModelRegistry({ config: defaultConfig() });
     expect(modelRegistryEntryToModelInfo(registry.resolveSync({ provider, model })).defaultReasoningLevel).toBe("high");

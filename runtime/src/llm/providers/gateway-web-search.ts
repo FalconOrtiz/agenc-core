@@ -26,6 +26,8 @@
  * @module
  */
 
+import { readBodyBounded } from "./shared/bounded-body.js";
+
 export const OLLAMA_WEB_SEARCH_URL = "https://ollama.com/api/web_search";
 export const OLLAMA_WEB_FETCH_URL = "https://ollama.com/api/web_fetch";
 /** Ollama search tariff observed through GET /api/usage, 2026-10-21. */
@@ -50,7 +52,7 @@ export const GATEWAY_SEARCH_MAX_OUTPUT_TOKENS = 256;
 
 const SNIPPET_MAX_CHARS = 600;
 const TIMEOUT_MS = 30_000;
-const MAX_RESPONSE_CHARS = 4_000_000;
+const MAX_RESPONSE_BYTES = 4_000_000;
 
 export interface GatewaySearchHit {
   readonly title: string;
@@ -75,6 +77,8 @@ interface CallOptions {
   readonly maxResults: number;
   readonly signal?: AbortSignal;
   readonly fetchImpl?: typeof fetch;
+  /** The calling session's transport: proxy, client certificate and key, CA trust. */
+  readonly fetchOptions?: Readonly<Record<string, unknown>>;
 }
 
 function record(value: unknown): Readonly<Record<string, unknown>> | undefined {
@@ -124,19 +128,22 @@ async function postJson(
   url: string,
   apiKey: string,
   body: Readonly<Record<string, unknown>>,
-  options: Pick<CallOptions, "signal" | "fetchImpl">,
+  options: Pick<CallOptions, "signal" | "fetchImpl" | "fetchOptions">,
 ): Promise<{ readonly status: number; readonly json?: unknown; readonly reason?: string }> {
   const timeout = AbortSignal.timeout(TIMEOUT_MS);
+  const signal = options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout]);
   try {
     const response = await (options.fetchImpl ?? fetch)(url, {
+      ...(options.fetchOptions ?? {}),
       method: "POST",
       headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
       body: JSON.stringify(body),
       redirect: "error",
-      signal: options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout]),
+      signal,
     });
-    const raw = await response.text();
-    if (raw.length > MAX_RESPONSE_CHARS) return { status: response.status, reason: "response too large" };
+    const bounded = await readBodyBounded(response, MAX_RESPONSE_BYTES, signal);
+    if (bounded.overflow) return { status: response.status, reason: "response too large" };
+    const raw = bounded.text;
     let json: unknown;
     try {
       json = JSON.parse(raw);
@@ -144,13 +151,13 @@ async function postJson(
       json = undefined;
     }
     if (!response.ok) {
-      const message = text(record(record(json)?.error)?.message) ?? text(record(json)?.error) ?? raw.slice(0, 160);
+      const message = text(record(record(json)?.error)?.message) ?? text(record(json)?.error) ?? raw;
       return { status: response.status, reason: `HTTP ${response.status}: ${message.replaceAll(apiKey, "[REDACTED]").slice(0, 160)}` };
     }
     return { status: response.status, json };
   } catch (error) {
     options.signal?.throwIfAborted();
-    return { status: 0, reason: error instanceof Error ? error.message.slice(0, 160) : "request failed" };
+    return { status: 0, reason: error instanceof Error ? error.message.replaceAll(apiKey, "[REDACTED]").slice(0, 160) : "request failed" };
   }
 }
 
@@ -191,12 +198,19 @@ export async function runOllamaWebFetch(
   return { ...(title === undefined ? {} : { title }), content };
 }
 
-/** OpenRouter's web plugin (Exa) on one chat completion with the session's model and key. */
+/**
+ * OpenRouter's web plugin (Exa) on one chat completion with the session's
+ * model and key. With zero data retention on (the default) the call carries
+ * `provider.zdr` like the session's own requests. OpenRouter's ZDR covers the
+ * model endpoint, not the search engine.
+ */
 export async function runOpenRouterWebSearch(options: CallOptions & {
   readonly baseURL: string;
   readonly model: string;
   readonly allowedDomains?: readonly string[];
   readonly blockedDomains?: readonly string[];
+  /** Route the model call only to zero-data-retention endpoints, as the session does. */
+  readonly zeroDataRetention?: boolean;
 }): Promise<GatewaySearchOutcome> {
   const plugin: Record<string, unknown> = {
     id: "web",
@@ -212,6 +226,7 @@ export async function runOpenRouterWebSearch(options: CallOptions & {
     max_tokens: GATEWAY_SEARCH_MAX_OUTPUT_TOKENS,
     usage: { include: true },
     stream: false,
+    ...(options.zeroDataRetention === true ? { provider: { zdr: true } } : {}),
   }, options);
   if (answer.reason !== undefined) return { kind: "failed", reason: answer.reason, costUsd: undefined };
   const body = record(answer.json);

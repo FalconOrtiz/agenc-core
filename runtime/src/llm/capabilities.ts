@@ -1,3 +1,4 @@
+import { isKimiChatModel, isKimiK3Model } from "./registry/kimi-models.js";
 import {
   supportsAnthropicStructuredOutputToolUse,
   supportsOpenAIStructuredOutputs,
@@ -14,6 +15,8 @@ import { normalizeProviderIdentity } from "../provider-identity.js";
 import { isOpenAiReasoningFamilyModel } from "./registry/openai-reasoning-models.js";
 import { isRegisteredMetaChatModel } from "./registry/meta-models.js";
 import { isOllamaGptOssModel } from "./registry/ollama-gpt-oss.js";
+import { isQwen4MaxModel } from "./registry/qwen-current-models.js";
+import { isQwen4MaxPreviewModel } from "./registry/qwen-token-plan-models.js";
 
 export interface ProviderModelCapabilities {
   readonly provider: string;
@@ -268,8 +271,24 @@ function isDeepSeekThinkingModel(model: string): boolean {
   );
 }
 
-function isGeminiThinkingModel(model: string): boolean {
+/**
+ * The Gemini models whose stored thinking a model switch may carry over. Only
+ * 2.5 has been verified; the newer models validate thought signatures, so
+ * they stay out until a replay of foreign thinking is proven to be accepted.
+ */
+function geminiAcceptsThinkingHistory(model: string): boolean {
   return matchesModelFamily(model, /(?:^|[/:])gemini-2\.5(?:$|[-_.:])/);
+}
+
+function isGeminiThinkingModel(model: string): boolean {
+  // Gemini 2.5 and every newer chat model thinks (the model pages on
+  // ai.google.dev list Thinking as supported from 2.5 on), as do hosted
+  // Gemma 4 and newer, Robotics-ER 2 and the -latest aliases, which point at current
+  // models.
+  return matchesModelFamily(
+    model,
+    /(?:^|[/:])(?:gemini-(?:2\.5|[3-9]\d*(?:\.\d+)?|[1-9]\d+(?:\.\d+)?)|gemma-(?:[4-9]|[1-9]\d)|gemini-robotics-er-2|gemini-(?:pro|flash|flash-lite)-latest)(?:$|[-_.:])/,
+  );
 }
 
 
@@ -302,17 +321,6 @@ function isZaiGlm53VisionModel(model: string): boolean {
   return matchesModelFamily(model, /(?:^|[/:])glm-5\.3-flashx?$/);
 }
 
-function isKimiGlobalChatModel(model: string): boolean {
-  return matchesModelFamily(
-    model,
-    /(?:^|[/:])kimi-(?:k3|k2\.7-code(?:-highspeed)?|k2\.6)$/,
-  );
-}
-
-function isKimiK3Model(model: string): boolean {
-  return matchesModelFamily(model, /(?:^|[/:])kimi-k3$/);
-}
-
 function isQwen38ThinkingModel(model: string): boolean {
   return matchesModelFamily(
     model,
@@ -321,28 +329,28 @@ function isQwen38ThinkingModel(model: string): boolean {
 }
 
 function isQwenThinkingHistoryModel(model: string): boolean {
-  return matchesModelFamily(
+  return isQwen4MaxModel(model) || matchesModelFamily(
     model,
     /(?:^|[/:])qwen3\.(?:8-(?:max|flash)|7-(?:max|plus|flash)|6-(?:max-preview|plus|flash))(?:$|[-_.:])/,
   );
 }
 
 function isQwenTokenPlanThinkingHistoryModel(model: string): boolean {
-  return matchesModelFamily(
+  return isQwen4MaxModel(model) || isQwen4MaxPreviewModel(model) || matchesModelFamily(
     model,
     /(?:^|[/:])qwen3\.(?:8-(?:max|flash)|7-(?:max|plus)|6-flash)(?:$|[-_.:])/,
   );
 }
 
 function isQwenVisionModel(model: string): boolean {
-  return matchesModelFamily(
+  return isQwen4MaxModel(model) || matchesModelFamily(
     model,
     /(?:^|[/:])qwen3\.(?:8-(?:max|flash)|7-(?:plus|flash)|6-(?:plus|flash))(?:$|[-_.:])/,
   );
 }
 
 function isQwenTokenPlanVisionModel(model: string): boolean {
-  return matchesModelFamily(
+  return isQwen4MaxModel(model) || isQwen4MaxPreviewModel(model) || matchesModelFamily(
     model,
     /(?:^|[/:])qwen3\.(?:8-(?:max|flash)|7-plus|6-flash)(?:$|[-_.:])/,
   );
@@ -561,10 +569,11 @@ const PROVIDER_CAPABILITIES: Readonly<Record<string, ProviderCapabilityDefinitio
   },
   kimi: {
     ...HOSTED_CHAT_COMPATIBLE_CAPABILITIES,
-    supportsImageInput: isKimiGlobalChatModel,
-    supportsExtendedThinking: isKimiGlobalChatModel,
-    acceptsImageHistory: isKimiGlobalChatModel,
-    acceptsThinkingHistory: isKimiGlobalChatModel,
+    supportsPromptCaching: isKimiChatModel,
+    supportsImageInput: isKimiChatModel,
+    supportsExtendedThinking: isKimiChatModel,
+    acceptsImageHistory: isKimiChatModel,
+    acceptsThinkingHistory: isKimiChatModel,
     acceptsReasoningEffort: isKimiK3Model,
   },
   qwen: {
@@ -573,7 +582,7 @@ const PROVIDER_CAPABILITIES: Readonly<Record<string, ProviderCapabilityDefinitio
     supportsExtendedThinking: isQwenThinkingHistoryModel,
     acceptsImageHistory: isQwenVisionModel,
     acceptsThinkingHistory: isQwenThinkingHistoryModel,
-    acceptsReasoningEffort: isQwen38ThinkingModel,
+    acceptsReasoningEffort: model => isQwen4MaxModel(model) || isQwen38ThinkingModel(model),
   },
   "qwen-token-plan": {
     ...HOSTED_CHAT_COMPATIBLE_CAPABILITIES,
@@ -581,7 +590,7 @@ const PROVIDER_CAPABILITIES: Readonly<Record<string, ProviderCapabilityDefinitio
     supportsExtendedThinking: isQwenTokenPlanThinkingHistoryModel,
     acceptsImageHistory: isQwenTokenPlanVisionModel,
     acceptsThinkingHistory: isQwenTokenPlanThinkingHistoryModel,
-    acceptsReasoningEffort: isQwen38ThinkingModel,
+    acceptsReasoningEffort: model => isQwen4MaxModel(model) || isQwen4MaxPreviewModel(model) || isQwen38ThinkingModel(model),
   },
   gemini: {
     supportsToolUse: true,
@@ -599,7 +608,7 @@ const PROVIDER_CAPABILITIES: Readonly<Record<string, ProviderCapabilityDefinitio
     // payloads, but this runtime slice does not yet replay stored `audio_url`
     // history into that wire format.
     acceptsAudioHistory: false,
-    acceptsThinkingHistory: isGeminiThinkingModel,
+    acceptsThinkingHistory: geminiAcceptsThinkingHistory,
     acceptsReasoningEffort: false,
   },
   mistral: HOSTED_CHAT_COMPATIBLE_CAPABILITIES,

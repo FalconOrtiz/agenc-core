@@ -22,17 +22,17 @@
           },
           "elapsed": {
             "clock": "performance.now",
-            "madMs": 5.153391,
-            "maxMs": 87.148311,
-            "medianMs": 77.753164,
-            "minMs": 72.599773,
+            "madMs": 9.763655,
+            "maxMs": 135.938845,
+            "medianMs": 114.356522,
+            "minMs": 98.792497,
             "sampleCount": 5,
             "samplesMs": [
-              74.594023,
-              72.599773,
-              77.753164,
-              86.406957,
-              87.148311
+              135.938845,
+              104.592867,
+              123.137949,
+              114.356522,
+              98.792497
             ]
           },
           "fixtureDigest": "0ca9b86d1a9d5bac08bdeb5ded3c9183569ada6b552ba01d662b8e1365cff2fe",
@@ -43,23 +43,23 @@
           "memory": {
             "lowerBound": {
               "limitation": "RSS is sampled at setup and operation endpoints; these observations are retained as a lower-bound diagnostic separate from the process high-water RSS.",
-              "maximumObservedBytes": 184037376,
+              "maximumObservedBytes": 183623680,
               "method": "endpoint_rss_lower_bound",
               "observationsBytes": [
-                115187712,
-                137244672,
-                139997184,
-                139997184,
-                142159872,
-                142159872,
-                144125952,
-                144125952,
-                180695040,
-                180695040,
-                184037376
+                115073024,
+                137027584,
+                140173312,
+                140173312,
+                142336000,
+                142336000,
+                145481728,
+                145481728,
+                181460992,
+                181460992,
+                183623680
               ]
             },
-            "peakRssBytes": 185413632,
+            "peakRssBytes": 183623680,
             "peakRssMethod": "process.resourceUsage.maxRSS_kib_to_bytes"
           },
           "operations": {
@@ -78,17 +78,17 @@
           },
           "elapsed": {
             "clock": "performance.now",
-            "madMs": 2.697132,
-            "maxMs": 162.230893,
-            "medianMs": 149.04083,
-            "minMs": 146.343698,
+            "madMs": 10.861909,
+            "maxMs": 207.824698,
+            "medianMs": 195.518428,
+            "minMs": 180.442907,
             "sampleCount": 5,
             "samplesMs": [
-              147.492387,
-              162.230893,
-              149.04083,
-              153.798987,
-              146.343698
+              184.656519,
+              196.045223,
+              207.824698,
+              195.518428,
+              180.442907
             ]
           },
           "fixtureDigest": "ccbf8b3d5336415b2ded77d1c42203949fafd1496957db250011cf0bd2cd00ce",
@@ -99,23 +99,23 @@
           "memory": {
             "lowerBound": {
               "limitation": "RSS is sampled at setup and operation endpoints; these observations are retained as a lower-bound diagnostic separate from the process high-water RSS.",
-              "maximumObservedBytes": 199749632,
+              "maximumObservedBytes": 195952640,
               "method": "endpoint_rss_lower_bound",
               "observationsBytes": [
-                114237440,
-                140218368,
-                145133568,
-                145133568,
-                185241600,
-                185241600,
-                191533056,
-                191533056,
-                195817472,
-                195817472,
-                199749632
+                113635328,
+                138334208,
+                176082944,
+                176082944,
+                179912704,
+                179912704,
+                185282560,
+                185282560,
+                191627264,
+                191627264,
+                195952640
               ]
             },
-            "peakRssBytes": 202756096,
+            "peakRssBytes": 196034560,
             "peakRssMethod": "process.resourceUsage.maxRSS_kib_to_bytes"
           },
           "operations": {
@@ -134,17 +134,17 @@
           },
           "elapsed": {
             "clock": "performance.now",
-            "madMs": 4.598177,
-            "maxMs": 319.131954,
-            "medianMs": 299.672791,
-            "minMs": 295.074614,
+            "madMs": 13.659231,
+            "maxMs": 450.789121,
+            "medianMs": 379.430384,
+            "minMs": 359.041122,
             "sampleCount": 5,
             "samplesMs": [
-              313.704187,
-              299.672791,
-              319.131954,
-              297.729567,
-              295.074614
+              377.302383,
+              359.041122,
+              379.430384,
+              450.789121,
+              393.089615
             ]
           },
           "fixtureDigest": "0f4385af1bcdc19019e76509840700e8cfd68621daaa29a63ec4c05a4464cfac",
@@ -155,23 +155,23 @@
           "memory": {
             "lowerBound": {
               "limitation": "RSS is sampled at setup and operation endpoints; these observations are retained as a lower-bound diagnostic separate from the process high-water RSS.",
-              "maximumObservedBytes": 249241600,
+              "maximumObservedBytes": 206241792,
               "method": "endpoint_rss_lower_bound",
               "observationsBytes": [
-                114122752,
-                143761408,
-                191537152,
-                191537152,
-                203411456,
-                203411456,
-                247648256,
-                247648256,
-                248061952,
-                248061952,
-                249241600
+                114442240,
+                178167808,
+                193306624,
+                193306624,
+                204783616,
+                204783616,
+                206241792,
+                206241792,
+                205967360,
+                205967360,
+                205766656
               ]
             },
-            "peakRssBytes": 251748352,
+            "peakRssBytes": 210173952,
             "peakRssMethod": "process.resourceUsage.maxRSS_kib_to_bytes"
           },
           "operations": {
@@ -204,17 +204,17 @@
           },
           "elapsed": {
             "clock": "performance.now",
-            "madMs": 0.251223,
-            "maxMs": 3.150163,
-            "medianMs": 2.384294,
-            "minMs": 2.006002,
+            "madMs": 0.297727,
+            "maxMs": 3.58697,
+            "medianMs": 2.611175,
+            "minMs": 2.167044,
             "sampleCount": 5,
             "samplesMs": [
-              3.150163,
-              2.384294,
-              2.485574,
-              2.006002,
-              2.133071
+              3.58697,
+              2.611175,
+              2.723695,
+              2.167044,
+              2.313448
             ]
           },
           "fixtureDigest": "5fdb1381163adfa352201f2446aeeacb8d3f5652fdb4f2d14e34a3ae73f48fe6",
@@ -225,23 +225,23 @@
           "memory": {
             "lowerBound": {
               "limitation": "RSS is sampled at setup and operation endpoints; these observations are retained as a lower-bound diagnostic separate from the process high-water RSS.",
-              "maximumObservedBytes": 89079808,
+              "maximumObservedBytes": 88145920,
               "method": "endpoint_rss_lower_bound",
               "observationsBytes": [
-                74813440,
-                81805312,
-                83968000,
-                83968000,
-                85344256,
-                85344256,
-                86720512,
-                86720512,
-                87900160,
-                87900160,
-                89079808
+                79101952,
+                81068032,
+                83230720,
+                83230720,
+                84606976,
+                84606976,
+                86179840,
+                86179840,
+                86966272,
+                86966272,
+                88145920
               ]
             },
-            "peakRssBytes": 89079808,
+            "peakRssBytes": 88145920,
             "peakRssMethod": "process.resourceUsage.maxRSS_kib_to_bytes"
           },
           "operations": {
@@ -259,17 +259,17 @@
           },
           "elapsed": {
             "clock": "performance.now",
-            "madMs": 0.454946,
-            "maxMs": 6.115269,
-            "medianMs": 5.054345,
-            "minMs": 4.592886,
+            "madMs": 0.466934,
+            "maxMs": 8.979888,
+            "medianMs": 5.468279,
+            "minMs": 4.778168,
             "sampleCount": 5,
             "samplesMs": [
-              6.115269,
-              5.054345,
-              5.298383,
-              4.599399,
-              4.592886
+              8.979888,
+              5.067249,
+              5.935213,
+              5.468279,
+              4.778168
             ]
           },
           "fixtureDigest": "a46028608f2726a48af61c9fb505a7cecce18d6e5f4c570fb9747ed5b9ebf728",
@@ -280,23 +280,23 @@
           "memory": {
             "lowerBound": {
               "limitation": "RSS is sampled at setup and operation endpoints; these observations are retained as a lower-bound diagnostic separate from the process high-water RSS.",
-              "maximumObservedBytes": 104722432,
+              "maximumObservedBytes": 103088128,
               "method": "endpoint_rss_lower_bound",
               "observationsBytes": [
-                81129472,
-                87224320,
-                90173440,
-                90173440,
-                93712384,
-                93712384,
-                96464896,
-                96464896,
-                102559744,
-                102559744,
-                104722432
+                80084992,
+                86376448,
+                89128960,
+                89128960,
+                92667904,
+                92667904,
+                95027200,
+                95027200,
+                100532224,
+                100532224,
+                103088128
               ]
             },
-            "peakRssBytes": 104919040,
+            "peakRssBytes": 103284736,
             "peakRssMethod": "process.resourceUsage.maxRSS_kib_to_bytes"
           },
           "operations": {
@@ -314,17 +314,17 @@
           },
           "elapsed": {
             "clock": "performance.now",
-            "madMs": 0.597263,
-            "maxMs": 10.687037,
-            "medianMs": 9.972052,
-            "minMs": 9.219577,
+            "madMs": 1.44841,
+            "maxMs": 15.923428,
+            "medianMs": 12.180145,
+            "minMs": 10.731735,
             "sampleCount": 5,
             "samplesMs": [
-              9.972052,
-              10.434141,
-              9.219577,
-              9.374789,
-              10.687037
+              15.923428,
+              12.180145,
+              10.731735,
+              14.80779,
+              10.882547
             ]
           },
           "fixtureDigest": "83b961c07a66f67bd9408e666deccce73a7030fa14f72050fa1b042f1df6beb6",
@@ -335,23 +335,23 @@
           "memory": {
             "lowerBound": {
               "limitation": "RSS is sampled at setup and operation endpoints; these observations are retained as a lower-bound diagnostic separate from the process high-water RSS.",
-              "maximumObservedBytes": 125431808,
+              "maximumObservedBytes": 122576896,
               "method": "endpoint_rss_lower_bound",
               "observationsBytes": [
-                82767872,
-                93384704,
-                99282944,
-                99282944,
-                104984576,
-                104984576,
-                110686208,
-                110686208,
-                118747136,
-                118747136,
-                125431808
+                81883136,
+                92499968,
+                103903232,
+                103903232,
+                112160768,
+                112160768,
+                117862400,
+                117862400,
+                119627776,
+                119824384,
+                122576896
               ]
             },
-            "peakRssBytes": 125431808,
+            "peakRssBytes": 122773504,
             "peakRssMethod": "process.resourceUsage.maxRSS_kib_to_bytes"
           },
           "operations": {
@@ -379,12 +379,12 @@
       }
     },
     "memory": {
-      "totalBytes": 32214417408
+      "totalBytes": 31945961472
     },
     "os": {
       "arch": "x64",
       "platform": "linux",
-      "release": "7.0.0-38-generic"
+      "release": "7.0.0-43-generic"
     },
     "ripgrep": {
       "distribution": "pinned_package",
@@ -461,7 +461,7 @@
     {
       "normalization": "utf8_lf",
       "path": "package-lock.json",
-      "sha256": "74be8bdbda5162a12a274163694b031c569fa45550d2073ac359ac69e6612228"
+      "sha256": "f825c9c1050c5dd4462379b223413db20a40f60140cc4324d02f1e7a47bfb4d7"
     },
     {
       "normalization": "utf8_lf",
@@ -551,7 +551,7 @@
     {
       "normalization": "utf8_lf",
       "path": "runtime/package.json",
-      "sha256": "f27b1e7002b28b5ed2dde172ed95436dd431064345ac083067e97b454b30f610"
+      "sha256": "a4cfd670759e846b61b7e8930c268eae3be194d595952ed39c5bce263a8bccf1"
     }
   ],
   "planDigest": "672538014498283c935efce76c0a5244abd280aadaeb5a03a9d835f041db2ebe",
@@ -561,7 +561,7 @@
       "modules": [
         {
           "path": "runtime/src/agents/jobs/csv-output-writer-anchor.ts",
-          "sha256": "9e7d090b149eb5a6e837021bad673a5aeab79bf748c66de6339ab4496518c134"
+          "sha256": "a4b3b3e49388eee5a7a31192c3f6cd03bcf93107956c65cdc6c5c94e9186e417"
         },
         {
           "path": "runtime/src/agents/jobs/csv-output.ts",
@@ -605,7 +605,7 @@
         },
         {
           "path": "runtime/src/contracts/turn-terminal.ts",
-          "sha256": "7923cd1f078f0e5522c1a244a2c7dc103056b257760947d9b79065b3bcae7c20"
+          "sha256": "2cb2391e0c45f438b4add688a88066c504ad136b994da86eb1a1edb4f75b6528"
         },
         {
           "path": "runtime/src/durability/offline-rollout.ts",
@@ -625,7 +625,11 @@
         },
         {
           "path": "runtime/src/llm/content-conversion.ts",
-          "sha256": "0e226b50c339f6fb4f2d92b48a1ceaef3372751258f13e4326c2781dbb06dea9"
+          "sha256": "30c5c50ddff14b28f20c1982e824d1bcd6a8d3a8c641301ef6bbb8682b035c4d"
+        },
+        {
+          "path": "runtime/src/llm/inline-image-limits.ts",
+          "sha256": "bce7e0a0611271b681099b28fe6d36cc455024bc1abfe09179eb92d7451f7ac0"
         },
         {
           "path": "runtime/src/llm/registry/deepseek-models.ts",
@@ -633,11 +637,23 @@
         },
         {
           "path": "runtime/src/llm/types.ts",
-          "sha256": "981082192dd9c579b9d4a9a7b9bdac59ccd12e822103d920fa5b0f5cd8f693aa"
+          "sha256": "995acc19fab96074a3611ef8f42e82fb3371cdad4f3b664560c7725a33594e35"
+        },
+        {
+          "path": "runtime/src/llm/wire/deepseek-web-tools.ts",
+          "sha256": "f325be25b54cbd1647a4d343aaa387276fd7839d6cd0c8f2d3bbdff81fee1ef5"
+        },
+        {
+          "path": "runtime/src/llm/wire/responses-openai-context.ts",
+          "sha256": "a655b0ba53aca052d7cfbc07451f8f5e0482cf8fd6ec6213902162ab57e0116d"
         },
         {
           "path": "runtime/src/one-shot-fast-mode.ts",
-          "sha256": "06b89286071d47bfd174e49a077b9b1cc7842ab2dd1a12126f807171e312ec02"
+          "sha256": "a72e682cff3706e57b00887e70c602486dc9be2581433ef71292600774a07de2"
+        },
+        {
+          "path": "runtime/src/prompts/attachments/auto-mode.ts",
+          "sha256": "a9da8f7116ddd2520d6f9d89eefc2aeb222e5057e821f39323fedc5ba9c5c9d9"
         },
         {
           "path": "runtime/src/sandbox/execution-prepared-spawn.ts",
@@ -645,7 +661,7 @@
         },
         {
           "path": "runtime/src/sandbox/linux-launcher/protected-create-monitor.ts",
-          "sha256": "883bfe0cf580039f2675fd8296bbe054f2490305110db9e881c003d0cab02281"
+          "sha256": "5bb36eeeffa67f8cdb75fde1db31110e717ab6d038302f88519f532e008256fd"
         },
         {
           "path": "runtime/src/secrets/index.ts",
@@ -653,7 +669,7 @@
         },
         {
           "path": "runtime/src/secrets/sanitizer.ts",
-          "sha256": "93a7696fc19932a66ed2d880394cc9ebe8d3b6b4b703ecef8970037f225019c9"
+          "sha256": "0d30f2358f5a352ff9da9ba85154d74d7156d1cf1ddfacecaea4bdb68702b60c"
         },
         {
           "path": "runtime/src/services/compact/payload-manifest.ts",
@@ -661,23 +677,31 @@
         },
         {
           "path": "runtime/src/services/compact/projection-digest.ts",
-          "sha256": "ff30a974f52fba717f268554531e134005477b49b68a6ad31f86bd46ce130dee"
+          "sha256": "b43a7b77bc873b59c4e9d33e82d08de2c927dcd0fc2697794168cbceb7c57008"
         },
         {
           "path": "runtime/src/services/compact/summary-v1.ts",
-          "sha256": "7d2f35c46ce1cf93d9413227bb03e76fa9f307e960928fd1c3b665dac169782e"
+          "sha256": "2e2a63d9f95bcab931d4db5159313f88cbc3482511bc26cd4958357f125d4da5"
         },
         {
           "path": "runtime/src/services/compact/transaction-types.ts",
-          "sha256": "5f9f5a4b9044c433c9101ca701e778f00c81d2f974bb443e55907b75747dc3f9"
+          "sha256": "7806425671c66cfee92e667c8d883c8ad42796b2ba143a2df07ae28946ef2ea9"
         },
         {
           "path": "runtime/src/session/_deps/utils.ts",
           "sha256": "aadb1cf7217847651089352bc619b60efd0b727123253046b34b5079307ac47b"
         },
         {
+          "path": "runtime/src/session/attachment-retention.ts",
+          "sha256": "d669171a61a0b0b7cdcb76271390fb0d4f1232366d07d309ebf82fef984081b0"
+        },
+        {
+          "path": "runtime/src/session/attachment-state.ts",
+          "sha256": "8fd12a96609e1f637bb143ba42b59eddab114aeb1b400caf58a349c05d50ab7f"
+        },
+        {
           "path": "runtime/src/session/compaction-event-reader.ts",
-          "sha256": "27b66933e3d80f20467606052c58ed743e2ffa495c2fc13f30ad254aacea75d0"
+          "sha256": "18165376faf900b8a826a470eb9806a2c6ef9081212e474fae6b2cbd965dbe25"
         },
         {
           "path": "runtime/src/session/compaction-history-marker.ts",
@@ -693,11 +717,27 @@
         },
         {
           "path": "runtime/src/session/event-log.ts",
-          "sha256": "8cfcf3172e2f50fe3c2c785c19a3f7ea2565dd8d0cf8e2318deb7017905b6291"
+          "sha256": "442f27f5aa7e68c9cac44a99f0bc24e33046fa2636a0841aa61cfafb5ed29309"
+        },
+        {
+          "path": "runtime/src/session/prompt-cache-state.ts",
+          "sha256": "485754ee1d6457215fb060caf17f9b021dfe69170f58fb811f6b99cbf5c982ff"
         },
         {
           "path": "runtime/src/session/provider-replay-redaction.ts",
-          "sha256": "7a99f95a11938c419f681db6df8350117fcbf834533d2456072ca7a8ceaeea86"
+          "sha256": "5f4fa72da55c1dc3403eb9a1526d94f25a186b98e339f0b3d9fe790d63189527"
+        },
+        {
+          "path": "runtime/src/session/query-image-budget.ts",
+          "sha256": "d8d1c40db7a02340a052618c2f1adfae78428693155784446fd366c5f7b29ebe"
+        },
+        {
+          "path": "runtime/src/session/query-image-withheld.ts",
+          "sha256": "26b7cd036d560c0ac0db3688d0b00715aa2e1c860d348fc7e76270b96548008e"
+        },
+        {
+          "path": "runtime/src/session/query-prefix-providers.ts",
+          "sha256": "24bd5b19932dae6c8d874db9edd488fd61f65809f7b0f87a8b296cf6090e026b"
         },
         {
           "path": "runtime/src/session/reasoning-cap-policy.ts",
@@ -709,7 +749,7 @@
         },
         {
           "path": "runtime/src/session/rollout-item.ts",
-          "sha256": "b84f2624452b44cfb688f22e471aeacbf02bb4d6eb9aa7c37aca78aac278d3f5"
+          "sha256": "a3343561c303065c9192125279dfb928b86dc611b3f6558c94d16f11c8405880"
         },
         {
           "path": "runtime/src/session/runtime-options-context.ts",
@@ -721,7 +761,7 @@
         },
         {
           "path": "runtime/src/session/session-store.ts",
-          "sha256": "1a4b30de7bf023614b4706932611d1790de1041704c9a81783b2e5d95e825ac7"
+          "sha256": "700161448bbaa77ebf00117922a3a6d0903749c82e672301439bdba4088b675e"
         },
         {
           "path": "runtime/src/session/tool-result-integrity.ts",
@@ -737,11 +777,11 @@
         },
         {
           "path": "runtime/src/session/turn-checkpoint-slice.ts",
-          "sha256": "8bc46a5f0f294e888b64582c2acb1d1e19ed0831b69f71c3ce3d62249b612b44"
+          "sha256": "467eb07ca1c472983e9f4e46cdf89b9fe1c4c1e3895a8fc7d6206f33283f8f37"
         },
         {
           "path": "runtime/src/session/usage-summary.ts",
-          "sha256": "6e799fd6631363d149e25cf783e71b1c6958c5ee32c519cb080168cad5e98e98"
+          "sha256": "0657ba823ad376d0d3d8d0fc4f8780efce68630c7ca6045f034389870e143004"
         },
         {
           "path": "runtime/src/session/write-behind.ts",
@@ -769,7 +809,7 @@
         },
         {
           "path": "runtime/src/state/recovery-journal-schema.ts",
-          "sha256": "4f56e33e0bfa13854c0cf9e2b6acb21af8425583341bde5adae9f2571ffc29e3"
+          "sha256": "380cc7b8981f86d9d7d897e3522e1677b2ed84df43a1597c7f94112b42fc7410"
         },
         {
           "path": "runtime/src/state/run-cancellation.ts",
@@ -809,11 +849,11 @@
         },
         {
           "path": "runtime/src/utils/direct-bwrap-handoff.ts",
-          "sha256": "3da6444c2640845d93c1f34427c351dc58b4497163671acbf43d9aea490e9d5d"
+          "sha256": "fe0dd640ee93c38c40f662006cf421afbfa6531af68c822881b87618a9584409"
         },
         {
           "path": "runtime/src/utils/durable-atomic-file.ts",
-          "sha256": "b3d450515283e16608ad489dd69e19c2cec0cc55e0704c8bd60699e8b2b789a5"
+          "sha256": "2dbdfd425b994a9f6406bbc56f246ba372999662d61a0c2f8241bc42a88f8f1d"
         },
         {
           "path": "runtime/src/utils/envBoolean.ts",
@@ -824,12 +864,20 @@
           "sha256": "8501bbeb37325bdffe7f1c4a831c31a9b5ad05649a3d6909bce27054ac777213"
         },
         {
+          "path": "runtime/src/utils/image-validation.ts",
+          "sha256": "b0e640f619dfbcb1f1b690b8d9189dd6143caacebf211cffc7532fa25adac6fd"
+        },
+        {
           "path": "runtime/src/utils/loadAjv.ts",
           "sha256": "48f631137c1292a5d3b3c14bcb2a67f7bff665233eee7d67a4455644a94b7629"
         },
         {
           "path": "runtime/src/utils/monotonic.ts",
           "sha256": "b7c7b1dd8cfb2a72b4d8f9d1146675952312fd0ae11819096ab4b06d890b17ee"
+        },
+        {
+          "path": "runtime/src/utils/oom-preference.ts",
+          "sha256": "2e79946320d6c622bb19fee8fba2b67a8b85b9312045b01230357d98f5745b39"
         },
         {
           "path": "runtime/src/utils/process-broker-protocol-v2.ts",
@@ -873,7 +921,7 @@
         },
         {
           "path": "runtime/src/utils/supervisedProcess.ts",
-          "sha256": "fb3dadb45e040a3053c1af9faf5b9f670638958612f8eb1f78d071c6b8e3bee2"
+          "sha256": "6e77a1a270e20ad45c80a416b590188ace997ce1ad30908767c6f31dbf8be70c"
         },
         {
           "path": "runtime/src/utils/windows-process-identity.ts",
@@ -894,7 +942,7 @@
         },
         {
           "path": "runtime/src/sandbox/linux-launcher/protected-create-monitor.ts",
-          "sha256": "883bfe0cf580039f2675fd8296bbe054f2490305110db9e881c003d0cab02281"
+          "sha256": "5bb36eeeffa67f8cdb75fde1db31110e717ab6d038302f88519f532e008256fd"
         },
         {
           "path": "runtime/src/tools/apply-patch/control.ts",
@@ -918,7 +966,11 @@
         },
         {
           "path": "runtime/src/utils/direct-bwrap-handoff.ts",
-          "sha256": "3da6444c2640845d93c1f34427c351dc58b4497163671acbf43d9aea490e9d5d"
+          "sha256": "fe0dd640ee93c38c40f662006cf421afbfa6531af68c822881b87618a9584409"
+        },
+        {
+          "path": "runtime/src/utils/oom-preference.ts",
+          "sha256": "2e79946320d6c622bb19fee8fba2b67a8b85b9312045b01230357d98f5745b39"
         },
         {
           "path": "runtime/src/utils/process-broker-protocol-v2.ts",
@@ -938,7 +990,7 @@
         },
         {
           "path": "runtime/src/utils/supervisedProcess.ts",
-          "sha256": "fb3dadb45e040a3053c1af9faf5b9f670638958612f8eb1f78d071c6b8e3bee2"
+          "sha256": "6e77a1a270e20ad45c80a416b590188ace997ce1ad30908767c6f31dbf8be70c"
         },
         {
           "path": "runtime/src/utils/windows-system-path.ts",
@@ -948,11 +1000,11 @@
     }
   ],
   "productionTreeBinding": {
-    "gitObjectId": "b1c1e83195b5480565f99dd5868385c0a092139d",
+    "gitObjectId": "4e6e1e09683ad3173cc1e933b6106caa1b45ee7d",
     "objectType": "tree",
     "path": "runtime/src"
   },
   "schemaVersion": 1,
-  "sourceRevision": "b0597a1c1394dfb45aa908f55a501d8838dbe9f4",
+  "sourceRevision": "076c90c6e4fce5c9e56f3ea37a94048b7e04ee07",
   "suiteId": "agenc.fnd.algorithm-baseline.v1"
 }

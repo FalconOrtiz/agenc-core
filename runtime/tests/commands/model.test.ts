@@ -9,6 +9,10 @@ import {
   checkModelHistoryCompat,
 } from "./model.js";
 import { modelMenuFallback, readModelMenuSnapshot } from "./model-menu-snapshot.js";
+import {
+  recordOpenRouterZdrEndpoints,
+  resetOpenRouterZdrEndpointsForTesting,
+} from "../llm/registry/openrouter-zdr-endpoints.js";
 import { applyProviderSwitch, switchProviderModel } from "./provider.js";
 import type { EnvSnapshot } from "../config/env.js";
 import { resolveHomeContext, type HomeContext } from "../config/home.js";
@@ -406,6 +410,41 @@ describe("modelCommand", () => {
       }
     ).pendingProviderSwitch;
     expect(pending).toEqual({ provider: "grok", model: "grok-4.7" });
+  });
+
+  it("refuses an OpenRouter model with no zero-retention endpoint while ZDR is on, with the way out", async () => {
+    const environment = { ...TEST_ENVIRONMENT, OPENROUTER_API_KEY: "sk-or-test" } as EnvSnapshot;
+    recordOpenRouterZdrEndpoints({ data: [{ model_id: "x-ai/grok-4.5" }] });
+    try {
+      const refused = stubSession({ provider: "grok", model: "grok-4.6", activeTurn: null, environment });
+      const res = await modelCommand.execute(mkctx(refused, "openrouter:google/gemini-2.5-flash"));
+      expect(res).toEqual({
+        kind: "text",
+        text: "No zero-retention endpoint serves openrouter/google/gemini-2.5-flash, so OpenRouter would refuse it. " +
+          "To use it, set zero_data_retention = false under [providers.openrouter].",
+      });
+      expect((refused as unknown as { pendingProviderSwitch: unknown }).pendingProviderSwitch).toBeNull();
+
+      // A model with an endpoint switches as usual.
+      const allowed = stubSession({ provider: "grok", model: "grok-4.6", activeTurn: null, environment });
+      await modelCommand.execute(mkctx(allowed, "openrouter:x-ai/grok-4.5"));
+      expect((allowed as unknown as { pendingProviderSwitch: unknown }).pendingProviderSwitch)
+        .toEqual({ provider: "openrouter", model: "x-ai/grok-4.5" });
+
+      // With zero data retention turned off nothing is refused.
+      const optedOut = stubSession({
+        provider: "grok",
+        model: "grok-4.6",
+        activeTurn: null,
+        environment,
+        configStore: commandConfigStore(TEST_HOME, { providers: { openrouter: { zero_data_retention: false } } }),
+      });
+      await modelCommand.execute(mkctx(optedOut, "openrouter:google/gemini-2.5-flash"));
+      expect((optedOut as unknown as { pendingProviderSwitch: unknown }).pendingProviderSwitch)
+        .toEqual({ provider: "openrouter", model: "google/gemini-2.5-flash" });
+    } finally {
+      resetOpenRouterZdrEndpointsForTesting();
+    }
   });
 
   it("can switch provider and model from provider-qualified input", async () => {
@@ -934,53 +973,6 @@ describe("modelCommand", () => {
     ).toEqual({ provider: "github", model: "gpt-5.3-codex" });
   });
 
-  it("filters menu rows and counts through collision-safe managed policy", () => {
-    const configStore = commandConfigStore(TEST_HOME, {
-      availableModels: ["github:copilot:gpt-5.3-codex"],
-    });
-    const snapshot = readModelMenuSnapshot(
-      mkctx(
-        stubSession({
-          provider: "github",
-          model: "gpt-5-mini",
-          configStore,
-        }),
-      ),
-    );
-    const selectable = snapshot.rows.filter(row => row.selectable);
-
-    expect(selectable).toEqual([
-      expect.objectContaining({
-        provider: "github",
-        model: "github:copilot:gpt-5.3-codex",
-        displayModel: "gpt-5.3-codex",
-      }),
-    ]);
-    expect(snapshot.providerCounts.github).toBe(1);
-    expect(snapshot.providerCounts.openai).toBe(0);
-    expect(snapshot.rows[snapshot.activeIndex]).toMatchObject({
-      provider: "github",
-      selectable: true,
-    });
-  });
-
-  it("keeps bare managed IDs compatible across provider-local catalogs", () => {
-    const configStore = commandConfigStore(TEST_HOME, {
-      availableModels: ["gpt-5.3-codex"],
-    });
-    const snapshot = readModelMenuSnapshot(
-      mkctx(stubSession({ configStore })),
-    );
-    const matching = snapshot.rows.filter(
-      row => row.selectable && row.displayModel === "gpt-5.3-codex",
-    );
-
-    expect(matching.map(row => row.provider).sort()).toEqual([
-      "github",
-      "openai",
-    ]);
-  });
-
   it("focuses the first allowed row when the current model is forbidden", () => {
     const configStore = commandConfigStore(TEST_HOME, {
       availableModels: ["gpt-5"],
@@ -1001,19 +993,6 @@ describe("modelCommand", () => {
       selectable: true,
     });
     expect(snapshot.providerCounts.grok).toBe(0);
-  });
-
-  it("renders no selectable model rows for an empty managed allowlist", () => {
-    const configStore = commandConfigStore(TEST_HOME, { availableModels: [] });
-    const snapshot = readModelMenuSnapshot(
-      mkctx(stubSession({ configStore })),
-    );
-
-    expect(snapshot.rows.length).toBeGreaterThan(0);
-    expect(snapshot.rows.every(row => !row.selectable)).toBe(true);
-    expect(Object.values(snapshot.providerCounts).every(count => count === 0))
-      .toBe(true);
-    expect(snapshot.rows[0]?.detail).toBe("no models allowed by managed policy");
   });
 
   it("uses the provider service pair instead of mixing stale projections", () => {
@@ -1082,55 +1061,6 @@ describe("modelCommand", () => {
     expect(snapshot.currentModel).toBe("gpt-5");
   });
 
-  it("model menu snapshot reports managed key mode from config", () => {
-    const configStore = commandConfigStore(TEST_HOME, {
-      auth: { managedKeys: { enabled: true } },
-    });
-    const snapshot = readModelMenuSnapshot(
-      mkctx(stubSession({ configStore }), ""),
-    );
-
-    expect(snapshot.managedKeysEnabled).toBe(true);
-    expect(modelMenuFallback(snapshot)).toContain("Managed keys: on");
-  });
-
-  it("keeps the current, local, and no-key composer routes visible with managed keys on", () => {
-    const configStore = commandConfigStore(TEST_HOME, {
-      auth: { managedKeys: { enabled: true } },
-    });
-    const snapshot = readModelMenuSnapshot(
-      mkctx(
-        stubSession({
-          provider: "openai",
-          model: "gpt-5",
-          configStore,
-          environment: Object.freeze({}),
-        }),
-      ),
-    );
-
-    expect(snapshot.rows[snapshot.activeIndex]).toMatchObject({
-      provider: "openai",
-      model: "gpt-5",
-      status: "current",
-      selectable: true,
-    });
-    expect(snapshot.rows).toContainEqual(expect.objectContaining({
-      provider: "ollama",
-      model: "llama3.3",
-      selectable: true,
-    }));
-    expect(snapshot.rows).toContainEqual(expect.objectContaining({
-      provider: "grok",
-      model: "grok-composer-2.5-fast",
-      selectable: true,
-    }));
-    expect(snapshot.rows).not.toContainEqual(expect.objectContaining({
-      provider: "grok",
-      model: "grok-4.6",
-    }));
-  });
-
   it("uses native xAI sign-in as direct authority for the full Grok catalog", () => {
     const agencHome = mkdtempSync(join(tmpdir(), "agenc-model-menu-xai-oauth-"));
     const home = resolveHomeContext(
@@ -1171,177 +1101,7 @@ describe("modelCommand", () => {
     }
   });
 
-  it("model menu limits subscription-managed OpenRouter to live models", async () => {
-    await withProAuthSession(({ configStore, environment }) => {
-      const snapshot = readModelMenuSnapshot(
-        mkctx(
-          stubSession({
-            provider: "openrouter",
-            model: "x-ai/grok-4.3",
-            configStore,
-            environment,
-          }),
-          "",
-        ),
-      );
-      const openrouterModels = snapshot.rows
-        .filter((row) => row.provider === "openrouter")
-        .map((row) => row.model);
-
-      // The session's active model (grok-4.3) is hoisted above the default
-      // ordering, which now leads with grok-4.5.
-      expect(openrouterModels.slice(0, 20)).toEqual([
-        "x-ai/grok-4.3",
-        "x-ai/grok-4.5",
-        "x-ai/grok-build-0.1",
-        "openai/gpt-4o-mini",
-        "openai/gpt-5-nano",
-        "openai/gpt-4.1-nano",
-        "openai/gpt-oss-120b",
-        "anthropic/claude-haiku-4.5",
-        "google/gemini-2.5-flash",
-        "google/gemini-2.5-flash-lite",
-        "deepseek/deepseek-v4-flash",
-        "deepseek/deepseek-v3.2",
-        "qwen/qwen3-coder-30b-a3b-instruct",
-        "qwen/qwen3-235b-a22b-2507",
-        "mistralai/mistral-small-3.2-24b-instruct",
-        "meta-llama/llama-3.3-70b-instruct",
-        "meta-llama/llama-4-scout",
-        "minimax/minimax-m2.5",
-        "z-ai/glm-4.7-flash",
-        "cohere/north-mini-code:free",
-      ]);
-      expect(openrouterModels).not.toContain("openrouter/free");
-      expect(openrouterModels).toContain("openai/gpt-oss-20b:free");
-      expect(openrouterModels.length).toBeGreaterThan(20);
-      expect(snapshot.rows).toContainEqual(expect.objectContaining({
-        provider: "ollama",
-        model: "llama3.3",
-        selectable: true,
-      }));
-      expect(snapshot.rows).toContainEqual(expect.objectContaining({
-        provider: "grok",
-        model: "grok-composer-2.5-fast",
-        selectable: true,
-      }));
-    });
-  });
-
-  it("opens paid managed sessions on the current provider and model", async () => {
-    await withProAuthSession(({ configStore, environment }) => {
-      const snapshot = readModelMenuSnapshot(
-        mkctx(
-          stubSession({
-            provider: "grok",
-            model: "grok-4.3",
-            configStore,
-            environment,
-          }),
-          "",
-        ),
-      );
-
-      expect(snapshot.rows[0]).toMatchObject({
-        provider: "grok",
-        model: "grok-4.3",
-        status: "current",
-      });
-      expect(snapshot.rows[snapshot.activeIndex]).toMatchObject({
-        provider: "grok",
-        model: "grok-4.3",
-        status: "current",
-      });
-      expect(snapshot.rows.some((row) => row.provider === "openrouter")).toBe(true);
-    });
-  });
-
-  it("blocks direct model switches to unavailable subscription-managed OpenRouter models", async () => {
-    await withProAuthSession(async ({ configStore, environment }) => {
-      const res = await modelCommand.execute(
-        mkctx(
-          stubSession({
-            provider: "openrouter",
-            model: "x-ai/grok-4.3",
-            configStore,
-            environment,
-          }),
-          "openrouter:x-ai/grok-4.20",
-        ),
-      );
-
-      expect(res).toEqual({
-        kind: "text",
-        text: expect.stringContaining(
-          "not enabled for subscription-managed openrouter",
-        ),
-      });
-      if (res.kind === "text") {
-        expect(res.text).toContain("Try /model openrouter:x-ai/grok-4.5");
-        expect(res.text).toContain("open /model to pick a hosted route");
-        expect(res.text).not.toContain(
-          " or /model openrouter:openai/gpt-4o-mini",
-        );
-      }
-    });
-  });
-
-  it("allows direct switches to subscription-managed OpenRouter models outside the base catalog", async () => {
-    await withProAuthSession(async ({ configStore, environment }) => {
-      const session = stubSession({
-        provider: "openrouter",
-        model: "x-ai/grok-4.3",
-        activeTurn: null,
-        configStore,
-        environment,
-      });
-      const res = await modelCommand.execute(
-        mkctx(session, "openrouter:deepseek/deepseek-v4-flash"),
-      );
-
-      expect(res.kind).toBe("text");
-      const pending = (
-        session as unknown as {
-          pendingProviderSwitch: { provider: string; model: string } | null;
-        }
-      ).pendingProviderSwitch;
-      expect(pending).toEqual({
-        provider: "openrouter",
-        model: "deepseek/deepseek-v4-flash",
-      });
-    });
-  });
-
-  it("blocks direct model switches to unavailable managed routes without BYOK", async () => {
-    const configStore = commandConfigStore(TEST_HOME, {
-      auth: { managedKeys: { enabled: true } },
-    });
-    const res = await modelCommand.execute(
-      mkctx(
-        stubSession({
-          provider: "grok",
-          model: "grok-4.3",
-          configStore,
-        }),
-        "openai:gpt-5",
-      ),
-    );
-
-    expect(res).toEqual({
-      kind: "text",
-      text: expect.stringContaining(
-        "hosted subscription access is available through OpenRouter",
-      ),
-    });
-  });
-
   it.each([
-    {
-      name: "no credentials",
-      environment: {},
-      missing:
-        "AWS_BEDROCK_ACCESS_KEY_ID or AWS_ACCESS_KEY_ID and AWS_BEDROCK_SECRET_ACCESS_KEY or AWS_SECRET_ACCESS_KEY",
-    },
     {
       name: "access only",
       environment: { AWS_ACCESS_KEY_ID: "access" },

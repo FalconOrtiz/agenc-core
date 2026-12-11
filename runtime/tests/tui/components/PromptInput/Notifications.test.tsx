@@ -33,15 +33,6 @@ const harness = vi.hoisted(() => ({
   model: 'gpt-5.4',
   removeNotification: vi.fn(),
   remoteMode: false,
-  remoteAuthSession: false,
-  remoteAuthContexts: [] as unknown[],
-  remoteManagedKeys: false,
-  remoteSubscriptionTier: undefined as
-    | undefined
-    | 'enterprise'
-    | 'free'
-    | 'pro'
-    | 'team',
   subscriptionType: 'pro' as 'enterprise' | 'pro' | 'team',
   tokenUsage: 1234,
   tokenWarningEnvironments: [] as unknown[],
@@ -64,21 +55,6 @@ vi.mock('../../../services/compact/autoCompact.js', () => ({
       model,
       tokenUsage,
     }
-  },
-}))
-
-vi.mock('../../../auth/session-state.js', () => ({
-  hasEntitledRemoteAuthSessionSync: (context: unknown) => {
-    harness.remoteAuthContexts.push(context)
-    return harness.remoteManagedKeys
-  },
-  hasRemoteAuthSessionSync: (context: unknown) => {
-    harness.remoteAuthContexts.push(context)
-    return harness.remoteAuthSession
-  },
-  remoteAuthSessionSubscriptionTierSync: (context: unknown) => {
-    harness.remoteAuthContexts.push(context)
-    return harness.remoteSubscriptionTier
   },
 }))
 
@@ -281,10 +257,6 @@ function resetHarness() {
   harness.model = 'gpt-5.4'
   harness.removeNotification.mockClear()
   harness.remoteMode = false
-  harness.remoteAuthSession = false
-  harness.remoteAuthContexts = []
-  harness.remoteManagedKeys = false
-  harness.remoteSubscriptionTier = undefined
   harness.subscriptionType = 'pro'
   harness.tokenUsage = 1234
   harness.tokenWarningEnvironments = []
@@ -387,16 +359,10 @@ afterEach(() => {
 })
 
 describe('Notifications', () => {
-  test('uses the explicit session authority for every remote auth read', async () => {
+  test('uses session environment for warnings without reading account model authority', async () => {
     const rendered = await renderNotifications()
 
     try {
-      expect(harness.remoteAuthContexts).toHaveLength(3)
-      expect(
-        harness.remoteAuthContexts.every(
-          context => context === TEST_REMOTE_AUTH_SESSION_CONTEXT,
-        ),
-      ).toBe(true)
       expect(harness.compactWarningEnvironments).toEqual([
         TEST_REMOTE_AUTH_SESSION_CONTEXT.environment,
       ])
@@ -522,7 +488,7 @@ describe('Notifications', () => {
     }
   })
 
-  test('renders auth failures and compact auto-updater state without editor hints', async () => {
+  test('renders compact auto-updater state without account auth or editor hints', async () => {
     harness.remoteMode = true
     harness.compactWarning = true
     harness.editor = 'vscode'
@@ -534,7 +500,7 @@ describe('Notifications', () => {
     })
 
     try {
-      expect(rendered.output()).toContain('Authentication error · Try again')
+      expect(rendered.output()).not.toContain('Authentication error · Try again')
       expect(rendered.output()).not.toContain('1234 tokens')
       expect(rendered.output()).toContain('AutoUpdater:true:false:false:success')
       expect(harness.removeNotification).toHaveBeenCalledWith(
@@ -545,47 +511,12 @@ describe('Notifications', () => {
     }
   })
 
-  test('renders local missing-auth copy', async () => {
+  test('does not offer account login for missing model credentials', async () => {
     const rendered = await renderNotifications({
       apiKeyStatus: 'missing',
     })
 
     try {
-      expect(rendered.output()).toContain('Not logged in · Run /login')
-    } finally {
-      await rendered.dispose()
-    }
-  })
-
-  test('renders remote free-plan upgrade copy when managed keys are unavailable', async () => {
-    harness.remoteAuthSession = true
-    harness.remoteSubscriptionTier = 'free'
-    const rendered = await renderNotifications({
-      apiKeyStatus: 'missing',
-    })
-
-    try {
-      expect(rendered.output()).toContain(
-        'AgenC free plan · upgrade at https://id.agenc.ag/pricing or add a BYOK key',
-      )
-      expect(rendered.output()).not.toContain('Not logged in · Run /login')
-    } finally {
-      await rendered.dispose()
-    }
-  })
-
-  test('renders remote paid-plan managed-key status', async () => {
-    harness.remoteAuthSession = true
-    harness.remoteManagedKeys = true
-    harness.remoteSubscriptionTier = 'pro'
-    const rendered = await renderNotifications({
-      apiKeyStatus: 'missing',
-    })
-
-    try {
-      expect(rendered.output()).toContain(
-        'AgenC pro plan · managed model keys available',
-      )
       expect(rendered.output()).not.toContain('Not logged in · Run /login')
     } finally {
       await rendered.dispose()

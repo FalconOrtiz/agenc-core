@@ -14,6 +14,7 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
+  realpathSync,
   renameSync,
   statSync,
   rmSync,
@@ -21,7 +22,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { tmpdir as osTmpdir } from "node:os";
 import { basename, dirname, join, win32 } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { after, before, mock, test } from "node:test";
@@ -42,6 +43,9 @@ import {
   selectArtifact,
 } from "../lib/runtime-manager.mjs";
 import { validateRuntimeArchive } from "../lib/runtime-archive.mjs";
+
+// macOS aliases /var to /private/var; expected runtime paths are canonical.
+function tmpdir() { return realpathSync(osTmpdir()); }
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const LAUNCHER_VERSION = JSON.parse(
@@ -135,11 +139,19 @@ function rawTarWithMember(path, type = "0", link = "") {
 
 // Build a tiny synthetic runtime tarball with the real extraction layout so the
 // full ensure() path (download → verify → extract → marker) is exercised fast.
-function makeSyntheticArtifact(dir, version, binSource = "#!/usr/bin/env node\nconsole.log('ok')\n") {
+function makeSyntheticArtifact(dir, version, binSource = "#!/usr/bin/env node\nconsole.log('ok')\n", inventoryHelper) {
   const tree = join(dir, "tree");
   const binDir = join(tree, "node_modules", "@tetsuo-ai", "runtime", "bin");
   mkdirSync(binDir, { recursive: true });
   writeFileSync(join(binDir, "agenc"), binSource);
+  if (inventoryHelper !== undefined) {
+    // macOS pruning asks the current runtime's shipped helper which runtime
+    // paths running processes use; a release build places it here.
+    const helper = join(tree, "node_modules", "@tetsuo-ai", "runtime", "dist", "agenc-runtime-inventory");
+    mkdirSync(dirname(helper), { recursive: true });
+    writeFileSync(helper, readFileSync(inventoryHelper));
+    chmodSync(helper, 0o755);
+  }
   const platform = platformSlug().os;
   const privateNodeRoot = join(tree, "node_modules", ".agenc-node");
   const executable = platform === "win" ? "node.exe" : "bin/node";
@@ -186,7 +198,7 @@ function makeSyntheticArtifact(dir, version, binSource = "#!/usr/bin/env node\nc
     `${JSON.stringify(identity, null, 2)}\n`,
   );
   const artifact = join(dir, `agenc-runtime-${version}-test.tar.gz`);
-  const res = spawnSync("tar", ["-czf", artifact, "-C", tree, "node_modules"]);
+  const res = spawnSync("tar", [...(process.platform === "darwin" ? ["--no-xattrs"] : []), "-czf", artifact, "-C", tree, "node_modules"], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
   assert.equal(res.status, 0, "tar should succeed");
   const bytes = readFileSync(artifact);
   return { artifact, sha256: sha256(bytes), bytes: bytes.length };
@@ -542,6 +554,7 @@ test("selectArtifact finds the matching platform and errors clearly otherwise", 
       "999",
       {
         ...HOST_RUNTIME,
+        libcFamily: "glibc", glibcVersion: "2.39", glibcxxVersion: "3.4.33", cxxAbiVersion: "1.3.15",
         nodeMajor: 25,
         nodeModuleAbi: "999",
       },
@@ -901,7 +914,8 @@ test("ensureRuntime downloads (file://), verifies sha, extracts, and is idempote
     });
     assert.deepEqual(
       launch,
-      runtimeLaunchPaths(home, version, manifest.artifacts[0]),
+      { ...runtimeLaunchPaths(home, version, manifest.artifacts[0]),
+        ...(process.platform === "darwin" ? { nodeBin: join(home, "bin", "agenc-node") } : {}) },
     );
     assert.equal(existsSync(launch.nodeBin), true);
     if (platformSlug().os === "linux") {
@@ -1358,7 +1372,7 @@ test("durability barrier failures before promotion leave no canonical install", 
 });
 
 test("a parent-directory barrier fault after rename is reported and recoverable", async () => {
-  const work = mkdtempSync(join(tmpdir(), "agenc-durable-parent-fault-"));
+  const work = realpathSync(mkdtempSync(join(tmpdir(), "agenc-durable-parent-fault-")));
   try {
     const version = "9.8.10";
     const built = makeSyntheticArtifact(work, version);
@@ -1400,7 +1414,7 @@ test("a parent-directory barrier fault after rename is reported and recoverable"
 test("ensureRuntime collapses an existing AGENC_HOME symlink onto its canonical target", {
   skip: process.platform === "win32",
 }, async () => {
-  const work = mkdtempSync(join(tmpdir(), "agenc-home-alias-"));
+  const work = realpathSync(mkdtempSync(join(tmpdir(), "agenc-home-alias-")));
   try {
     const version = "9.9.8";
     const built = makeSyntheticArtifact(work, version);
@@ -1479,7 +1493,7 @@ test("ensureRuntime preserves the operation and every cleanup failure in order",
   unlinkSync(join(tree, "node_modules", "@tetsuo-ai", "runtime", "bin", "agenc"));
   const artifactPath = built.artifact;
   assert.equal(
-    spawnSync("tar", ["-czf", artifactPath, "-C", tree, "node_modules"]).status,
+    spawnSync("tar", [...(process.platform === "darwin" ? ["--no-xattrs"] : []), "-czf", artifactPath, "-C", tree, "node_modules"], { env: { ...process.env, COPYFILE_DISABLE: "1" } }).status,
     0,
   );
   const bytes = readFileSync(artifactPath);
@@ -1787,7 +1801,11 @@ test("redirects and headers consume one shared runtime fetch budget", async () =
   let calls = 0;
   let cancellations = 0;
   let signal;
-  const started = performance.now();
+  // Leave room for scheduling jitter between the two redirects and the deadline.
+  const timeoutMs = 600;
+  const redirectDelayMs = 200;
+  let started;
+  let elapsed;
   try {
     const manifest = httpsManifest("7.6.3", "a".repeat(64), 1);
     await assert.rejects(
@@ -1796,12 +1814,25 @@ test("redirects and headers consume one shared runtime fetch budget", async () =
         manifest,
         manifestTrust: "explicitHttps",
         runtimeCompatibility: HOST_RUNTIME,
-        runtimeFetchTimeoutMs: 75,
+        runtimeFetchTimeoutMs: timeoutMs,
         log: () => {},
         async fetchImpl(_requested, options) {
+          // Filesystem and SQLite lock setup are outside the fetch budget.
+          started ??= performance.now();
           signal = options.signal;
           calls += 1;
-          await delay(35);
+          // Stall the third header wait so a fresh budget still reaches the
+          // call/cancellation/abort assertions, but fails the elapsed bound.
+          if (calls === 3) {
+            return new Promise((_resolve, reject) => {
+              signal.addEventListener("abort", () => {
+                // End at fetch rejection, before installer filesystem cleanup.
+                elapsed = performance.now() - started;
+                reject(signal.reason);
+              }, { once: true });
+            });
+          }
+          await delay(redirectDelayMs);
           return {
             status: 302,
             headers: {
@@ -1815,12 +1846,15 @@ test("redirects and headers consume one shared runtime fetch budget", async () =
           };
         },
       }),
-      /runtime artifact response headers timed out after 75 ms total/,
+      /runtime artifact response headers timed out after 600 ms total/,
     );
     assert.equal(calls, 3, "each redirect received a fresh timeout budget");
     assert.equal(cancellations, 2, "completed redirect bodies were not cancelled");
     assert.equal(signal.aborted, true);
-    assert.ok(performance.now() - started < 160, "redirects multiplied the timeout budget");
+    // Shared deadline: 600 ms. Reset per redirect: at least 200 + 200 + 600
+    // = 1000 ms. The 800 ms bound separates them with 200 ms of headroom.
+    assert.ok(elapsed < timeoutMs + redirectDelayMs,
+      `redirects multiplied the timeout budget: ${elapsed} ms`);
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
@@ -1870,7 +1904,7 @@ test("ensureRuntime repairs a stale marker whose runtime bin is missing", async 
 });
 
 test("concurrent runtime installs converge without partial trees", async () => {
-  const work = mkdtempSync(join(tmpdir(), "agenc-concurrent-install-"));
+  const work = realpathSync(mkdtempSync(join(tmpdir(), "agenc-concurrent-install-")));
   try {
     const version = "9.9.9";
     const { artifact, sha256: digest, bytes } = makeSyntheticArtifact(work, version);
@@ -2521,4 +2555,28 @@ test("receiving headers refreshes the inactivity window before a delayed first b
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
+});
+
+test("macOS npm activations keep one Node path and prune only before the previous version", { skip: process.platform !== "darwin" }, async () => {
+  const work = mkdtempSync(join(tmpdir(), "agenc-npm-retention-"));
+  try {
+    const home = join(work, "home");
+    const inventoryHelper = join(work, "agenc-runtime-inventory");
+    const compiled = spawnSync(process.env.CC || "cc", ["-Wall", "-Wextra", "-Werror", "-o", inventoryHelper,
+      fileURLToPath(new URL("../../../runtime/native/agenc-runtime-inventory.c", import.meta.url)), "-lproc"],
+    { encoding: "utf8" });
+    assert.equal(compiled.status, 0, compiled.stderr);
+    const launches = [];
+    for (const version of ["0.19.13", "0.19.14", "0.19.15"]) {
+      const built = makeSyntheticArtifact(work, version, undefined, inventoryHelper);
+      const manifest = syntheticManifest(version, built.artifact, built.sha256, built.bytes);
+      launches.push(await ensureLocalRuntimeLaunch({
+        env: { AGENC_HOME: home }, manifest, runtimeCompatibility: HOST_RUNTIME, log: () => {},
+      }));
+    }
+    assert.ok(launches.every((launch) => launch.nodeBin === join(home, "bin/agenc-node")));
+    assert.equal(existsSync(launches[0].runtimeBin), false);
+    assert.equal(existsSync(launches[1].runtimeBin), true);
+    assert.equal(existsSync(launches[2].runtimeBin), true);
+  } finally { rmSync(work, { recursive: true, force: true }); }
 });

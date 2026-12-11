@@ -1,3 +1,4 @@
+import { KIMI_CHAT_MODEL_SPECS } from "./kimi-models.js";
 /**
  * Model catalog for AgenC's provider-neutral registry.
  *
@@ -35,6 +36,7 @@ import { DEEPSEEK_MODELS, DEEPSEEK_MODEL_ALIASES } from "./deepseek-models.js";
 import { QWEN_FLASH_NEXT_MODEL } from "./qwen-flash-next.js";
 import { QWEN_CODER_30B_MODEL } from "./qwen-coder-30b.js";
 import { QWEN_CURRENT_MODEL_CATALOG } from "./qwen-current-models.js";
+import { QWEN_TOKEN_PLAN_HOSTED_CATALOG, QWEN_TOKEN_PLAN_PREVIEW_CATALOG, QWEN_TOKEN_PLAN_PREVIEW_MODEL_IDS, QWEN_TOKEN_PLAN_QWEN4_MAX_CATALOG } from "./qwen-token-plan-models.js";
 import { AGENC_DEEPSEEK_MODELS, AGENC_DEEPSEEK_REASONING_LEVELS } from "./agenc-deepseek.js";
 import {
   GEMINI_THINKING_MODELS,
@@ -63,6 +65,7 @@ export interface RegisteredModelCatalogEntry {
    * chosen. Rows that leave it out fall back to the provider's own rule.
    */
   readonly supportsThinking?: boolean;
+  readonly isFree?: boolean;
   /** The provider has announced this model's retirement (YYYY-MM-DD). */
   readonly retiresOn?: string;
   readonly supportsParallelToolCalls: boolean;
@@ -146,6 +149,13 @@ const QWEN_38_REASONING_LEVELS = Object.freeze([
   "medium",
   "xhigh",
 ] as const satisfies readonly ReasoningEffort[]);
+// Qwen3.8 Max and Flash also take `none`, which turns thinking off
+// (reasoning_effort none = enable_thinking false; live on the Token Plan,
+// 2026-10-31). The thinking-only 2.4T and the 27B keep the three levels.
+const QWEN_38_MAX_FLASH_REASONING_LEVELS = Object.freeze([
+  "none",
+  ...QWEN_38_REASONING_LEVELS,
+] as const satisfies readonly ReasoningEffort[]);
 const CEREBRAS_QWEN_GEMMA_REASONING_LEVELS = Object.freeze([
   "none",
   "low",
@@ -172,53 +182,6 @@ const KIMI_K3_REASONING_LEVELS = Object.freeze([
   "max",
 ] as const satisfies readonly ReasoningEffort[]);
 
-interface KimiChatModelSpec {
-  readonly model: string;
-  readonly displayName: string;
-  readonly contextWindow: number;
-  readonly maxOutputTokens?: number;
-  readonly maxOutputTokensUpperLimit?: number;
-  readonly supportsReasoningEffort: boolean;
-  readonly supportsStructuredOutputWithTools: boolean;
-  readonly priority: number;
-}
-
-const KIMI_CHAT_MODELS: readonly KimiChatModelSpec[] = Object.freeze([
-  {
-    model: "kimi-k3",
-    displayName: "Kimi K3",
-    contextWindow: 1_048_576,
-    maxOutputTokens: 131_072,
-    maxOutputTokensUpperLimit: 1_048_576,
-    supportsReasoningEffort: true,
-    supportsStructuredOutputWithTools: false,
-    priority: 0,
-  },
-  {
-    model: "kimi-k2.7-code",
-    displayName: "Kimi K2.7 Code",
-    contextWindow: 262_144,
-    supportsReasoningEffort: false,
-    supportsStructuredOutputWithTools: true,
-    priority: 1,
-  },
-  {
-    model: "kimi-k2.7-code-highspeed",
-    displayName: "Kimi K2.7 Code Highspeed",
-    contextWindow: 262_144,
-    supportsReasoningEffort: false,
-    supportsStructuredOutputWithTools: false,
-    priority: 2,
-  },
-  {
-    model: "kimi-k2.6",
-    displayName: "Kimi K2.6",
-    contextWindow: 262_144,
-    supportsReasoningEffort: false,
-    supportsStructuredOutputWithTools: false,
-    priority: 3,
-  },
-] as const);
 
 interface ZaiChatModelSpec {
   readonly model: string;
@@ -592,6 +555,8 @@ function qwenCloudCatalogEntries(): readonly RegisteredModelCatalogEntry[] {
           defaultReasoningSummary: "none" as const,
           supportedReasoningLevels: model.model === "qwen3.8-omni-flash"
             ? Object.freeze(["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const)
+            : model.model === "qwen3.8-max" || model.model === "qwen3.8-flash"
+            ? QWEN_38_MAX_FLASH_REASONING_LEVELS
             : supportsReasoningEffort
             ? QWEN_38_REASONING_LEVELS
             : NO_REASONING_LEVELS,
@@ -678,7 +643,7 @@ function minimaxCatalogEntries(): readonly RegisteredModelCatalogEntry[] {
 }
 
 function kimiCatalogEntries(): readonly RegisteredModelCatalogEntry[] {
-  return KIMI_CHAT_MODELS.map((model) => Object.freeze({
+  return KIMI_CHAT_MODEL_SPECS.map((model) => Object.freeze({
     provider: "kimi",
     model: model.model,
     displayName: model.displayName,
@@ -761,7 +726,10 @@ export const OPENAI_PERSONALITY_MESSAGES: ModelMessages = Object.freeze({
 // ai.google.dev/gemini-api/docs/models does. Without these a Flash model took
 // its window from a public catalog download when one answered in time and the
 // 128K / 32K fallback otherwise; 3.1 Pro only matched through the
-// OpenAI-compatible table's gemini-3.1-pro prefix.
+// OpenAI-compatible table's gemini-3.1-pro prefix. Gemini 4 Argon and Carbon
+// list outputTokenLimit 32,768: that is their non-streaming cap, and a
+// stream may return 65,536, so their rows keep 65,536 and the adapter lowers
+// non-streaming calls (gemini-thinking-models.ts).
 const GEMINI_CONTEXT_WINDOW = 1_048_576;
 const GEMINI_MAX_OUTPUT_TOKENS = 65_536;
 
@@ -788,7 +756,10 @@ const GEMINI_MODEL_CATALOG: readonly RegisteredModelCatalogEntry[] =
       supportedReasoningLevels: entry.levels,
       additionalSpeedTiers: NO_ADDITIONAL_SPEED_TIERS,
       priority: index,
-      visibility: "list",
+      // A deprecated id Google routes to another model stays resolvable for
+      // saved settings but is no longer offered (gemini-thinking-models.ts).
+      // So does an id Google has deprecated and closed to new users.
+      visibility: entry.routedTo === undefined && entry.deprecated !== true ? "list" : "hide",
     })),
   );
 
@@ -948,6 +919,9 @@ const NON_OPENROUTER_MODEL_CATALOG: readonly RegisteredModelCatalogEntry[] =
     })),
     ...qwenCloudCatalogEntries(),
     ...QWEN_CURRENT_MODEL_CATALOG,
+    ...QWEN_TOKEN_PLAN_HOSTED_CATALOG,
+    ...QWEN_TOKEN_PLAN_PREVIEW_CATALOG,
+    ...QWEN_TOKEN_PLAN_QWEN4_MAX_CATALOG,
     ...[...DEEPSEEK_MODELS, ...DEEPSEEK_MODEL_ALIASES].map((entry, index): RegisteredModelCatalogEntry => ({
       provider: "deepseek",
       model: entry.model,
@@ -980,8 +954,8 @@ const NON_OPENROUTER_MODEL_CATALOG: readonly RegisteredModelCatalogEntry[] =
       priority: index,
       visibility: index < DEEPSEEK_MODELS.length ? "list" : "none",
     })),
-    // Client wire metadata only. Account discovery and the reviewed backend
-    // policy control which exact route is live; V4 is not an alias of V4.1.
+    // Historical session metadata only. The retired account provider cannot run
+    // inference, and visibility none keeps these entries out of model menus.
     ...AGENC_DEEPSEEK_MODELS.map((entry): RegisteredModelCatalogEntry => ({
       provider: "agenc",
       model: entry.model,
@@ -1009,7 +983,7 @@ const NON_OPENROUTER_MODEL_CATALOG: readonly RegisteredModelCatalogEntry[] =
       priority: 0,
       visibility: "none",
     })),
-    // Metadata only: exposing this private route requires configured model access.
+    // Historical account metadata and direct Qwen metadata; never a model offer.
     // https://huggingface.co/Qwen/Qwen3.8-Flash-Next/tree/de4b8e4d43b917e7706784d8bb445c9af86a3540
     ...["agenc", "qwen"].map((provider): RegisteredModelCatalogEntry => ({
       provider,
@@ -1199,6 +1173,31 @@ const NON_OPENROUTER_MODEL_CATALOG: readonly RegisteredModelCatalogEntry[] =
       defaultReasoningSummary: "none",
       supportedReasoningLevels: META_SPARK_13_REASONING_LEVELS,
       defaultReasoningLevel: "medium",
+      additionalSpeedTiers: NO_ADDITIONAL_SPEED_TIERS,
+      priority: 1,
+      visibility: "list",
+    },
+    {
+      // Efficient execution model. Same Chat Completions contract as Spark.
+      // https://dev.meta.ai/docs/muse-ember (reviewed 2026-11-11).
+      provider: "meta",
+      model: "muse-ember-1.0",
+      displayName: "Muse Ember",
+      contextWindow: 1_048_576,
+      maxContextWindow: 1_048_576,
+      maxOutputTokens: 524_288,
+      inputModalities: TEXT_IMAGE_MODALITIES,
+      supportsToolUse: true,
+      supportsParallelToolCalls: true,
+      supportsStructuredOutput: true,
+      supportsSearchTool: false,
+      supportsVerbosity: false,
+      webSearchToolType: "none",
+      supportsReasoningSummaries: false,
+      defaultReasoningSummary: "none",
+      supportedReasoningLevels: META_WONDER_REASONING_LEVELS,
+      // Meta defaults to max when no effort is sent. Sessions still honor config.
+      defaultReasoningLevel: "max",
       additionalSpeedTiers: NO_ADDITIONAL_SPEED_TIERS,
       priority: 1,
       visibility: "list",
@@ -1749,6 +1748,46 @@ export function listRegisteredModelCatalogEntries(
   );
 }
 
+/** Where each bundled row sits in REGISTERED_MODEL_CATALOG, by provider and model id. */
+let bundledRowPositions: ReadonlyMap<string, number> | undefined;
+
+function bundledRowKey(provider: string, model: string): string {
+  return `${provider}\n${normalizeId(model)}`;
+}
+
+/** Built from names alone, on first use: no OpenRouter row is read for it. */
+function bundledRowPosition(provider: string, model: string): number | undefined {
+  bundledRowPositions ??= new Map([
+    ...OPENROUTER_MODEL_IDS.map((rowModel, position) =>
+      [bundledRowKey("openrouter", rowModel), position] as const),
+    ...NON_OPENROUTER_MODEL_CATALOG.map((entry, position) => [
+      bundledRowKey(modelCatalogProviderIdentity(entry.provider), entry.model),
+      OPENROUTER_MODEL_IDS.length + position,
+    ] as const),
+    // Last to first, so the first row registered under an id is the one
+    // kept: the row findExactModel reads.
+  ].reverse());
+  return bundledRowPositions.get(bundledRowKey(provider, model));
+}
+
+/**
+ * The bundled row registered under exactly this provider and model id. Unlike
+ * resolveRegisteredModelCatalogEntry it reads no published row and matches no
+ * alias, namespace or prefix: a rule that takes a model away (see
+ * model-retirement.ts) must never reach a neighbouring model. An id the
+ * OpenRouter index does not list is answered without reading its rows.
+ */
+export function findBundledModelCatalogEntry(input: {
+  readonly provider: string | undefined;
+  readonly model: string | undefined;
+}): RegisteredModelCatalogEntry | undefined {
+  const provider = modelCatalogProviderIdentity(input.provider);
+  const model = input.model?.trim() ?? "";
+  if (provider.length === 0 || model.length === 0) return undefined;
+  const position = bundledRowPosition(provider, model);
+  return position === undefined ? undefined : REGISTERED_MODEL_CATALOG[position];
+}
+
 const fastCatalogEntries = new Map<string, RegisteredModelCatalogEntry | undefined>();
 
 export function resolveRegisteredModelCatalogEntry(input: {
@@ -1801,6 +1840,12 @@ function resolveRegisteredModelCatalogEntryUncached(input: {
     );
   }
   if (provider === "anthropic") return resolveAnthropicCatalogEntry(model);
+  if (provider === "qwen-token-plan" && QWEN_TOKEN_PLAN_PREVIEW_MODEL_IDS.some(
+    id => normalizeId(model).startsWith(id),
+  )) {
+    // An unannounced variant must not inherit this short-lived preview's contract.
+    return findExactModel(model, QWEN_TOKEN_PLAN_PREVIEW_CATALOG);
+  }
   // PAYG hosted/vendor models are distinct deployments. Do not give an
   // unlisted variant another route's limits or reasoning enum.
   if (provider === "qwen") {

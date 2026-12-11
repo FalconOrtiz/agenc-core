@@ -1,3 +1,7 @@
+import { resolveDeepSeekWebSearchSetting, type DeepSeekWebSearchSetting } from "../llm/providers/deepseek/web-search.js";
+import { resolveWebSearchMode, type WebSearchMode } from "../tools/web-search-mode.js";
+import { openRouterMenuCatalog } from "./openrouter-menu-models.js";
+import { OPENROUTER_CATALOG_FALLBACK_NOTE } from "../llm/registry/openrouter-live-catalog.js";
 import React from "react";
 import type { ProviderSlug } from "../config/provider-model-authority.js";
 import TextInput from "../tui/components/TextInput.js";
@@ -16,6 +20,7 @@ import { nextMenuIndex, previousMenuIndex } from "./menu-navigation.js";
 import { searchModels } from "./model-search.js";
 import {
   chooseProviderAuth,
+  chooseWebSearchMode,
   chooseProviderModel,
   connectProviderWithKey,
   forgetProviderKey,
@@ -44,9 +49,24 @@ import {
   readVeniceMenuModels,
   VENICE_MODEL_LIST_UNAVAILABLE_NOTE,
 } from "./venice-menu-models.js";
+import {
+  ensureOpenRouterZdrEndpoints,
+  OPENROUTER_ZDR_LIST_UNAVAILABLE_NOTE,
+} from "./live-model-catalog.js";
+import {
+  OPENROUTER_ZDR_OFF_HINT,
+} from "../llm/zero-data-retention.js";
+import {
+  loadOllamaMenuModels,
+  OLLAMA_MODEL_LIST_UNAVAILABLE_NOTE,
+  readOllamaMenuModels,
+} from "./ollama-menu-models.js";
 
 export type ProvidersHubServices = {
   readonly reload: () => ProvidersHubSnapshot;
+  readonly webSearchMode?: () => WebSearchMode;
+  readonly deepSeekSearchState?: () => DeepSeekWebSearchSetting;
+  readonly setWebSearchMode?: (mode: WebSearchMode) => Promise<ProvidersHubActionResult>;
   readonly probeLocal: () => Promise<ReadonlySet<ProviderSlug>>;
   readonly modelsFor: (provider: ProviderSlug) => readonly ProvidersHubModelRow[];
   /**
@@ -75,7 +95,8 @@ type ModelEntry =
   | { readonly kind: "use-account" }
   | { readonly kind: "use-key" }
   | { readonly kind: "replace-key" }
-  | { readonly kind: "remove-key" };
+  | { readonly kind: "remove-key" }
+  | { readonly kind: "web-search" };
 
 /** Takes the place of the models when none matches the search. */
 type NoMatch = { readonly kind: "no-match" };
@@ -94,6 +115,10 @@ const MODEL_MARK_WIDTH = 3;
 
 /** In-use mark, model, note, capabilities. */
 const MODEL_COLUMNS: readonly number[] = [MODEL_MARK_WIDTH, 44, 8, 38];
+
+/** Why an OpenRouter model is shown as unavailable, and how to use it anyway. */
+const OPENROUTER_NO_ZDR_DETAIL =
+  `No zero-retention endpoint serves this model. ${OPENROUTER_ZDR_OFF_HINT}`;
 
 type ConnectChoice = "sign-in" | "paste-key";
 
@@ -176,6 +201,7 @@ function modelEntries(
   }
   return [
     ...models.map((model): ModelEntry => ({ kind: "model", row: model })),
+    { kind: "web-search" },
     ...accountEntries,
     ...(row.access === "api-key" ? [{ kind: "replace-key" } as const] : []),
     ...(row.keySaved ? [{ kind: "remove-key" } as const] : []),
@@ -196,6 +222,8 @@ function entryLabel(entry: Exclude<ModelEntry, { kind: "model" }>, row: Provider
       return "Replace API key";
     case "remove-key":
       return "Remove saved key";
+    case "web-search":
+      return "Web search";
   }
 }
 
@@ -212,8 +240,6 @@ function infoLines(row: ProvidersHubRow): readonly string[] {
         `${row.name} signs in with your AWS credentials.`,
         `Set ${row.envLabel ?? "the AWS credential variables"} before starting AgenC.`,
       ];
-    case "managed":
-      return [`${row.name} uses your AgenC account.`, "Run /login to sign in."];
     default:
       return [row.status];
   }
@@ -246,6 +272,8 @@ function ModelsView({
   notice,
   loading = false,
   note,
+  webSearchMode,
+  deepSeekSearchState,
 }: {
   readonly row: ProvidersHubRow;
   /** Every entry, before the search. */
@@ -258,6 +286,8 @@ function ModelsView({
   readonly notice: Notice;
   /** The provider's own model list is being read. */
   readonly loading?: boolean;
+  readonly webSearchMode: WebSearchMode;
+  readonly deepSeekSearchState?: DeepSeekWebSearchSetting;
   /** Why the bundled model list is shown. */
   readonly note?: string;
 }): React.ReactNode {
@@ -265,6 +295,18 @@ function ModelsView({
   const noun = models === 1 ? "model" : "models";
   const matched = shown.filter((entry) => entry.kind === "model").length;
   const searching = query.length > 0;
+  const highlighted = shown[activeIndex];
+  const details = [
+    ...(highlighted?.kind === "web-search" && row.provider === "deepseek" && deepSeekSearchState !== undefined
+      ? [`DeepSeek Search: ${deepSeekSearchState === "on" ? "On" : deepSeekSearchState === "off" ? "Off" : "Auto"}.`] : []),
+    ...(highlighted?.kind === "web-search" ? ["Auto loads search when needed. On gives the model WebSearch and web_fetch from the first request."] : []),
+    ...(highlighted?.kind === "model" && highlighted.row.catalogDetail ? [highlighted.row.catalogDetail] : []),
+    ...(highlighted?.kind === "model" && highlighted.row.tags?.includes("no tools")
+      ? ["Agent tools will not work with this model."] : []),
+    ...(highlighted?.kind === "model" && highlighted.row.zdrUnavailable === true
+      ? [OPENROUTER_NO_ZDR_DETAIL]
+      : []),
+  ];
   return (
     <MenuModal
       title={row.name}
@@ -273,8 +315,11 @@ function ModelsView({
       headerRight={busy ? "working" : loading ? "loading models" : undefined}
       closeHint={searching ? "esc to clear search" : "esc to go back"}
       hint={notice?.text}
-      {...(note === undefined ? {} : {
-        detail: <ThemedText color="warning" wrap="wrap">{note}</ThemedText>,
+      {...(details.length === 0 && note === undefined ? {} : {
+        detail: <Box flexDirection="column">
+          {note === undefined ? null : <ThemedText color="subtle" wrap="truncate-end">{note}</ThemedText>}
+          {details.length === 0 ? null : <ThemedText color="subtle" wrap="wrap">{details.join(" ")}</ThemedText>}
+        </Box>,
       })}
       {...(searching || models > SEARCH_LINE_MIN_MODELS ? { lead: <SearchLine query={query} /> } : {})}
       columns={MODEL_COLUMNS}
@@ -298,19 +343,21 @@ function ModelsView({
             <ThemedText key="label" color={active ? "text" : "subtle"} bold={active}>
               {entryLabel(entry, row)}
             </ThemedText>,
-            <ThemedText key="note" color="inactive"> </ThemedText>,
+            <ThemedText key="note" color="inactive">{entry.kind === "web-search" ? webSearchMode === "on" ? "On" : "Auto" : " "}</ThemedText>,
             <ThemedText key="tags" color="inactive"> </ThemedText>,
           ];
         }
+        const noZdr = entry.row.zdrUnavailable === true;
         return [
           <ThemedText key="mark" color={entry.row.current ? "agenc" : "subtle"}>
             {entry.row.current ? "●" : " "}
           </ThemedText>,
-          <ThemedText key="model" color={active ? "text" : "text2"} bold={active} wrap="truncate-middle">
+          <ThemedText key="model" color={active ? "text" : noZdr ? "inactive" : "text2"} bold={active} wrap="truncate-middle">
             {entry.row.displayModel}
           </ThemedText>,
-          <ThemedText key="note" color="inactive" wrap="truncate-end">
-            {entry.row.current ? "in use" : entry.row.isDefault ? "default" : ""}
+          // A model OpenRouter would refuse says so before anything else.
+          <ThemedText key="note" color={noZdr ? "warning" : "inactive"} wrap="truncate-end">
+            {noZdr ? "no ZDR" : entry.row.current ? "in use" : entry.row.isDefault ? "default" : ""}
           </ThemedText>,
           // One step brighter on the highlighted row, so the tags stay readable on its band.
           <ThemedText key="tags" color={active ? "inactive" : "muted3"} wrap="truncate-end">
@@ -491,6 +538,7 @@ export function ProvidersHubView({
   readonly onDone: () => void;
 }): React.ReactNode {
   const [snapshot, setSnapshot] = React.useState(initial);
+  const [webSearchMode, setWebSearchMode] = React.useState<WebSearchMode>(() => services.webSearchMode?.() ?? "auto");
   const [probed, setProbed] = React.useState<ReadonlySet<ProviderSlug> | null>(null);
   const [filter, setFilter] = React.useState("");
   const [listIndex, setListIndex] = React.useState(0);
@@ -827,6 +875,16 @@ export function ProvidersHubView({
       }
       const entry = onScreen[modelIndexRef.current];
       if (entry === undefined || entry.kind === "no-match") return;
+      if (entry.kind === "web-search") {
+        run(async () => {
+          const result = await services.setWebSearchMode?.(webSearchMode === "on" ? "auto" : "on");
+          if (result !== undefined) {
+            setWebSearchMode(services.webSearchMode?.() ?? "auto");
+            setNotice({ text: result.message, failed: !result.ok });
+          }
+        });
+        return;
+      }
       if (entry.kind === "replace-key") {
         setKeyValue("");
         setNotice(null);
@@ -880,9 +938,17 @@ export function ProvidersHubView({
         return;
       }
       if (entry.kind !== "model") return;
+      if (entry.row.zdrUnavailable === true) {
+        setNotice({ text: OPENROUTER_NO_ZDR_DETAIL, failed: true });
+        return;
+      }
       run(async () => {
         const result = await services.choose(view.row.provider, entry.row.model);
         if (result.ok) {
+          if (entry.row.tags?.includes("no tools")) {
+            setNotice({ text: "Model selected. Agent tools will not work with this model.", failed: false });
+            return;
+          }
           onDone();
           return;
         }
@@ -953,6 +1019,8 @@ export function ProvidersHubView({
         busy={busy}
         notice={notice}
         loading={load?.loading === true}
+        webSearchMode={webSearchMode}
+        {...(services.deepSeekSearchState === undefined ? {} : { deepSeekSearchState: services.deepSeekSearchState() })}
         {...(load?.note === undefined ? {} : { note: load.note })}
       />
     );
@@ -974,7 +1042,7 @@ export function ProvidersHubView({
       activeIndex={listIndex}
       activeRowColor={ACTIVE_ROW_COLOR}
       detail={highlighted ? <ThemedText color="text2" wrap="wrap">
-        {highlighted.access === "local" || highlighted.access === "environment" || highlighted.access === "managed"
+        {highlighted.access === "local" || highlighted.access === "environment"
           ? highlighted.connection === "current" || highlighted.connection === "connected"
             ? `${highlighted.name}: choose a model to answer in this conversation.`
             : infoLines(highlighted).join(" ")
@@ -1008,6 +1076,14 @@ export function ProvidersHubView({
 function servicesFor(ctx: SlashCommandContext): ProvidersHubServices {
   return {
     reload: () => readProvidersHubSnapshot(ctx),
+    webSearchMode: () => resolveWebSearchMode(providerEnvironmentFromCommandContext(ctx), readCommandConfig(ctx)?.web_search),
+    setWebSearchMode: (mode) => chooseWebSearchMode(ctx, mode),
+    deepSeekSearchState: () => {
+      const env = providerEnvironmentFromCommandContext(ctx);
+      const config = readCommandConfig(ctx);
+      return resolveDeepSeekWebSearchSetting(env.AGENC_DEEPSEEK_WEB_SEARCH,
+        resolveWebSearchMode(env, config?.web_search) === "on" ? true : config?.providers?.deepseek?.web_search);
+    },
     probeLocal: async () => {
       const { detectRunningLocalProviders } = await import("../onboarding/Onboarding.js");
       const running = await detectRunningLocalProviders({
@@ -1017,14 +1093,33 @@ function servicesFor(ctx: SlashCommandContext): ProvidersHubServices {
       return new Set(running);
     },
     modelsFor: (provider) => readProvidersHubModels(ctx, provider),
-    refreshModels: (provider) => provider !== "venice" || readVeniceMenuModels(ctx) !== undefined
-      ? null
-      : loadVeniceMenuModels(ctx).then(
-          (result) => result.source === "bundled" && result.reason === "unavailable"
-            ? { note: VENICE_MODEL_LIST_UNAVAILABLE_NOTE }
-            : {},
-          () => ({ note: VENICE_MODEL_LIST_UNAVAILABLE_NOTE }),
-        ),
+    refreshModels: (provider) => {
+      if (provider === "ollama") {
+        // The models installed on the local Ollama server the session uses.
+        if (readOllamaMenuModels(ctx) !== undefined) return null;
+        return loadOllamaMenuModels(ctx).then(
+          (models) => models === undefined ? { note: OLLAMA_MODEL_LIST_UNAVAILABLE_NOTE } : {},
+          () => ({ note: OLLAMA_MODEL_LIST_UNAVAILABLE_NOTE }),
+        );
+      }
+      if (provider === "openrouter") {
+        return Promise.all([
+          openRouterMenuCatalog(ctx).refresh(),
+          ensureOpenRouterZdrEndpoints(ctx),
+        ]).then(([catalog, zdrKnown]) => ({
+          ...(catalog.source === "bundled" ? { note: OPENROUTER_CATALOG_FALLBACK_NOTE }
+            : !zdrKnown ? { note: OPENROUTER_ZDR_LIST_UNAVAILABLE_NOTE } : {}),
+        }));
+      }
+      return provider !== "venice" || readVeniceMenuModels(ctx) !== undefined
+        ? null
+        : loadVeniceMenuModels(ctx).then(
+            (result) => result.source === "bundled" && result.reason === "unavailable"
+              ? { note: VENICE_MODEL_LIST_UNAVAILABLE_NOTE }
+              : {},
+            () => ({ note: VENICE_MODEL_LIST_UNAVAILABLE_NOTE }),
+          );
+    },
     connect: (provider, apiKey) => connectProviderWithKey(ctx, provider, apiKey),
     choose: (provider, model) => chooseProviderModel(ctx, provider, model),
     forget: (provider) => forgetProviderKey(ctx, provider),

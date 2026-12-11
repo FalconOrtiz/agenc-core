@@ -1,3 +1,4 @@
+import { isPromptCacheState } from "../session/prompt-cache-state.js";
 import { readReasoningCapPolicy, type ReasoningCapPolicyState } from "../session/reasoning-cap-policy.js";
 import type { EventMsg } from "../session/event-log.js";
 import type { DisplayAttachment } from "../mcp-client/display-attachments.js";
@@ -16,6 +17,7 @@ import type {
   RunSuspensionReason,
 } from "../contracts/run-contracts.js";
 import type { RolloutItem } from "../session/rollout-item.js";
+import type { SkillInvocationRecord } from "../session/skill-invocation.js";
 import {
   readCompactionRolloutPayload,
   type CompactionRolloutType,
@@ -241,6 +243,7 @@ const isResponseItemShape = objectShape(
     toolCalls: arrayOf(isToolCall),
     toolCallId: isString,
     toolName: isString,
+    providerContextHistory: isUnknown,
     // The recovery envelope is additive. The checkpoint-v2 reader validates
     // the exact integrity shape, body digest, and owning run before replay.
     toolResultIntegrity: isUnknown,
@@ -324,6 +327,24 @@ const isInstructionEvidence = objectShape({
   repositoryContentAuthority: literal("guidance_only"),
 });
 
+/**
+ * The skill a turn was started with (`turn_context.skillInvocation`). Only
+ * shapes are checked, never value sets, so a newer runtime's skill source or
+ * effort cannot make this journal unreadable; a durable resume reads the
+ * record strictly and runs on the session's settings when it cannot.
+ */
+const isSkillInvocationRecord = objectShape(
+  {
+    name: isString,
+    requested: objectShape(
+      {},
+      { model: isString, effort: isString, allowedTools: isStringArray },
+    ),
+    allowedTools: isStringArray,
+  },
+  { source: isString, model: isString, effort: isString },
+) as unknown as Validator<SkillInvocationRecord, keyof SkillInvocationRecord>;
+
 const isTurnContext = objectShape(
   {
     cwd: isString,
@@ -352,6 +373,7 @@ const isTurnContext = objectShape(
     finalOutputJsonSchema: isUnknown,
     truncationPolicy: oneOf("head", "middle", "off"),
     instructionEvidence: isInstructionEvidence,
+    skillInvocation: isSkillInvocationRecord,
   },
 );
 
@@ -458,6 +480,7 @@ const isCheckpointSlice = objectShape(
   {
     planToolRequiredRetryCount: isNonNegativeInteger,
     completionGateRound: isNonNegativeInteger,
+    completionGateSampleStart: isNonNegativeInteger,
     editorToolCallsAdmitted: isNonNegativeInteger,
     pendingAdmissionFallback: isPendingAdmissionFallback,
     reasoningCapPolicy: isReasoningCapPolicy,
@@ -839,6 +862,7 @@ const EVENT_PAYLOAD_VALIDATORS = defineEventPayloadValidators({
       model: isString,
       provider: isString,
       speed: literal("fast"),
+      billingMode: literal("plan"),
       providerCostUsd: isNumber,
     },
   ),
@@ -986,6 +1010,16 @@ const EVENT_PAYLOAD_VALIDATORS = defineEventPayloadValidators({
     serverName: isString,
     elicitationId: isString,
   }),
+  elicitation_closed: objectShape(
+    {
+      requestEventId: isString,
+      kind: oneOf("request_user_input", "mcp"),
+      requestId: either(isString, isNumber),
+      turnId: isString,
+      outcome: oneOf("answered", "withdrawn"),
+    },
+    { requestEventSeq: isNonNegativeInteger, serverName: isString },
+  ),
   context_compacted: objectShape(
     {},
     {
@@ -1029,12 +1063,17 @@ const EVENT_PAYLOAD_VALIDATORS = defineEventPayloadValidators({
       lastAgentMessage: isString,
       completedAt: isNumber,
       durationMs: isNumber,
+      usableFinalAnswer: isBoolean,
     },
   ),
   turn_aborted: objectShape({ reason: isString }, { turnId: isString }),
   turn_failed: objectShape(
     { turnId: isTurnFailureId, code: validFailureCode, message: isTurnFailureMessage },
-    { completedAt: isTurnFailureTime, durationMs: isTurnFailureTime },
+    { completedAt: isTurnFailureTime, durationMs: isTurnFailureTime,
+      remainingDeadlineMs: isTurnFailureTime, usableFinalAnswer: isBoolean,
+      transportFailure: objectShape({ category: oneOf("stream_truncated", "http_5xx", "connection_lost", "timeout") },
+        { status: isNonNegativeInteger }),
+    },
   ),
   turn_checkpoint: isTurnCheckpoint,
   turn_resumed: objectShape(
@@ -1116,6 +1155,7 @@ const EVENT_PAYLOAD_VALIDATORS = defineEventPayloadValidators({
         "unavailable_checks",
         "rounds_exhausted",
         "no_tool_use",
+        "literal_file_verified",
         "answer_only",
         "deadline_reserve",
       ),
@@ -1638,6 +1678,8 @@ const ROLLOUT_PAYLOAD_VALIDATORS = defineRolloutPayloadValidators({
     {
       agentTask: isSessionAgentTask,
       memoryExtraction: isSessionMemoryExtractionState,
+      promptCache: nullable(isPromptCacheState),
+      coreCatalog: oneOf("expanded"),
       userStop: objectShape({ stopped: isBoolean, generation: isNonNegativeInteger }),
     },
   ),

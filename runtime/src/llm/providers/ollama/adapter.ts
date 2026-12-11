@@ -43,7 +43,9 @@ import {
 } from "./tool-choice.js";
 import { createOllamaToolNameProjection, projectOllamaHistoryToolNames } from "./tool-naming.js";
 import {
+  LLMCapabilityError,
   LLMInvalidResponseError,
+  LLMModelLoadError,
   LLMProviderError,
   mapLLMError,
   isLLMPreGenerationRejection,
@@ -592,6 +594,10 @@ function extractOllamaContent(parts: LLMContentPart[]): {
   return { content: textPieces.join("\n"), images };
 }
 
+/** Ollama's messages for a model it could not load (server/sched.go, llm/server.go). */
+const OLLAMA_MODEL_LOAD_FAILURE =
+  /requires more system memory|not enough memory|insufficient memory|out of memory|unable to allocate|failed to allocate|llama runner process has terminated|llama runner process no longer running|error loading model|unable to load model|failed to load model|model runner has unexpectedly stopped/iu;
+
 export class OllamaProvider implements LLMProvider {
   readonly name = "ollama";
 
@@ -623,10 +629,20 @@ export class OllamaProvider implements LLMProvider {
     this.compactionConfig = resolveLLMCompactionConfig(undefined);
   }
 
+  validateRequest(_messages: readonly LLMMessage[], options: LLMChatOptions): void {
+    if (options.structuredOutput?.enabled !== false && options.structuredOutput?.schema) {
+      throw new LLMCapabilityError(this.name, "structured_output",
+        "The Ollama adapter does not implement structured output requests");
+    }
+    const tools = this.selectTools(options.toolRouting?.allowedToolNames, options.tools ?? this.tools).tools;
+    resolveOllamaToolChoice(options.toolChoice, createOllamaToolNameProjection(tools));
+  }
+
   async chat(
     messages: LLMMessage[],
     options?: LLMChatOptions,
   ): Promise<LLMResponse> {
+    this.validateRequest(messages, options ?? {});
     const client = await this.ensureClient();
     options = await this.pinExecution(options);
     const requestTools = options?.tools ? [...options.tools] : this.tools;
@@ -730,6 +746,7 @@ export class OllamaProvider implements LLMProvider {
     onChunk: StreamProgressCallback,
     options?: LLMChatOptions,
   ): Promise<LLMResponse> {
+    this.validateRequest(messages, options ?? {});
     const client = await this.ensureClient();
     options = await this.pinExecution(options);
     const requestTools = options?.tools ? [...options.tools] : this.tools;
@@ -1328,7 +1345,7 @@ export class OllamaProvider implements LLMProvider {
       // allowlist constraint and shipped under
       // `fallback_full_catalog_no_matches`.
       console.warn(
-        `[OllamaAdapter] Tool allowlist resolved to ${requestedToolNames.length} names but zero matched the provider catalog — suppressing all tools for this call (requested: ${requestedToolNames.join(", ")})`,
+        `[OllamaAdapter] Tool allowlist resolved to ${requestedToolNames.length} names but zero matched the provider catalog: suppressing all tools for this call (requested: ${requestedToolNames.join(", ")})`,
       );
       return {
         tools: [],
@@ -1517,7 +1534,24 @@ export class OllamaProvider implements LLMProvider {
       return mapped;
     }
 
-    const mapped = mapLLMError(this.name, err, timeoutMs ?? this.config.timeoutMs ?? 0);
+    // The ollama SDK puts the HTTP status on `status_code` (its ResponseError);
+    // the shared mapper reads `status`. Without it a 500 or a 503 (server busy,
+    // model failed to load) became a plain provider error that ended the turn
+    // instead of a server error the turn retries, and a 401 from a cloud model
+    // was not an authentication error.
+    const statusCode = typeof e?.status_code === "number" ? e.status_code : undefined;
+    // A 500 can also be Ollama failing to load the model (its scheduler's
+    // default branch: not enough memory, a runner that exits while loading).
+    // That answer does not change on a retry, so it ends the turn at once with
+    // Ollama's message instead of waiting out an outage. 503 (busy) and other
+    // 500s stay retryable.
+    if (statusCode === 500 && OLLAMA_MODEL_LOAD_FAILURE.test(String(e?.message ?? ""))) {
+      return new LLMModelLoadError(this.name, String(e.message), statusCode);
+    }
+    const source = statusCode !== undefined && e?.status === undefined && e?.statusCode === undefined
+      ? Object.assign(new Error(String(e?.message ?? err)), { name: e?.name, status: statusCode, cause: err })
+      : err;
+    const mapped = mapLLMError(this.name, source, timeoutMs ?? this.config.timeoutMs ?? 0);
     return isLLMPreGenerationRejection(err, this.name)
       ? markLLMPreGenerationRejection(mapped, this.name) : mapped;
   }

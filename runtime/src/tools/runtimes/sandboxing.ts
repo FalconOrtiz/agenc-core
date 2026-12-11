@@ -8,6 +8,8 @@ import {
   canWritePathWithCwd,
   canWriteRuntimeOwnedPathWithCwd,
   permissionProfileFromRuntimePermissions,
+  physicalWritePathWithCwd,
+  protectedEntryReachedByWrite,
   restrictedFileSystemPolicy,
   unrestrictedFileSystemPolicy,
   type FileSystemSandboxEntry,
@@ -18,6 +20,7 @@ import {
 } from "../../sandbox/engine/index.js";
 import {
   compatibilitySandboxPolicyForPermissionProfile,
+  compatibilitySandboxPolicyKindForPermissionProfile,
 } from "../../sandbox/engine/manager.js";
 import {
   effectivePermissionProfile,
@@ -49,7 +52,8 @@ import { resolveRuntimePathTarget } from "./paths.js";
 import { analyzeShellRuntimeAccess } from "./shell.js";
 import { isSessionCronMemoryMutation } from "./session-cron.js";
 import { cronLockAuthorityRoots, overlapsCronAuthority, protectCronAuthority } from "../../sandbox/cron-authority-protection.js";
-import { canonicalAuthorityPath, desktopAuthorityRoot, overlapsDesktopAuthority, protectDesktopAuthority } from "../../sandbox/desktop-authority-protection.js";
+import { canonicalAuthorityPath, desktopAuthorityRoot, overlapsDesktopAuthority, protectDesktopAuthority, writeLandingAuthorityPath } from "../../sandbox/desktop-authority-protection.js";
+import { boundTargetFor } from "../bound-targets.js";
 import { protectAgencHomeUnderWritableRoot, sandboxAgencHome } from "../../sandbox/agenc-home-protection.js";
 import { daemonSocketAuthorityRoots, protectDaemonSocket } from "../../sandbox/daemon-socket-protection.js";
 import { routineRunOptions } from "../../session/runtime-options.js";
@@ -446,15 +450,30 @@ function enforceRuntimeSandboxAttemptChecks(
     );
   }
   const profile = permissionProfileForRuntimeContext(input.context, { cwd });
-  const policy = compatibilitySandboxPolicyForPermissionProfile(
+  // The checks below decide on the compatibility policy's kind alone. A
+  // refusal carries the whole policy, whose writable roots also list each
+  // nested repository's surface; scanning every writable root for those on
+  // each tool call cost more than many calls themselves, so that scan runs
+  // only when a refusal is raised (refusalPolicy, built from the same inputs).
+  // Only the kind is kept here, so no check can read a policy without it.
+  const policyKind = compatibilitySandboxPolicyKindForPermissionProfile(
     profile,
     profile.fileSystem,
     profile.network,
     cwd,
     sessionTempRoot,
   );
-  if (policy.kind === "danger_full_access" || policy.kind === "external_sandbox") {
-    if (toolMayMutate(input.tool)) enforceRemoteControlWritePaths(input.context, analyzeWrites(input.tool, input.args, cwd).targets, policy);
+  let builtRefusalPolicy: SandboxPolicy | undefined;
+  const refusalPolicy = (): SandboxPolicy =>
+    builtRefusalPolicy ??= compatibilitySandboxPolicyForPermissionProfile(
+      profile,
+      profile.fileSystem,
+      profile.network,
+      cwd,
+      sessionTempRoot,
+    );
+  if (policyKind === "danger_full_access" || policyKind === "external_sandbox") {
+    if (toolMayMutate(input.tool)) enforceRemoteControlWritePaths(input.context, analyzeWrites(input.tool, input.args, cwd).targets, refusalPolicy);
     return;
   }
   const shellAccess = analyzeShellRuntimeAccess(input.tool, input.args, cwd);
@@ -465,11 +484,11 @@ function enforceRuntimeSandboxAttemptChecks(
     !platformSandbox.available
   ) {
     throw new SandboxDeniedError(
-      `sandbox ${policy.kind} blocked ${input.tool.name} without platform sandbox context${platformSandbox.reason ? `: ${platformSandbox.reason}` : ""}`,
+      `sandbox ${policyKind} blocked ${input.tool.name} without platform sandbox context${platformSandbox.reason ? `: ${platformSandbox.reason}` : ""}`,
       {
         denial: "filesystem",
         target: input.tool.name,
-        policy,
+        policy: refusalPolicy(),
       },
     );
   }
@@ -478,17 +497,18 @@ function enforceRuntimeSandboxAttemptChecks(
     !platformSandbox.available
   ) {
     throw new SandboxDeniedError(
-      `sandbox ${policy.kind} could not verify shell execution envelope for ${input.tool.name}`,
+      `sandbox ${policyKind} could not verify shell execution envelope for ${input.tool.name}`,
       {
         denial: "filesystem",
         target: input.tool.name,
-        policy,
+        policy: refusalPolicy(),
       },
     );
   }
   enforceRuntimeReadSandboxAttempt(
     input,
-    policy,
+    policyKind,
+    refusalPolicy,
     cwd,
     profile.fileSystem,
     sessionTempRoot,
@@ -496,11 +516,11 @@ function enforceRuntimeSandboxAttemptChecks(
   if (input.tool.name === "write_stdin") {
     if (!platformSandbox.available) {
       throw new SandboxDeniedError(
-        `sandbox ${policy.kind} blocked write_stdin without platform sandbox context${platformSandbox.reason ? `: ${platformSandbox.reason}` : ""}`,
+        `sandbox ${policyKind} blocked write_stdin without platform sandbox context${platformSandbox.reason ? `: ${platformSandbox.reason}` : ""}`,
         {
           denial: "filesystem",
           target: input.tool.name,
-          policy,
+          policy: refusalPolicy(),
         },
       );
     }
@@ -516,18 +536,18 @@ function enforceRuntimeSandboxAttemptChecks(
   for (const target of writes.targets) {
     if (socketAuthorityRoots.some((root) => overlapsCronAuthority(target, root))) {
       throw new SandboxDeniedError("Daemon sockets are reserved for the native host", {
-        denial: "filesystem", target, policy,
+        denial: "filesystem", target, policy: refusalPolicy(),
       });
     }
     if (cronAuthorityRoots.some((root) => overlapsCronAuthority(target, root))) {
       throw new SandboxDeniedError("Cron locks are reserved for the native host", {
-        denial: "filesystem", target, policy,
+        denial: "filesystem", target, policy: refusalPolicy(),
       });
     }
-    enforceRemoteControlWritePaths(input.context, [target], policy);
+    enforceRemoteControlWritePaths(input.context, [target], refusalPolicy);
     if (overlapsDesktopAuthority(target, authorityRoot)) {
       throw new SandboxDeniedError("Desktop authority records are reserved for the native host", {
-        denial: "filesystem", target, policy,
+        denial: "filesystem", target, policy: refusalPolicy(),
       });
     }
   }
@@ -540,28 +560,28 @@ function enforceRuntimeSandboxAttemptChecks(
       throw new McpFilesystemApprovalRequiredError(mcpScope);
     }
     if (
-      policy.kind === "workspace_write" &&
+      policyKind === "workspace_write" &&
       canDeferIndeterminateWritesToPlatformSandbox(input, cwd)
     ) {
       return;
     }
     throw new SandboxDeniedError(
-      `sandbox ${policy.kind} could not verify write targets for ${input.tool.name}`,
+      `sandbox ${policyKind} could not verify write targets for ${input.tool.name}`,
       {
         denial: "filesystem",
         target: writes.targets[0] ?? input.tool.name,
-        policy,
+        policy: refusalPolicy(),
       },
     );
   }
-  if (policy.kind === "read_only") {
+  if (policyKind === "read_only") {
     if (writes.targets.length === 0 && writes.knownSafeWhenTargetless) return;
     throw new SandboxDeniedError(
       `sandbox read_only blocked write-capable operation ${input.tool.name}`,
       {
         denial: "filesystem",
         target: writes.targets[0] ?? input.tool.name,
-        policy,
+        policy: refusalPolicy(),
       },
     );
   }
@@ -598,7 +618,65 @@ function enforceRuntimeSandboxAttemptChecks(
         {
           denial: "filesystem",
           target,
-          policy,
+          policy: refusalPolicy(),
+        },
+      );
+    }
+  }
+  // A native file tool writes through the links on its path, so the place a
+  // path the model named leads to must pass as a write naming it would: a
+  // workspace link to .git/hooks/pre-commit is refused like that path. Shell
+  // writes are confined by the platform sandbox; declared targets and the
+  // home exceptions above are runtime-chosen and keep their own checks.
+  if (shellAccess !== null) return;
+  for (const target of writes.targets) {
+    if (
+      (writes.declared ?? []).includes(target) ||
+      !canWritePathWithCwd(profile.fileSystem, target, cwd, sessionTempRoot)
+    ) {
+      continue;
+    }
+    // The file this call was checked against before any prompt, when the
+    // dispatcher bound one: the tool changes that file or nothing, so this
+    // check is about the same file.
+    const bound = boundTargetFor(input.args, path.resolve(cwd, target));
+    const checked = bound?.canonical ?? target;
+    // Following the links on the path can refuse a loop (more than the link
+    // limit, or a cycle) with ELOOP. That is a fail-closed refusal, so turn
+    // it into the sandbox's own clean denial rather than letting an
+    // unclassified error escape the gate.
+    let reached: string;
+    let landing: string;
+    try {
+      reached = physicalWritePathWithCwd(profile.fileSystem, checked, cwd, sessionTempRoot);
+      landing = writeLandingAuthorityPath(path.resolve(cwd, checked));
+    } catch (error) {
+      throw new SandboxDeniedError(
+        `sandbox workspace_write could not resolve where ${target} leads: ${error instanceof Error ? error.message : String(error)}`,
+        { denial: "filesystem", target, policy: refusalPolicy() },
+      );
+    }
+    if (
+      reached !== target &&
+      !canWritePathWithCwd(profile.fileSystem, reached, cwd, sessionTempRoot)
+    ) {
+      throw new SandboxDeniedError(
+        `sandbox workspace_write blocked write outside workspace: ${reached} (reached through ${target})`,
+        {
+          denial: "filesystem",
+          target: reached,
+          policy: refusalPolicy(),
+        },
+      );
+    }
+    const protectedEntry = protectedEntryReachedByWrite(profile.fileSystem, landing, cwd, sessionTempRoot);
+    if (protectedEntry !== undefined) {
+      throw new SandboxDeniedError(
+        `sandbox workspace_write blocked write to ${landing}: it changes ${protectedEntry} under another name (reached through ${target})`,
+        {
+          denial: "filesystem",
+          target: landing,
+          policy: refusalPolicy(),
         },
       );
     }
@@ -620,9 +698,10 @@ function remoteControlWriteTarget(context: ToolRuntimeAttemptContext | undefined
   return targets.find(target => isRemoteControlAuthorityPath(target, { home: store?.homeContext?.path, managedRoot: store?.managedPaths?.root, includeAncestors: true }));
 }
 
-function enforceRemoteControlWritePaths(context: ToolRuntimeAttemptContext, targets: readonly string[], policy: SandboxPolicy): void {
+function enforceRemoteControlWritePaths(context: ToolRuntimeAttemptContext, targets: readonly string[], refusalPolicy: () => SandboxPolicy): void {
   const target = remoteControlWriteTarget(context, targets);
   if (target !== undefined) {
+    const policy = refusalPolicy();
     const message = policy.kind === "workspace_write"
       ? `sandbox workspace_write blocked write outside workspace: ${target}. ${REMOTE_OWNER_ONLY}`
       : REMOTE_OWNER_ONLY;
@@ -771,12 +850,13 @@ function shellEnvelopeRequiresPlatformSandbox(
 
 function enforceRuntimeReadSandboxAttempt(
   input: RuntimeSandboxEnforcementInput,
-  policy: SandboxPolicy,
+  policyKind: SandboxPolicy["kind"],
+  refusalPolicy: () => SandboxPolicy,
   cwd: string,
   fileSystemPolicy: EngineFileSystemSandboxPolicy,
   sessionTempRoot: string,
 ): void {
-  if (policy.kind !== "read_only") return;
+  if (policyKind !== "read_only") return;
   const shell = analyzeShellRuntimeAccess(input.tool, input.args, cwd);
   if (shell === null) return;
   if (shell.indeterminateRead) {
@@ -785,7 +865,7 @@ function enforceRuntimeReadSandboxAttempt(
       {
         denial: "filesystem",
         target: input.tool.name,
-        policy,
+        policy: refusalPolicy(),
       },
     );
   }
@@ -801,7 +881,7 @@ function enforceRuntimeReadSandboxAttempt(
       {
         denial: "filesystem",
         target,
-        policy,
+        policy: refusalPolicy(),
       },
     );
   }

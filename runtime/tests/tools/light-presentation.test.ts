@@ -103,7 +103,7 @@ test("compact descriptions retain retrieval, mutation and process lifecycle cons
   expect(description("Edit")).toContain("FileRead first");
   expect(description("Edit")).toContain("replace_all replaces every match (default false)");
   expect(description("Write")).toContain("existing files require FileRead first");
-  expect(description("exec_command")).toContain("leftovers stop on return, yielded processes at session end");
+  expect(description("exec_command")).toContain("Long jobs: background=true; leftovers stop on return");
   expect(description("write_stdin")).toContain("input requires initial tty=true");
   // What a yielded session offers is said where it appears: write_stdin loads on a yield.
   expect(description("write_stdin")).toContain("kill_process stops it");
@@ -162,10 +162,12 @@ test("GPT-family Light sessions start with apply_patch instead of Edit and Write
   const shell = providerRegistry("openai").toLLMTools().find(t => t.function.name === "exec_command")!;
   // Editing must refer to this session's available catalog, which starts with
   // apply_patch and has not discovered the Edit/Write aliases.
-  expect(shell.function.description).toContain("use a listed editing tool for source changes");
+  expect(shell.function.description).toContain("edit via edit tools");
   expect(shell.function.description).not.toContain("require Edit/Write");
-  // The shell retains the same execution contract across providers.
-  expect(shell).toEqual(providerRegistry("deepseek").toLLMTools().find(t => t.function.name === "exec_command"));
+  // Presentation may expose fields earlier to protect DeepSeek's prefix;
+  // both routes still execute against the same canonical schema.
+  expect(providerRegistry("openai").tools.find(t => t.name === "exec_command")!.inputSchema)
+    .toEqual(providerRegistry("deepseek").tools.find(t => t.name === "exec_command")!.inputSchema);
 });
 
 test("other providers keep Edit and Write, and Edit stays discoverable for GPT sessions", () => {
@@ -182,7 +184,7 @@ test("other providers keep Edit and Write, and Edit stays discoverable for GPT s
 test("Light presents a lean exec_command until system.searchTools selects it", () => {
   const registry = buildToolRegistry({ workspaceRoot: "/tmp", lightMode: true });
   const lean = registry.toLLMTools().find(t => t.function.name === "exec_command")!;
-  expect(Object.keys(lean.function.parameters.properties as object).sort()).toEqual(["cmd", "timeoutMs", "workdir"]);
+  expect(Object.keys(lean.function.parameters.properties as object).sort()).toEqual(["background", "cmd", "timeoutMs", "workdir"]);
   expect(lean.function.parameters.required).toEqual(["cmd"]);
   expect(lean.function.description).toContain("select:exec_command loads them");
   registry.discoverToolNames?.(["exec_command"]);
@@ -258,9 +260,9 @@ function withoutVendorKeys(value: unknown): unknown {
 test("standard sessions with deferral send compact core tools with the canonical contract", () => {
   const registry = buildToolRegistry({ workspaceRoot: "/tmp", deferRareTools: true });
   const lean = registry.toLLMTools().find(t => t.function.name === "exec_command")!;
-  expect(Object.keys(lean.function.parameters.properties as object).sort()).toEqual(["cmd", "timeoutMs", "workdir"]);
+  expect(Object.keys(lean.function.parameters.properties as object).sort()).toEqual(["background", "cmd", "timeoutMs", "workdir"]);
   expect(lean.function.description).toContain("select:exec_command loads them");
-  registry.discoverToolNames?.(["exec_command", "Grep"]);
+  registry.discoverToolNames?.(["exec_command", "Grep", "system.searchTools"]);
   const wire = registry.toLLMTools();
   for (const item of wire) {
     const canonical = registry.tools.find(t => t.name === item.function.name)!;
@@ -277,6 +279,25 @@ test("standard sessions with deferral send compact core tools with the canonical
   expect(multi.function.description).toContain("The file is written only if every edit succeeds");
   // The canonical tools are untouched.
   expect(registry.tools.find(t => t.name === "Grep")!.inputSchema).toHaveProperty("properties.pattern.x-agenc-maxUtf8Bytes");
+});
+
+test("standard sessions send the lean system.searchTools until it is selected", () => {
+  // Of 296 recorded searches 289 used only query or select (LEAN_SEARCH_FIELDS); the six
+  // filters cost every standard request about 75 tokens.
+  const registry = buildToolRegistry({ workspaceRoot: "/tmp", deferRareTools: true });
+  const search = () => registry.toLLMTools().find(t => t.function.name === "system.searchTools")!;
+  const canonical = registry.tools.find(t => t.name === "system.searchTools")!;
+  expect(Object.keys(search().function.parameters.properties as object).sort()).toEqual(["query", "select"]);
+  expect((search().function.parameters.properties as Record<string, unknown>).select).toEqual({ type: "string" });
+  expect(search().function.description).toContain("select:system.searchTools adds its filters.");
+  // The deferred-tool pointer still follows the description.
+  expect(search().function.description).toContain("Deferred tools you can load with select:");
+  registry.discoverToolNames?.(["system.searchTools"]);
+  expect(withoutDescriptions(search().function.parameters)).toEqual(withoutVendorKeys(withoutDescriptions(canonical.inputSchema)));
+  expect(search().function.description).not.toContain("adds its filters");
+  // Without deferral every field stays.
+  const full = buildToolRegistry({ workspaceRoot: "/tmp" }).toLLMTools().find(t => t.function.name === "system.searchTools")!;
+  expect(Object.keys(full.function.parameters.properties as object)).toContain("maxResults");
 });
 
 test("standard sessions send the lean Grep until system.searchTools selects it", async () => {
@@ -329,7 +350,7 @@ test("the registry reports compact presentation for standard deferral only", () 
 test("initial Light shell summaries carry no server guidance", () => {
   const registry = buildToolRegistry({ workspaceRoot: "/tmp", lightMode: true });
   const shell = registry.toLLMTools().find(t => t.function.name === "exec_command")!;
-  expect(shell.function.description).toBe("Workspace inspection/tests/builds; use a listed editing tool for source changes, delete/rename use rm/mv. Call tools directly, not printed placeholders/commentary. No trailing &: leftovers stop on return, yielded processes at session end. Lasting services need detach. Advanced fields (yield_time_ms, tty, login, shell, detach, max_output_tokens): system.searchTools select:exec_command loads them.");
+  expect(shell.function.description).toBe("Inspect/test/build; edit via edit tools, rm/mv for delete/rename. Call tools, never print placeholders. Long jobs: background=true; leftovers stop on return. Linux sandbox: run servers and clients in one command; background jobs have private loopback. Lasting services need detach. Advanced fields (yield_time_ms, tty, login, shell, detach, max_output_tokens): system.searchTools select:exec_command loads them.");
   registry.discoverToolNames?.(["write_stdin", "exec_command"]);
   const tools = registry.toLLMTools();
   expect(tools.find(t => t.function.name === "write_stdin")!.function.description).toBe("Continue exec_command's session_id; kill_process stops it. Empty chars polls; input requires initial tty=true. Include command newlines; match the session's sandbox_permissions.");

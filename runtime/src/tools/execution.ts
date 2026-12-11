@@ -23,7 +23,9 @@ import { toolStage } from "./stage-timing.js";
  *      rule `deny` / `ask`.
  *   5. Compatibility approval-modal fallback (only when the evaluator path is
  *      unavailable).
- *   6. Execute under timeout + abort race (I-9 / I-21).
+ *   6. Execute under timeout + abort race (I-9 / I-21). Directly before,
+ *      the session's file history may hold the call back until it has
+ *      recorded the state of the files the call is about to change.
  *   7. PostToolUse hooks; emit the six hook-attachment kinds on the
  *      live path (`hook_cancelled`, `hook_blocking_error`,
  *      `hook_additional_context`, `hook_stopped_continuation`,
@@ -519,14 +521,14 @@ function buildOffloadReferenceMessage(args: {
   // the truncation marker ("narrow the query"/"offset+limit"/"search").
   const header =
     `[full output (~${formatFileSize(originalBytes)} / ~${originalTokens} tokens) ` +
-    `saved to ${filepath} — read that file (or a byte/line range with ` +
+    `saved to ${filepath}: read that file (or a byte/line range with ` +
     `offset+limit) to see more, or narrow your query / run a more specific ` +
     `search. Head and tail preview follows:]\n`;
   // The tail routinely carries the verdict — a test run's summary line, an
   // exit status, the actual error — so the preview keeps BOTH ends and
   // marks the omitted middle, instead of hoping the head was the useful
   // part.
-  const middle = `\n[… middle omitted — full output at ${filepath}]\n`;
+  const middle = `\n[… middle omitted: full output at ${filepath}]\n`;
   const headerBytes = Buffer.byteLength(header, "utf8");
   const middleBytes = Buffer.byteLength(middle, "utf8");
   const room = Math.max(0, maxBytes - headerBytes - middleBytes);
@@ -1314,6 +1316,46 @@ function noteUnproductiveCall(
   // never reaches this.
   if (outcome === "stop") PREVENT_CONTINUATION_OUTPUTS.add(advised);
   return advised;
+}
+
+/**
+ * Ask the session to record the state of the files this call is about to
+ * change, before the tool can write to them. Duck-typed, because a caller
+ * may pass a session shim that has no such method. Returns a promise only
+ * when there is something to wait for, so every other call starts its tool
+ * without an extra await. File history must never fail a tool call: a throw
+ * or a rejection counts as "nothing to wait for".
+ */
+function startFileStateCapture(
+  session: ToolInvocation["session"],
+  toolName: string,
+  args: Record<string, unknown>,
+  signal: AbortSignal | undefined,
+): Promise<void> | undefined {
+  const capturing = session as unknown as {
+    readonly captureFileStateBeforeToolCall?: (
+      toolName: string,
+      args: Record<string, unknown>,
+      signal?: AbortSignal,
+    ) => unknown;
+  };
+  if (typeof capturing.captureFileStateBeforeToolCall !== "function") {
+    return undefined;
+  }
+  try {
+    const pending = capturing.captureFileStateBeforeToolCall(
+      toolName,
+      args,
+      signal,
+    );
+    if (!(pending instanceof Promise)) return undefined;
+    return pending.then(
+      () => undefined,
+      () => undefined,
+    );
+  } catch {
+    return undefined;
+  }
 }
 
 export async function runToolUse(
@@ -2298,6 +2340,17 @@ export async function runToolUse(
   let dispatch: ToolDispatchResult;
   let rawExecutionSettled = false;
   try {
+    // File history records what the tool is about to change before the tool
+    // can write. This comes after the mode-change subscription, so a switch
+    // to plan mode during the wait still aborts the call, and inside this
+    // try, so the catch below cleans up when the wait ends in an abort.
+    const fileStateCapture = startFileStateCapture(
+      invocation.session,
+      tool.name,
+      inputForTool,
+      effectiveSignal,
+    );
+    if (fileStateCapture !== undefined) await fileStateCapture;
     const rawDispatch = await withTimeoutAndAbort(executePhysical, {
       timeoutMs,
       toolName: tool.name,
