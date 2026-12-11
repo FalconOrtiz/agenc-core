@@ -549,6 +549,22 @@ function assertStrictToolResultSequence(
 }
 
 /**
+ * A reasoning-only assistant placeholder: empty visible body, provider-owned
+ * reasoning kept for replay. It carries no wire turn of its own for the fold,
+ * so runtime context folds past it into the tool result it follows.
+ */
+function isReasoningOnlyAssistant(message: LLMMessage | undefined): boolean {
+  if (!message || message.role !== "assistant") return false;
+  if (message.toolCalls !== undefined && message.toolCalls.length > 0) return false;
+  const content = message.content;
+  const empty = typeof content === "string"
+    ? content.trim().length === 0
+    : Array.isArray(content) && content.length === 0;
+  return empty && typeof message.providerReasoningContent === "string" &&
+    message.providerReasoningContent.length > 0;
+}
+
+/**
  * A user-role reminder after a tool result starts a new turn on some hosted
  * DeepSeek templates. Keep runtime-generated context in the tool continuation
  * instead. Only runtime metadata authorizes this projection: text resembling a
@@ -561,23 +577,28 @@ function projectRuntimeContextIntoToolResults(
 ): readonly LLMMessage[] {
   const projected: LLMMessage[] = [];
   for (const message of messages) {
-    const previous = projected.at(-1);
     if (
-      previous?.role === "tool" &&
       message.role === "user" &&
       message.runtimeOnly?.mergeBoundary === "user_context" &&
       typeof message.content === "string"
     ) {
-      const context = `\n\n<runtime-context>\n${message.content}\n</runtime-context>`;
-      projected[projected.length - 1] = {
-        ...previous,
-        content: typeof previous.content === "string"
-          ? previous.content + context
-          : [...previous.content, { type: "text", text: context }],
-      };
-    } else {
-      projected.push(message);
+      // Fold into the last tool result, skipping reasoning-only assistant
+      // placeholders between them.
+      let target = projected.length - 1;
+      while (target >= 0 && isReasoningOnlyAssistant(projected[target])) target--;
+      const candidate = projected[target];
+      if (candidate && candidate.role === "tool") {
+        const context = `\n\n<runtime-context>\n${message.content}\n</runtime-context>`;
+        projected[target] = {
+          ...candidate,
+          content: typeof candidate.content === "string"
+            ? candidate.content + context
+            : [...candidate.content, { type: "text", text: context }],
+        };
+        continue;
+      }
     }
+    projected.push(message);
   }
   return projected;
 }
