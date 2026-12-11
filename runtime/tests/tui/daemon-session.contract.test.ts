@@ -108,6 +108,7 @@ import {
 } from "../helpers/daemon-tui-session.js";
 import {
   installElicitationResolvers,
+  type PendingElicitation,
   subscribeToMcpUrlCompletions,
 } from "./components/App.js";
 import { installCompactProgressControls } from "./session-types.js";
@@ -127,6 +128,25 @@ import { APPROVED, DENIED } from "../permissions/review-decision.js";
 import { PermissionModeRegistry } from "../permissions/permission-mode.js";
 import { createEmptyToolPermissionContext } from "../permissions/types.js";
 import { AgenCDaemonResponseError } from "../app-server/agent-cli.js";
+import {
+  daemonEventFromUnboundSessionEvent,
+  notificationFromDaemonEvent,
+} from "../app-server/background-agent-runner/daemon-events.js";
+import { AgenCDaemonClientMultiplexer } from "../app-server/client-multiplexer.js";
+import { AgenCDaemonSessionManager } from "../app-server/session-lifecycle.js";
+import type { SessionTranscriptV2Result } from "../app-server/protocol/index.js";
+import type { McpElicitationFormRequest } from "../elicitation/types.js";
+import { respondToSessionElicitation } from "../elicitation/respond.js";
+import type {
+  ElicitationPendingEntry,
+  ElicitationPendingResult,
+  ElicitationRespondResult,
+} from "../app-server/protocol/index.js";
+import type { Event as SessionEvent } from "../session/event-log.js";
+import { mkSession } from "../fixtures.js";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 function createBaseSession(): AgenCTuiBridgeSession {
   let permissionContext = {
@@ -1120,7 +1140,7 @@ describe("AgenC TUI daemon session adapter", () => {
 
     expect(session.conversationId).toBe("agent_runtime");
     expect(session.getInitialTranscriptEvents()).toEqual([
-      { id: "snapshot:epoch_1:user_1", type: "user_message", payload: { message: "Build a notes CLI" } },
+      { id: "snapshot:epoch_1:user_1", type: "user_message", payload: { message: "Build a notes CLI", canonicalUserMessageId: "user_1" } },
       { id: "snapshot:epoch_1:assistant_1", type: "agent_message", payload: { message: "The notes CLI passes its tests" } },
     ]);
     expect(client.requests).toEqual([
@@ -1551,7 +1571,7 @@ describe("AgenC TUI daemon session adapter", () => {
       if (
         method === "session.mcp.reconnectServer" ||
         method === "session.mcp.enableServer" ||
-        method === "session.mcp.disableServer"
+        method === "session.mcp.disableServer" || method === "session.mcp.removeServer"
       ) {
         return {
           sessionId: "session_1",
@@ -1607,6 +1627,7 @@ describe("AgenC TUI daemon session adapter", () => {
       reconnectServer: localReconnect,
       enableServer: localEnable,
       disableServer: localDisable,
+      removeServer: localDisable,
     };
 
     const session = await attachDaemonTuiSession({
@@ -1619,11 +1640,13 @@ describe("AgenC TUI daemon session adapter", () => {
       reconnectServer(name: string): Promise<unknown>;
       enableServer(name: string): Promise<unknown>;
       disableServer(name: string): Promise<unknown>;
+      removeServer(name: string): Promise<unknown>;
     };
 
     const reconnectResult = await manager.reconnectServer("audit-ping");
     const enableResult = await manager.enableServer("audit-ping");
     const disableResult = await manager.disableServer("audit-ping");
+    const removeResult = await manager.removeServer("audit-ping");
 
     const projected = {
       serverName: "audit-ping",
@@ -1633,6 +1656,7 @@ describe("AgenC TUI daemon session adapter", () => {
     expect(reconnectResult).toEqual(projected);
     expect(enableResult).toEqual(projected);
     expect(disableResult).toEqual(projected);
+    expect(removeResult).toEqual(projected);
 
     expect(
       client.requests.filter((request) => request.method !== "session.mcp.status"),
@@ -1653,15 +1677,19 @@ describe("AgenC TUI daemon session adapter", () => {
         method: "session.mcp.disableServer",
         params: { sessionId: "session_1", serverName: "audit-ping" },
       },
+      {
+        method: "session.mcp.removeServer",
+        params: { sessionId: "session_1", serverName: "audit-ping" },
+      },
     ]);
     expect(
       client.requests.filter((request) => request.method === "session.mcp.status"),
-    ).toHaveLength(3);
+    ).toHaveLength(4);
     expect(localReconnect).not.toHaveBeenCalled();
     expect(localEnable).not.toHaveBeenCalled();
     expect(localDisable).not.toHaveBeenCalled();
     expect(session.mcpSurfaceSnapshot?.()).toMatchObject({
-      revision: 3,
+      revision: 4,
       servers: [
         expect.objectContaining({
           name: "audit-ping",
@@ -1886,7 +1914,7 @@ describe("AgenC TUI daemon session adapter", () => {
         },
       },
     });
-    expect(session.activeTurn?.unsafePeek()).toEqual({ turnId: "daemon-turn" });
+    expect(session.activeTurn?.unsafePeek()).toBeNull();
 
     client.emit("session_1", {
       method: "event.session_event",
@@ -2119,6 +2147,71 @@ describe("AgenC TUI daemon session adapter", () => {
     });
   });
 
+  it.each(["foreign", "local abort", "matching", "matching after status", "matching after successor", "matching without start", "matching without start after successor"])("retains inputs after an unknown RPC failure but consumes them after a matching terminal (terminal=%s)", async terminal => {
+    const confirmed = terminal.startsWith("matching");
+    const client = createClient();
+    const original = client.request.bind(client);
+    const rpc = Promise.withResolvers<never>();
+    let messageCalls = 0;
+    client.request = (async (method, params, options) => {
+      if (method !== "message.stream") return original(method, params, options);
+      client.requests.push({ method, params });
+      messageCalls += 1;
+      if (messageCalls === 1) return rpc.promise;
+      return {};
+    }) as AgenCDaemonTuiClient["request"];
+    const session = createDaemonTuiSession({ baseSession: createBaseSession(), client,
+      sessionId: "session_1", clientId: "tui_1" });
+    const stop = session.subscribeToEvents(() => undefined);
+    try {
+      session.enqueueIdleInputBatch([{ role: "user", content: "old private paste" }]);
+      const pending = session.submit("first", { clientMessageId: "owned-message" });
+      const observed = pending.then(() => "resolved", () => "rejected");
+      await vi.waitFor(() => expect(messageCalls).toBe(1));
+      if (!terminal.includes("without start")) {
+        client.emit("session_1", { method: "event.session_event", params: {
+          clientMessageId: "owned-message", turnId: "owned-turn",
+          event: { type: "turn_started", payload: { turnId: "owned-turn" } },
+        } });
+      }
+      if (terminal.includes("after")) {
+        client.emit("session_1", { msg: { type: "background_agent_status", payload: { status: "failed", turnId: "owned-turn" } } });
+      }
+      if (terminal.includes("after successor")) {
+        client.emit("session_1", { method: "event.session_event", params: {
+          clientMessageId: "sibling-message", turnId: "successor-turn",
+          event: { type: "turn_started", payload: { turnId: "successor-turn" } },
+        } });
+      }
+      client.emit("session_1", { method: "event.session_event", params: terminal === "local abort" ? {
+        event: { type: "turn_aborted", payload: { reason: "interrupted" } },
+      } : {
+        clientMessageId: confirmed ? "owned-message" : "foreign-message",
+        turnId: confirmed ? "owned-turn" : "foreign-turn",
+        event: { type: "turn_failed", payload: {
+          turnId: confirmed ? "owned-turn" : "foreign-turn", code: "fixture_failed", message: "failed",
+        } },
+      } });
+      rpc.reject(new Error("late socket failure"));
+      expect(await observed).toBe(confirmed ? "resolved" : "rejected");
+      if (terminal.includes("after successor")) expect(session.activeTurn?.unsafePeek()).toMatchObject({ turnId: "successor-turn" });
+      await session.submit("next");
+      const content = client.requests.filter(request => request.method === "message.stream").at(-1)!.params!.content;
+      if (confirmed) expect(content).toBe("next");
+      else expect(JSON.stringify(content)).toContain("old private paste");
+    } finally { stop(); }
+  });
+
+  it("discards queued pasted inputs and their admission leases on clear", async () => {
+    const client = createClient();
+    const session = createDaemonTuiSession({ baseSession: createBaseSession(), client, sessionId: "session_1", clientId: "tui_1" });
+    const lease = session.enqueueIdleInputBatchOwned?.([{ role: "user", content: "private stale paste" }], { workspaceView: "agent" });
+    await session.clearDaemonSession?.();
+    expect(session.rollbackIdleInputAdmission?.(lease!.token)).toBe(false);
+    await session.submit?.("after clear");
+    expect(client.requests.at(-1)).toMatchObject({ method: "message.stream", params: { content: "after clear" } });
+  });
+
   it("clears daemon-owned session history through session.clear", async () => {
     const client = createClient();
     const session = createDaemonTuiSession({
@@ -2253,9 +2346,45 @@ describe("AgenC TUI daemon session adapter", () => {
           direction: "up_to",
           feedback: "keep decisions",
         },
-        signal: abortController.signal,
+        signal: expect.any(AbortSignal),
       },
     ]);
+    const composed = client.requests[0]!.signal!;
+    expect(composed).not.toBe(abortController.signal);
+    expect(composed.aborted).toBe(false);
+    abortController.abort("caller cancelled");
+    expect(composed.aborted).toBe(true);
+    expect(composed.reason).toBe("caller cancelled");
+  });
+
+  it.each(["caller", "local"])("forwards %s cancellation to the outstanding manual compaction RPC", async (origin) => {
+    const client = createClient();
+    const original = client.request.bind(client);
+    const rpc = Promise.withResolvers<SessionPartialCompactFromMessageResult>();
+    let signal: AbortSignal | undefined;
+    client.request = (async (method, params, options) => {
+      if (method !== "session.partialCompactFromMessage") return original(method, params, options);
+      signal = options?.signal;
+      client.requests.push({ method, params, signal });
+      return rpc.promise;
+    }) as typeof client.request;
+    const caller = new AbortController();
+    const session = createDaemonTuiSession({
+      baseSession: createBaseSession(), client, sessionId: "session_1", clientId: "tui_1",
+    });
+    const pending = session.partialCompactFromMessage!({
+      messageOrdinal: 2, direction: "up_to", signal: caller.signal,
+    });
+    expect(signal).toBeInstanceOf(AbortSignal);
+    expect(signal!.aborted).toBe(false);
+    if (origin === "caller") caller.abort("cancel fixture");
+    else await session.cancelActiveTurn!("cancel fixture");
+    expect(signal!.aborted).toBe(true);
+    expect(signal!.reason).toBe("cancel fixture");
+    expect(caller.signal.aborted).toBe(origin === "caller");
+    expect(client.requests.map(request => request.method)).toEqual(["session.partialCompactFromMessage"]);
+    rpc.resolve({ sessionId: "session_1", ok: true, eventAlreadyEmitted: true });
+    await pending;
   });
 
   it("routes compaction operator requests through the daemon session", async () => {
@@ -2587,6 +2716,103 @@ describe("AgenC TUI daemon session adapter", () => {
     expect(authority.currentMode()).toBe("plan");
   });
 
+  it("reconciles an idempotent permission-mode retry after a response timeout without fencing later input", async () => {
+    const authority = runtimeAuthorityBase();
+    const client = createClient();
+    const request = client.request.bind(client);
+    let attempts = 0;
+    client.request = async (method, params, options) => {
+      if (method !== "session.setPermissionMode") return request(method, params, options);
+      attempts += 1;
+      if (attempts === 1) throw new Error("Timed out waiting for daemon response to session.setPermissionMode");
+      client.emit("session_1", runtimeSettingsEvent("E1", "E0", "plan", "default"));
+      return { sessionId: "session_1", applied: false, previousMode: "plan", mode: "plan" } as never;
+    };
+    const session = createDaemonTuiSession({
+      baseSession: authority.baseSession, client, sessionId: "session_1", clientId: "tui_1",
+      runtimeSettingsCursor: { eventId: "E0", cwd: process.cwd() },
+    });
+    await session.setDaemonPermissionMode?.("plan");
+    await session.submit("continue after acknowledged mode change");
+    expect(attempts).toBe(2);
+    expect(authority.currentMode()).toBe("plan");
+    expect(authority.abortTerminal).not.toHaveBeenCalled();
+  });
+
+  it("explains a queued live mode change, retains canonical mode and allows Escape while it waits", async () => {
+    const authority = runtimeAuthorityBase();
+    const client = createClient();
+    const original = client.request.bind(client);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    client.request = async (method, params, options) => {
+      if (method !== "session.setPermissionMode") return original(method, params, options);
+      client.requests.push({ method, params });
+      entered.resolve();
+      await release.promise;
+      client.emit("session_1", runtimeSettingsEvent("E1", "E0", "plan", "default"));
+      return { sessionId: "session_1", applied: true, previousMode: "default", mode: "plan" } as never;
+    };
+    const session = createDaemonTuiSession({
+      baseSession: authority.baseSession, client, sessionId: "session_1", clientId: "tui_1",
+      runtimeSettingsCursor: { eventId: "E0", cwd: process.cwd() },
+    });
+    const events: unknown[] = [];
+    const unsubscribe = session.subscribeToEvents(event => events.push(event));
+    client.emit("session_1", {
+      jsonrpc: JSON_RPC_VERSION, method: "event.session_event",
+      params: { sessionId: "session_1", agentId: "agent_1", eventId: "P1",
+        event: { id: "start", type: "turn_started", payload: { turnId: "turn-live" } } },
+    });
+    await vi.waitFor(() => expect(session.activeTurn?.unsafePeek?.()?.turnId).toBe("turn-live"));
+    const change = session.setDaemonPermissionMode?.("plan");
+    try {
+      await entered.promise;
+      expect(events).toContainEqual(expect.objectContaining({
+        type: "warning", payload: expect.objectContaining({ cause: "permission_mode_queued",
+          message: expect.stringContaining("after the current turn") }),
+      }));
+      expect(authority.currentMode()).toBe("default");
+      await session.cancelActiveTurn?.("interrupted");
+      expect(client.requests).toContainEqual(expect.objectContaining({ method: "session.cancelTurn",
+        params: expect.objectContaining({ expectedTurnId: "turn-live" }) }));
+      expect(authority.abortTerminal).not.toHaveBeenCalled();
+    } finally {
+      release.resolve();
+      await change;
+      unsubscribe();
+    }
+    expect(authority.currentMode()).toBe("plan");
+  });
+
+  it("keeps repeated transport timeouts recoverable and checks canonical settings before later input", async () => {
+    const authority = runtimeAuthorityBase();
+    const client = createClient();
+    const request = client.request.bind(client);
+    let attempts = 0;
+    client.request = async (method, params, options) => {
+      if (method !== "session.setPermissionMode") return request(method, params, options);
+      attempts += 1;
+      if (attempts <= 4) throw new Error("Timed out waiting for daemon response to session.setPermissionMode");
+      client.emit("session_1", runtimeSettingsEvent("E1", "E0", "plan", "default"));
+      return { sessionId: "session_1", applied: false, previousMode: "plan", mode: "plan" } as never;
+    };
+    const session = createDaemonTuiSession({
+      baseSession: authority.baseSession, client, sessionId: "session_1", clientId: "tui_1",
+      runtimeSettingsCursor: { eventId: "E0", cwd: process.cwd() },
+    });
+    await expect(session.setDaemonPermissionMode?.("plan")).rejects.toThrow("Timed out");
+    await expect(session.submit("retry while the daemon is unavailable")).rejects.toThrow("Timed out");
+    expect(authority.abortTerminal).not.toHaveBeenCalled();
+    expect(authority.currentMode()).toBe("default");
+    expect(client.requests.some(entry => entry.method === "message.stream")).toBe(false);
+    await session.submit("continue once the daemon confirms the mode");
+    expect(attempts).toBe(5);
+    expect(authority.currentMode()).toBe("plan");
+    expect(authority.abortTerminal).not.toHaveBeenCalled();
+    expect(client.requests.some(entry => entry.method === "message.stream")).toBe(true);
+  });
+
   it.each([false, true])("holds immediate input until an in-flight permission-mode change settles (cancelled: %s)", async (cancelled) => {
     const authority = runtimeAuthorityBase();
     const client = createClient();
@@ -2881,6 +3107,29 @@ describe("AgenC TUI daemon session adapter", () => {
     expect(abortTerminal).not.toHaveBeenCalled();
     await expect(session.submit("still allowed")).resolves.toBeUndefined();
     expect(client.requests.at(-1)?.method).toBe("message.stream");
+  });
+
+  it.each([{ taskBudgetLevel: "eco", tokens: 1_000_000 }, { taskBudgetLevel: "balanced", tokens: 2_400_000 }, { taskBudgetLevel: "max", tokens: 0 }, { taskTokenBudget: 3_000_000, tokens: 3_000_000 }])("applies $tokens tokens without mutating the frozen daemon TUI config", async ({ tokens, ...update }) => {
+    const client = createClient();
+    const request = client.request.bind(client);
+    client.request = async (method, params, options) => {
+      if (method === "session.applyConfig") {
+        client.requests.push({ method, params });
+        return { sessionId: "session_1", applied: true, taskTokenBudget: tokens, summary: "Budget updated" } as never;
+      }
+      return request(method, params, options) as never;
+    };
+    const config = Object.freeze({ taskTokenBudget: 219_000 });
+    const session = createDaemonTuiSession({ baseSession: { ...createBaseSession(), config } as never, client, sessionId: "session_1", clientId: "tui_1" });
+    expect(await session.applyDaemonConfig?.(update as never)).toMatchObject({ taskTokenBudget: tokens });
+    expect((session as unknown as { config: typeof config }).config.taskTokenBudget).toBe(tokens);
+    expect(config.taskTokenBudget).toBe(219_000);
+    expect(client.requests).toEqual([
+      { method: "daemon.reload", params: {} },
+      { method: "session.applyConfig", params: { sessionId: "session_1", ...update } },
+    ]);
+    // A successful budget update cannot poison subsequent daemon requests.
+    await expect(session.submit("still allowed")).resolves.toBeUndefined();
   });
 
   it("reloads daemon-global config before applying it to the live session", async () => {
@@ -3431,6 +3680,47 @@ describe("AgenC TUI daemon session adapter", () => {
     ]);
   });
 
+  it("keeps expanded human prompt metadata separate from compact paste display", async () => {
+    const client = createClient();
+    const session = createDaemonTuiSession({ baseSession: createBaseSession(), client, sessionId: "session_1", clientId: "tui_1" });
+    const text = "Build independently:\n1. health\n2. version";
+    await session.submit(text, { displayUserMessage: "[Pasted text #1 +2 lines]", userPromptText: text });
+    expect(client.requests).toEqual([expect.objectContaining({ method: "message.stream", params: expect.objectContaining({
+      content: text, metadata: { displayUserMessage: "[Pasted text #1 +2 lines]", userPromptText: text },
+    }) })]);
+  });
+
+  it("sends a skill's turn settings with that submission only, to a daemon that takes them", async () => {
+    const client = Object.assign(createClient(), {
+      supportsCapability: (capability: string) =>
+        capability === "message.stream.skillInvocation",
+    });
+    const session = createDaemonTuiSession({ baseSession: createBaseSession(), client, sessionId: "session_1", clientId: "tui_1" });
+    await session.submit("review the diff", {
+      displayUserMessage: "$deep-review",
+      skillInvocation: {
+        name: "deep-review",
+        model: "deepseek-v4-pro",
+        effort: "low",
+        allowedTools: ["Write", "exec_command(git status:*)"],
+      },
+    });
+    await session.submit("plain follow-up");
+    expect(client.requests).toEqual([
+      expect.objectContaining({ method: "message.stream", params: expect.objectContaining({
+        skillInvocation: {
+          name: "deep-review",
+          model: "deepseek-v4-pro",
+          effort: "low",
+          allowedTools: ["Write", "exec_command(git status:*)"],
+        },
+      }) }),
+      expect.objectContaining({ method: "message.stream", params: expect.not.objectContaining({
+        skillInvocation: expect.anything(),
+      }) }),
+    ]);
+  });
+
   it("combines queued idle input with explicit attached submit text", async () => {
     const client = createClient();
     const session = createDaemonTuiSession({
@@ -3818,6 +4108,29 @@ describe("AgenC TUI daemon session adapter", () => {
     ]);
   });
 
+  it.each([undefined, "explicit-prompt-id"])("preserves the checkpoint prompt id before scoping live user events (%s)", (canonical) => {
+    const client = createClient();
+    const received: JsonObject[] = [];
+    const session = createDaemonTuiSession({
+      baseSession: createBaseSession(), client, sessionId: "session_1", clientId: "tui_1",
+    });
+    const unsubscribe = session.subscribeToEvents?.(event => { received.push(event as JsonObject); });
+    client.emit("session_1", {
+      jsonrpc: JSON_RPC_VERSION, method: "event.session_event",
+      params: {
+        sessionId: "session_1", agentId: "run_1", eventId: "event:4", clientMessageId: "client-submission",
+        event: { id: "user-initial-run_1", type: "user_message", payload: {
+          message: "Edit files", ...(canonical === undefined ? {} : { canonicalUserMessageId: canonical }),
+        } },
+      },
+    });
+    unsubscribe?.();
+    expect(received).toEqual([expect.objectContaining({
+      id: "daemon:run_1:event%3A4",
+      payload: { message: "Edit files", canonicalUserMessageId: canonical ?? "user-initial-run_1" },
+    })]);
+  });
+
   it("scopes repeated canonical event ids by daemon run", () => {
     const client = createClient();
     const received: JsonObject[] = [];
@@ -4110,6 +4423,981 @@ describe("AgenC TUI daemon session adapter", () => {
     expect(client.requests).toEqual([]);
     unsubscribe();
     controller.cleanup();
+  });
+
+  const PROFILE_FORM: McpElicitationFormRequest = {
+    mode: "form",
+    message: "Create a profile",
+    requestedSchema: {
+      type: "object",
+      required: ["name", "age"],
+      properties: {
+        name: { type: "string", description: "Your name" },
+        age: { type: "integer", description: "Your age" },
+      },
+    },
+  };
+
+  /** What a daemon answers for this client's elicitation requests. */
+  interface ElicitationAuthority {
+    pending(): ElicitationPendingResult | Promise<ElicitationPendingResult>;
+    respond(params: JsonObject): ElicitationRespondResult | Promise<ElicitationRespondResult>;
+  }
+
+  /**
+   * The daemon side of elicitations: its event sequence, the occurrences still
+   * pending, the notifications it sends, and its answers to the TUI.
+   */
+  class ElicitationDaemon implements ElicitationAuthority {
+    sequence = 100;
+    failResponds = 0;
+    readonly occurrences = new Map<string, ElicitationPendingEntry>();
+    readonly waiting = new Set<string>();
+    #held: Promise<void> | undefined;
+
+    form(turnId = "turn_1", requestId = 7): { readonly eventId: string; readonly notification: JsonObject } {
+      const occurrence = this.#publish({ kind: "mcp", requestId, serverName: "profile", turnId });
+      return {
+        eventId: occurrence.eventId,
+        notification: {
+          jsonrpc: JSON_RPC_VERSION,
+          method: "event.mcp_elicitation_request",
+          params: {
+            sessionId: "session_1",
+            eventId: occurrence.eventId,
+            sequence: occurrence.sequence!,
+            requestId,
+            serverName: "profile",
+            turnId,
+            request: PROFILE_FORM as unknown as JsonObject,
+          },
+        },
+      };
+    }
+
+    question(turnId = "turn_1", requestId = "call_1"): { readonly eventId: string; readonly notification: JsonObject } {
+      const occurrence = this.#publish({ kind: "request_user_input", requestId, turnId });
+      return {
+        eventId: occurrence.eventId,
+        notification: {
+          jsonrpc: JSON_RPC_VERSION,
+          method: "event.user_input_request",
+          params: {
+            sessionId: "session_1",
+            eventId: occurrence.eventId,
+            sequence: occurrence.sequence!,
+            requestId,
+            callId: requestId,
+            turnId,
+            questions: [
+              { id: "first", header: "First", question: "First?", isOther: true, isSecret: false },
+              { id: "second", header: "Second", question: "Second?", isOther: true, isSecret: false },
+            ],
+          },
+        },
+      };
+    }
+
+    url(turnId = "turn_1"): { readonly eventId: string; readonly notification: JsonObject } {
+      const occurrence = this.#publish({ kind: "mcp", requestId: "url_1", serverName: "srv", turnId });
+      return {
+        eventId: occurrence.eventId,
+        notification: {
+          jsonrpc: JSON_RPC_VERSION,
+          method: "event.mcp_elicitation_request",
+          params: {
+            sessionId: "session_1",
+            eventId: occurrence.eventId,
+            sequence: occurrence.sequence!,
+            requestId: "url_1",
+            serverName: "srv",
+            turnId,
+            request: {
+              mode: "url",
+              message: "Authorize",
+              elicitationId: "url_1",
+              url: "https://127.0.0.1/auth",
+            },
+          },
+        },
+      };
+    }
+
+    /** A form the session did not journal (a fork turn): an envelope id and no sequence. */
+    unjournaledForm(turnId = "turn_1", requestId = 9): { readonly eventId: string; readonly notification: JsonObject } {
+      const eventId = `sub-${requestId}`;
+      const occurrence = { eventId, kind: "mcp" as const, requestId, serverName: "profile", turnId };
+      this.occurrences.set(eventId, occurrence);
+      this.waiting.add(eventId);
+      return {
+        eventId,
+        notification: {
+          jsonrpc: JSON_RPC_VERSION,
+          method: "event.mcp_elicitation_request",
+          params: {
+            sessionId: "session_1",
+            eventId,
+            requestId,
+            serverName: "profile",
+            turnId,
+            request: PROFILE_FORM as unknown as JsonObject,
+          },
+        },
+      };
+    }
+
+    /** Stops waiting for an occurrence; returns the live close it sends. */
+    close(eventId: string, outcome: "answered" | "withdrawn" = "withdrawn"): JsonObject {
+      this.waiting.delete(eventId);
+      const { eventId: requestEventId, sequence, ...address } = this.occurrences.get(eventId)!;
+      return {
+        jsonrpc: JSON_RPC_VERSION,
+        method: "event.session_event",
+        params: {
+          sessionId: "session_1",
+          eventId: `closed_${eventId}`,
+          event: {
+            id: `closed_${eventId}`,
+            type: "elicitation_closed",
+            payload: {
+              requestEventId,
+              ...(sequence !== undefined ? { requestEventSeq: sequence } : {}),
+              ...address,
+              outcome,
+            },
+          },
+        },
+      };
+    }
+
+    /** Holds `elicitation.pending` answers until the returned release runs. */
+    hold(): () => void {
+      let release!: () => void;
+      this.#held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return () => {
+        this.#held = undefined;
+        release();
+      };
+    }
+
+    async pending(): Promise<ElicitationPendingResult> {
+      await this.#held;
+      return {
+        sessionId: "session_1",
+        asOfSequence: this.sequence,
+        pending: [...this.waiting].map((eventId) => this.occurrences.get(eventId)!),
+      };
+    }
+
+    respond(params: JsonObject): ElicitationRespondResult {
+      if (this.failResponds > 0) {
+        this.failResponds -= 1;
+        throw new Error("Daemon connection is disconnected");
+      }
+      const eventId = [...this.waiting].find((id) => {
+        const occurrence = this.occurrences.get(id)!;
+        return (params.requestEventId === undefined || id === params.requestEventId) &&
+          occurrence.kind === params.kind &&
+          occurrence.requestId === params.requestId &&
+          occurrence.serverName === params.serverName;
+      });
+      if (eventId === undefined) {
+        throw new Error(`AgenC daemon elicitation request is not pending: ${String(params.requestId)}`);
+      }
+      this.waiting.delete(eventId);
+      return { requestId: params.requestId as string | number, resolved: true };
+    }
+
+    #publish(address: Omit<ElicitationPendingEntry, "eventId" | "sequence">): ElicitationPendingEntry {
+      this.sequence += 1;
+      const occurrence = { eventId: `event:${this.sequence}`, sequence: this.sequence, ...address };
+      this.occurrences.set(occurrence.eventId, occurrence);
+      this.waiting.add(occurrence.eventId);
+      return occurrence;
+    }
+  }
+
+  /**
+   * A daemon TUI session with the TUI's resolvers and the shown request.
+   * With `daemon` the client talks to a daemon that names elicitations by
+   * occurrence (`elicitation.pending`); without it, to an older daemon.
+   */
+  function daemonElicitationHarness(options: {
+    readonly daemon?: ElicitationAuthority;
+    readonly transcriptSnapshot?: SessionTranscriptV2Result;
+  } = {}): {
+    readonly client: ReturnType<typeof createClient>;
+    readonly controller: ReturnType<typeof installElicitationResolvers>;
+    readonly shown: () => PendingElicitation | null;
+    /** The request of every prompt this client showed, in order. */
+    readonly everShown: () => readonly PendingElicitation["request"][];
+    readonly emit: (notification: JsonObject) => void;
+    readonly answer: (...values: readonly string[]) => void;
+    /** Every elicitation.respond this client sent, failed ones included. */
+    readonly responses: () => readonly unknown[];
+    readonly pendingQueries: () => number;
+    readonly deliveryFailures: () => number;
+    readonly dispose: () => void;
+  } {
+    const client = createClient();
+    const { daemon } = options;
+    if (daemon !== undefined) {
+      const request = client.request.bind(client);
+      Object.assign(client, {
+        supportsMethod: (method: string) => method === "elicitation.pending",
+        request: async (
+          method: AgenCDaemonMethod | AgenCDaemonInternalMethod,
+          params?: JsonObject,
+          requestOptions?: { readonly signal?: AbortSignal },
+        ) => {
+          if (method === "elicitation.pending") {
+            client.requests.push({ method, params });
+            return daemon.pending();
+          }
+          if (method === "elicitation.respond") {
+            client.requests.push({ method, params });
+            return daemon.respond(params ?? {});
+          }
+          return request(method, params, requestOptions);
+        },
+      });
+    }
+    const session = createDaemonTuiSession({
+      baseSession: createBaseSession(),
+      client,
+      sessionId: "session_1",
+      clientId: "tui_1",
+      ...(options.transcriptSnapshot === undefined
+        ? {}
+        : { transcriptSnapshot: options.transcriptSnapshot }),
+    });
+    const state: { shown: PendingElicitation | null } = { shown: null };
+    const everShown: PendingElicitation["request"][] = [];
+    const controller = installElicitationResolvers(session, (pending) => {
+      state.shown = pending;
+      if (pending !== null && !everShown.includes(pending.request)) everShown.push(pending.request);
+    });
+    const unsubscribe = subscribeToMcpUrlCompletions(session, controller);
+    const events: unknown[] = [];
+    const unsubscribeEvents = session.subscribeToEvents((event) => events.push(event));
+    return {
+      client,
+      controller,
+      shown: () => state.shown,
+      everShown: () => everShown,
+      emit: (notification) => client.emit("session_1", notification),
+      answer: (...values) => {
+        for (const value of values) {
+          expect(controller.submitPending(state.shown!, value)).toBe(true);
+        }
+      },
+      responses: () =>
+        client.requests
+          .filter((request) => request.method === "elicitation.respond")
+          .map((request) => request.params),
+      pendingQueries: () =>
+        client.requests.filter((request) => request.method === "elicitation.pending").length,
+      deliveryFailures: () =>
+        events.filter((event) =>
+          (event as { readonly type?: unknown }).type === "warning" &&
+          (event as { readonly payload?: { readonly cause?: unknown } }).payload?.cause ===
+            "daemon_delivery_failed").length,
+      dispose: () => {
+        unsubscribeEvents();
+        unsubscribe();
+        controller.cleanup();
+      },
+    };
+  }
+
+  const ADA_36 = {
+    requestEventId: expect.any(String),
+    sessionId: "session_1",
+    requestId: 7,
+    kind: "mcp",
+    serverName: "profile",
+    response: { action: "accept", content: { name: "Ada", age: 36 } },
+  };
+
+  it("closes a daemon form the daemon withdrew after a field change and a validation error", async () => {
+    const daemon = new ElicitationDaemon();
+    const harness = daemonElicitationHarness({ daemon });
+    try {
+      const form = daemon.form();
+      harness.emit(form.notification);
+      await flush();
+      expect(harness.shown()).toMatchObject({ kind: "mcp-form", index: 0 });
+      harness.answer("Ada", "abc");
+      expect(harness.shown()).toMatchObject({
+        kind: "mcp-form",
+        index: 1,
+        error: "age must be a number",
+      });
+
+      harness.emit(daemon.close(form.eventId, "withdrawn"));
+      await flush();
+
+      expect(harness.shown()).toBeNull();
+      // Nothing is pending on the daemon any more, so no answer is sent.
+      expect(harness.responses()).toEqual([]);
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it("closes a daemon question another client answered", async () => {
+    const daemon = new ElicitationDaemon();
+    const harness = daemonElicitationHarness({ daemon });
+    try {
+      const question = daemon.question();
+      harness.emit(question.notification);
+      await flush();
+      harness.answer("one");
+      expect(harness.shown()).toMatchObject({ kind: "user", index: 1 });
+
+      harness.emit(daemon.close(question.eventId, "answered"));
+      await flush();
+
+      expect(harness.shown()).toBeNull();
+      expect(harness.responses()).toEqual([]);
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it.each([0, 1, 2, 3, 4, 5, 6, 7, 8])("refreshes authority for a request arriving at reconciliation cleanup (microtask %s)", async (depth) => {
+    const daemon = new ElicitationDaemon();
+    const harness = daemonElicitationHarness({ daemon });
+    try {
+      await flush();
+      const original = harness.client.request.bind(harness.client);
+      let injected = false;
+      Object.assign(harness.client, {
+        request: (method: string, ...args: unknown[]) => {
+          if (method === "elicitation.pending" && !injected) {
+            injected = true;
+            const snapshot = { sessionId: "session_1", asOfSequence: daemon.sequence, pending: [] };
+            const schedule = (remaining: number): void => {
+              queueMicrotask(() => {
+                if (remaining > 0) schedule(remaining - 1);
+                else harness.emit(daemon.form().notification);
+              });
+            };
+            schedule(depth);
+            return Promise.resolve(snapshot);
+          }
+          return (original as (...params: unknown[]) => unknown)(method, ...args);
+        },
+      });
+      harness.client.emitConnection({ status: "connected" });
+      await flush();
+      expect(injected).toBe(true);
+      expect(harness.shown()).toMatchObject({ kind: "mcp-form", index: 0 });
+      harness.answer("Ada", "36");
+      await flush();
+      expect(daemon.waiting.size).toBe(0);
+      expect(harness.responses()).toEqual([ADA_36]);
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it("shows a request that reuses an answered request id in the same turn", async () => {
+    const daemon = new ElicitationDaemon();
+    const harness = daemonElicitationHarness({ daemon });
+    try {
+      const first = daemon.form("turn_1", 7);
+      harness.emit(first.notification);
+      await flush();
+      harness.answer("Ada", "36");
+      await flush();
+      expect(harness.responses()).toEqual([ADA_36]);
+      harness.emit(daemon.close(first.eventId, "answered"));
+
+      // The MCP server asks again with the same id in the same turn.
+      const second = daemon.form("turn_1", 7);
+      harness.emit(second.notification);
+      await flush();
+
+      expect(harness.shown()).toMatchObject({ kind: "mcp-form", index: 0 });
+      harness.answer("Ada", "36");
+      await flush();
+      expect(harness.responses()).toEqual([ADA_36, ADA_36]);
+      expect(daemon.waiting.size).toBe(0);
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it("keeps an open form when the close of an earlier occurrence is replayed", async () => {
+    const daemon = new ElicitationDaemon();
+    const harness = daemonElicitationHarness({ daemon });
+    try {
+      const first = daemon.form("turn_1", 7);
+      const firstClose = daemon.close(first.eventId, "withdrawn");
+      const second = daemon.form("turn_1", 7);
+      harness.emit(second.notification);
+      await flush();
+      harness.answer("Ada");
+
+      harness.emit(firstClose);
+      await flush();
+
+      expect(harness.shown()).toMatchObject({ kind: "mcp-form", index: 1 });
+      harness.answer("36");
+      await flush();
+      expect(harness.shown()).toBeNull();
+      expect(harness.responses()).toEqual([ADA_36]);
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it("does not reopen a closed request after 512 later closes", async () => {
+    const daemon = new ElicitationDaemon();
+    const harness = daemonElicitationHarness({ daemon });
+    try {
+      const open = Array.from({ length: 512 }, (_, index) => daemon.form("turn_1", index + 1));
+      for (const form of open) harness.emit(form.notification);
+      const last = daemon.form("turn_1", 513);
+      harness.emit(last.notification);
+      await flush();
+      harness.emit(daemon.close(last.eventId));
+      for (const form of open) harness.emit(daemon.close(form.eventId));
+      await flush();
+      expect(harness.shown()).toBeNull();
+
+      // Replayed within the last 1,000 events, as a multiplexer would.
+      harness.emit(last.notification);
+      await flush();
+
+      expect(harness.shown()).toBeNull();
+      expect(harness.responses()).toEqual([]);
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it("shows a daemon request delivered twice once", async () => {
+    const daemon = new ElicitationDaemon();
+    const harness = daemonElicitationHarness({ daemon });
+    try {
+      const form = daemon.form();
+      harness.emit(form.notification);
+      harness.emit(form.notification);
+      await flush();
+
+      harness.answer("Ada", "36");
+      await flush();
+
+      expect(harness.shown()).toBeNull();
+      expect(harness.everShown()).toHaveLength(1);
+      expect(harness.responses()).toEqual([ADA_36]);
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it("keeps the open daemon form and its answer when an older request is replayed", async () => {
+    const daemon = new ElicitationDaemon();
+    const harness = daemonElicitationHarness({ daemon });
+    try {
+      const older = daemon.form("turn_1", 7);
+      harness.emit(older.notification);
+      await flush();
+      harness.answer("Bo", "41");
+      await flush();
+      const newer = daemon.form("turn_2", 7);
+      harness.emit(newer.notification);
+      await flush();
+      harness.answer("Ada");
+
+      harness.emit(older.notification);
+      await flush();
+
+      expect(harness.shown()).toMatchObject({
+        kind: "mcp-form",
+        index: 1,
+        request: { turnId: "turn_2" },
+      });
+      harness.answer("36");
+      await flush();
+      expect(harness.shown()).toBeNull();
+      expect(harness.responses()).toEqual([
+        { ...ADA_36, response: { action: "accept", content: { name: "Bo", age: 41 } } },
+        ADA_36,
+      ]);
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it("never shows a replayed request the daemon no longer has pending", async () => {
+    const daemon = new ElicitationDaemon();
+    const withdrawn = daemon.form("turn_1", 7);
+    daemon.close(withdrawn.eventId, "withdrawn");
+    const pending = daemon.form("turn_1", 8);
+    // The pending set arrives only after the replay is delivered.
+    const release = daemon.hold();
+    const harness = daemonElicitationHarness({ daemon });
+    try {
+      harness.emit(withdrawn.notification);
+      harness.emit(pending.notification);
+      await flush();
+      expect(harness.shown()).toBeNull();
+
+      release();
+      await flush();
+
+      expect(harness.everShown()).toEqual([expect.objectContaining({ requestId: 8 })]);
+      expect(harness.pendingQueries()).toBeGreaterThanOrEqual(1);
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it("waits for a new pending set after a reconnect before showing replayed requests", async () => {
+    const daemon = new ElicitationDaemon();
+    const harness = daemonElicitationHarness({ daemon });
+    try {
+      const open = daemon.form("turn_1", 7);
+      harness.emit(open.notification);
+      await flush();
+      harness.answer("Ada");
+
+      // Away: a request is published and withdrawn; only the request is replayed.
+      harness.client.emitConnection({ status: "reconnecting" });
+      const missed = daemon.form("turn_1", 8);
+      daemon.close(missed.eventId, "withdrawn");
+      harness.emit(missed.notification);
+      await flush();
+      harness.client.emitConnection({ status: "connected" });
+      await flush();
+
+      expect(harness.shown()).toMatchObject({ kind: "mcp-form", index: 1 });
+      harness.answer("36");
+      await flush();
+      expect(harness.responses()).toEqual([ADA_36]);
+      // Nothing was queued behind it either.
+      expect(harness.shown()).toBeNull();
+      expect(harness.everShown()).toEqual([expect.objectContaining({ requestId: 7 })]);
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it("closes an unjournaled form on reconnect once the daemon no longer waits for it", async () => {
+    const daemon = new ElicitationDaemon();
+    const harness = daemonElicitationHarness({ daemon });
+    try {
+      const form = daemon.unjournaledForm();
+      harness.emit(form.notification);
+      await flush();
+      harness.answer("Ada");
+      expect(harness.shown()).toMatchObject({ kind: "mcp-form", index: 1 });
+
+      // Away: the session stops waiting; the close never reaches this client.
+      harness.client.emitConnection({ status: "reconnecting" });
+      daemon.close(form.eventId, "withdrawn");
+      harness.client.emitConnection({ status: "connected" });
+      await flush();
+
+      expect(harness.shown()).toBeNull();
+      expect(harness.responses()).toEqual([]);
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it("sends an answer again after a failed delivery until the daemon takes it", async () => {
+    const daemon = new ElicitationDaemon();
+    const harness = daemonElicitationHarness({ daemon });
+    try {
+      const form = daemon.form();
+      harness.emit(form.notification);
+      await flush();
+      // The answer and the retry right after it both fail.
+      daemon.failResponds = 2;
+      harness.answer("Ada", "36");
+      await flush();
+      expect(harness.shown()).toBeNull();
+      expect(harness.responses()).toEqual([ADA_36, ADA_36]);
+      expect(harness.deliveryFailures()).toBeGreaterThan(0);
+      expect(daemon.waiting.has(form.eventId)).toBe(true);
+
+      // The reconnect replays the request: the answer is sent, not asked again.
+      harness.client.emitConnection({ status: "reconnecting" });
+      harness.emit(form.notification);
+      harness.client.emitConnection({ status: "connected" });
+      await flush();
+
+      expect(harness.responses()).toEqual([ADA_36, ADA_36, ADA_36]);
+      expect(daemon.waiting.size).toBe(0);
+      expect(harness.everShown()).toHaveLength(1);
+      expect(harness.shown()).toBeNull();
+
+      // Taken: later reconnects send nothing more.
+      harness.client.emitConnection({ status: "reconnecting" });
+      harness.client.emitConnection({ status: "connected" });
+      await flush();
+      expect(harness.responses()).toHaveLength(3);
+    } finally {
+      harness.dispose();
+    }
+  });
+
+
+  it("holds readiness on transient pending failure and retries without reconnect", async () => {
+    const daemon = new ElicitationDaemon();
+    const form = daemon.form();
+    const pending = daemon.pending.bind(daemon);
+    let unavailable = true;
+    daemon.pending = async () => {
+      if (unavailable) throw new Error("temporary query failure");
+      return pending();
+    };
+    const harness = daemonElicitationHarness({ daemon });
+    try {
+      harness.emit(form.notification);
+      await flush();
+      expect(harness.shown()).toBeNull();
+      unavailable = false;
+      await vi.waitFor(() => expect(harness.shown()).not.toBeNull());
+      expect(harness.pendingQueries()).toBeGreaterThan(1);
+    } finally { harness.dispose(); }
+  });
+
+  it.each(["BACKGROUND_RUNNER_UNAVAILABLE", "AGENT_NOT_FOUND"])("closes obsolete forms after definitive %s on reconnect", async (code) => {
+    const daemon = new ElicitationDaemon();
+    const harness = daemonElicitationHarness({ daemon });
+    try {
+      const form = daemon.form();
+      harness.emit(form.notification);
+      await flush();
+      expect(harness.shown()).not.toBeNull();
+      daemon.pending = async () => { throw new AgenCDaemonResponseError({ code: -32000, message: "no runtime", data: { code } }); };
+      harness.client.emitConnection({ status: "reconnecting" });
+      harness.client.emitConnection({ status: "connected" });
+      await flush();
+      expect(harness.shown()).toBeNull();
+      expect(harness.responses()).toEqual([]);
+    } finally { harness.dispose(); }
+  });
+
+  it("sends the occurrence identity with an answer", async () => {
+    const daemon = new ElicitationDaemon();
+    const harness = daemonElicitationHarness({ daemon });
+    try {
+      const form = daemon.form();
+      harness.emit(form.notification);
+      await flush();
+      harness.answer("Ada", "36");
+      await flush();
+      expect(harness.responses()).toEqual([{ ...ADA_36, requestEventId: form.eventId }]);
+    } finally { harness.dispose(); }
+  });
+
+  it("refreshes authority during sustained successful close traffic", async () => {
+    const daemon = new ElicitationDaemon();
+    const harness = daemonElicitationHarness({ daemon });
+    try {
+      await flush();
+      const initialQueries = harness.pendingQueries();
+      for (let i = 0; i < 1024; i += 1) {
+        const form = daemon.unjournaledForm("turn_1", i);
+        harness.emit(daemon.close(form.eventId));
+        if (i % 128 === 127) await flush();
+      }
+      expect(harness.pendingQueries()).toBeGreaterThan(initialQueries);
+      expect(harness.shown()).toBeNull();
+    } finally { harness.dispose(); }
+  });
+
+  it("with an older daemon, shows and answers elicitations as 0.19.25 did", async () => {
+    const harness = daemonElicitationHarness();
+    try {
+      const daemon = new ElicitationDaemon();
+      const form = daemon.form();
+      harness.emit(form.notification);
+      await flush();
+      harness.answer("Ada");
+
+      // 0.19.25 keeps the prompt when the turn ends; only the answer settles it.
+      harness.emit({
+        jsonrpc: JSON_RPC_VERSION,
+        method: "event.session_event",
+        params: {
+          sessionId: "session_1",
+          event: {
+            id: "turn_1_aborted",
+            type: "turn_aborted",
+            payload: { turnId: "turn_1", reason: "interrupted" },
+          },
+        },
+      });
+      await flush();
+      expect(harness.shown()).toMatchObject({ kind: "mcp-form", index: 1 });
+
+      harness.answer("36");
+      await flush();
+      expect(harness.shown()).toBeNull();
+      const { requestEventId: _identity, ...legacyAnswer } = ADA_36;
+      expect(harness.responses()).toEqual([legacyAnswer]);
+      expect(harness.pendingQueries()).toBe(0);
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  it("clears an MCP URL prompt on completion and does not reopen it", async () => {
+    const daemon = new ElicitationDaemon();
+    const harness = daemonElicitationHarness({ daemon });
+    try {
+      const urlRequest = daemon.url().notification;
+      harness.emit(urlRequest);
+      await flush();
+      expect(harness.shown()).toMatchObject({ kind: "mcp-url" });
+
+      harness.emit({
+        jsonrpc: JSON_RPC_VERSION,
+        method: "event.session_event",
+        params: {
+          sessionId: "session_1",
+          event: {
+            id: "complete_1",
+            type: "mcp_elicitation_complete",
+            payload: { serverName: "srv", elicitationId: "url_1" },
+          },
+        },
+      });
+      await flush();
+      expect(harness.shown()).toBeNull();
+
+      harness.emit(urlRequest);
+      await flush();
+      expect(harness.shown()).toBeNull();
+      expect(harness.everShown()).toHaveLength(1);
+      expect(harness.responses()).toEqual([]);
+    } finally {
+      harness.dispose();
+    }
+  });
+
+  /**
+   * A real session's elicitation as a daemon serves it: the notifications its
+   * events become, and its pending set and answers for a TUI client.
+   */
+  async function liveElicitationSession(): Promise<{
+    readonly session: ReturnType<typeof mkSession>["session"];
+    readonly authority: ElicitationAuthority;
+    /** Notifications for the events published since the last call. */
+    readonly published: () => JsonObject[];
+    readonly answered: Promise<unknown>;
+    readonly withdraw: () => void;
+    readonly dispose: () => Promise<void>;
+  }> {
+    const { session } = mkSession();
+    const events: SessionEvent[] = [];
+    const unsubscribe = session.eventLog.subscribe((event) => events.push(event));
+    await session.spawnTask({ subId: "turn_1", kind: "regular", autoStart: false });
+    const serverCancel = new AbortController();
+    const answered = session.requestMcpElicitation("profile", 7, PROFILE_FORM, serverCancel.signal);
+    await flush();
+    return {
+      session,
+      authority: {
+        pending: () => ({ sessionId: "session_1", ...session.pendingElicitationSnapshot() }),
+        respond: async (params) => ({
+          requestId: params.requestId as string | number,
+          resolved: await respondToSessionElicitation(session, {
+            requestId: params.requestId as string | number,
+            kind: params.kind as "mcp" | "request_user_input",
+            ...(typeof params.serverName === "string" ? { serverName: params.serverName } : {}),
+            response: params.response,
+          }),
+        }),
+      },
+      published: () =>
+        events
+          .splice(0)
+          .filter((event) =>
+            event.msg.type === "mcp_elicitation_request" ||
+            event.msg.type === "elicitation_closed")
+          .map((event) =>
+            notificationFromDaemonEvent(
+              "session_1",
+              "agent_1",
+              daemonEventFromUnboundSessionEvent(event)!,
+            ) as unknown as JsonObject),
+      answered,
+      withdraw: () => serverCancel.abort("server cancelled"),
+      dispose: async () => {
+        unsubscribe();
+        await session.shutdown().catch(() => undefined);
+      },
+    };
+  }
+
+  /** A daemon client multiplexer with one live session and these clients. */
+  async function daemonMultiplexer(clientIds: readonly string[] = ["tui_1"]): Promise<{
+    readonly multiplexer: AgenCDaemonClientMultiplexer;
+    readonly sent: (clientId?: string) => JsonObject[];
+    readonly dispose: () => void;
+  }> {
+    const cwd = mkdtempSync(join(tmpdir(), "agenc-elicitation-replay-"));
+    let attachments = 0;
+    const sessionManager = new AgenCDaemonSessionManager({
+      createSessionId: () => "session_1",
+      createAttachmentId: () => `attachment_${++attachments}`,
+    });
+    await sessionManager.createSession({ agentId: "agent_1", cwd });
+    const multiplexer = new AgenCDaemonClientMultiplexer({ sessionManager });
+    const sent = new Map<string, JsonObject[]>();
+    for (const clientId of clientIds) {
+      const messages: JsonObject[] = [];
+      sent.set(clientId, messages);
+      await multiplexer.registerClient({
+        clientId,
+        send: (message) => {
+          messages.push(message);
+        },
+      });
+    }
+    return {
+      multiplexer,
+      sent: (clientId = clientIds[0]!) => sent.get(clientId)!,
+      dispose: () => rmSync(cwd, { recursive: true, force: true }),
+    };
+  }
+
+  it("closes the prompt on a client that reattaches after another client answered it", async () => {
+    const live = await liveElicitationSession();
+    const daemon = await daemonMultiplexer(["tui_a", "tui_b"]);
+    const clientA = daemonElicitationHarness({ daemon: live.authority });
+    const clientB = daemonElicitationHarness({ daemon: live.authority });
+    const forward = async (): Promise<void> => {
+      for (const notification of live.published()) {
+        await daemon.multiplexer.broadcastSessionEvent("session_1", notification);
+      }
+    };
+    try {
+      await daemon.multiplexer.attachClientToSession("session_1", "tui_a");
+      await daemon.multiplexer.attachClientToSession("session_1", "tui_b");
+      await forward();
+      for (const message of daemon.sent("tui_a")) clientA.emit(message);
+      for (const message of daemon.sent("tui_b")) clientB.emit(message);
+      await flush();
+      expect(clientA.shown()).toMatchObject({ kind: "mcp-form" });
+      expect(clientB.shown()).toMatchObject({ kind: "mcp-form" });
+      clientA.answer("Ada");
+
+      // A's connection drops; B answers, and only B receives the close.
+      await daemon.multiplexer.detachClientFromSession("session_1", "tui_a");
+      clientA.client.emitConnection({ status: "reconnecting" });
+      clientB.answer("Bo", "41");
+      await expect(live.answered).resolves.toEqual({
+        action: "accept",
+        content: { name: "Bo", age: 41 },
+      });
+      const seenByA = daemon.sent("tui_a").length;
+      await forward();
+      expect(daemon.sent("tui_b").at(-1)).toMatchObject({
+        method: "event.session_event",
+        params: { event: { type: "elicitation_closed" } },
+      });
+
+      // A comes back: nothing is replayed to it, so the close never reaches it.
+      await daemon.multiplexer.attachClientToSession("session_1", "tui_a");
+      expect(daemon.sent("tui_a")).toHaveLength(seenByA);
+      expect(clientA.shown()).toMatchObject({ kind: "mcp-form", index: 1 });
+      clientA.client.emitConnection({ status: "connected" });
+      await flush();
+
+      expect(clientA.shown()).toBeNull();
+      expect(clientA.responses()).toEqual([]);
+      expect(clientB.responses()).toHaveLength(1);
+    } finally {
+      clientA.dispose();
+      clientB.dispose();
+      daemon.dispose();
+      await live.dispose();
+    }
+  });
+
+  it("keeps a withdrawn form closed for a client that attaches after the close", async () => {
+    const live = await liveElicitationSession();
+    live.withdraw();
+    await expect(live.answered).resolves.toBeNull();
+    const [request, close] = live.published();
+    expect(request).toMatchObject({ method: "event.mcp_elicitation_request" });
+    // Live only: the close has no journal sequence, so run.replay never has it.
+    expect(close).toMatchObject({ method: "event.session_event" });
+    expect(close!.params).not.toHaveProperty("sequence");
+
+    const daemon = await daemonMultiplexer();
+    try {
+      // Nobody is attached: the daemon keeps both for the next client, in order.
+      await daemon.multiplexer.broadcastSessionEvent("session_1", request!);
+      await daemon.multiplexer.broadcastSessionEvent("session_1", close!);
+      await daemon.multiplexer.attachClientToSession("session_1", "tui_1");
+      expect(daemon.sent()).toEqual([request, close]);
+
+      // With the close, or with only the request (its close went to a client
+      // that has since left), the form never opens.
+      for (const replay of [[request!, close!], [request!]]) {
+        const harness = daemonElicitationHarness({ daemon: live.authority });
+        try {
+          for (const message of replay) harness.emit(message);
+          await flush();
+          expect(harness.everShown()).toEqual([]);
+          expect(harness.responses()).toEqual([]);
+        } finally {
+          harness.dispose();
+        }
+      }
+    } finally {
+      daemon.dispose();
+      await live.dispose();
+    }
+  });
+
+  it("closes the form for a client that reattaches after the close", async () => {
+    const live = await liveElicitationSession();
+    const daemon = await daemonMultiplexer();
+    const harness = daemonElicitationHarness({ daemon: live.authority });
+    try {
+      await daemon.multiplexer.attachClientToSession("session_1", "tui_1");
+      for (const notification of live.published()) {
+        await daemon.multiplexer.broadcastSessionEvent("session_1", notification);
+      }
+      for (const message of daemon.sent()) harness.emit(message);
+      await flush();
+      harness.answer("Ada");
+      expect(harness.shown()).toMatchObject({ kind: "mcp-form", index: 1 });
+
+      // The connection drops; the close is kept for the session meanwhile.
+      await daemon.multiplexer.detachClientFromSession("session_1", "tui_1");
+      harness.client.emitConnection({ status: "reconnecting" });
+      live.withdraw();
+      await expect(live.answered).resolves.toBeNull();
+      const [close] = live.published();
+      await daemon.multiplexer.broadcastSessionEvent("session_1", close!);
+      daemon.sent().length = 0;
+      await daemon.multiplexer.attachClientToSession("session_1", "tui_1");
+      expect(daemon.sent()).toEqual([close]);
+
+      for (const message of daemon.sent()) harness.emit(message);
+      harness.client.emitConnection({ status: "connected" });
+      await flush();
+      expect(harness.shown()).toBeNull();
+      expect(harness.responses()).toEqual([]);
+    } finally {
+      harness.dispose();
+      daemon.dispose();
+      await live.dispose();
+    }
   });
 
   it("sends daemon-backed MCP URL responses for explicit TUI submissions", async () => {

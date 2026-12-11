@@ -1,3 +1,7 @@
+import { dispatchChildCodeModeTool } from "../tools/code-mode/child-dispatch.js";
+import { runtimeOptionsForChildSession } from "../one-shot-fast-mode.js";
+import { childSessionAuthority } from "../session/session-authority.js";
+import { isEffectReviewRequired, waitForEffectReview } from "../session/effect-review-gate.js";
 /**
  * runAgent — drive one subagent's run-turn loop.
  *
@@ -20,7 +24,7 @@
 import { attachExecOwnerBinding } from "../unified-exec/process-ownership.js";
 import { isAbsolute, normalize, resolve as resolvePath } from "node:path";
 import { inheritBuiltinToolProvenance } from "../tools/builtin-provenance.js";
-import { bindExecSessionDiscovery } from "../tools/exec-session-discovery.js";
+import { bindExecEscalationDiscovery, bindExecSessionDiscovery } from "../tools/exec-session-discovery.js";
 import { SESSION_BOUND_TOOL_SURFACE, type SessionBoundToolSurface } from "../tools/session-bound-surface.js";
 import { createToolSearchTool } from "../tools/system/tool-search.js";
 import { SYSTEM_SEARCH_TOOLS_NAME } from "../tools/system/tool-search-name.js";
@@ -45,6 +49,7 @@ import { registerChildApprovalSession, revokeChildApprovalSession } from "./chil
 import { bindLiveAgentSession } from "./live-session.js";
 import { createInertMcpManager } from "../mcp-client/inert-manager.js";
 import { assembleBaseInstructionsForModel } from "../prompts/system-prompt.js";
+import { PROCESS_SESSION_TOOLS } from "../tools/rare-tool-deferral.js";
 import { usesLocalToolProfile } from "../llm/wire/capability-gating.js";
 import { createChildAbortController } from "../utils/abortController.js";
 import type {
@@ -93,9 +98,11 @@ import {
   type RuntimeTool as AgentRuntimeTool,
 } from "../llm/runtime-tool-projection.js";
 import type {
+  LLMTool as ChildLLMTool,
   ToolRegistry,
   ToolDispatchResult,
 } from "./_deps/tool-registry.js";
+import { COMPACT_CORE_SWITCH_DISCOVERIES, COMPACT_CORE_TOOL_NAMES } from "../tools/light-profile.js";
 import {
   safeStringify,
   type Tool,
@@ -177,6 +184,7 @@ import {
 import { disposeSandboxExecutionBroker } from "../sandbox/execution-lifecycle.js";
 import { runAdmittedToolCall } from "../budget/admitted-tool-call.js";
 import { AdmissionDeniedError } from "../budget/admission-client.js";
+import { findToolTurnValidationIssue } from "../llm/tool-turn-validator.js";
 import type { AssistantOutputStreamSink } from "../contracts/assistant-output-stream.js";
 
 import { CompletedTaskResults } from "./completed-task-results.js";
@@ -618,6 +626,15 @@ export function wrapProviderForAgentSummary(
 ): LLMProvider {
   const wrapped: LLMProvider = {
     name: provider.name,
+    ...(provider.tokenCountCapability !== undefined
+      ? { tokenCountCapability: provider.tokenCountCapability }
+      : {}),
+    ...(provider.validateRequest !== undefined
+      ? { validateRequest: (messages, options) => provider.validateRequest!(messages, options) }
+      : {}),
+    ...(provider.projectRequestForAccounting !== undefined
+      ? { projectRequestForAccounting: (messages, options) => provider.projectRequestForAccounting!(messages, options) }
+      : {}),
     chat: (messages, options) => provider.chat(messages, options),
     healthCheck: () => provider.healthCheck(),
     chatStream(messages, onChunk, options) {
@@ -1714,7 +1731,15 @@ export function requestParentFollowupTurn(params: {
         followupTurnStateByParent.delete(parent);
         return;
       }
+      if (parent.rolloutStore?.hasPendingEffectReviews?.()) {
+        void waitForEffectReview(parent).then((allowed) => {
+          if (allowed && followupTurnStateByParent.get(parent) === state) schedule();
+          else followupTurnStateByParent.delete(parent);
+        });
+        return;
+      }
       state.submitInFlight = true;
+      let reviewRequired = false;
       let transientSubmitFailure = false;
       let suppressed = false;
       void parent
@@ -1727,6 +1752,10 @@ export function requestParentFollowupTurn(params: {
         .catch((err) => {
           const message = err instanceof Error ? err.message : String(err);
           if (message === "Session submit hook is not installed") return;
+          if (isEffectReviewRequired(err)) {
+            reviewRequired = true;
+            return;
+          }
           transientSubmitFailure = true;
           state.transientFailureCount += 1;
           if (!state.transientFailureWarningReported) {
@@ -1749,6 +1778,13 @@ export function requestParentFollowupTurn(params: {
           if (followupTurnStateByParent.get(parent) !== state) return;
           if (parent.abortController.signal.aborted || suppressed || parent.stoppedByUserSinceLastPrompt || state.generation !== parent.userStopGeneration) {
             followupTurnStateByParent.delete(parent);
+            return;
+          }
+          if (reviewRequired) {
+            void waitForEffectReview(parent).then((allowed) => {
+              if (allowed && followupTurnStateByParent.get(parent) === state) schedule();
+              else followupTurnStateByParent.delete(parent);
+            });
             return;
           }
           if (transientSubmitFailure && parent.mailbox.hasPending()) {
@@ -2312,14 +2348,48 @@ export function buildFilteredRegistry(
       function: { name: tool.name, description: tool.description, parameters: tool.inputSchema },
     });
   }
+  // What the parent presented at spawn without discovery (native DeepSeek
+  // Light's stable core catalog). When the child's own exec yield, escalation
+  // or search loads one of these, nothing is announced and its spawn-time form
+  // stays, so the child's cached prompt holds. A compact parent's core tools
+  // switch once, as the parent's would: a selection of a compact core tool or a
+  // discovery of exec_command (an escalation notice), FileRead or
+  // system.searchTools moves the child to the parent's full core schemas. A
+  // child of a parent that had already switched starts with those.
+  const stableInitial: ReadonlySet<string> = initialTools === undefined
+    ? new Set()
+    : new Set([...base.getStableCatalogToolNames?.() ?? []].filter(name => initialTools.has(name)));
   const discoverToolNames = (names: readonly string[]): void => {
     for (const name of names) {
       if (toolCatalogScope.has(name)) discoveredToolNames.add(name);
     }
   };
+  const inheritedExpansion = base.isCoreCatalogExpanded?.() === true;
+  let coreSelected = false;
+  const coreExpanded = (): boolean => inheritedExpansion || coreSelected ||
+    COMPACT_CORE_SWITCH_DISCOVERIES.some(name => discoveredToolNames.has(name));
+  let expandedForms: ReadonlyMap<string, ChildLLMTool> | undefined;
+  const expandedCoreForms = (): ReadonlyMap<string, ChildLLMTool> => {
+    expandedForms ??= new Map((base.toExpandedCoreLLMTools?.() ?? [])
+      .map((tool: ChildLLMTool) => [tool.function.name as string, tool]));
+    return expandedForms;
+  };
+  // A live exec session exposes polling and termination to Light children;
+  // other children follow the standard deferral of all three process tools.
+  const execSessionToolNames: readonly string[] = opts.lightMode === true
+    ? ["write_stdin", "kill_process"]
+    : PROCESS_SESSION_TOOLS;
+  // A sandbox notice that tells the model to retry with sandbox_permissions
+  // loads exec_command's full schema. A Light child presents its own
+  // discoveries; other children present the parent registry's tools, whose
+  // exec_command reports the advice to that registry itself.
+  const execEscalationAdvised = opts.lightMode === true
+    ? { onExecEscalationAdvised: () => discoverToolNames(["exec_command"]) }
+    : {};
   const localSearch = opts.lightMode === true ? createToolSearchTool({
     allowedPaths: [],
     persistenceRootDir: "",
+    compactResults: true,
     getToolCatalog: () => eligibleTools.map((tool): ToolCatalogEntry => ({
       name: tool.name,
       description: tool.description,
@@ -2334,7 +2404,10 @@ export function buildFilteredRegistry(
         ...(tool.metadata?.preferredProfiles !== undefined ? { preferredProfiles: tool.metadata.preferredProfiles } : {}),
       },
     })),
-    onDiscoverTools: discoverToolNames,
+    onDiscoverTools: (names) => {
+      discoverToolNames(names);
+      if (names.some(name => COMPACT_CORE_TOOL_NAMES.has(name))) coreSelected = true;
+    },
   }) : undefined;
   const searchTools = localSearch === undefined ? undefined
     : async (args: Record<string, unknown>) => {
@@ -2350,7 +2423,8 @@ export function buildFilteredRegistry(
       const wrapped = wrapToolForChild(tool, {
         ...opts,
         toolCatalogScope,
-        onExecSessionYielded: () => discoverToolNames(["write_stdin"]),
+        onExecSessionYielded: () => discoverToolNames(execSessionToolNames),
+        ...execEscalationAdvised,
         ...(searchTools !== undefined ? { searchTools } : {}),
       });
       const sessionSurface = (wrapped as Tool & {
@@ -2394,8 +2468,11 @@ export function buildFilteredRegistry(
     if (initialTools !== undefined) {
       return fallbackAdvertisedTools().flatMap(tool => {
         const name = tool.function.name;
-        if (discoveredToolNames.has(name)) return [tool];
         const initial = initialTools.get(name);
+        if (initial !== undefined && stableInitial.has(name)) {
+          return [coreExpanded() && !inheritedExpansion ? expandedCoreForms().get(name) ?? initial : initial];
+        }
+        if (discoveredToolNames.has(name)) return [tool];
         return initial === undefined ? [] : [initial];
       });
     }
@@ -2440,8 +2517,23 @@ export function buildFilteredRegistry(
     },
     ...(opts.lightMode === true ? {
       getDiscoveredToolNames: () => discoveredToolNames,
+      getLoadedDeferredToolNames: () => stableInitial.size === 0
+        ? discoveredToolNames
+        : new Set([...discoveredToolNames].filter(name => !stableInitial.has(name))),
+      getStableCatalogToolNames: () => stableInitial,
+      isCoreCatalogExpanded: coreExpanded,
+      expandCoreCatalog: () => { coreSelected = true; },
+      toExpandedCoreLLMTools: () => {
+        const forms = expandedCoreForms();
+        return advertisedLLMTools().map(tool => stableInitial.has(tool.function.name as string)
+          ? forms.get(tool.function.name as string) ?? tool : tool);
+      },
       discoverToolNames,
     } : {}),
+    async dispatchCodeModeNestedTool(call): Promise<ToolDispatchResult> {
+      if (unavailable.has(call.name)) return unavailableToolResult(call.name);
+      return dispatchChildCodeModeTool(call, wrappedByName.get(call.name), opts.getSession?.());
+    },
     async dispatch(toolCall): Promise<ToolDispatchResult> {
       if (unavailable.has(toolCall.name)) {
         return unavailableToolResult(toolCall.name);
@@ -2502,7 +2594,8 @@ export function buildFilteredRegistry(
         const prepared = await prepareChildToolCall(baseTool, parsedArgs, {
           ...opts,
           toolCatalogScope,
-          onExecSessionYielded: () => discoverToolNames(["write_stdin"]),
+          onExecSessionYielded: () => discoverToolNames(execSessionToolNames),
+          ...execEscalationAdvised,
           ...(binding.policy !== undefined ? { childToolPolicy: binding.policy } : {}),
         });
         if ("result" in prepared) return prepared.result;
@@ -2952,6 +3045,7 @@ function wrapToolForChild(
     readonly toolCatalogScope?: ReadonlySet<string>;
     readonly searchTools?: Tool["execute"];
     readonly onExecSessionYielded?: () => void;
+    readonly onExecEscalationAdvised?: () => void;
   },
 ): Tool {
   const inherited = childToolBindings.get(tool);
@@ -3168,6 +3262,7 @@ async function prepareChildToolCall(
     readonly getSession?: () => Session | null | undefined;
     readonly toolCatalogScope?: ReadonlySet<string>;
     readonly onExecSessionYielded?: () => void;
+    readonly onExecEscalationAdvised?: () => void;
   },
 ): Promise<
   | { readonly args: Record<string, unknown> }
@@ -3200,7 +3295,7 @@ async function prepareChildToolCall(
   // error the model reads and recovers from: a deny at the permission check
   // would end a whole Goal run (a workflow child's denied approval is
   // WorkflowApprovalFailure, policy_denied).
-  const outsideWorktree = worktreeWriteRefusal(tool.name, policyResult.args, opts.worktree?.path);
+  const outsideWorktree = worktreeWriteRefusal(tool.name, policyResult.args, opts.worktree?.path, childSession);
   if (outsideWorktree !== undefined) {
     return { result: { content: safeStringify({ error: outsideWorktree }), isError: true, metadata: { childPolicyDenied: true } } };
   }
@@ -3272,6 +3367,10 @@ async function prepareChildToolCall(
     // Both admitted registry dispatch and direct tool execution use this final
     // argument object. Bind after every policy rewrite and authority injection.
     bindExecSessionDiscovery(childArgs, opts.onExecSessionYielded);
+  }
+  if ((tool.name === "exec_command" || tool.name === "write_stdin") &&
+      opts.onExecEscalationAdvised !== undefined) {
+    bindExecEscalationDiscovery(childArgs, opts.onExecEscalationAdvised);
   }
   return { args: childArgs };
 }
@@ -3388,6 +3487,33 @@ function buildChildModelInfo(
     ...parentModelInfo,
     slug: sessionConfiguration.collaborationMode.model,
   };
+}
+
+/** Leading plain-text system messages of an inherited history that are not an invocation seed. */
+function leadingSystemMessageCount(history: readonly LLMMessage[]): number {
+  let count = 0;
+  while (count < history.length) {
+    const message = history[count]!;
+    if (message.role !== "system" || typeof message.content !== "string" ||
+        message.runtimeOnly?.agentInvocation !== undefined) break;
+    count += 1;
+  }
+  return count;
+}
+
+/**
+ * An inherited tool result carries the seal of the run that produced it (the
+ * parent's). The child's rollout accepts only results sealed for the child's
+ * own run, so the inherited copy drops the parent's seal and is sealed again
+ * when the child writes it. Nothing the provider receives changes.
+ */
+function withoutOtherRunToolResultSeal(message: LLMMessage, childRunId: string): LLMMessage {
+  const seal = message.runtimeOnly?.toolResultIntegrity;
+  if (seal === undefined || seal.runId === childRunId) return message;
+  const { toolResultIntegrity: _otherRunSeal, ...runtimeOnly } = message.runtimeOnly!;
+  if (Object.keys(runtimeOnly).length > 0) return { ...message, runtimeOnly };
+  const { runtimeOnly: _runtimeOnly, ...unsealed } = message;
+  return unsealed;
 }
 
 function splitInitialMessages(
@@ -3621,6 +3747,7 @@ async function buildChildSession(
       mcpManagerOwnership: "borrowed",
       services: {
         ...params.parent.services,
+        runtimeOptions: runtimeOptionsForChildSession(params.parent.services.runtimeOptions),
         readOnlyDelegation: params.live.metadata.executionConstraint,
         provider,
         // A provider service is session-owned. Do not let the parent's service
@@ -3631,7 +3758,9 @@ async function buildChildSession(
             params.parent.providerService.current().provider,
           model: sessionConfiguration.collaborationMode.model,
         }, params.plan?.crossProvider ? params.plan.route : undefined),
-        providerEnvironment: params.parent.providerService.environment(),
+        // The child's own copy of its parent's tool authority, taken here at
+        // creation: its tools never fall back to the parent's at call time.
+        ...childSessionAuthority(params.parent),
         registry,
         // Explicitly shadow the inherited service even for admission-free embeds.
         executionAdmission,
@@ -4321,7 +4450,6 @@ export async function* runAgent(
       await assertChildExecutionPlan(parent, params.plan);
       const prepared = await parent.providerService.prepareChild(params.providerSelection, undefined,
         { signal: merged.signal }, true,
-        params.plan.route.provider === "agenc" ? params.plan.destination : undefined,
         params.plan.destination);
       provider = prepared.binding.instance;
       ownedPreparedProvider = provider;
@@ -4331,9 +4459,7 @@ export async function* runAgent(
       }
       const crossPolicyRevoked = (config: AgenCConfig): boolean =>
         config.agents?.cross_provider_enabled !== true ||
-        !(config.agents.allowed_providers ?? []).includes(params.providerSelection!.provider) ||
-        (params.plan?.route.provider === "agenc" &&
-         !(config.agents.allowed_providers ?? []).includes(params.plan.destination.provider));
+        !(config.agents.allowed_providers ?? []).includes(params.providerSelection!.provider);
       const stopForPolicy = (): void => {
         crossPolicyWasRevoked = true;
         live.abortController.abort("cross-provider subagent policy was disabled or provider removed");
@@ -4422,12 +4548,17 @@ export async function* runAgent(
     const allowlist =
       params.toolAllowlist ?? live.role.config.allowlist ?? undefined;
     if (allowlist && allowlist.length > 0) {
-      emitWarning(
-        parent.eventLog,
-        parent.nextInternalSubId(),
-        "subagent_tool_allowlist",
-        `subagent ${live.agentPath} allowlist: ${allowlist.join(",")}`,
-      );
+      const notice = (): void => { emitWarning(
+          parent.eventLog,
+          parent.nextInternalSubId(),
+          "subagent_tool_allowlist",
+          `subagent ${live.agentPath} allowlist: ${allowlist.join(",")}`,
+        ); };
+      if (parent.rolloutStore !== null && parent.rolloutStore !== undefined) {
+        await parent.rolloutStore.withCanonicalBackgroundWork(notice);
+      } else {
+        notice();
+      }
     }
 
     let cacheSafeParamsCaptured = false;
@@ -4514,12 +4645,37 @@ export async function* runAgent(
     }
     await refreshChildBaseInstructions(parent, childSession, params.plan?.destination);
     revokeLiveSession = bindLiveAgentSession(live, childSession);
-    const {
-      history,
-      userMessage,
-      userMessageRuntimeOnly,
-      requiresInitialHistoryDurability,
-    } = splitInitialMessages(params.initialMessages, params.taskPrompt);
+    const initial = splitInitialMessages(params.initialMessages, params.taskPrompt);
+    const { userMessage, userMessageRuntimeOnly } = initial;
+    // A forked child starts from its parent's messages. Its compaction can only
+    // summarize records of its own rollout (the history it offers must be an
+    // ordered projection of its canonical history), so the inherited messages
+    // are written there before the first request, as an invocation seed is.
+    // System-shaped text ahead of them (a session memory child's copy of its
+    // parent's base instructions) is not history: the child session keeps it
+    // and every request frames it as before, so it is never stored or
+    // summarized away. A rollout takes only complete tool turns and no other
+    // system or developer messages: a fork that kept tool calls without their
+    // results (a fork read from the parent's rollout drops the results), one
+    // with instructions further in, or a child without a durable rollout keeps
+    // the inherited messages in memory only, as before.
+    const leadingSystem = leadingSystemMessageCount(initial.history);
+    const inherited = initial.history.slice(leadingSystem);
+    const persistInheritedHistory = inherited.length > 0 &&
+      childSession.rolloutStore !== null && childSession.rolloutStore !== undefined &&
+      !inherited.some((message) => message.role === "system" || message.role === "developer") &&
+      findToolTurnValidationIssue(inherited) === null;
+    const childRunId = childSession.conversationId;
+    if (persistInheritedHistory && leadingSystem > 0) {
+      childSession.setInheritedSystemHistory(
+        initial.history.slice(0, leadingSystem).map((message) => message.content as string),
+      );
+    }
+    const history = persistInheritedHistory
+      ? inherited.map((message) => withoutOtherRunToolResultSeal(message, childRunId))
+      : initial.history;
+    const requiresInitialHistoryDurability =
+      initial.requiresInitialHistoryDurability || persistInheritedHistory;
     const activeChildSession = childSession;
     let sawTokenCountThisTurn = false;
     unsubscribeChildUsage = activeChildSession.eventLog.subscribe((event) => {
@@ -4650,6 +4806,7 @@ export async function* runAgent(
         | "empty_response"
         | "no_progress"
         | "effect_review_required"
+        | "exec_unavailable"
         | "deadline_reached"
         | "compact_failed" = "completed";
       let terminalError: unknown;
@@ -4850,6 +5007,7 @@ export async function* runAgent(
         stopReason === "max_budget_usd" ||
         stopReason === "no_progress" ||
         stopReason === "effect_review_required" ||
+        stopReason === "exec_unavailable" ||
         stopReason === "deadline_reached" ||
         stopReason === "compact_failed" ||
         stopReason === "empty_response";
@@ -4857,7 +5015,10 @@ export async function* runAgent(
         stopReason === "max_turns" || stopReason === "task_budget" ? "step_limit" :
         stopReason === "no_progress" ? "no_progress" :
         stopReason === "max_budget_usd" ? "cost_cap_reached" :
-        stopReason === "effect_review_required" ? "effect_outcome_unknown" :
+        // Both gates hold side-effecting tools until an earlier effect (here,
+        // a command's process cleanup) is settled; neither is the model's doing.
+        stopReason === "effect_review_required" || stopReason === "exec_unavailable"
+          ? "effect_outcome_unknown" :
         stopReason === "compact_failed" ? "context_insufficient" :
         stopReason === "empty_response" ? "model_refused" :
         boundedStop ? "timeout" : undefined;
@@ -4885,6 +5046,10 @@ export async function* runAgent(
           message =
             assistantText ||
             "subagent stopped because a tool effect has an unknown outcome and needs operator review";
+        } else if (stopReason === "exec_unavailable") {
+          message =
+            assistantText ||
+            "subagent stopped because shell commands are paused: an earlier command's process cleanup is unproven";
         } else if (stopReason === "compact_failed") {
           message =
             (terminalError instanceof Error ? terminalError.message : undefined) ||

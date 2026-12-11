@@ -1,3 +1,5 @@
+import { runtimeOptionsForChildSession } from "../one-shot-fast-mode.js";
+import { childSessionAuthority } from "./session-authority.js";
 import { legacyCacheCreationUsage } from "../llm/usage.js";
 import type { ContentBlockParam } from "@anthropic-ai/sdk/resources/index.mjs";
 import { attachExecOwnerBinding, execOwnerBindingFromToolArgs } from "../unified-exec/process-ownership.js";
@@ -138,6 +140,12 @@ function createStatelessProviderSessionView(
     chatStream: (messages, onChunk, options) =>
       provider.chatStream(messages, onChunk, options),
     healthCheck: () => provider.healthCheck(),
+    ...(provider.validateRequest !== undefined
+      ? { validateRequest: (messages, options) => provider.validateRequest!(messages, options) }
+      : {}),
+    ...(provider.projectRequestForAccounting !== undefined
+      ? { projectRequestForAccounting: (messages, options) => provider.projectRequestForAccounting!(messages, options) }
+      : {}),
     ...(provider.getExecutionProfile !== undefined
       ? {
           getExecutionProfile: (options) =>
@@ -328,6 +336,10 @@ export async function createTurnCompatSession(
       mcpManagerOwnership: "borrowed",
       services: {
         ...parent.services,
+        runtimeOptions: runtimeOptionsForChildSession(parent.services.runtimeOptions),
+        // The compat child's own copy of the parent's tool authority, taken
+        // at creation: its tools never fall back to the parent's at call time.
+        ...childSessionAuthority(parent),
         // The compat child owns its selected model/provider revision. Sharing
         // the parent's provider service would silently retain the parent model.
         providerService: undefined,
@@ -1066,6 +1078,9 @@ function messageToLlmMessages(message: Message): LLMMessage[] {
             role: "tool",
             toolCallId: part.tool_use_id,
             content: toolResultContentToText(part.content),
+            ...(part.is_error === true
+              ? { runtimeOnly: { toolResultIsError: true as const } }
+              : {}),
           });
         } else if (part.type === "text") {
           userParts.push({ type: "text", text: part.text });

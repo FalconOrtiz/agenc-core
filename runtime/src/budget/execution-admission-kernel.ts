@@ -10,6 +10,7 @@ import type {
   AdmissionJournalEvent,
   AdmissionLease,
   AdmissionReconcileResult,
+  AdmissionToolCharges,
   AdmissionUsage,
   AdmissionUsageSummary,
   AdmissionUsageSnapshot,
@@ -71,6 +72,7 @@ interface WorkspaceBinding {
   readonly driver: StateSqliteDriver;
   readonly repository: ExecutionAdmissionRepository;
   readonly aliases: Set<string>;
+  readonly canonicalRecoveredRuns: Set<string>;
   lastJournalSequence: number;
   clientRefs: number;
 }
@@ -83,6 +85,7 @@ interface UsageSubscription {
 }
 
 interface ActiveCapacity {
+  readonly observation?: true;
   readonly reservationId: string;
   readonly key: string;
   readonly binding: WorkspaceBinding;
@@ -114,6 +117,7 @@ interface ClientBudgetState {
   readonly runAllocationKey: string;
   readonly taskAllocationKey?: string;
   /** Durable root-agent identity for cumulative calendar-window caps. */
+  readonly operatorTokenCeiling?: number;
   readonly periodIdentity: string;
   readonly periodPolicy?: Pick<
     ExecutionAdmissionBudgetPolicy,
@@ -204,6 +208,8 @@ export class ExecutionAdmissionKernel {
   readonly #scheduler = new AsyncLock<void>(undefined);
   readonly #byStatePath = new Map<string, WorkspaceBinding>();
   readonly #knownPaths = new Map<string, StateDatabasePaths>();
+  readonly #unrecoveredPaths = new Set<string>();
+  #lazyCanonicalRecovery = false;
   readonly #journalCursors = new Map<string, number>();
   readonly #byWorkspace = new Map<string, WorkspaceBinding>();
   /**
@@ -381,6 +387,19 @@ export class ExecutionAdmissionKernel {
     };
   }
 
+  /** Discover idle projects without opening or migrating their databases.
+   * Every route through #registerPaths still recovers a project before use.
+   */
+  deferExistingState(): void {
+    this.#assertOpen();
+    this.#lazyCanonicalRecovery = true;
+    for (const paths of discoverStateDatabasePaths(this.#agencHome)) {
+      if (this.#knownPaths.has(paths.stateDbPath)) continue;
+      this.#knownPaths.set(paths.stateDbPath, paths);
+      this.#unrecoveredPaths.add(paths.stateDbPath);
+    }
+  }
+
   bindClient(
     options: BindExecutionAdmissionClientOptions,
   ): ExecutionAdmissionClient {
@@ -397,6 +416,12 @@ export class ExecutionAdmissionKernel {
     const workspace = this.#registerPaths(paths, workspaceId);
     workspace.clientRefs += 1;
     try {
+      if (this.#lazyCanonicalRecovery) {
+        if (!workspace.canonicalRecoveredRuns.has(options.scope.runId)) {
+          this.#recoverCanonicalJournals(workspace, options.scope.runId);
+          workspace.canonicalRecoveredRuns.add(options.scope.runId);
+        }
+      }
       this.#bindRunWorkspace(options.scope.runId, workspace);
       const deadlineAt = workspace.repository.bindRunDeadline(
         options.scope.runId,
@@ -475,6 +500,27 @@ export class ExecutionAdmissionKernel {
     if (binding.clientRefs === 0) return;
     binding.clientRefs -= 1;
     this.#evictIdleBinding(binding);
+  }
+
+  setTaskTokenBudget(binding: ClientBinding, tokens: number): number {
+    if (!Number.isSafeInteger(tokens) || tokens < 0) throw new TypeError("Invalid task token allowance");
+    if (binding.scope.parentRunId !== undefined || binding.scope.taskId !== undefined) {
+      throw new Error("Only a root session can change its task token allowance");
+    }
+    this.#flushCaptured(binding.workspace);
+    const effective = minimumDefined(tokens === 0 ? undefined : tokens, binding.budget.operatorTokenCeiling);
+    binding.workspace.repository.setRootTaskTokenBudget(binding.scope.runId, binding.budget.runAllocationKey, effective);
+    // Child bindings share these ancestor objects; their own caps stay intact.
+    const rootScope = binding.budget.scopes.find(scope => scope.key === binding.budget.runAllocationKey)!;
+    const mutable = rootScope as { maxTokens?: number };
+    if (effective === undefined) delete mutable.maxTokens;
+    else mutable.maxTokens = effective;
+    const scope = binding.scope as { maxTokens?: number; hasHardTokenCap?: boolean };
+    scope.hasHardTokenCap = effective !== undefined || binding.budget.periodPolicy?.dailyTokens !== undefined || binding.budget.periodPolicy?.monthlyTokens !== undefined;
+    if (effective === undefined) delete scope.maxTokens;
+    else scope.maxTokens = effective;
+    this.#scheduleDrain();
+    return effective ?? 0;
   }
 
   updateLimits(limits: AdmissionConcurrencyLimits): void {
@@ -570,6 +616,42 @@ export class ExecutionAdmissionKernel {
     );
     this.#pending.set(pending.key, pending);
     return this.#attachPending(pending, signal);
+  }
+
+  tryAcquireObservation(binding: ClientBinding, input: AdmissionAcquireInput, signal?: AbortSignal):
+    { readonly signal: AbortSignal; release(): void } | undefined {
+    this.#assertOpen();
+    if (input.kind !== "tool_exec" || input.maxInputTokens !== 0 || input.maxOutputTokens !== 0 || input.maxCostUsd !== 0) {
+      throw new TypeError("observations must be uncharged local tool calls");
+    }
+    signal?.throwIfAborted();
+    const request = requestFor(binding, input, this.#now());
+    const denial = binding.workspace.repository.observationDenial(request);
+    if (denial !== undefined) throw new AdmissionDeniedError(denial, "cancelled");
+    // Saturated calls use the existing durable fair queue rather than growing
+    // an unbounded second queue. Observations count against the same limits.
+    if (!this.#hasCapacity(request) || this.#pending.size > 0) return undefined;
+    const reservationId = `observation:${this.#id()}`;
+    const controller = new AbortController();
+    const active: ActiveCapacity = {
+      observation: true, reservationId, key: admissionRecordKey(request.step),
+      binding: binding.workspace, runId: request.step.runId,
+      ...(request.step.parentRunId !== undefined ? { parentRunId: request.step.parentRunId } : {}),
+      workspaceId: request.workspaceId, sessionId: request.sessionId,
+      parentScopeId: request.parentScopeId ?? request.sessionId, controller,
+      ...(signal !== undefined ? { sourceSignal: signal } : {}),
+    };
+    this.#active.set(reservationId, active);
+    active.onSourceAbort = () => this.#abortActive(active, signal?.reason);
+    signal?.addEventListener("abort", active.onSourceAbort, { once: true });
+    if (request.deadlineAt !== undefined) active.deadlineTimer = scheduleAt(
+      Date.parse(request.deadlineAt), this.#now,
+      () => this.#abortActive(active, new AdmissionDeniedError("deadline_expired", "cancelled")),
+    );
+    return { signal: controller.signal, release: () => {
+      this.#finishCapacity(reservationId);
+      this.#scheduleDrain();
+    } };
   }
 
   markDispatched(
@@ -828,11 +910,15 @@ export class ExecutionAdmissionKernel {
       const budget: ClientBudgetState = { ...baseBudget, scopes, runAllocationKey,
         ...(taskAllocationKey !== undefined ? { taskAllocationKey } : {}),
       };
+      // A same-run client for another session scopes its steps by that
+      // session id, written as one JSON string like a task id
+      // (stepIdFor), so a colon in the id cannot shift where the step it
+      // scopes begins (admission-types.ts isToolModelCallStep).
       const stepPrefix = createsChildRun
         ? undefined
         : options.sessionId === binding.scope.sessionId
           ? binding.stepPrefix
-          : `${binding.stepPrefix ?? ""}session:${options.sessionId}:`;
+          : `${binding.stepPrefix ?? ""}session:${JSON.stringify(options.sessionId)}:`;
       return new KernelAdmissionClient(this, {
         workspace: binding.workspace,
         scope,
@@ -879,6 +965,13 @@ export class ExecutionAdmissionKernel {
     this.#flushCaptured(binding.workspace);
     return binding.workspace.repository.getUsageSummary(binding.scope.runId,
       binding.budget.taskAllocationKey ?? binding.budget.runAllocationKey, true);
+  }
+
+  getDirectToolCharges(binding: ClientBinding): AdmissionToolCharges {
+    this.#assertOpen();
+    this.#flushCaptured(binding.workspace);
+    return binding.workspace.repository.getToolCharges(binding.scope.runId,
+      binding.budget.taskAllocationKey ?? binding.budget.runAllocationKey);
   }
 
   subscribeUsage(
@@ -1154,10 +1247,12 @@ export class ExecutionAdmissionKernel {
       );
     }
     for (const active of this.#active.values()) {
-      active.binding.repository.cancelStep(active.key, {
-        reason: "admission_kernel_closed",
-      });
-      this.#publishNewJournal(active.binding);
+      if (!active.observation) {
+        active.binding.repository.cancelStep(active.key, {
+          reason: "admission_kernel_closed",
+        });
+        this.#publishNewJournal(active.binding);
+      }
       this.#abortAndReleaseActive(
         active,
         new AdmissionDeniedError("admission_kernel_closed", "cancelled"),
@@ -1202,6 +1297,7 @@ export class ExecutionAdmissionKernel {
         ownerPid: this.#ownerPid,
       }),
       aliases: new Set([workspaceAlias, paths.projectDir]),
+      canonicalRecoveredRuns: new Set(),
       lastJournalSequence: this.#journalCursors.get(paths.stateDbPath) ?? 0,
       clientRefs: 0,
     };
@@ -1221,15 +1317,16 @@ export class ExecutionAdmissionKernel {
           this.#staleRunBindingSkips += 1;
         }
       }
-      if (recover) {
+      if (recover || this.#unrecoveredPaths.has(paths.stateDbPath)) {
         // A newly discovered workspace is recovered before its first admission.
         binding.repository.recover({
           now: this.#timestamp(),
           activeOwnerIds: new Set([this.#ownerId]),
         });
-        this.#recoverCanonicalJournals(binding);
+        if (!this.#lazyCanonicalRecovery) this.#recoverCanonicalJournals(binding);
         this.#hydrateQueued(binding);
         this.#publishNewJournal(binding);
+        this.#unrecoveredPaths.delete(paths.stateDbPath);
       }
       this.#knownPaths.set(paths.stateDbPath, paths);
       return binding;
@@ -1239,13 +1336,12 @@ export class ExecutionAdmissionKernel {
     }
   }
 
-  #recoverCanonicalJournals(binding: WorkspaceBinding): void {
+  #recoverCanonicalJournals(binding: WorkspaceBinding, runId?: string): void {
     recoverExecutionAdmissionCanonicalJournals(
       binding.driver,
       binding.repository,
-      this.#canonicalProjectionEpoch === undefined
-        ? {}
-        : { canonicalProjectionEpoch: this.#canonicalProjectionEpoch },
+      { ...(this.#canonicalProjectionEpoch !== undefined ? { canonicalProjectionEpoch: this.#canonicalProjectionEpoch } : {}),
+        ...(runId !== undefined ? { runId } : {}) },
     );
   }
 
@@ -1841,8 +1937,17 @@ class KernelAdmissionClient implements ExecutionAdmissionClient {
     this.releaseClient?.();
   }
 
+  setTaskTokenBudget(tokens: number): number {
+    return this.kernel.setTaskTokenBudget(this.binding, tokens);
+  }
+
   get scope(): AdmissionClientScope {
     return this.binding.scope;
+  }
+
+  tryAcquireObservation(input: AdmissionAcquireInput, signal?: AbortSignal):
+    { readonly signal: AbortSignal; release(): void } | undefined {
+    return this.kernel.tryAcquireObservation(this.binding, input, signal);
   }
 
   acquire(
@@ -1920,6 +2025,10 @@ class KernelAdmissionClient implements ExecutionAdmissionClient {
 
   getDirectUsageSummary(): AdmissionUsageSummary {
     return this.kernel.getDirectUsageSummary(this.binding);
+  }
+
+  getDirectToolCharges(): AdmissionToolCharges {
+    return this.kernel.getDirectToolCharges(this.binding);
   }
 
   subscribeUsage(listener: (summary: AdmissionUsageSummary) => void): () => void {
@@ -2036,6 +2145,7 @@ function rootBudgetState(
   return {
     scopes,
     runAllocationKey,
+    ...(policy?.runMaxTokens !== undefined ? { operatorTokenCeiling: policy.runMaxTokens } : {}),
     periodIdentity: scope.budgetIdentity,
     ...(periodPolicy !== undefined ? { periodPolicy } : {}),
   };

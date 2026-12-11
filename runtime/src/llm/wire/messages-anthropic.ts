@@ -5,6 +5,7 @@
  */
 
 import { resolveReasoningEffort } from "../reasoning-effort.js";
+import { LLMCapabilityError } from "../errors.js";
 import { withResponseDetailSystemPrompt } from "../../prompts/response-detail.js";
 import {
   anthropicFastModeRequested,
@@ -444,7 +445,9 @@ export function buildAnthropicMessagesRequest(
         tool.function.name === ANTHROPIC_STRUCTURED_OUTPUT_TOOL_NAME,
     )
   ) {
-    throw new Error(
+    throw new LLMCapabilityError(
+      "anthropic",
+      "structured_output_with_tools",
       `tool name ${ANTHROPIC_STRUCTURED_OUTPUT_TOOL_NAME} is reserved for structured output`,
     );
   }
@@ -614,6 +617,37 @@ export function markAnthropicReasoningIncludedInCompletion(
   return { ...usage, reasoningIncludedInCompletion: true };
 }
 
+/**
+ * Anthropic reports cache reads and cache writes separately from
+ * `input_tokens`. Processed tokens are ordinary input plus those cache
+ * tokens plus output.
+ *
+ * https://platform.claude.com/docs/en/build-with-claude/prompt-caching#tracking-cache-performance
+ */
+export function withAnthropicProcessedTokenTotal(usage: LLMUsage): LLMUsage {
+  // Malformed negative cache counters must never credit previously spent tokens.
+  const cachedInputTokens = usage.cachedInputTokens === undefined
+    ? undefined
+    : Math.max(0, usage.cachedInputTokens);
+  const cacheCreationInputTokens = usage.cacheCreationInputTokens === undefined
+    ? undefined
+    : Math.max(0, usage.cacheCreationInputTokens);
+  const totalTokens =
+    usage.promptTokens +
+    usage.completionTokens +
+    (cachedInputTokens ?? 0) +
+    (cacheCreationInputTokens ?? 0);
+  if (totalTokens === usage.totalTokens &&
+    cachedInputTokens === usage.cachedInputTokens &&
+    cacheCreationInputTokens === usage.cacheCreationInputTokens) return usage;
+  return {
+    ...usage,
+    totalTokens,
+    ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+    ...(cacheCreationInputTokens !== undefined ? { cacheCreationInputTokens } : {}),
+  };
+}
+
 export function parseAnthropicMessagesResponse(
   model: string,
   response: Record<string, unknown>,
@@ -714,17 +748,19 @@ export function parseAnthropicMessagesResponse(
       ? usageRecord.speed
       : undefined;
 
-  const normalizedUsage = markAnthropicReasoningIncludedInCompletion(
-    coerceUsage({
-      promptTokens: usageRecord.input_tokens,
-      completionTokens: usageRecord.output_tokens,
-      totalTokens: undefined,
-      cachedInputTokens: usageRecord.cache_read_input_tokens,
-      cacheCreationInputTokens: usageRecord.cache_creation_input_tokens,
-      cacheCreation1hInputTokens: (usageRecord.cache_creation as Record<string, unknown> | undefined)?.ephemeral_1h_input_tokens,
-      reasoningOutputTokens: readAnthropicReasoningOutputTokens(usageRecord),
-      webSearchRequests: serverToolUse.web_search_requests,
-    }),
+  const normalizedUsage = withAnthropicProcessedTokenTotal(
+    markAnthropicReasoningIncludedInCompletion(
+      coerceUsage({
+        promptTokens: usageRecord.input_tokens,
+        completionTokens: usageRecord.output_tokens,
+        totalTokens: undefined,
+        cachedInputTokens: usageRecord.cache_read_input_tokens,
+        cacheCreationInputTokens: usageRecord.cache_creation_input_tokens,
+        cacheCreation1hInputTokens: (usageRecord.cache_creation as Record<string, unknown> | undefined)?.ephemeral_1h_input_tokens,
+        reasoningOutputTokens: readAnthropicReasoningOutputTokens(usageRecord),
+        webSearchRequests: serverToolUse.web_search_requests,
+      }),
+    ),
   );
 
   return {

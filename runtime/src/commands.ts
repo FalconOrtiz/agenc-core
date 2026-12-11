@@ -1,5 +1,7 @@
 import { getCommandName, isCommandEnabled } from "./commands/lookup.js";
 export { getCommandName, isCommandEnabled, findCommand, hasCommand, getCommand } from "./commands/lookup.js";
+import type { ContentBlockParam } from "@anthropic-ai/sdk/resources/messages.mjs";
+import type { HooksSettings } from "./schemas/hooks.js";
 import type * as React from "react";
 import { resolve } from "node:path";
 
@@ -100,10 +102,12 @@ export type PromptCommand = {
   agent?: string;
   effort?: string;
   shell?: "bash" | "powershell";
-  getPromptForCommand?: (
+  skillRoot?: string;
+  hooks?: HooksSettings;
+  getPromptForCommand: (
     args: string,
     context: unknown,
-  ) => Promise<unknown[]>;
+  ) => Promise<ContentBlockParam[]>;
 };
 
 export type LocalCommand = {
@@ -254,6 +258,7 @@ function projectSlashCommand(
     argumentHint: cmd.argumentHint,
     aliases: cmd.aliases ? [...cmd.aliases] : undefined,
     isEnabled: cmd.isEnabled,
+    get isHidden() { return cmd.isHidden; },
     kind: cmd.kind,
     source: cmd.source,
     loadedFrom: cmd.loadedFrom,
@@ -383,6 +388,14 @@ function projectLocalSkill(
         args,
       });
       const rawContent = rendered?.content ?? "";
+      if (rendered !== null && rendered !== undefined) {
+        skillsManager.recordInvokedSkill?.({
+          skillName: rendered.skill.name,
+          skillPath: rendered.skill.path,
+          content: rendered.content,
+          invokedAt: Date.now(),
+        });
+      }
       const content = repositoryControlled
         ? frameRepositorySkillGuidance(rawContent)
         : rawContent;

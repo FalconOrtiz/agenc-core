@@ -1,3 +1,4 @@
+import { updateCommand } from "./update.js";
 import { budgetCommand } from "./budget.js";
 /**
  * Minimal slash-command registry.
@@ -22,6 +23,7 @@ import { exitCommand } from "./exit.js";
 import { clearCommand } from "./clear.js";
 import { permissionsCommand } from "./permissions.js";
 import { configCommand } from "./config.js";
+import { themeCommand } from "./theme.js";
 import { keybindingsCommand } from "./keybindings.js";
 import hooksCommand from "./hooks.js";
 import { planCommand } from "./plan.js";
@@ -43,13 +45,12 @@ import {
   compactRetainCommand,
   compactRollbackCommand,
 } from "./compaction-operator.js";
-import { remoteCommand } from "./remote.js";
 import { initCommand } from "./init.js";
 import {
   outputStyleCommand,
   outputStyleNewCommand,
 } from "./output-style.js";
-import { authCommands } from "./auth.js";
+import { usageCommand } from "./usage.js";
 import { xaiAuthCommands } from "./xai-auth.js";
 import { openaiAuthCommands } from './openai-auth.js'
 import { effortCommand } from "./effort.js";
@@ -152,10 +153,11 @@ function commandSupportsSurface(
  * Build the default user-invocable slash registry.
  *
  * Presentation order matches the runtime stabilization minimal surface:
- * /help, /hello, /status, auth commands, /cost, /model, /provider, /permissions,
- * /plan, /agents, /tasks, /todos, /config, /keybindings, /hooks, /skills, /mcp, /plugins,
- * /memory, /resume, /init, /output-style, /clear, /compact, /context, /diff,
- * protocol commands, /exit.
+ * /help, /hello, /status, /usage, provider sign-in commands, /cost, /model,
+ * /provider, /permissions,
+ * /plan, /agents, /tasks, /todos, /config, /theme, /keybindings, /hooks, /skills,
+ * /mcp, /plugins, /memory, /resume, /init, /output-style, /clear, /compact,
+ * /context, /diff, protocol commands, /exit.
  */
 export function buildDefaultRegistry(
   options: BuildDefaultRegistryOptions = {},
@@ -165,11 +167,12 @@ export function buildDefaultRegistry(
     helloCommand,
     statusCommand,
     goalCommand,
-    ...authCommands,
+    usageCommand,
     ...xaiAuthCommands,
     ...openaiAuthCommands,
     costCommand,
     modelCommand,
+    updateCommand,
     budgetCommand,
     providerCommand,
     effortCommand,
@@ -182,11 +185,11 @@ export function buildDefaultRegistry(
     tasksCommand,
     todosCommand,
     configCommand,
+    themeCommand,
     keybindingsCommand,
     hooksCommand,
     skillsCommand,
     mcpCommand,
-    remoteCommand,
     pluginsCommand,
     memorySlashCommand,
     resumeCommand,

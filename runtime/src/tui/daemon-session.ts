@@ -1,3 +1,4 @@
+import { waitForApprovalResolver } from "./approval-resolver-ready.js";
 /**
  * Daemon-backed session adapter for the AgenC TUI.
  *
@@ -5,7 +6,12 @@
  * input and streamed session events through the daemon protocol.
  */
 
+import { snapshotProviderEnvironment } from "../llm/provider-options.js";
+import { canonicalProviderApiKeyEnvVar } from "../llm/registry/provider-ingress.js";
+import { replaceSessionTaskTokenBudgetSnapshot } from "../session/task-budget.js";
 import { randomUUID } from "node:crypto";
+import { readCompactionProgressEvent } from "../services/compact/progress.js";
+import type { CompactionProgressEvent } from "../services/compact/types.js";
 import { isAbsolute } from "node:path";
 import { AgenCDaemonResponseError, MAX_BUFFERED_SESSION_EVENTS_PER_SESSION } from "../app-server/agent-cli.js";
 import { DaemonEventReplay } from "./daemon-event-replay.js";
@@ -15,6 +21,7 @@ import {
   resolveDaemonTranscriptTextArtifacts,
 } from "./daemon-transcript-snapshot.js";
 import { classifyTurnTerminal, createTurnFailedEvent } from "../contracts/turn-terminal.js";
+import { AGENC_MESSAGE_STREAM_SKILL_INVOCATION_CAPABILITY } from "../app-server/protocol/index.js";
 import type {
   AgentAttachParams,
   AgentAttachResult,
@@ -24,6 +31,7 @@ import type {
   JsonObject,
   JsonValue,
   MessageContentBlock,
+  MessageSkillInvocation,
   MessageStreamParams,
   MessageStreamResult,
   RequestId,
@@ -78,6 +86,8 @@ import {
 } from "../permissions/permission-updates.js";
 import { validateCanonicalSessionPermissionRuleBuckets } from "../permissions/session-rule-buckets.js";
 import type { PermissionModeRegistry } from "../permissions/permission-mode.js";
+import { permissionModePlainLabel } from "../permissions/mode-display.js";
+import { isPermissionMode } from "../permissions/types.js";
 import { parseRuleString, serializeRuleValue } from "../permissions/rules.js";
 import type {
   PermissionBehavior,
@@ -110,6 +120,7 @@ import { takePlanApprovalChoice } from "./plan-approval-choice.js";
 import { createWorkflowApprovalControls, type WorkflowApprovalControls } from "./workflow-approval-controls.js";
 import { buildDaemonApprovalCtx, daemonFileWritePreview } from "./daemon-approval-context.js";
 import { DaemonApprovalRequests } from "./daemon-approval-requests.js";
+import { DaemonElicitationRequests } from "./daemon-elicitation-requests.js";
 import { EXIT_PLAN_MODE_TOOL_NAME } from "../tools/ExitPlanModeTool/constants.js";
 import {
   createRealtimeTuiControls,
@@ -128,6 +139,7 @@ import { mcpServerNameValidationIssue } from "../mcp-client/server-name.js";
 import type { ResolveDaemonToolCallParams } from "../commands/resolve.js";
 import { isRecord } from "../utils/record.js";
 import { logForDebugging } from "../utils/debug.js";
+import { getCliHighlightPromise } from "../utils/cliHighlight.js";
 import type { AgentRoleWorkspace } from "../agents/role-workspace.js";
 import type { SessionSubmitOptions } from "../session/autonomous-mode.js";
 import type { RunRuntimeSettingsSnapshot } from "../contracts/run-contracts.js";
@@ -263,6 +275,7 @@ export interface AgenCTuiBridgeSession extends AgenCCompactProgressControls {
   readonly initialTranscriptEvents?: readonly unknown[];
   getInitialTranscriptEvents?(): readonly unknown[];
   subscribeToEvents?(cb: (event: unknown) => void): () => void;
+  subscribeToCompactProgress?(cb: (event: CompactionProgressEvent) => void): () => void;
   emitPhaseEvent?(event: PhaseEvent): void;
   clearDaemonSession?(): Promise<void>;
   resolveDaemonToolCall?(params: {
@@ -301,10 +314,13 @@ export interface AgenCTuiBridgeSession extends AgenCCompactProgressControls {
   }): Promise<SessionRewindConversationToMessageResult>;
   previewFileRewind?(params: {
     readonly messageOrdinal: number;
+    readonly userMessageId?: string;
   }): Promise<SessionPreviewFileRewindResult>;
   rewindFilesToMessage?(params: {
     readonly messageOrdinal: number;
+    readonly userMessageId?: string;
   }): Promise<SessionRewindFilesToMessageResult>;
+  useSessionProviderKey?(provider: string, apiKey: string): Promise<void>;
   applyProviderModelSelection?(selection: {
     readonly provider: string;
     readonly model: string;
@@ -329,6 +345,8 @@ export interface AgenCTuiBridgeSession extends AgenCCompactProgressControls {
     disabled: boolean,
   ): Promise<SessionHooksSetDisabledResult>;
   applyDaemonConfig?(params: {
+    readonly taskBudgetLevel?: "eco" | "balanced" | "max";
+    readonly taskTokenBudget?: number;
     profile?: string;
     reload?: boolean;
     /** Apply only this effort to the idle session; null clears it. */
@@ -429,14 +447,18 @@ export type AgenCDaemonBackedTuiSession<
   }): Promise<SessionRewindConversationToMessageResult>;
   previewFileRewind(params: {
     readonly messageOrdinal: number;
+    readonly userMessageId?: string;
   }): Promise<SessionPreviewFileRewindResult>;
   rewindFilesToMessage(params: {
     readonly messageOrdinal: number;
+    readonly userMessageId?: string;
   }): Promise<SessionRewindFilesToMessageResult>;
 };
 
 export interface AgenCDaemonTuiClient {
   supportsMethod?(method: string): boolean;
+  /** Whether the daemon advertised `capability` when this client connected. */
+  supportsCapability?(capability: string): boolean;
   request(
     method: "session.shell.execute",
     params?: JsonObject,
@@ -472,6 +494,11 @@ export interface AgenCDaemonTuiClient {
     params?: JsonObject,
     options?: { readonly signal?: AbortSignal },
   ): Promise<SessionRewindFilesToMessageResult>;
+  request(
+    method: "session.setProviderKey",
+    params?: JsonObject,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<{ readonly sessionId: string }>;
   request(
     method: "session.setModel",
     params?: JsonObject,
@@ -519,6 +546,11 @@ export interface AgenCDaemonTuiClient {
   ): Promise<SessionMcpServerMutationResult>;
   request(
     method: "session.mcp.disableServer",
+    params?: JsonObject,
+    options?: { readonly signal?: AbortSignal },
+  ): Promise<SessionMcpServerMutationResult>;
+  request(
+    method: "session.mcp.removeServer",
     params?: JsonObject,
     options?: { readonly signal?: AbortSignal },
   ): Promise<SessionMcpServerMutationResult>;
@@ -684,10 +716,13 @@ export function createDaemonTuiSession<
   type PendingDaemonSubmission = {
     readonly clientMessageId: string;
     dispatched: boolean;
+    turnId?: string;
+    terminalObserved?: boolean;
     cancellation?: { readonly reason?: string };
   };
   const pendingSubmissions = new Map<string, PendingDaemonSubmission>();
   let observedSubmission: PendingDaemonSubmission | undefined;
+  const manualCompactions = new Set<AbortController>();
   const activeDaemonTurnId = (): string | undefined => {
     const turnId = activeTurnSnapshot?.turnId === "daemon-turn"
       ? lastObservedTurnId
@@ -756,6 +791,9 @@ export function createDaemonTuiSession<
       }
     }
     const turnId = activeDaemonTurnId();
+    if (turnId !== undefined && observedSubmission?.dispatched === true) {
+      observedSubmission.turnId ??= turnId;
+    }
     if (
       turnId === undefined || !observedSubmission?.dispatched ||
       observedSubmission.cancellation === undefined
@@ -790,6 +828,34 @@ export function createDaemonTuiSession<
       observedSubmission = [...pendingSubmissions.values()].find(
         (submission) => submission.clientMessageId === clientMessageId,
       );
+    }
+    if (eventType === "turn_complete" || eventType === "turn_aborted" || eventType === "turn_failed") {
+      const value = event as JsonObject;
+      const payload = value.payload;
+      if (isJsonObject(payload) && typeof payload.turnId === "string" && payload.turnId.length > 0) {
+        const clientMessageId = value.clientMessageId ?? payload.clientMessageId;
+        const submission = [...pendingSubmissions.values()].find(candidate =>
+          clientMessageId === undefined
+            ? candidate.turnId === payload.turnId
+            : candidate.clientMessageId === clientMessageId);
+        // A status update may already have cleared the active turn, or a
+        // successor may have started. Retire only this bound submission;
+        // the current-turn classifier below still protects the successor.
+        if (submission?.dispatched === true && classifyTurnTerminal({
+          type: eventType, payload,
+        }, { expectedTurnId: submission.turnId })?.turnId === payload.turnId) {
+          submission.turnId ??= payload.turnId;
+          submission.terminalObserved = true;
+          // A terminal can precede the start event. Replace only this
+          // submission's placeholder, so the classifier can retire it
+          // without disturbing a successor's active turn.
+          if (activeTurnSnapshot !== null &&
+              pendingSubmissions.get(activeTurnSnapshot.turnId) === submission) {
+            activeTurnSnapshot = { turnId: payload.turnId };
+            lastObservedTurnId = payload.turnId;
+          }
+        }
+      }
     }
     const terminal = typeof eventType === "string"
       ? classifyTurnTerminal({
@@ -1088,10 +1154,72 @@ export function createDaemonTuiSession<
       mcpProjection.noteConnectionState(currentConnectionState);
     }
   };
+  let unconfirmedPermissionMode: SessionSetPermissionModeParams["mode"] | undefined;
+  let permissionModeRecovery: Promise<unknown> | undefined;
+  const permissionModeResponseTimedOut = (error: unknown): boolean =>
+    error instanceof Error &&
+    error.message === "Timed out waiting for daemon response to session.setPermissionMode";
+  const reconcilePermissionMode = async (mode: SessionSetPermissionModeParams["mode"]) => {
+    try {
+      if (activeTurnSnapshot !== null || pendingSubmissions.size > 0 ||
+          baseSession.activeTurn?.unsafePeek?.() != null) {
+        const label = isPermissionMode(mode) ? permissionModePlainLabel(mode) : mode;
+        // Send the RPC now to reserve its FIFO position, but keep displaying
+        // canonical permissions until the preceding turn and writes settle.
+        broadcastDaemonEvent({
+          type: "warning",
+          payload: { cause: "permission_mode_queued", message: `Permission change to ${label} queued after the current turn. Esc can still stop the turn.` },
+        });
+      }
+      const requestMode = () => client.request("session.setPermissionMode", {
+        sessionId, mode,
+      } satisfies SessionSetPermissionModeParams);
+      let result: Awaited<ReturnType<typeof requestMode>>;
+      try {
+        result = await requestMode();
+      } catch (error) {
+        if (!permissionModeResponseTimedOut(error)) throw error;
+        // Retrying the same choice is idempotent, including when the first
+        // request committed but its response was lost.
+        result = await requestMode();
+      }
+      await runtimeSettingsReconciler.barrier();
+      assertRuntimeSettingsAuthority();
+      const registry = eventBridgeSession.services.permissionModeRegistry as {
+        current?(): { readonly mode?: unknown };
+      } | undefined;
+      if (typeof registry?.current !== "function" || registry.current().mode !== result.mode) {
+        throw new Error("daemon permission-mode response was not followed by matching canonical runtime settings");
+      }
+      unconfirmedPermissionMode = undefined;
+      return result;
+    } catch (error) {
+      if (permissionModeResponseTimedOut(error)) {
+        // A transport timeout does not prove an authority gap or end the turn.
+        // Preserve the choice and reconcile it before admitting later input.
+        unconfirmedPermissionMode = mode;
+        broadcastDaemonEvent({
+          type: "warning",
+          payload: { cause: "permission_mode_unconfirmed", message: "Permission change is unconfirmed. AgenC will check the daemon before sending your next input. Esc can still stop the turn." },
+        });
+        throw error;
+      }
+      if (isProvenPrecommitAuthorityRejection(error)) {
+        unconfirmedPermissionMode = undefined;
+        throw error;
+      }
+      return failRuntimeSettingsAuthority(error, "permission_rule_authority_reconciliation_failed");
+    }
+  };
   const awaitRuntimeSettingsAuthority = async (): Promise<void> => {
     ensureDaemonEventsSubscribed();
     await runtimeSettingsReconciler?.barrier();
     assertRuntimeSettingsAuthority();
+    if (unconfirmedPermissionMode !== undefined) {
+      permissionModeRecovery ??= reconcilePermissionMode(unconfirmedPermissionMode)
+        .finally(() => { permissionModeRecovery = undefined; });
+      await permissionModeRecovery;
+    }
   };
   const maybeStopDaemonEvents = (): void => {
     if (
@@ -1189,7 +1317,7 @@ export function createDaemonTuiSession<
   if (runtimeSettingsReconciler !== undefined) {
     ensureDaemonEventsSubscribed();
   }
-  return {
+  const daemonSession = {
     ...daemonSessionBase,
     conversationId,
     workflowApprovalControls: createWorkflowApprovalControls(client),
@@ -1267,18 +1395,62 @@ export function createDaemonTuiSession<
       } | undefined;
       try {
         const metadata: JsonObject = {
+          ...(opts?.userPromptText !== undefined ? { userPromptText: opts.userPromptText } : {}),
           ...(opts?.displayUserMessage !== undefined
             ? { displayUserMessage: opts.displayUserMessage }
             : {}),
         };
         submission.dispatched = true;
-        const result = await client.request("message.stream", {
+        // Only a daemon that advertises it accepts `skillInvocation`; an
+        // older one refuses the whole request. It gets the message as before,
+        // and the user learns the skill's settings wait for a daemon restart.
+        const skillInvocation =
+          opts?.skillInvocation !== undefined &&
+          client.supportsCapability?.(AGENC_MESSAGE_STREAM_SKILL_INVOCATION_CAPABILITY) === true
+            ? opts.skillInvocation
+            : undefined;
+        if (opts?.skillInvocation !== undefined && skillInvocation === undefined) {
+          broadcastDaemonEvent({
+            type: "warning",
+            payload: {
+              cause: "skill_settings_need_daemon_restart",
+              message: `${opts.skillInvocation.name} runs without its model, effort and allowed-tools: the running daemon is older than this TUI. Restart it (agenc daemon restart) to use them.`,
+            },
+          });
+        }
+        const streamed = client.request("message.stream", {
           sessionId,
           content,
           ...(Object.keys(metadata).length > 0 ? { metadata } : {}),
+          ...(skillInvocation !== undefined
+            ? {
+                skillInvocation: {
+                  name: skillInvocation.name,
+                  ...(skillInvocation.source !== undefined
+                    ? { source: skillInvocation.source }
+                    : {}),
+                  ...(skillInvocation.model !== undefined
+                    ? { model: skillInvocation.model }
+                    : {}),
+                  ...(skillInvocation.effort !== undefined
+                    ? { effort: skillInvocation.effort as NonNullable<MessageSkillInvocation["effort"]> }
+                    : {}),
+                  ...(skillInvocation.allowedTools !== undefined
+                    ? { allowedTools: [...skillInvocation.allowedTools] }
+                    : {}),
+                },
+              }
+            : {}),
           clientMessageId,
           streamId,
         } satisfies MessageStreamParams);
+        // Answers render as Markdown, and the first render loads the code
+        // highlighter (cli-highlight with every highlight.js language, about
+        // 50 to 70 ms of synchronous module evaluation). Load it while the
+        // model works on this request, not after its last reply, where it
+        // held the finished turn off the screen. Later calls share the load.
+        void getCliHighlightPromise();
+        const result = await streamed;
         if (result.terminal !== undefined && (
           !isJsonObject(result.terminal) ||
           (result.terminal.code !== 0 && result.terminal.code !== 1 && result.terminal.code !== 130) ||
@@ -1316,6 +1488,9 @@ export function createDaemonTuiSession<
           }
         }
       } catch (error) {
+        // A validated terminal already consumed this submission. Its later
+        // RPC error must not restore inputs and replay them in the next turn.
+        if (submission.terminalObserved === true) return;
         // gaphunt3 #16: message.stream can reject on a transient/dropped daemon
         // socket (the same failure cancelTurn/setPendingProviderSwitch
         // anticipate). The queued idle inputs (pasted images, attachments,
@@ -1435,10 +1610,15 @@ export function createDaemonTuiSession<
       } satisfies ElicitationRespondParams),
     clearDaemonSession: async () => {
       await client.request("session.clear", { sessionId });
+      queuedInputs.length = 0;
+      queuedInputCount = 0;
+      queuedInputBytes = 0;
+      idleInputAdmissions.clear();
     },
-    resolveDaemonToolCall: async (params: ResolveDaemonToolCallParams) =>
-      client.request("session.resolveToolCall", {
+    resolveDaemonToolCall: async (params: ResolveDaemonToolCallParams) => {
+      const result = await client.request("session.resolveToolCall", {
         sessionId,
+        ...(params.effectSessionId !== undefined ? { effectSessionId: params.effectSessionId } : {}),
         toolCallId: params.toolCallId,
         disposition: params.disposition,
         ...("attestation" in params
@@ -1448,7 +1628,12 @@ export function createDaemonTuiSession<
               evidenceSha256: params.evidenceSha256,
             }),
         ...(params.reviewer !== undefined ? { reviewer: params.reviewer } : {}),
-      }),
+      });
+      eventReplay.publish({ type: "effect_review_acknowledged", payload: {
+        callId: params.toolCallId, sessionId: params.effectSessionId, disposition: params.disposition, remaining: result.remaining,
+      } });
+      return result;
+    },
     getDaemonSessionSnapshot: async () => {
       const snapshot = await client.request("session.snapshot", { sessionId });
       if (snapshot.sessionId !== sessionId) {
@@ -1528,9 +1713,24 @@ export function createDaemonTuiSession<
       }
     },
     cancelActiveTurn: async (reason?: string) => {
+      if (manualCompactions.size > 0) {
+        // Cancel only this client's exact outstanding compaction requests.
+        // request.cancel propagates their signals to the daemon transaction.
+        for (const controller of manualCompactions) controller.abort(reason ?? "interrupted");
+        return;
+      }
       const expectedTurnId = activeDaemonTurnId();
       if (expectedTurnId !== undefined) {
-        await cancelDaemonTurn(expectedTurnId, reason);
+        const cancellation = cancelDaemonTurn(expectedTurnId, reason);
+        // This only ends the client's activity indicator. The daemon still
+        // owns cancellation, process cleanup, and durable effect settlement.
+        // Capture cancellation authority before clearing the local snapshot.
+        broadcastDaemonEvent({
+          id: `tui-cancel-${expectedTurnId}`,
+          type: "turn_aborted",
+          payload: { turnId: expectedTurnId, reason: reason ?? "interrupted" },
+        });
+        await cancellation;
         return;
       }
       // A pending submission's stream id is local, not cancellation authority.
@@ -1542,21 +1742,28 @@ export function createDaemonTuiSession<
         [...pendingSubmissions.values()].find((submission) => !submission.dispatched);
       if (pending !== undefined) pending.cancellation = { reason };
     },
-    partialCompactFromMessage: async (params) =>
-      client.request(
-        "session.partialCompactFromMessage",
-        {
-          sessionId,
-          messageOrdinal: params.messageOrdinal,
-          direction: params.direction,
-          ...(params.feedback !== undefined
-            ? { feedback: params.feedback }
-            : {}),
-        } satisfies SessionPartialCompactFromMessageParams,
-        {
-          signal: params.signal,
-        },
-      ),
+    partialCompactFromMessage: async (params) => {
+      const controller = new AbortController();
+      manualCompactions.add(controller);
+      try {
+        return await client.request(
+          "session.partialCompactFromMessage",
+          {
+            sessionId,
+            messageOrdinal: params.messageOrdinal,
+            direction: params.direction,
+            ...(params.feedback !== undefined
+              ? { feedback: params.feedback }
+              : {}),
+          } satisfies SessionPartialCompactFromMessageParams,
+          {
+            signal: params.signal === undefined ? controller.signal : AbortSignal.any([params.signal, controller.signal]),
+          },
+        );
+      } finally {
+        manualCompactions.delete(controller);
+      }
+    },
     rollbackCompaction: async (params) =>
       client.request("session.rollbackCompaction", {
         sessionId,
@@ -1580,12 +1787,25 @@ export function createDaemonTuiSession<
       client.request("session.previewFileRewind", {
         sessionId,
         messageOrdinal: params.messageOrdinal,
+        ...(params.userMessageId !== undefined ? { userMessageId: params.userMessageId } : {}),
       } satisfies SessionFileRewindParams),
     rewindFilesToMessage: async (params) =>
       client.request("session.rewindFilesToMessage", {
         sessionId,
         messageOrdinal: params.messageOrdinal,
+        ...(params.userMessageId !== undefined ? { userMessageId: params.userMessageId } : {}),
       } satisfies SessionFileRewindParams),
+    useSessionProviderKey: async (provider, apiKey) => {
+      await client.request("session.setProviderKey", { sessionId, provider, apiKey });
+      const envVar = canonicalProviderApiKeyEnvVar(provider);
+      if (envVar !== undefined) {
+        services.providerEnvironment = snapshotProviderEnvironment({
+          ...(baseSession.services.providerEnvironment as Record<string, string | undefined> | undefined),
+          ...(services.providerEnvironment as Record<string, string | undefined> | undefined),
+          [envVar]: apiKey,
+        });
+      }
+    },
     applyProviderModelSelection: (selection) =>
       runRuntimeSettingsAuthorityMutation(async () => {
         await awaitRuntimeSettingsAuthority();
@@ -1638,36 +1858,7 @@ export function createDaemonTuiSession<
     setDaemonPermissionMode: (mode) =>
       runRuntimeSettingsAuthorityMutation(async () => {
         await awaitRuntimeSettingsAuthority();
-        try {
-          const result = await client.request("session.setPermissionMode", {
-            sessionId,
-            mode,
-          } satisfies SessionSetPermissionModeParams);
-          await awaitRuntimeSettingsAuthority();
-          const registry = (
-            eventBridgeSession.services as typeof eventBridgeSession.services & {
-              readonly permissionModeRegistry?: {
-                current(): { readonly mode?: unknown };
-              };
-            }
-          ).permissionModeRegistry;
-          if (
-            registry === undefined ||
-            typeof registry.current !== "function" ||
-            registry.current().mode !== result.mode
-          ) {
-            throw new Error(
-              "daemon permission-mode response was not followed by matching canonical runtime settings",
-            );
-          }
-          return result;
-        } catch (error) {
-          if (isProvenPrecommitAuthorityRejection(error)) throw error;
-          return failRuntimeSettingsAuthority(
-            error,
-            "permission_rule_authority_reconciliation_failed",
-          );
-        }
+        return reconcilePermissionMode(mode);
       }),
     mutateDaemonPermissionRule: (params) =>
       runRuntimeSettingsAuthorityMutation(async () => {
@@ -1734,19 +1925,28 @@ export function createDaemonTuiSession<
       runRuntimeSettingsAuthorityMutation(async () => {
         await awaitRuntimeSettingsAuthority();
         try {
-          if (p.reload === true) {
+          if (p.reload === true || p.taskBudgetLevel !== undefined || p.taskTokenBudget !== undefined) {
             // session.applyConfig refreshes only this agent's live config
             // store; reload the daemon-global snapshot first.
             await client.request("daemon.reload", {});
           }
           const result = await client.request("session.applyConfig", {
             sessionId,
+            ...(p.taskBudgetLevel !== undefined ? { taskBudgetLevel: p.taskBudgetLevel } : {}),
+            ...(p.taskTokenBudget !== undefined ? { taskTokenBudget: p.taskTokenBudget } : {}),
             ...(p.profile !== undefined ? { profile: p.profile } : {}),
             ...(p.reload !== undefined ? { reload: p.reload } : {}),
             ...(p.reasoningEffort !== undefined
               ? { reasoningEffort: p.reasoningEffort }
               : {}),
           } satisfies SessionApplyConfigParams);
+          if (p.taskBudgetLevel !== undefined || p.taskTokenBudget !== undefined) {
+            if (!Number.isSafeInteger(result.taskTokenBudget) || result.taskTokenBudget! < 0) {
+              throw new Error("daemon omitted the accepted task budget");
+            }
+            replaceSessionTaskTokenBudgetSnapshot(daemonSession as unknown as Pick<import("../session/session.js").Session, "config">, result.taskTokenBudget!);
+            return result;
+          }
           if (!result.applied) return result;
           if (
             result.provider === undefined ||
@@ -1795,11 +1995,17 @@ export function createDaemonTuiSession<
         maybeStopDaemonEvents();
       };
     },
+    subscribeToCompactProgress: (cb: (event: CompactionProgressEvent) => void): (() => void) =>
+      daemonSession.subscribeToEvents((event) => {
+        const progress = readCompactionProgressEvent(event);
+        if (progress !== undefined) cb(progress);
+      }),
     getInitialTranscriptEvents: () => [
       ...(restoredTranscriptEvents ?? baseInitialTranscriptEvents(baseSession)),
       ...connectionNoticeEvents(client.getConnectionState?.() ?? null),
     ],
   } as AgenCDaemonBackedTuiSession<Session>;
+  return daemonSession;
 }
 
 interface MutableBridgeServices {
@@ -2161,6 +2367,14 @@ function createDaemonMcpProjection(
     },
     disableServer: async (name: string) => {
       const remote = await client.request("session.mcp.disableServer", {
+        sessionId,
+        serverName: name,
+      } satisfies SessionMcpServerByNameParams);
+      await refreshAfterMutation();
+      return mutationResult(remote);
+    },
+    removeServer: async (name: string) => {
+      const remote = await client.request("session.mcp.removeServer", {
         sessionId,
         serverName: name,
       } satisfies SessionMcpServerByNameParams);
@@ -2730,10 +2944,96 @@ function subscribeToDaemonEvents(
   let closed = false;
   let lostTurnProbe: Promise<void> | null = null;
   const pendingApprovals = new DaemonApprovalRequests(MAX_BUFFERED_SESSION_EVENTS_PER_SESSION);
+  const elicitationOccurrences = new DaemonElicitationRequests();
+  // Only a daemon that advertises `elicitation.pending` names elicitations by
+  // occurrence and sends `elicitation_closed`. With an older daemon the bridge
+  // shows and answers them as 0.19.25 did.
+  const occurrences = (): DaemonElicitationRequests | undefined =>
+    client.supportsMethod?.("elicitation.pending") === true
+      ? elicitationOccurrences
+      : undefined;
   const emit = (event: unknown): void => {
     if (!closed) cb(event);
   };
-  const deliver = (event: JsonObject): void => {
+  // Applies the daemon's pending set: closes prompts that are no longer
+  // pending (a close this client missed while away) and sends kept answers
+  // again. Runs one at a time; a request made meanwhile runs once more after.
+  let reconciling: Promise<void> | null = null;
+  let reconcileAgain = false;
+  let cancelRetryWait: (() => void) | undefined;
+  const retryWait = (): Promise<void> => new Promise((resolve) => {
+    const timer = setTimeout(done, 250);
+    function done(): void {
+      clearTimeout(timer);
+      cancelRetryWait = undefined;
+      resolve();
+    }
+    cancelRetryWait = done;
+  });
+  const reconcileElicitations = (): Promise<void> => {
+    if (closed || occurrences() === undefined) return Promise.resolve();
+    if (reconciling !== null) {
+      reconcileAgain = true;
+      return reconciling;
+    }
+    const run = async (): Promise<void> => {
+      try {
+        do {
+          reconcileAgain = false;
+          // Everything this client knows of now was published before the daemon reads its set.
+          const mark = elicitationOccurrences.mark();
+          let snapshot: AgenCDaemonResultByMethod["elicitation.pending"];
+          try {
+            snapshot = await client.request("elicitation.pending", { sessionId });
+          } catch (error) {
+            if (closed) return;
+            if (isRecoveredWithoutRuntimeError(error) ||
+                (error instanceof AgenCDaemonResponseError && isJsonObject(error.data) &&
+                 error.data.code === "AGENT_NOT_FOUND")) {
+              elicitationOccurrences.reset();
+              return;
+            }
+            // Preserve readiness until authority is available, without spinning
+            // on a disconnected transport or requiring another reconnect event.
+            await retryWait();
+            reconcileAgain = true;
+            continue;
+          }
+          if (closed) return;
+          if (!Number.isSafeInteger(snapshot.asOfSequence) || !Array.isArray(snapshot.pending)) {
+            await retryWait();
+            reconcileAgain = true;
+            continue;
+          }
+          const resend = elicitationOccurrences.reconcile(
+            mark,
+            snapshot.asOfSequence,
+            new Set(snapshot.pending.map((entry) => entry.eventId)),
+          );
+          // A failure is reported by the send itself and kept for the next run.
+          for (const occurrenceId of resend) {
+            await elicitationOccurrences.resend(occurrenceId);
+          }
+        } while (reconcileAgain && !closed);
+      } catch {
+        // Delivery failures are already reported and retained for a retry.
+      } finally {
+        // Release ownership in the same microtask as the loop's final check.
+        // A caller arriving after that check must start and await a new read.
+        reconciling = null;
+      }
+    };
+    // Install ownership before run can complete, including a synchronous RPC error.
+    reconciling = Promise.resolve().then(run);
+    return reconciling;
+  };
+  // Requests wait for a pending set taken after they could have been
+  // replayed: the first one on attach, and a new one after each reconnect.
+  // So a request answered or withdrawn while this client was away is never
+  // shown, even when its close was sent to another client.
+  let pendingSetReady = reconcileElicitations();
+  let releasePendingSet: (() => void) | undefined;
+  const deliver = (event: JsonObject, envelope: DaemonEventEnvelope): void => {
     if (closed) return;
     emit(event);
     void maybeBridgeDaemonApproval(
@@ -2750,6 +3050,12 @@ function subscribeToDaemonEvents(
       session,
       event,
       emit,
+      {
+        occurrences: occurrences(),
+        envelope,
+        ready: pendingSetReady,
+        reconcile: reconcileElicitations,
+      },
     );
   };
   const unsubscribeSession = client.subscribeToSessionEvents(
@@ -2770,15 +3076,16 @@ function subscribeToDaemonEvents(
         transcriptSnapshot !== undefined &&
         daemonTranscriptSnapshotCoversEvent(transcriptSnapshot, event, transcriptEvent)
       ) return;
+      const envelope = daemonEventEnvelope(event);
       if (runtimeSettingsReconciler === undefined) {
-        deliver(transcriptEvent);
+        deliver(transcriptEvent, envelope);
       } else if (replayingInitialEvents) {
         runtimeSettingsReconciler.acceptInitial(transcriptEvent, () =>
-          deliver(transcriptEvent),
+          deliver(transcriptEvent, envelope),
         );
       } else {
         runtimeSettingsReconciler.acceptLive(transcriptEvent, () =>
-          deliver(transcriptEvent),
+          deliver(transcriptEvent, envelope),
         );
       }
     },
@@ -2840,10 +3147,24 @@ function subscribeToDaemonEvents(
       emit(event);
     }
     if (state.status === "disconnected") settleTurnIfDaemonLostIt();
+    if (state.status === "connected") {
+      // Back after a reconnect: closes sent while this client was away are
+      // not replayed to it, so ask the daemon what is still pending.
+      const release = releasePendingSet;
+      releasePendingSet = undefined;
+      void reconcileElicitations().then(release);
+    } else if (releasePendingSet === undefined) {
+      pendingSetReady = new Promise<void>((resolve) => {
+        releasePendingSet = resolve;
+      });
+    }
   });
   return () => {
     closed = true;
     pendingApprovals.close();
+    elicitationOccurrences.closeAll();
+    cancelRetryWait?.();
+    releasePendingSet?.();
     unsubscribeSession();
     unsubscribeRealtime?.();
     unsubscribeConnection?.();
@@ -2893,10 +3214,11 @@ async function maybeBridgeDaemonApproval(
   if (!isJsonObject(payload) || typeof payload.callId !== "string") return;
   if (pendingApprovals.settleEvent(event.type, payload, event.turnId)) return;
   if (event.type !== "request_permissions") return;
-  const resolver = session.services.approvalResolver;
-  if (resolver === undefined) return;
   const controller = pendingApprovals.begin(payload, event.turnId);
   if (controller === undefined) return;
+  const resolver = session.services.approvalResolver ??
+    await waitForApprovalResolver(session.services, controller.signal);
+  if (resolver === undefined || controller.signal.aborted) return;
   const toolName =
     typeof payload.toolName === "string" ? payload.toolName : "tool";
   const decision = await resolver
@@ -2962,16 +3284,115 @@ async function maybeBridgeDaemonApproval(
   }
 }
 
+/** The journal identity a session notification carries, when it has one. */
+interface DaemonEventEnvelope {
+  readonly eventId?: string;
+  readonly sequence?: number;
+}
+
+function daemonEventEnvelope(event: JsonObject): DaemonEventEnvelope {
+  const params = event.params;
+  if (!isJsonObject(params)) return {};
+  const { eventId, sequence } = params;
+  return {
+    ...(typeof eventId === "string" && eventId.length > 0 ? { eventId } : {}),
+    ...(typeof sequence === "number" && Number.isSafeInteger(sequence) && sequence >= 0
+      ? { sequence }
+      : {}),
+  };
+}
+
+function eventSequence(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : undefined;
+}
+
+interface DaemonElicitationBridge {
+  /** Set only when the daemon names elicitations by occurrence. */
+  readonly occurrences: DaemonElicitationRequests | undefined;
+  readonly envelope: DaemonEventEnvelope;
+  /** Settles once the first pending set is applied. */
+  readonly ready: Promise<void>;
+  readonly reconcile: () => Promise<void>;
+}
+
+/**
+ * Shows one daemon elicitation and sends its answer. With a daemon that names
+ * requests by occurrence (`elicitation.pending`), the request is shown once,
+ * closes when the daemon says it is no longer pending, and its answer is kept
+ * until the daemon takes it. Otherwise the request is shown and answered as
+ * 0.19.25 did.
+ */
+async function bridgeDaemonElicitation<Response>(
+  client: AgenCDaemonTuiClient,
+  cb: (event: unknown) => void,
+  bridge: DaemonElicitationBridge,
+  options: {
+    readonly noticeId: string;
+    readonly ask: (signal?: AbortSignal) => Promise<Response>;
+    readonly respondParams: (response: Response) => ElicitationRespondParams;
+    /** The prompt settled without an answer to send (a completed URL flow). */
+    readonly settledLocally?: (response: Response) => boolean;
+  },
+): Promise<void> {
+  const send = async (response: Response): Promise<void> => {
+    try {
+      await client.request("elicitation.respond", {
+        ...options.respondParams(response),
+        ...(bridge.occurrences !== undefined && bridge.envelope.eventId !== undefined
+          ? { requestEventId: bridge.envelope.eventId }
+          : {}),
+      });
+    } catch (error) {
+      emitDaemonDeliveryFailureNotice(cb, options.noticeId, "elicitation.respond", error);
+      throw error;
+    }
+  };
+  const { occurrences, envelope } = bridge;
+  const occurrenceId = envelope.eventId;
+  if (occurrences === undefined || occurrenceId === undefined) {
+    const response = await options.ask();
+    if (options.settledLocally?.(response) === true) return;
+    await send(response).catch(() => undefined);
+    return;
+  }
+  await bridge.ready;
+  // Query after receipt, including replays. UUIDs fence recovery generations;
+  // this check also covers unjournaled requests after tombstone pruning.
+  await bridge.reconcile();
+  if (!occurrences.isPending(occurrenceId)) return;
+  const prompt = occurrences.begin(occurrenceId, envelope.sequence);
+  if (prompt === undefined) return;
+  const response = await options.ask(prompt.signal);
+  if (options.settledLocally?.(response) === true) {
+    occurrences.close(occurrenceId, envelope.sequence);
+    if (occurrences.remembered >= 128) void bridge.reconcile();
+    return;
+  }
+  const delivery = await occurrences.deliver(occurrenceId, prompt, () => send(response));
+  // Kept for a retry: a reconcile sends it again while it is still pending.
+  if (delivery.status === "failed" || occurrences.remembered >= 128) void bridge.reconcile();
+}
+
 async function maybeBridgeDaemonElicitation(
   client: AgenCDaemonTuiClient,
   sessionId: string,
   session: AgenCTuiBridgeSession,
   event: unknown,
   cb: (event: unknown) => void,
+  bridge: DaemonElicitationBridge,
 ): Promise<void> {
   if (!isJsonObject(event) || typeof event.type !== "string") return;
   const payload = event.payload;
   if (!isJsonObject(payload)) return;
+  if (event.type === "elicitation_closed") {
+    if (bridge.occurrences !== undefined && typeof payload.requestEventId === "string") {
+      bridge.occurrences.close(payload.requestEventId, eventSequence(payload.requestEventSeq));
+      if (bridge.occurrences.remembered >= 128) void bridge.reconcile();
+    }
+    return;
+  }
   if (
     event.type === "request_user_input" &&
     typeof payload.callId === "string" &&
@@ -2980,48 +3401,35 @@ async function maybeBridgeDaemonElicitation(
   ) {
     const resolver = session.services.requestUserInputResolver;
     if (resolver === undefined) return;
-    let response: RequestUserInputResponse | null;
-    try {
-      response = await resolver.request({
-        requestId:
-          typeof payload.requestId === "string"
-            ? payload.requestId
-            : payload.callId,
-        callId: payload.callId,
-        turnId: payload.turnId,
-        questions: jsonObjectArray(
-          payload.questions,
-        ) as unknown as RequestUserInputEvent["questions"],
-        ...(isJsonObject(payload.clientAction)
-          ? {
-              clientAction: payload.clientAction as unknown as NonNullable<
-                RequestUserInputEvent["clientAction"]
-              >,
-            }
-          : {}),
-      });
-    } catch {
-      response = null;
-    }
     const requestId =
       typeof payload.requestId === "string"
         ? payload.requestId
         : payload.callId;
-    try {
-      await client.request("elicitation.respond", {
+    const request: RequestUserInputEvent = {
+      requestId,
+      callId: payload.callId,
+      turnId: payload.turnId,
+      questions: jsonObjectArray(
+        payload.questions,
+      ) as unknown as RequestUserInputEvent["questions"],
+      ...(isJsonObject(payload.clientAction)
+        ? {
+            clientAction: payload.clientAction as unknown as NonNullable<
+              RequestUserInputEvent["clientAction"]
+            >,
+          }
+        : {}),
+    };
+    await bridgeDaemonElicitation(client, cb, bridge, {
+      noticeId: requestId,
+      ask: (signal) => resolver.request(request, signal).catch(() => null),
+      respondParams: (response) => ({
         sessionId,
         requestId,
         kind: "request_user_input",
         response: (response ?? { action: "cancel" }) as unknown as JsonObject,
-      } satisfies ElicitationRespondParams);
-    } catch (error) {
-      emitDaemonDeliveryFailureNotice(
-        cb,
-        requestId,
-        "elicitation.respond",
-        error,
-      );
-    }
+      }),
+    });
     return;
   }
   if (
@@ -3034,32 +3442,30 @@ async function maybeBridgeDaemonElicitation(
   ) {
     const resolver = session.services.mcpElicitationResolver;
     if (resolver === undefined) return;
-    const response = await resolver
-      .request({
-        serverName: payload.serverName,
-        requestId: payload.requestId,
-        turnId: payload.turnId,
-        request:
-          payload.request as unknown as McpElicitationRequestEvent["request"],
-      })
-      .catch((): McpElicitationResponse => ({ action: "cancel" }));
-    if (isMcpUrlCompletionResponse(response)) return;
-    try {
-      await client.request("elicitation.respond", {
+    const serverName = payload.serverName;
+    const requestId = payload.requestId;
+    const request: McpElicitationRequestEvent = {
+      serverName,
+      requestId,
+      turnId: payload.turnId,
+      request:
+        payload.request as unknown as McpElicitationRequestEvent["request"],
+    };
+    await bridgeDaemonElicitation(client, cb, bridge, {
+      noticeId: String(requestId),
+      ask: (signal) =>
+        resolver
+          .request(request, signal)
+          .catch((): McpElicitationResponse => ({ action: "cancel" })),
+      respondParams: (response) => ({
         sessionId,
-        requestId: payload.requestId,
+        requestId,
         kind: "mcp",
-        serverName: payload.serverName,
+        serverName,
         response: (response ?? { action: "cancel" }) as unknown as JsonObject,
-      } satisfies ElicitationRespondParams);
-    } catch (error) {
-      emitDaemonDeliveryFailureNotice(
-        cb,
-        String(payload.requestId),
-        "elicitation.respond",
-        error,
-      );
-    }
+      }),
+      settledLocally: (response) => isMcpUrlCompletionResponse(response),
+    });
   }
 }
 
@@ -3160,8 +3566,18 @@ function transcriptEventFromMcpElicitationRequest(params: JsonObject): JsonObjec
 
 function transcriptEventFromSessionEvent(params: JsonObject): JsonObject | null {
   if (!isJsonObject(params.event)) return null;
+  // The scoped display id below belongs to transcript deduplication. File
+  // checkpoints are keyed by the original daemon user-message id.
+  const eventPayload = isJsonObject(params.event.payload) ? params.event.payload : undefined;
+  const promptId = params.event.type === "user_message" && typeof params.event.id === "string" && params.event.id.length > 0
+    ? params.event.id : undefined;
   return {
     ...params.event,
+    ...(promptId !== undefined && eventPayload !== undefined ? { payload: {
+      ...eventPayload,
+      canonicalUserMessageId: typeof eventPayload.canonicalUserMessageId === "string" && eventPayload.canonicalUserMessageId.length > 0
+        ? eventPayload.canonicalUserMessageId : promptId,
+    } } : {}),
     ...(typeof params.turnId === "string" ? { turnId: params.turnId } : {}),
     ...(typeof params.clientMessageId === "string"
       ? { clientMessageId: params.clientMessageId }

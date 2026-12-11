@@ -20,10 +20,6 @@ const MINIMAL_TUI_NAMES = [
   "hello",
   "status",
   "goal",
-  "login",
-  "logout",
-  "whoami",
-  "subscription",
   "usage",
   "grok-login",
   "grok-logout",
@@ -31,6 +27,7 @@ const MINIMAL_TUI_NAMES = [
   "openai-logout",
   "cost",
   "model",
+  "update",
   "budget",
   "provider",
   "effort",
@@ -43,11 +40,11 @@ const MINIMAL_TUI_NAMES = [
   "tasks",
   "todos",
   "config",
+  "theme",
   "keybindings",
   "hooks",
   "skills",
   "mcp",
-  "remote",
   "plugins",
   "memory",
   "resume",
@@ -75,10 +72,6 @@ const DAEMON_TUI_NAMES = [
   "hello",
   "status",
   "goal",
-  "login",
-  "logout",
-  "whoami",
-  "subscription",
   "usage",
   "grok-login",
   "grok-logout",
@@ -86,6 +79,7 @@ const DAEMON_TUI_NAMES = [
   "openai-logout",
   "cost",
   "model",
+  "update",
   "budget",
   "provider",
   "effort",
@@ -98,11 +92,11 @@ const DAEMON_TUI_NAMES = [
   "tasks",
   "todos",
   "config",
+  "theme",
   "keybindings",
   "hooks",
   "skills",
   "mcp",
-  "remote",
   "plugins",
   "memory",
   "resume",
@@ -144,8 +138,13 @@ const REMOVED_TUI_NAMES = [
   "review",
   "sandbox",
   "terminal-setup",
-  "theme",
   "wiki",
+  // Retired with the AgenC account sign-in.
+  "login",
+  "logout",
+  "whoami",
+  "subscription",
+  "remote",
 ] as const;
 
 describe("listTuiCommandList (minimal runtime slash surface)", () => {
@@ -191,7 +190,6 @@ describe("listTuiCommandList (minimal runtime slash surface)", () => {
     const projected = new Map(listTuiCommandList().map((cmd) => [cmd.name, cmd]));
 
     expect(projected.get("provider")?.aliases).toEqual(["providers"]);
-    expect(projected.get("whoami")?.aliases).toEqual(["account"]);
     expect(projected.get("permissions")?.aliases).toEqual([
       "approvals",
       "allowed-tools",
@@ -207,6 +205,13 @@ describe("listTuiCommandList (minimal runtime slash surface)", () => {
     expect(projected.get("exit")?.aliases).toEqual(["quit"]);
   });
 
+  it("has no /remote command: phone remote control is retired", () => {
+    expect(listTuiCommandList().map((cmd) => cmd.name)).not.toContain("remote");
+    expect(
+      listTuiCommandList(buildDefaultRegistry({ surface: "daemon-tui" })).map((cmd) => cmd.name),
+    ).not.toContain("remote");
+  });
+
   it("does not include removed or legacy command surfaces", () => {
     const names = new Set(listTuiCommandList().map((cmd) => cmd.name));
     for (const name of REMOVED_TUI_NAMES) {
@@ -219,10 +224,9 @@ describe("listTuiCommandList (minimal runtime slash surface)", () => {
 
     for (const name of MINIMAL_TUI_NAMES) expect(names.has(name)).toBe(true);
     expect(names.has("provider")).toBe(true);
-    expect(names.has("login")).toBe(true);
-    expect(names.has("logout")).toBe(true);
-    expect(names.has("whoami")).toBe(true);
-    expect(names.has("account")).toBe(true);
+    for (const name of ["login", "logout", "whoami", "account", "subscription", "remote"]) {
+      expect(names.has(name), name).toBe(false);
+    }
     expect(names.has("quit")).toBe(true);
     expect(names.has("reload-plugins")).toBe(false);
     expect(names.has("history")).toBe(false);

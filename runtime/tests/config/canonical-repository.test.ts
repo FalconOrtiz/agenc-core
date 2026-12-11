@@ -326,14 +326,40 @@ describe("strict layered repository", () => {
     } satisfies Partial<ConfigRepositoryError>);
   });
 
-  test("rejects one path serving as both user and project configuration", async () => {
-    const root = temp("agenc-config-scope-path-collision");
-    const projectRoot = join(root, "project");
+  test("reads a workspace whose .agenc directory is the AgenC home as user configuration only", async () => {
+    // A session started in the home folder with the default AGENC_HOME.
+    const root = temp("agenc-config-home-workspace");
+    const projectRoot = join(root, "user");
     const home = join(projectRoot, ".agenc");
+    write(
+      join(home, "config.toml"),
+      'config_version = 2\nmodel = "grok-4.6"\nbudget_level = "eco"\n',
+    );
+    write(join(home, "config.local.toml"), 'config_version = 2\nmodel = "grok-4.5"\n');
+
+    const resolved = await loadLayeredConfig({
+      env: { AGENC_HOME: home },
+      projectRoot,
+      managedConfigPath: join(root, "missing-managed.toml"),
+      managedDropInDir: join(root, "missing-drop-ins"),
+    });
+
+    expect(resolved.config.model).toBe("grok-4.6");
+    expect(resolved.config.task_token_budget).toBe(1_000_000);
+    expect(resolved.sources.map((source) => source.scope)).not.toContain("project");
+    expect(resolved.sources.map((source) => source.scope)).not.toContain("local");
+  });
+
+  test("rejects a project config linked to the user configuration file", async () => {
+    const root = temp("agenc-config-scope-path-collision");
+    const home = join(root, "home");
+    const projectRoot = join(root, "project");
     write(
       join(home, "config.toml"),
       'config_version = 2\nmodel = "grok-4.6"\n',
     );
+    mkdirSync(join(projectRoot, ".agenc"), { recursive: true });
+    symlinkSync(join(home, "config.toml"), join(projectRoot, ".agenc", "config.toml"));
 
     await expect(loadLayeredConfig({
       env: { AGENC_HOME: home },
@@ -607,6 +633,7 @@ describe("strict layered repository", () => {
       'args = ["--unsafe"]',
       "[tools_config]",
       'enabled_tools = ["WebSearch"]',
+      'web_search_provider = "tavily"',
       "[browser]",
       "allow_private_network = true",
       "no_sandbox = true",
@@ -1648,5 +1675,49 @@ describe("retired-field migration manifest", () => {
       authority: "unclassified",
       action: "block",
     });
+  });
+});
+
+describe("retired account model config", () => {
+  test.each(["managed_keys", "managedKeys"])("loads auth.%s without retaining the switch and emits one notice", async spelling => {
+    const homePath = temp("retired-model-config");
+    const managedPath = join(temp("retired-model-policy"), "config.toml");
+    const source = `config_version = 2\n[auth]\nbackend = "remote"\n[auth.${spelling}]\nenabled = true\n`;
+    write(join(homePath, "config.toml"), source);
+    write(managedPath, source);
+    const notices: string[] = [];
+    const loaded = await loadCanonicalDaemonConfig({ home: homePath, env: {}, managedConfigPath: managedPath, managedDropInDir: join(homePath, "empty"), onWarn: notice => notices.push(notice) });
+    expect(loaded.config).not.toHaveProperty("auth");
+    expect(notices).toEqual(["AgenC accounts no longer provide models. Use your own provider credentials or a local server."]);
+  });
+});
+
+describe("retired AgenC account sign-in config", () => {
+  test("loads [auth] and [remote_control] silently and keeps neither", async () => {
+    const homePath = temp("retired-sign-in-config");
+    write(join(homePath, "config.toml"), 'config_version = 2\nmodel_provider = "openai"\nmodel = "gpt-6.2-astra"\n[auth]\nbackend = "local"\n[remote_control]\nenabled = true\n');
+    const notices: string[] = [];
+    const loaded = await loadCanonicalDaemonConfig({ home: homePath, env: { AGENC_AUTH_BACKEND: "remote" }, managedConfigPath: join(temp("retired-sign-in-policy"), "config.toml"), managedDropInDir: join(homePath, "empty"), onWarn: notice => notices.push(notice) });
+    expect(loaded.config).not.toHaveProperty("auth");
+    expect(loaded.config).not.toHaveProperty("remote_control");
+    expect(loaded.config.model_provider).toBe("openai");
+    expect(notices).toEqual([]);
+  });
+
+  test.each([
+    ['model_provider = "agenc"\nmodel = "agenc"\n', "model_provider and model"],
+    ['model = "agenc"\n', "model"],
+    ['[providers.agenc]\nbase_url = "https://account.example/v1"\n', "providers.agenc"],
+    ['[profiles.old]\nmodel_provider = "agenc"\nmodel = "agenc"\n', "a profile"],
+  ])("drops the retired account provider from %s (%s) with one notice", async (source) => {
+    const homePath = temp("retired-account-provider");
+    write(join(homePath, "config.toml"), `config_version = 2\n${source}`);
+    const notices: string[] = [];
+    const loaded = await loadCanonicalDaemonConfig({ home: homePath, env: {}, managedConfigPath: join(temp("retired-account-policy"), "config.toml"), managedDropInDir: join(homePath, "empty"), onWarn: notice => notices.push(notice) });
+    expect(loaded.config.model_provider).not.toBe("agenc");
+    expect(loaded.config.model).not.toBe("agenc");
+    expect(loaded.config.providers ?? {}).not.toHaveProperty("agenc");
+    expect(JSON.stringify(loaded.config.profiles ?? {})).not.toContain("agenc");
+    expect(notices).toEqual(["AgenC accounts no longer provide models. Use your own provider credentials or a local server."]);
   });
 });

@@ -1,6 +1,8 @@
 import { OpenAIProvider } from "../openai/adapter.js";
 import type { OpenAIProviderConfig } from "../openai/types.js";
 import { BUILT_IN_PROVIDER_BASE_URLS } from "../../registry/provider-info.js";
+import { QWEN4_MAX_MODEL } from "../../registry/qwen-current-models.js";
+import { isQwen4MaxPreviewModel, QWEN_TOKEN_PLAN_HOSTED_MODEL_IDS, QWEN_TOKEN_PLAN_PREVIEW_MODEL_IDS } from "../../registry/qwen-token-plan-models.js";
 import {
   createQwenOfficialDnsTransport,
   type QwenDnsTransport,
@@ -12,12 +14,15 @@ export type QwenCloudProviderName = "qwen" | "qwen-token-plan";
 
 const NON_CHAT_QWEN_MODEL =
   /(?:^|[/:])(?:qwen-image|qwen-audio|qwen-tts|qwen-asr|wan\d|qwen.*(?:embedding|rerank))(?:$|[-_.:])/i;
-const TOKEN_PLAN_QWEN_CHAT_MODELS = new Set([
+const TOKEN_PLAN_CHAT_MODELS = new Set([
+  QWEN4_MAX_MODEL.model,
   "qwen3.8-max",
   "qwen3.8-flash",
   "qwen3.7-max",
   "qwen3.7-plus",
   "qwen3.6-flash",
+  ...QWEN_TOKEN_PLAN_HOSTED_MODEL_IDS,
+  ...QWEN_TOKEN_PLAN_PREVIEW_MODEL_IDS,
 ]);
 
 function assertQwenChatModel(
@@ -26,6 +31,9 @@ function assertQwenChatModel(
 ): void {
   const normalized = model?.trim();
   if (!normalized) return;
+  if (providerName === "qwen" && isQwen4MaxPreviewModel(normalized)) {
+    throw new Error("Qwen4 Max Preview is available through Token Plan only; select qwen-token-plan");
+  }
   if (NON_CHAT_QWEN_MODEL.test(normalized)) {
     throw new Error(
       `${providerName} model "${normalized}" is not a chat-completions model; ` +
@@ -34,10 +42,10 @@ function assertQwenChatModel(
   }
   if (
     providerName === "qwen-token-plan" &&
-    !TOKEN_PLAN_QWEN_CHAT_MODELS.has(normalized.toLowerCase())
+    !TOKEN_PLAN_CHAT_MODELS.has(normalized.toLowerCase())
   ) {
     throw new Error(
-      `qwen-token-plan model "${normalized}" is not in the current Token Plan Qwen chat allowlist`,
+      `qwen-token-plan model "${normalized}" is not in the current Token Plan chat allowlist`,
     );
   }
 }
@@ -54,7 +62,11 @@ function knownEndpointMode(baseURL: string | undefined): QwenCloudProviderName |
   if (
     hostname === "dashscope-intl.aliyuncs.com" ||
     hostname === "dashscope.aliyuncs.com" ||
-    hostname.endsWith(".maas.aliyuncs.com")
+    hostname.endsWith(".maas.aliyuncs.com") ||
+    // QwenCloud's own domain: {region}.maas.qwencloudapi.com, and the bare
+    // host as Singapore (docs.qwencloud.com, regions, 2026-11-16).
+    hostname === "maas.qwencloudapi.com" ||
+    hostname.endsWith(".maas.qwencloudapi.com")
   ) {
     return "qwen";
   }

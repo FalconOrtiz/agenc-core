@@ -1,3 +1,6 @@
+import { openRouterMenuCatalog } from "./openrouter-menu-models.js";
+import { OPENROUTER_CATALOG_FALLBACK_NOTE } from "../llm/registry/openrouter-live-catalog.js";
+import { withSecureStorageDisplaySnapshot } from "../utils/secureStorage/index.js";
 import {
   buildProviderModelCatalog,
   type ProviderSlug,
@@ -8,15 +11,18 @@ import {
   defaultModelForProvider,
 } from "../config/resolve-model.js";
 import { resolveRegisteredModelCatalogEntry } from "../llm/registry/model-catalog.js";
+import { retiredBundledModel } from "../llm/registry/model-retirement.js";
 import {
   providerLocalModelIdFromCatalog,
 } from "../llm/registry/provider-info.js";
 import { isModelAllowed } from "../utils/model/modelAllowlist.js";
 import type { AgenCConfig } from "../config/schema.js";
-import { readCommandConfig } from "./config-context.js";
+import { readCommandConfig, requireCommandConfigStore } from "./config-context.js";
 import { readBuiltInSessionSelection } from "../session/provider-model-selection.js";
 import { createProviderCommandAccessOverlay } from "./provider-command-access.js";
 import type { SlashCommandContext } from "./types.js";
+import { readVeniceMenuModels } from "./venice-menu-models.js";
+import { readOllamaMenuModels } from "./ollama-menu-models.js";
 
 export type ModelRowStatus =
   | "current"
@@ -33,6 +39,12 @@ type ModelMenuRow = {
   readonly detail: string;
   readonly selectable: boolean;
   readonly groupLabel: string;
+  /**
+   * The date the bundled catalog says the provider retired this model
+   * (YYYY-MM-DD). Only the session's own model is listed with one, and it is
+   * not selectable: choosing it again is refused.
+   */
+  readonly retiredOn?: string;
 };
 
 export type ModelMenuSnapshot = {
@@ -40,9 +52,9 @@ export type ModelMenuSnapshot = {
   readonly currentModel: string;
   readonly configuredModel?: string;
   readonly defaultModel: string;
-  readonly managedKeysEnabled: boolean;
   readonly rows: readonly ModelMenuRow[];
   readonly activeIndex: number;
+  readonly catalogNote?: string;
   readonly providerCounts: Readonly<Record<string, number>>;
 };
 
@@ -89,22 +101,7 @@ function rowStatus(params: {
 function rowDetailForRoute(
   status: ModelRowStatus,
   provider: ProviderSlug,
-  managedRoute: boolean,
 ): string {
-  if (managedRoute) {
-    switch (status) {
-      case "current":
-        return "active hosted subscription model";
-      case "configured":
-        return "configured hosted subscription model";
-      case "default":
-        return "default hosted subscription model";
-      case "available":
-        return "hosted subscription model";
-      case "unavailable":
-        return "no hosted models configured";
-    }
-  }
   switch (status) {
     case "current":
       return "active session model";
@@ -147,13 +144,17 @@ function providerRows(params: {
   readonly currentModel: string;
   readonly config?: AgenCConfig;
   readonly catalogModels: readonly string[];
-  readonly managedRoute?: boolean;
+  readonly now: Date;
 }): readonly ModelMenuRow[] {
   const configuredModel =
     params.config !== undefined
       ? configuredModelForProvider(params.config, params.provider)
       : undefined;
   const defaultModel = defaultModelForProvider(params.provider);
+  // A model the bundled catalog says its provider has retired is not offered
+  // (the provider's live list wins, see model-retirement.ts).
+  const retirement = (model: string) => retiredBundledModel(params.provider, model, params.now);
+  const isRetired = (model: string): boolean => retirement(model) !== undefined;
   const candidates = new Map<string, string>();
   const addCandidate = (model: string, preferCatalogSpelling = false): void => {
     const displayModel = providerLocalModelIdFromCatalog(
@@ -171,17 +172,19 @@ function providerRows(params: {
       candidates.set(displayModel, model);
     }
   };
+  // The session's own model stays listed even when it is retired: it is
+  // where the session is, and its row says so.
   if (params.provider === params.currentProvider) addCandidate(params.currentModel);
-  if (configuredModel !== undefined) addCandidate(configuredModel);
-  addCandidate(defaultModel);
+  if (configuredModel !== undefined && !isRetired(configuredModel)) addCandidate(configuredModel);
+  if (!isRetired(defaultModel)) addCandidate(defaultModel);
   for (const model of params.catalogModels) {
     const trimmed = model.trim();
     if (trimmed.length === 0) continue;
     // `visibility: "hide"` models (e.g. internal review models) stay resolvable
     // via the flat catalog but must not be offered as new picker selections.
-    // Current/configured/default candidates bypass visibility filtering, but
-    // every candidate still passes through managed model policy above.
+    // Current/configured/default candidates bypass visibility filtering.
     if (isHiddenCatalogModel(params.provider, trimmed)) continue;
+    if (isRetired(trimmed)) continue;
     addCandidate(trimmed, true);
   }
 
@@ -198,7 +201,6 @@ function providerRows(params: {
           ? rowDetailForRoute(
               "unavailable",
               params.provider,
-              params.managedRoute === true,
             )
           : "no models allowed by managed policy",
     }];
@@ -213,23 +215,35 @@ function providerRows(params: {
       configuredModel,
       defaultModel,
     });
+    // Every other retired candidate was left out above.
+    const retiredOn = status === "current" ? retirement(model)?.retiredOn : undefined;
     return {
       model,
       displayModel,
       provider: params.provider,
       status,
-      selectable: status !== "unavailable",
+      selectable: status !== "unavailable" && retiredOn === undefined,
       groupLabel: params.provider,
       detail: rowDetailForRoute(
         status,
         params.provider,
-        params.managedRoute === true,
       ),
+      ...(retiredOn === undefined ? {} : { retiredOn }),
     };
   });
 }
 
-export function readModelMenuSnapshot(ctx: SlashCommandContext): ModelMenuSnapshot {
+/** `now` is the clock model retirement dates are read against; tests pass their own. */
+export function readModelMenuSnapshot(
+  ctx: SlashCommandContext,
+  options: { readonly now?: Date } = {},
+): ModelMenuSnapshot {
+  const now = options.now ?? new Date();
+  return withSecureStorageDisplaySnapshot(requireCommandConfigStore(ctx).homeContext, () => readModelMenuSnapshotFromStorage(ctx, now));
+}
+
+function readModelMenuSnapshotFromStorage(ctx: SlashCommandContext, now: Date): ModelMenuSnapshot {
+  const openrouter = openRouterMenuCatalog(ctx).read();
   const config = readCommandConfig(ctx);
   const sessionSelection = readBuiltInSessionSelection(ctx.session, {
     includePending: true,
@@ -240,7 +254,15 @@ export function readModelMenuSnapshot(ctx: SlashCommandContext): ModelMenuSnapsh
   const currentModel = sessionSelection.model;
   const configuredModel =
     config !== undefined ? configuredModelForProvider(config, provider) : undefined;
-  const catalog = buildProviderModelCatalog(config);
+  // Venice's own list replaces its bundled snapshot once the menu has read it,
+  // and so do the models installed on the local Ollama server.
+  const veniceModels = readVeniceMenuModels(ctx);
+  const ollamaModels = readOllamaMenuModels(ctx);
+  const catalog: Readonly<Record<string, readonly string[]>> = {
+    ...buildProviderModelCatalog(config),
+    ...(veniceModels === undefined ? {} : { venice: veniceModels.map(entry => entry.model) }),
+    ...(ollamaModels === undefined ? {} : { ollama: ollamaModels.map(entry => entry.model) }),
+  };
   const accessOverlay = createProviderCommandAccessOverlay(ctx);
   const accessFor = (catalogProvider: ProviderSlug, model: string) =>
     accessOverlay.inspect({ provider: catalogProvider, model });
@@ -253,27 +275,12 @@ export function readModelMenuSnapshot(ctx: SlashCommandContext): ModelMenuSnapsh
     if (access.effect === "blocked" || access.route === "unavailable") {
       return false;
     }
-    if (access.route !== "subscription") return true;
-    const localModel = providerLocalModelIdFromCatalog(catalogProvider, model);
-    return access.managed.visibleModels.some(
-      managedModel =>
-        providerLocalModelIdFromCatalog(catalogProvider, managedModel) ===
-        localModel,
-    );
+    return true;
   };
   const rows = providerOrder(catalog, provider)
     .flatMap(catalogProvider => {
-      const seedModel =
-        catalogProvider === provider
-          ? currentModel
-          : defaultModelForProvider(catalogProvider);
-      const managedModels = accessFor(
-        catalogProvider,
-        seedModel,
-      ).managed.visibleModels;
       const visibleModels = [
         ...(catalog[catalogProvider] ?? []),
-        ...managedModels,
       ].filter((model, index, candidates) =>
         candidates.indexOf(model) === index &&
         isVisibleSelection(catalogProvider, model),
@@ -284,6 +291,7 @@ export function readModelMenuSnapshot(ctx: SlashCommandContext): ModelMenuSnapsh
         currentModel,
         ...(config !== undefined ? { config } : {}),
         catalogModels: visibleModels,
+        now,
       });
       if (
         projectedRows.length === 1 &&
@@ -296,13 +304,10 @@ export function readModelMenuSnapshot(ctx: SlashCommandContext): ModelMenuSnapsh
       return projectedRows.flatMap(row => {
         if (!isVisibleSelection(row.provider, row.model)) return [];
         const access = accessFor(row.provider, row.model);
-        const managedRoute =
-          access.route === "subscription" ||
-          access.route === "provider-managed";
         return [{
           ...row,
-          selectable: access.effect !== "blocked",
-          detail: rowDetailForRoute(row.status, row.provider, managedRoute),
+          selectable: row.selectable && access.effect !== "blocked",
+          detail: rowDetailForRoute(row.status, row.provider),
         }];
       });
     });
@@ -326,10 +331,10 @@ export function readModelMenuSnapshot(ctx: SlashCommandContext): ModelMenuSnapsh
     currentModel,
     ...(configuredModel !== undefined ? { configuredModel } : {}),
     defaultModel,
-    managedKeysEnabled: accessOverlay.managedKeysEnabled,
     rows,
     activeIndex,
     providerCounts,
+    ...(provider === "openrouter" && openrouter.source === "bundled" ? { catalogNote: OPENROUTER_CATALOG_FALLBACK_NOTE } : {}),
   };
 }
 
@@ -338,19 +343,20 @@ export function modelMenuFallback(snapshot: ModelMenuSnapshot): string {
     "Model selection",
     `Provider: ${snapshot.provider}`,
     `Current: ${snapshot.currentModel}`,
-    `Managed keys: ${snapshot.managedKeysEnabled ? "on" : "off"}`,
     "",
+    ...(snapshot.catalogNote === undefined ? [] : [snapshot.catalogNote]),
     "Available models:",
   ];
   for (const row of snapshot.rows) {
+    const retired = row.retiredOn === undefined ? "" : `, retired ${row.retiredOn}`;
     lines.push(
-      `  ${row.status === "current" ? "*" : "-"} ${row.provider}:${row.displayModel} (${row.detail})`,
+      `  ${row.status === "current" ? "*" : "-"} ${row.provider}:${row.displayModel} (${row.detail}${retired})`,
     );
   }
   lines.push(
     "",
     "Run /model <model-name> or /model <provider>:<model-name> to switch.",
-    "Run /provider to see whether that provider uses BYOK or subscription-managed keys.",
+    "Run /provider to configure your provider credentials.",
   );
   return lines.join("\n");
 }

@@ -37,7 +37,7 @@ async function fixture() {
   await writeFile(cookiePath, "cookie\n"); await writeFile(pidPath, "5200\n");
   const record = (fields = {}) => writeDaemonRuntimeInfo(infoPath, { ...identity, startedAt: "now", ...fields });
   record();
-  const messages: Array<{ method: string; connection: number; protocolVersion?: string }> = [];
+  const messages: Array<{ method: string; connection: number; protocolVersion?: string; id?: unknown; params?: Record<string, unknown> }> = [];
   const sockets = new Set<Socket>();
   let connection = 0;
   const behavior: {
@@ -51,7 +51,8 @@ async function fixture() {
       buffer += chunk;
       while (buffer.includes("\n")) {
         const newline = buffer.indexOf("\n"); const request = JSON.parse(buffer.slice(0, newline)); buffer = buffer.slice(newline + 1);
-        messages.push({ method: request.method, connection: id, protocolVersion: request.params.protocolVersion });
+        messages.push({ method: request.method, connection: id, protocolVersion: request.params.protocolVersion,
+          id: request.id, params: request.params });
         void (async () => {
           await behavior.beforeReply?.(request.method, socket);
           if (socket.destroyed) return;
@@ -198,7 +199,9 @@ it("preserves the default control deadline without shortening session requests",
     const client = await f.scope.createConnectedTuiClient({ env: f.env });
     timers.mockClear();
     await client.request("agent.create", {});
-    expect(timers.mock.calls.some(([, delay]) => delay === 30_000)).toBe(true);
+    // Authenticated cold restoration has no ambient request deadline.
+    // Control/discovery and health checks keep their separate bounded timers.
+    expect(timers.mock.calls).toHaveLength(0);
     timers.mockClear();
     await client.request("health.ping");
     expect(timers.mock.calls.some(([, delay]) => delay === 30_000)).toBe(true);
@@ -272,6 +275,30 @@ it("forwards cancellation before dispatch without creating an agent", async () =
   expect(f.messages.map(x => x.method)).toEqual(["initialize", "initialize"]);
 });
 
+it("forwards cancellation for an unbounded agent.create and settles it on close", async () => {
+  const f = await fixture(); const client = await f.prepare();
+  const entered = deferred(), release = deferred(), cancelled = deferred();
+  f.behavior.beforeReply = async method => {
+    if (method === "agent.create") { entered.resolve(); await release.promise; }
+    if (method === "request.cancel") cancelled.resolve();
+  };
+  const controller = new AbortController();
+  const pending = client.request("agent.create", {}, { signal: controller.signal });
+  const failure = expect(pending).rejects.toThrow("Daemon connection closed");
+  try {
+    await entered.promise;
+    controller.abort("cancel cold restoration");
+    await cancelled.promise;
+    const create = f.messages.find(message => message.method === "agent.create");
+    const cancel = f.messages.find(message => message.method === "request.cancel");
+    expect(create).toBeDefined();
+    expect(cancel?.params).toMatchObject({ requestId: create!.id, reason: "cancel cold restoration" });
+    await f.scope.close();
+    await failure;
+    expect(f.messages.filter(message => message.method === "agent.create")).toHaveLength(1);
+  } finally { release.resolve(); }
+});
+
 
 it("authenticates an older daemon with control1.0 before session negotiation", async () => {
   const f = await fixture(); f.behavior.maxMinor = 28;
@@ -285,7 +312,9 @@ it("authenticates an older daemon with control1.0 before session negotiation", a
 
 it("takes an older real Unix peer through canonical build-skew shutdown and replacement", async () => {
   const f = await fixture(); f.behavior.maxMinor = 28;
-  const currentBuild = { runtimeVersion: "new", commit: "new-commit", buildTime: "later" };
+  // Only a daemon build older than this client's is replaced.
+  Object.assign(f.identity, { runtimeVersion: "0.19.24", buildTime: "2026-10-01T00:00:00.000Z" }); f.record();
+  const currentBuild = { runtimeVersion: "0.19.25", commit: "new-commit", buildTime: "2026-10-20T00:00:00.000Z" };
   let running = true;
   const shutdowns: unknown[] = [];
   Object.assign(f.host, {
@@ -309,4 +338,28 @@ it("takes an older real Unix peer through canonical build-skew shutdown and repl
   await client.request("agent.create", { objective: "test" });
   expect(f.messages.at(-2)?.protocolVersion).toBe(AGENC_DAEMON_PROTOCOL_VERSION);
   expect(f.messages.at(-1)?.method).toBe("agent.create");
+});
+
+it("keeps a newer real Unix peer when this client is older, and uses it", async () => {
+  const f = await fixture();
+  Object.assign(f.identity, { instanceId: "newer-instance", runtimeVersion: "0.19.26", buildTime: "2026-10-28T00:00:00.000Z" }); f.record();
+  Object.assign(f.host, {
+    readCurrentRuntimeBuild: () => ({ runtimeVersion: "0.19.25", commit: "older-commit", buildTime: "2026-10-20T00:00:00.000Z" }),
+  });
+  const shutdowns: unknown[] = [];
+  const stderr: string[] = [];
+  const io = {
+    stdout: { write: () => true },
+    stderr: { write: (text: string | Uint8Array) => { stderr.push(String(text)); return true; } },
+  };
+  // The fixture host throws on any spawn or signal, so neither can happen here.
+  await expect(f.outer({ io, requestDaemonShutdown: async expected => { shutdowns.push({ ...expected }); } }))
+    .resolves.toMatchObject({ status: "already-running", pid: 5200 });
+  expect(shutdowns).toEqual([]);
+  expect(stderr.join("")).toContain("the daemon runs AgenC 0.19.26 and this agenc is 0.19.25, so the daemon keeps running.");
+  await f.scope.ensureDaemonReady(f.env)();
+  const client = await f.scope.createConnectedTuiClient({ env: f.env });
+  await expect(client.request("agent.create", { objective: "test" })).resolves.toMatchObject({ agentId: "agent" });
+  await client.close();
+  expect(shutdowns).toEqual([]);
 });

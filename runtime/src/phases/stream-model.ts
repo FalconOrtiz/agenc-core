@@ -1,3 +1,9 @@
+import { projectRepeatedReads } from "../tools/read-result-projection.js";
+import { resolveLightRequest } from "../session/light-request/settings.js";
+import { defaultLightModelVerbosity } from "../llm/openai-light-verbosity.js";
+import { lightSessionUsesOpenAiSocket } from "../llm/openai-light-transport.js";
+import { openAiLightOutputEnabled } from "../llm/openai-light-output.js";
+import { DegenerateTextDetector } from "../llm/degenerate-text.js";
 import { completeReasoningCapSample, type ReasoningCapSample } from "../session/reasoning-cap-policy.js";
 /**
  * Phase 2 — Stream Model.
@@ -12,12 +18,12 @@ import { completeReasoningCapSample, type ReasoningCapSample } from "../session/
  *
  * Invariants wired here:
  *   I-11 (stream idle watchdog) — installStreamWatchdog wraps the stream;
- *        `kick()` fires only on meaningful progress. The canonical config carries a
- *        ten-minute default idle expiry (`stream_watchdog_timeout_ms`,
+ *        raw bytes (including keepalives) refresh the twenty-minute byte-idle
+ *        expiry (`stream_watchdog_timeout_ms`,
  *        `0` disables) that aborts the underlying fetch via the scoped
  *        AbortController. Reasoning progress is guarded even without a config store.
  *        A separate non-aborting observer warns on quiet model output, including
- *        when the configured progress deadline is disabled.
+ *        when the byte-idle deadline is disabled.
  *   I-22 (token budget mid-stream) — per-chunk
  *        `budgetTracker.addEmitted(..., "estimate") + sampleMidStream`
  *        keeps a coarse estimate during streaming, but the actual
@@ -53,8 +59,11 @@ import {
   STREAM_IDLE_ABORT_REASON,
   STREAM_IDLE_WARNING_REASON,
   streamChunkHasDelta,
+  StreamByteIdleError,
 } from "../llm/stream-watchdog.js";
 import { DEFAULT_STREAM_WATCHDOG_TIMEOUT_MS } from "../config/schema.js";
+import { withStreamTransportActivity } from "../llm/stream-transport-activity.js";
+import { monotonicMs } from "../llm/_deps/monotonic.js";
 import {
   REASONING_NO_PROGRESS_MS,
   StreamProgressError,
@@ -81,17 +90,21 @@ import {
   type ProviderTraceSink,
 } from "../llm/provider-trace-sink.js";
 import { getAgencHomeDir } from "../session/session-store.js";
+import { promptCacheScopeKeyForHome } from "../llm/prompt-cache-key.js";
 import { resolveMainLoopReasoningEffort, supportsThinkingOffRecovery } from "../session/session-reasoning-effort.js";
 import { supportsToolResultRuntimeContext } from "../session/reasoning-recovery-capability.js";
 import type { Session } from "../session/session.js";
 import { disposeProviderStartupPrewarmHandle } from "../session/startup-prewarm.js";
 import type { TurnContext } from "../session/turn-context.js";
+import { skillInvocationRequestModel } from "../session/skill-invocation.js";
 import type { AssistantOutputStreamSink } from "../contracts/assistant-output-stream.js";
 import type {
   AssistantMessage,
   ToolUseBlock,
   TurnState,
 } from "../session/turn-state.js";
+import { preservesQueryPrefix } from "../session/query-prefix-providers.js";
+import { snapshotCompactionQueryPrefix, rememberCompactionQueryPrefix } from "../services/compact/query-prefix.js";
 import { runAdmittedModelCall } from "../budget/admitted-model-call.js";
 
 export interface StreamModelRequestContract {
@@ -103,12 +116,14 @@ export interface StreamModelRequestContract {
   readonly managedRequestId?: string;
   readonly input: ReadonlyArray<LLMMessage>;
   readonly tools: ReadonlyArray<LLMTool>;
-  readonly parallelToolCalls: boolean;
+  readonly parallelToolCalls?: boolean;
   readonly baseInstructions: string;
+  readonly systemPromptLayout?: "single";
   readonly toolChoice?: LLMToolChoice;
   readonly contextWindowTokens?: number;
   readonly maxOutputTokens?: number;
   readonly skipCacheWrite?: boolean;
+  readonly deepSeekAppTools?: boolean;
 }
 
 type AdmittedModelAttempt = "primary" | "prewarm" | "prewarm_fallback";
@@ -207,7 +222,7 @@ function toVisibleAssistantText(
 function buildProviderMessages(
   request: StreamModelRequestContract,
 ): LLMMessage[] {
-  return request.input.map(cloneLlmMessageSnapshot);
+  return [...projectRepeatedReads(request.input)].map(cloneLlmMessageSnapshot);
 }
 
 function cloneProviderTools(tools: ReadonlyArray<LLMTool>): LLMTool[] {
@@ -232,6 +247,30 @@ function resolveSessionPromptCacheKey(session: Session): string | undefined {
   if (session.services.provider.name === "gemini") return undefined;
   const conversationId = String(session.conversationId ?? "").trim();
   return conversationId.length > 0 ? conversationId : undefined;
+}
+
+/**
+ * The local user's prompt-cache scope for OpenAI sessions (see
+ * `promptCacheScopeKeyForHome`). The OpenAI Responses wire sends it in place
+ * of the conversation key to GPT-5.6 and later on the platform API, where a
+ * key only separates cache scopes: with one key per conversation the first
+ * request of every session re-wrote the instructions, tools and session tail
+ * that the previous session had just written (0 of 22 first calls read any
+ * cache in the oa Luna race, against 1,821 cached tokens on the same prefix
+ * through gateways that send no key).
+ */
+function resolveSessionPromptCacheScopeKey(session: Session): string | undefined {
+  if (session.services.provider.name !== "openai") return undefined;
+  const configuredHome = (
+    session.services as {
+      configStore?: { homeContext?: { path?: string } };
+    }
+  ).configStore?.homeContext?.path;
+  try {
+    return promptCacheScopeKeyForHome(getAgencHomeDir(configuredHome));
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -275,19 +314,31 @@ export function buildProviderOptions(
   transferToolOwnership = false,
 ): LLMChatOptions {
   const allowedToolNames = request.tools.map((spec) => spec.function.name);
-  const planMode = isPlanMode(ctx);
+  // A skill turn names the skill's model on every request; the session's
+  // provider binding and its constructor model are unchanged.
+  const skillModel = skillInvocationRequestModel(session, ctx);
+  const model = skillModel ?? session.config?.model ?? ctx.modelInfo.slug;
+  // Plan mode restricts tool execution; it does not require a tool for answers.
+  // Text cannot exit plan mode or grant approval to mutate the workspace.
   const systemPrompt = request.baseInstructions.trim();
   const promptCacheKey = resolveSessionPromptCacheKey(session);
+  const promptCacheScopeKey = resolveSessionPromptCacheScopeKey(session);
   const traceSink = resolveProviderTraceSink(session);
   return {
     signal,
+    ...(skillModel !== undefined ? { model: skillModel } : {}),
     ...(request.managedRequestId !== undefined
       ? { managedRequestId: request.managedRequestId }
       : {}),
     tools: transferToolOwnership ? request.tools : cloneProviderTools(request.tools),
     parallelToolCalls: request.parallelToolCalls,
+    ...(request.deepSeekAppTools === true ? { deepSeekAppTools: true } : {}),
     ...(systemPrompt.length > 0 ? { systemPrompt } : {}),
+    ...(request.systemPromptLayout !== undefined
+      ? { systemPromptLayout: request.systemPromptLayout }
+      : {}),
     ...(promptCacheKey !== undefined ? { promptCacheKey } : {}),
+    ...(promptCacheScopeKey !== undefined ? { promptCacheScopeKey } : {}),
     ...(traceSink !== undefined
       ? { trace: { onProviderTraceEvent: traceSink.onProviderTraceEvent } }
       : {}),
@@ -302,25 +353,39 @@ export function buildProviderOptions(
       : {}),
     ...(request.toolChoice !== undefined
       ? { toolChoice: request.toolChoice }
-      : planMode && request.tools.length > 0
-        ? { toolChoice: "required" as const }
-        : {}),
+      : {}),
     toolRouting: { allowedToolNames },
     reasoningEffort: resolveMainLoopReasoningEffort(session, ctx),
-    ...((request.reasoningOnlyRecovery === true ||
+    ...(request.deepSeekAppTools !== true && (request.reasoningOnlyRecovery === true ||
       (request.reasoningCapSample?.kind === "extra" && session.config?.reasoningCapPolicy === "streak2" &&
         request.reasoningCapTarget?.provider === session.services.provider.name &&
-        request.reasoningCapTarget.model === (session.config?.model ?? ctx.modelInfo.slug))) && supportsThinkingOffRecovery(
+        request.reasoningCapTarget.model === model)) && supportsThinkingOffRecovery(
       session.services.provider.name,
-      session.config?.model ?? ctx.modelInfo.slug,
+      model,
     ) ? { disableThinkingForRecovery: true as const } : {}),
     ...(session.config?.runtimeContextInToolResults === true && supportsToolResultRuntimeContext(
       session.services.provider.name,
       session.config?.model ?? ctx.modelInfo.slug,
     ) ? { runtimeContextInToolResults: true as const } : {}),
-    reasoningSummary: ctx.reasoningSummary,
-    modelVerbosity: ctx.modelVerbosity,
-    responseDetailOverride: ctx.responseDetailOverride ?? undefined,
+    // `no-summary` (llm/openai-light-output.ts): a Light session on OpenAI whose user chose no
+    // summary level asks for none, so the wire adds no `summary: "auto"` for the replay.
+    ...(ctx.reasoningSummaryIsDefault === true && lightSessionUsesOpenAiSocket(session, session.services.provider.name) &&
+      openAiLightOutputEnabled(session.services.providerEnvironment, session.services.provider.name, "no-summary")
+      ? { reasoningSummary: "none" as const }
+      : {
+        reasoningSummary: ctx.reasoningSummary,
+        ...(ctx.reasoningSummaryIsDefault === true ? { reasoningSummaryIsDefault: true as const } : {}),
+      }),
+    // Light on the GPT-6 family asks for short answers through the native
+    // field unless the user chose a level (see openai-light-verbosity.ts).
+    modelVerbosity: ctx.modelVerbosity ??
+      defaultLightModelVerbosity(session, session.services.provider.name, model),
+    ...(lightSessionUsesOpenAiSocket(session, session.services.provider.name)
+      ? { lightSession: true as const } : {}),
+    // Lean carries this live preference in runtime context, outside the
+    // pinned system prefix. Do not let the wire fallback append it again.
+    responseDetailOverride: resolveLightRequest(session, session.services.provider.name) === undefined
+      ? ctx.responseDetailOverride ?? undefined : undefined,
     serviceTier:
       ctx.serviceTier === "priority" ||
       ctx.serviceTier === "flex"
@@ -955,7 +1020,7 @@ const STREAM_WATCHDOG_CONFIG_KEY = "stream_watchdog_timeout_ms";
  * ConfigStore surface that names the layer a key came from.
  */
 type StreamWatchdogConfigStore = {
-  current?: () => { stream_watchdog_timeout_ms?: number };
+  current?: () => { stream_watchdog_timeout_ms?: number; stream_quiet_warning_ms?: number };
   provenance?: (key: string) => { scope?: string } | undefined;
 };
 
@@ -1012,7 +1077,7 @@ export async function streamModel(
   const planMode = isPlanMode(ctx);
 
   // Scoped AbortController: always follows the external signal. The stream
-  // watchdog (canonical config default of ten minutes, `0` disables) may also
+  // byte-idle watchdog (canonical config default of twenty minutes, `0` disables) may also
   // abort it.
   const scoped = new AbortController();
   const onExternalAbort = () => {
@@ -1024,12 +1089,8 @@ export async function streamModel(
     signal.addEventListener("abort", onExternalAbort, { once: true });
   }
 
-  // I-11 watchdog wiring is installed before the stream begins and takes its
-  // idle timeout from the canonical config snapshot (default ten minutes,
-  // `0` disables). Provider suggestions may raise a configured value; they
-  // never invent one. xAI streams reasoning deltas continuously, so ten
-  // minutes without meaningful progress trigger the configured deadline.
-  // A separate observer warns at half time; the abort is retryable (`stream_idle`).
+  // Byte liveness and model output are independent. Keepalives protect a quiet
+  // reasoning phase; only a model delta resets the soft warning window.
   const configuredWatchdogMs = (() => {
     const services = session.services as {
       configStore?: StreamWatchdogConfigStore;
@@ -1087,13 +1148,18 @@ export async function streamModel(
     },
   });
 
-  // Transport/model-delta observations must never reset the phase deadline.
-  // This observer only warns; meaningful progress alone kicks the watchdog.
+  // This observer only warns and never cuts a turn.
+  let quietWarningActive = false;
+  let activeReasoningEffort: LLMChatOptions["reasoningEffort"];
   const quietObserver = installStreamWatchdog({
     abortController: scoped,
     timeoutMs: 0,
-    warningMs: resolveStreamIdleWarningMs({ timeoutMs: watchdog.timeoutMs }),
+    warningMs: resolveStreamIdleWarningMs({
+      timeoutMs: 0,
+      warningMs: session.services.configStore?.current?.()?.stream_quiet_warning_ms,
+    }),
     onWarning: (info) => {
+      quietWarningActive = true;
       session.emit({
         id: session.nextInternalSubId(),
         msg: {
@@ -1101,6 +1167,9 @@ export async function streamModel(
           payload: {
             cause: STREAM_IDLE_WARNING_REASON,
             message: formatStreamQuietWarning(info.elapsedMs),
+            ...(activeReasoningEffort !== undefined
+              ? { details: { reasoningEffort: activeReasoningEffort } }
+              : {}),
           },
         },
       });
@@ -1116,11 +1185,17 @@ export async function streamModel(
   const thinkingDisplays = new Map<string, ThinkingDisplayState>();
   const providerName = session.services.provider.name;
   const progressTracker = new StreamProgressTracker();
+  const degenerateGuardEnabled = session.services.configStore?.current?.()?.stream_degenerate_guard !== false;
+  let visibleDegeneration = degenerateGuardEnabled ? new DegenerateTextDetector() : undefined;
+  const thinkingDegeneration = degenerateGuardEnabled ? new DegenerateTextDetector() : undefined;
+  const summaryDegeneration = degenerateGuardEnabled ? new DegenerateTextDetector() : undefined;
   let progressError: StreamProgressError | undefined;
   let reasoningTimer: ReturnType<typeof setTimeout> | undefined;
-  const stopForProgress = (reason: "stream_loop" | "stream_no_progress"): void => {
+  let lastProgressAtMs = monotonicMs();
+  const stopForProgress = (reason: "stream_loop" | "stream_no_progress" | "stream_degenerate"): void => {
     if (scoped.signal.aborted) return;
     progressError = new StreamProgressError(providerName, reason);
+    if (reason === "stream_degenerate") resetCanonicalAssistantOutput();
     try {
       session.emit({
         id: session.nextInternalSubId(),
@@ -1172,7 +1247,19 @@ export async function streamModel(
     // Includes tool-only chunks, before the early streaming executor can run.
     flushStartupLogIndex();
     receivedProviderChunk = true;
-    quietObserver.kick(streamChunkHasDelta(chunk) ? "delta" : "bytes");
+    // Also covers embedded providers that emit chunks without an HTTP body.
+    watchdog.kick("bytes");
+    const hasDelta = streamChunkHasDelta(chunk);
+    quietObserver.kick(hasDelta ? "delta" : "bytes");
+    if (hasDelta && quietWarningActive) {
+      quietWarningActive = false;
+      session.emit({
+        id: session.nextInternalSubId(),
+        msg: { type: "warning", payload: {
+          cause: "stream_idle_resumed", message: "Model output resumed.",
+        } },
+      });
+    }
     const previousVisibleText = display.visibleText;
     const previousPlanText = display.parser.planText;
     let newVisibleText = false;
@@ -1184,6 +1271,17 @@ export async function streamModel(
     if (session.budgetTracker) {
       session.budgetTracker.addEmitted(estimateChunkTokens(chunk), "estimate");
       session.budgetTracker.sampleMidStream();
+    }
+
+    // Watch billed model text independently per channel, before rendering or
+    // dispatching tools from this chunk. Tool JSON is deliberately excluded.
+    // resetBuffer replaces answer text, so snapshots must not be appended.
+    if (chunk.resetBuffer && degenerateGuardEnabled) visibleDegeneration = new DegenerateTextDetector();
+    if (visibleDegeneration?.observe(chunk.content ?? "") ||
+      thinkingDegeneration?.observe(chunk.thinkingDelta?.delta ?? "") ||
+      summaryDegeneration?.observe(chunk.reasoningSummaryDelta?.delta ?? "")) {
+      stopForProgress("stream_degenerate");
+      return;
     }
 
     // Incremental assistant_message_delta emission for renderers. The
@@ -1228,15 +1326,18 @@ export async function streamModel(
       return;
     }
     if (progress.progress) {
-      watchdog.kick();
+      lastProgressAtMs = monotonicMs();
       clearTimeout(reasoningTimer);
       reasoningTimer = undefined;
     }
     // Unlike the optional socket-idle timer, observed reasoning must make
     // progress even when the operator permits long silent model requests.
     // Novel reasoning re-arms this timer indefinitely; bytes alone cannot.
-    if (progress.reasoning && reasoningTimer === undefined) {
-      reasoningTimer = setTimeout(() => stopForProgress("stream_no_progress"), REASONING_NO_PROGRESS_MS);
+    // A quiet phase after novel reasoning is not evidence of a loop. Start
+    // this separate guard only when reasoning actually repeats or is empty.
+    if (progress.reasoning && !progress.progress && reasoningTimer === undefined) {
+      reasoningTimer = setTimeout(() => stopForProgress("stream_no_progress"),
+        Math.max(0, REASONING_NO_PROGRESS_MS - (monotonicMs() - lastProgressAtMs)));
       reasoningTimer.unref?.();
     }
 
@@ -1339,7 +1440,9 @@ export async function streamModel(
       }
     };
     const model =
-      recoveryFallback?.toModel ?? session.config?.model ?? ctx.config.model;
+      recoveryFallback?.toModel ?? skillInvocationRequestModel(session, ctx) ??
+        session.config?.model ?? ctx.config.model;
+    let successfulPrefix: ReturnType<typeof snapshotCompactionQueryPrefix> | undefined;
     const response = await runAdmittedModelCall({
       session,
       provider: session.services.provider,
@@ -1370,9 +1473,25 @@ export async function streamModel(
               },
             }
           : {}),
-      invoke: (admittedOptions) =>
-        provider.chatStream(messages, onChunk, admittedOptions),
+      invoke: (admittedOptions) => {
+        // The active request owns this label. UI settings may belong to a
+        // different session or may change while this stream is still quiet.
+        activeReasoningEffort = admittedOptions.reasoningEffort;
+        if (preservesQueryPrefix(providerName)) successfulPrefix = snapshotCompactionQueryPrefix({
+          provider: providerName, model: admittedOptions.model ?? model ?? ctx.modelInfo.slug,
+          messages, source: state.messages,
+          options: { systemPrompt: admittedOptions.systemPrompt,
+            systemPromptLayout: admittedOptions.systemPromptLayout,
+            tools: admittedOptions.tools, promptCacheKey: admittedOptions.promptCacheKey,
+            ...(admittedOptions.deepSeekAppTools === true ? { deepSeekAppTools: true } : {}) },
+        });
+        return withStreamTransportActivity(
+          () => watchdog.kick("bytes"),
+          () => provider.chatStream(messages, onChunk, admittedOptions),
+        );
+      },
     });
+    if (successfulPrefix && response.finishReason !== "error") rememberCompactionQueryPrefix(session, successfulPrefix);
     // Some providers return an empty/nonstreamed result without any chunks.
     flushStartupLogIndex();
     // Legacy admission-disabled providers can resolve after an abort. Never
@@ -1397,7 +1516,7 @@ export async function streamModel(
       return new StreamModelError(scoped.signal.reason);
     }
     if (scoped.signal.aborted && watchdog.firedAt !== null) {
-      return new StreamModelError(new Error(`stream_idle: no progress for ${watchdog.timeoutMs}ms`));
+      return new StreamModelError(new StreamByteIdleError(watchdog.timeoutMs));
     }
     return new StreamModelError(error);
   };
@@ -1663,6 +1782,7 @@ export async function streamModel(
   state.messages.push({
     role: "assistant",
     content: response.content,
+    ...(response.providerContextHistory !== undefined ? { providerContextHistory: response.providerContextHistory } : {}),
     ...(response.providerReasoningContent !== undefined
       ? { providerReasoningContent: response.providerReasoningContent }
       : {}),
@@ -1719,6 +1839,7 @@ export async function streamModel(
           totalTokens: response.usage.totalTokens,
           model: response.model,
           provider: providerName,
+          ...(response.usage.billingMode === "plan" ? { billingMode: "plan" as const } : {}),
           ...(cached !== undefined ? { cachedInputTokens: cached } : {}),
           ...(cacheCreation1h !== undefined ? { cacheCreation1hInputTokens: cacheCreation1h } : {}),
           ...(cacheCreation !== undefined
@@ -1734,6 +1855,9 @@ export async function streamModel(
           // Served speed, not requested speed: fast mode bills at its own
           // rates only when the provider says the turn ran fast.
           ...(response.usage.speed === "fast" ? { speed: "fast" as const } : {}),
+          ...(response.usage.providerCostUsd !== undefined
+            ? { providerCostUsd: response.usage.providerCostUsd }
+            : {}),
         },
       },
     });
@@ -1783,7 +1907,8 @@ export async function streamModel(
       (response.finishReason === "stop" && Boolean(assistant.text?.trim())));
   completeReasoningCapSample(state, request.reasoningCapSample, productiveRecoveryOutput, maxOutputTruncated);
   if (request.reasoningOnlyRecovery === true && supportsThinkingOffRecovery(
-      providerName, session.config?.model ?? ctx.modelInfo.slug,
+      providerName,
+      skillInvocationRequestModel(session, ctx) ?? session.config?.model ?? ctx.modelInfo.slug,
     ) && productiveRecoveryOutput) {
     state.reasoningOnlyRecoveryCount = 0;
   }

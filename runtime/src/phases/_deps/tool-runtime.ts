@@ -33,6 +33,7 @@ import { sessionDispatchAuthority } from "../../tools/session-dispatch-authority
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-unused-vars */
 
 import { isWorkflowApprovalSession } from "../../permissions/approval-failure.js";
+import { observeBoundTargets, withBoundTargets } from "../../tools/bound-targets.js";
 import {
   approvalRootForDispatch,
   filesystemRootsForDispatch,
@@ -435,7 +436,13 @@ function approvalRejectedResult(err: ApprovalRejectedError, session?: object): T
           : {}),
       },
       ...(approvalDenialEndsTurn(err)
-        ? { approvalDenied: true, approvalDeniedStage: err.stage }
+        ? {
+            approvalDenied: true,
+            approvalDeniedStage: err.stage,
+            ...(err.sandboxRefusal !== undefined
+              ? { approvalDeniedSandboxRefusal: err.sandboxRefusal }
+              : {}),
+          }
         : {}),
     },
     ...(approvalDenialEndsTurn(err) || isWorkflowApprovalSession(session)
@@ -781,6 +788,7 @@ export class StreamingToolExecutor {
       const canUseTool = this.liveOptions?.canUseTool;
       const permissionContext = this.liveOptions?.permissionContext;
       let forcedApprovalReason: string | undefined;
+      let safetyCheckAsk = false;
       let preHookAllowed = false;
       const shouldArbitratePermission =
         hookPermissionResult !== undefined ||
@@ -811,6 +819,7 @@ export class StreamingToolExecutor {
               callId: tool.toolCall.id,
             });
             emitOn(session, "error", {
+              callId: tool.toolCall.id,
               cause: `permission_denied:${tool.toolCall.name}`,
               message,
             });
@@ -821,6 +830,7 @@ export class StreamingToolExecutor {
             forcedApprovalReason =
               permissionDecision.message ??
               `approval required: ${tool.toolCall.name}`;
+            safetyCheckAsk = permissionDecision.decisionReason?.type === "safetyCheck";
           } else if (permissionDecision.kind === "allow") {
             preHookAllowed = true;
             await recordToolRuntimePolicyAudit(this.liveOptions, {
@@ -861,6 +871,9 @@ export class StreamingToolExecutor {
             tool.toolCall.name,
             effectiveArgs,
           );
+          // Also before any prompt: the files this call reads or changes, so
+          // the tool acts only on the ones it was checked against.
+          const boundTargets = observeBoundTargets(toolDef, effectiveArgs);
           const approvalArgs = withPlanApprovalPreview(
             tool.toolCall.name,
             effectiveArgs,
@@ -883,6 +896,7 @@ export class StreamingToolExecutor {
               ...(forcedApprovalReason !== undefined
                 ? { retryReason: forcedApprovalReason }
                 : {}),
+              ...(safetyCheckAsk ? { safetyCheck: true } : {}),
             },
             signal: this.abortSignal,
             approvalPolicy:
@@ -920,6 +934,7 @@ export class StreamingToolExecutor {
               : {}),
             onNoApprovalResolver: (ctx) => {
               emitOn(session, "error", {
+                callId: tool.toolCall.id,
                 cause: "no_approval_resolver",
                 message: `approval required for ${ctx.toolName} but no resolver is wired`,
               });
@@ -939,7 +954,7 @@ export class StreamingToolExecutor {
               // receive this through `injectChildToolArgs` in
               // `agents/run-agent.ts`; the main-session dispatch
               // uses the same trusted conversation authority here.
-              const dispatchArgs = filesystemRootsForDispatch(
+              const dispatchArgs = withBoundTargets(filesystemRootsForDispatch(
                 tool.toolCall.name,
                 effectiveArgs,
                 {
@@ -948,7 +963,7 @@ export class StreamingToolExecutor {
                   sandboxMode: sandbox,
                   session: session as FilesystemRootSessionLike | undefined,
                 },
-              );
+              ), boundTargets);
               const dispatchCall: LLMToolCall = {
                 ...tool.toolCall,
                 // Re-stringify so the registry sees the (possibly)

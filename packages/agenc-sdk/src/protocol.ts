@@ -23,7 +23,7 @@ export type {
 /** JSON-RPC 2.0 envelope version sent on every request. */
 export const AGENC_SDK_JSON_RPC_VERSION = "2.0" as const;
 /** Protocol the SDK advertises on `initialize`. Handshake rules are in docs/sdk.md. */
-export const AGENC_SDK_DAEMON_PROTOCOL_VERSION = "1.31.0" as const;
+export const AGENC_SDK_DAEMON_PROTOCOL_VERSION = "1.37.0" as const;
 
 /** Preserve named wire fields while allowing helpers to supply cwd. */
 export type AgencDefaultCwdParams<Params extends { readonly cwd: string }> =
@@ -52,17 +52,6 @@ export type RequestId = Wire.RequestId;
  * guard.
  */
 export const AGENC_SDK_DAEMON_METHODS = [
-  "remote.capabilities",
-  "remote.status",
-  "remote.start",
-  "remote.stop",
-  "remote.pair.begin",
-  "remote.pair.refresh",
-  "remote.pair.cancel",
-  "remote.devices",
-  "remote.pending",
-  "remote.approve",
-  "remote.revoke",
   "telegram.capabilities",
   "telegram.status",
   "telegram.configure",
@@ -141,6 +130,7 @@ export const AGENC_SDK_DAEMON_METHODS = [
   "tool.deny",
   "tool.cancel",
   "elicitation.respond",
+  "elicitation.pending",
   "permission.list",
   "project.trustStatus",
   "project.trust",
@@ -154,9 +144,7 @@ export const AGENC_SDK_DAEMON_METHODS = [
   "health.stats",
   "daemon.reload",
   "daemon.shutdown",
-  "auth.login",
-  "auth.whoami",
-  "auth.logout",
+  "daemon.shutdownIfIdle",
 ] as const;
 
 export type AgencDaemonMethod = (typeof AGENC_SDK_DAEMON_METHODS)[number];
@@ -205,6 +193,7 @@ export type InitializeParams = Wire.InitializeParams;
 export type RequestCancelParams = Wire.RequestCancelParams;
 
 export type DaemonShutdownParams = Wire.DaemonShutdownParams;
+export type DaemonShutdownIfIdleParams = Wire.DaemonShutdownIfIdleParams;
 
 export type PermissionMode =
   "default" | "plan" | "acceptEdits" | "bypassPermissions";
@@ -619,12 +608,7 @@ export type HealthStatsResult = Wire.HealthStatsResult;
 export type DaemonReloadResult = Wire.DaemonReloadResult;
 
 export type DaemonShutdownResult = Wire.DaemonShutdownResult;
-
-export type AuthWhoamiResult = Wire.AuthWhoamiResult;
-
-export type AuthLoginResult = Wire.AuthLoginResult;
-
-export type AuthLogoutResult = Wire.AuthLogoutResult;
+export type DaemonShutdownIfIdleResult = Wire.DaemonShutdownIfIdleResult;
 
 export type AgencResultByMethod = Wire.AgenCDaemonResultByMethod;
 

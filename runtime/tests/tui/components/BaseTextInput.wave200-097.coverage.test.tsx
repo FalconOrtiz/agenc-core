@@ -28,15 +28,21 @@ vi.mock("../../utils/config.js", () => ({
 vi.mock("../../utils/terminalBackground.js", () => ({
   getTerminalBackground: () => "dark",
   resolveThemeSetting: () => "dark",
+  autoThemeForBackground: () => "dark",
 }));
 
 vi.mock("../hooks/usePasteHandler.js", () => ({
   usePasteHandler: ({
     onInput,
+    onIsPastingChange,
   }: {
     onInput: (input: string, key: { return?: boolean }) => void;
+    onIsPastingChange?: (value: boolean) => void;
   }) => {
     pasteHarness.onInput = onInput;
+    React.useEffect(() => {
+      onIsPastingChange?.(pasteHarness.isPasting);
+    }, [onIsPastingChange, pasteHarness.isPasting]);
     return {
       isPasting: pasteHarness.isPasting,
       wrappedOnInput: vi.fn(),

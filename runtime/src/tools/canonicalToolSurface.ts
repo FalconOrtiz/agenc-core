@@ -20,6 +20,7 @@ import { getCwd } from "../utils/cwd.js";
 import { isRecord } from "../utils/record.js";
 import { createBashTool } from "./system/bash.js";
 import { createFileEditTool } from "./system/file-edit.js";
+import { fileEditTargetPath } from "./system/file-edit-target.js";
 import { createFileReadTool } from "./system/file-read.js";
 import {
   attachFileWriteTouchedPathCallback,
@@ -362,7 +363,17 @@ function buildBashProgressForwarder(
   };
 }
 
-function createCanonicalTool(options: CanonicalToolOptions): Tool {
+type CanonicalTool = Omit<Tool, "call"> & {
+  call(
+    input: Parameters<Tool["call"]>[0],
+    context: ToolUseContext,
+    canUseTool?: Parameters<Tool["call"]>[2],
+    parentMessage?: Parameters<Tool["call"]>[3],
+    onProgress?: Parameters<Tool["call"]>[4],
+  ): ReturnType<Tool["call"]>;
+};
+
+function createCanonicalTool(options: CanonicalToolOptions): CanonicalTool {
   // Phase 6 #41: every method below previously called
   // `options.createRuntimeTool(root)` on each invocation. For
   // hot-path methods (`prompt`, `isConcurrencySafe`, `isReadOnly`,
@@ -439,6 +450,11 @@ function createCanonicalTool(options: CanonicalToolOptions): Tool {
         runtimeTool.isReadOnly === true ||
         runtimeTool.isConcurrencySafe?.(mapCanonicalInput(options, input, root)) === true
       );
+    },
+    async validateInput(input) {
+      const root = workspaceRoot();
+      const failure = getRuntimeTool(root).preflight?.(mapCanonicalInput(options, input, root));
+      return failure ? { result: false, message: failure.message, errorCode: 1 } : { result: true };
     },
     async checkPermissions(input, context) {
       const root = workspaceRoot();
@@ -656,16 +672,16 @@ export const CanonicalFileEditTool = createCanonicalTool({
   createInputSchema: createFileEditInputSchema,
   createRuntimeTool: (root) => createFileEditTool({ allowedPaths: [root] }),
   recoveryCategory: "side-effecting",
-  getPath: (input) =>
-    typeof input.file_path === "string" ? input.file_path : undefined,
+  getPath: (input) => fileEditTargetPath(input),
   userFacingName: () => "Edit",
-  summary: (input) =>
-    typeof input.file_path === "string" ? input.file_path : "Edit file",
-  classifierInput: (input) => ({
-    file_path: input.file_path,
-    old_string: input.old_string,
-    new_string: input.new_string,
-  }),
+  summary: (input) => fileEditTargetPath(input) ?? "Edit file",
+  classifierInput: (input) => Array.isArray(input.edits)
+    ? { file_path: fileEditTargetPath(input), edits: input.edits }
+    : {
+      file_path: input.file_path,
+      old_string: input.old_string,
+      new_string: input.new_string,
+    },
 });
 
 export const CanonicalFileWriteTool = createCanonicalTool({

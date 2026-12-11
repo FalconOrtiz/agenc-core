@@ -7,6 +7,7 @@ export function canonicalCompactionProjectionMessages(
 ): readonly unknown[] {
   return messages.map((message) => ({
     role: message.role,
+    ...(message.providerContextHistory !== undefined ? { provider_context_history: message.providerContextHistory } : {}),
     content: fromRuntimeMessageContent(message.content),
     ...(message.toolCallId !== undefined
       ? { tool_call_id: message.toolCallId }
@@ -24,6 +25,7 @@ export function canonicalCompactionProjectionMessages(
     ...(message.toolResultIntegrity !== undefined
       ? { tool_result_integrity: message.toolResultIntegrity }
       : {}),
+    ...(message.toolResultIsError === true ? { tool_result_is_error: true } : {}),
     ...(message.agentInvocation !== undefined
       ? { agent_invocation: message.agentInvocation }
       : {}),

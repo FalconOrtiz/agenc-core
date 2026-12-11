@@ -37,7 +37,11 @@ import {
   allowNetworkForProxy,
   createLinuxSandboxCommandArgsForPermissionProfile,
 } from "./landlock.js";
-import { createSeatbeltCommandArgs } from "./seatbelt.js";
+import {
+  chromiumBundleIdentifier,
+  createSeatbeltCommandArgs,
+  darwinUserTempDir,
+} from "./seatbelt.js";
 import { isWsl1 } from "./bwrap.js";
 import {
   NETWORK_DISABLED,
@@ -120,6 +124,14 @@ export class SandboxManager {
             network: request.network,
             extraAllowUnixSockets: [],
             ...(request.allowGpu === true ? { allowGpu: true } : {}),
+            ...(request.chromiumBrowser === true
+              ? {
+                  chromiumBrowser: {
+                    bundleIdentifier: chromiumBundleIdentifier(request.command.program),
+                    userTempDir: darwinUserTempDir(platform),
+                  },
+                }
+              : {}),
           }),
         ];
         break;
@@ -210,6 +222,7 @@ export class SandboxManager {
             request.sessionTempRoot,
             inheritedReadOnlyCwd,
             boundReadOnlyCwd,
+            request.network?.allowLocalBinding === true && !inheritedReadOnlyCwd,
           ),
         ];
         // A normal argv0 avoids commandExec's PTY argv0 compatibility wrapper,
@@ -259,7 +272,37 @@ export function compatibilitySandboxPolicyForPermissionProfile(
       networkPolicy,
       cwd,
       sessionTempRoot,
+      true,
     );
+}
+
+/**
+ * The kind of the policy compatibilitySandboxPolicyForPermissionProfile
+ * returns, from the same inputs, without scanning the writable roots for
+ * nested repositories: the kind never depends on a carve-out. Every other part
+ * of the computation runs as there, so an error it raises is raised here too.
+ * Only the kind leaves this function, so no caller can read a policy that is
+ * missing the nested repositories' surfaces.
+ */
+export function compatibilitySandboxPolicyKindForPermissionProfile(
+  permissions: PermissionProfile,
+  fileSystemPolicy: FileSystemSandboxPolicy,
+  networkPolicy: NetworkSandboxPolicy,
+  cwd: string,
+  sessionTempRoot: string,
+): CompatibilitySandboxPolicy["kind"] {
+  return (permissionProfileToCompatibilitySandboxPolicy(
+    permissions,
+    cwd,
+    sessionTempRoot,
+  ) ??
+    compatibilityWorkspaceWritePolicy(
+      fileSystemPolicy,
+      networkPolicy,
+      cwd,
+      sessionTempRoot,
+      false,
+    )).kind;
 }
 
 function permissionProfileToCompatibilitySandboxPolicy(
@@ -384,11 +427,13 @@ function compatibilityWorkspaceWritePolicy(
   networkPolicy: NetworkSandboxPolicy,
   cwd: string,
   sessionTempRoot: string,
+  nestedRepositoryScan: boolean,
 ): CompatibilitySandboxPolicy {
   const writableRoots = getWritableRootsWithCwd(
     fileSystemPolicy,
     cwd,
     sessionTempRoot,
+    { nestedRepositoryScan },
   );
   const tmpdir = sessionTempRoot;
   const tmpdirWritable =

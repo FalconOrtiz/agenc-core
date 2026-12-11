@@ -1,3 +1,4 @@
+import { LEAN_REQUEST_DEFAULTS } from "../session/light-request/settings.js";
 import type {
   AgenCConfig,
   ToolsConfig,
@@ -202,6 +203,21 @@ export function validateToolsConfig(
   const record = requirePlainObject(value, field);
   for (const [key, item] of Object.entries(record)) {
     const path = `${field}.${key}`;
+    if (key === "web_search_provider") {
+      optionalEnum(item, path, [
+        "auto", "firecrawl", "tavily", "exa", "you", "jina", "bing",
+        "mojeek", "linkup", "custom", "ddg", "native", "deepseek",
+      ]);
+      continue;
+    }
+    if (key === "web_fetch_provider") {
+      optionalEnum(item, path, ["auto", "local", "deepseek"]);
+      continue;
+    }
+    if (key === "file_read_provider") {
+      optionalEnum(item, path, ["local", "deepseek"]);
+      continue;
+    }
     if (key === "web_search_endpoint") {
       optionalString(item, path);
       continue;
@@ -282,8 +298,9 @@ function validateCompletionGate(value: unknown): void {
   if (value === undefined) return;
   const field = "completion_gate";
   const record = requirePlainObject(value, field);
-  rejectUnknownFields(record, new Set(["mode", "max_rounds"]), field);
+  rejectUnknownFields(record, new Set(["mode", "max_rounds", "exact_output"]), field);
   optionalEnum(record.mode, `${field}.mode`, ["auto", "always", "never"]);
+  optionalEnum(record.exact_output, `${field}.exact_output`, ["verify", "skip"]);
   optionalPositiveInteger(record.max_rounds, `${field}.max_rounds`);
   if (typeof record.max_rounds === "number" && record.max_rounds > 10) {
     throw new InvalidStrictConfigError(`${field}.max_rounds`, "exceeds the maximum of 10 rounds");
@@ -607,7 +624,6 @@ const ROOT_FIELD_VALIDATORS = {
   personality: enumValidator("personality", ["none", "friendly", "pragmatic"]),
   agent_max_threads: fieldValidator("agent_max_threads", optionalPositiveInteger),
   agent_max_depth: fieldValidator("agent_max_depth", optionalNonNegativeInteger),
-  auth: delegatedObjectValidator("auth"),
   profiles: delegatedObjectValidator("profiles"),
   providers: delegatedObjectValidator("providers"),
   project_root_markers: fieldValidator("project_root_markers", optionalStringArray),
@@ -687,7 +703,25 @@ const ROOT_FIELD_VALIDATORS = {
   completion_gate: validateCompletionGate,
   goal: validateGoal,
   compaction: validateCompaction,
+  stream_degenerate_guard: fieldValidator("stream_degenerate_guard", optionalBoolean),
+  light_mode: fieldValidator("light_mode", optionalBoolean),
+  light_request: enumValidator("light_request", ["full", "lean"]),
+  light_request_options: (value) => {
+    if (value === undefined) return;
+    const record = requirePlainObject(value, "light_request_options");
+    rejectUnknownFields(record, new Set(Object.keys(LEAN_REQUEST_DEFAULTS)), "light_request_options");
+    for (const [key, item] of Object.entries(record)) {
+      if (key === "system_text") optionalEnum(item, "light_request_options.system_text", ["short", "minimal"]);
+      else if (key === "edit_mode") optionalEnum(item, "light_request_options.edit_mode", ["tools", "shell", "check"]);
+      else optionalBoolean(item, `light_request_options.${key}`);
+    }
+  },
+  defer_rare_tools: fieldValidator("defer_rare_tools", optionalBoolean),
+  web_search: enumValidator("web_search", ["auto", "on"]),
+  lean_system_prompt: fieldValidator("lean_system_prompt", optionalBoolean),
+  exec_hard_timeout: fieldValidator("exec_hard_timeout", optionalBoolean),
   stream_watchdog_timeout_ms: fieldValidator("stream_watchdog_timeout_ms", optionalNonNegativeInteger),
+  stream_quiet_warning_ms: fieldValidator("stream_quiet_warning_ms", optionalNonNegativeInteger),
   provider_outage_wait_ms: fieldValidator("provider_outage_wait_ms", optionalNonNegativeInteger),
   provider_outage_retry_ms: fieldValidator("provider_outage_retry_ms", optionalPositiveInteger),
   max_output_tokens: fieldValidator("max_output_tokens", optionalPositiveInteger),

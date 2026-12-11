@@ -1,3 +1,8 @@
+import { resolveProviderModelCapabilities } from "../../llm/capabilities.js";
+import { resolveRegisteredModelCatalogEntry } from "../../llm/registry/model-catalog.js";
+import { chatCompletionsCapabilityHintsForProvider } from "../../llm/wire/capability-gating.js";
+import type { ModelInfo } from "../../session/turn-context.js";
+import { supportsThinkingOffRecovery } from "../../session/reasoning-recovery-capability.js";
 import {
   assertTokenAccountingWithinContext,
   conservativeBytesPerToken,
@@ -181,6 +186,8 @@ export interface BuildCompactionPlanOptions {
   readonly providerName: string;
   readonly model: string;
   readonly messageSourceRefs: readonly RolloutSpanRefV1[];
+  /** Model-free plans do not reserve provider reasoning. */
+  readonly includeReasoningAllowance?: boolean;
 }
 
 /**
@@ -496,6 +503,7 @@ function evaluateChunkCandidate(params: {
     params.options.model,
     params.contextWindow,
     params.outputReserve,
+    params.options.includeReasoningAllowance,
   );
   return { end: params.end, units, sourceRef, messages, accounting };
 }
@@ -536,6 +544,7 @@ function buildCallDag(
       providerName: options.providerName,
       model: options.model,
       contextWindowTokens: options.contextWindow,
+      includeReasoningAllowance: options.includeReasoningAllowance,
       outputReserveTokens: options.outputReserve,
     }, planningWork);
     calls.push({
@@ -573,13 +582,14 @@ function buildCallDag(
         providerName: options.providerName,
         model: options.model,
         contextWindowTokens: options.contextWindow,
+        includeReasoningAllowance: options.includeReasoningAllowance,
         outputReserveTokens: options.outputReserve,
       }, planningWork);
       const upperBound = safeSum(
         wrapper.inputTokens,
         group.length * options.outputReserve,
       );
-      if (safeSum(upperBound, options.outputReserve) > options.contextWindow) {
+      if (safeSum(upperBound, wrapper.reservedOutputTokens) > options.contextWindow) {
         throw new CompactionCannotReduceError(
           "context_limit",
           `planned ${stage} call ${callIndex} cannot fit its frozen worst-case child outputs`,
@@ -623,13 +633,14 @@ function selectReductionFanIn(
       providerName: options.providerName,
       model: options.model,
       contextWindowTokens: options.contextWindow,
+      includeReasoningAllowance: options.includeReasoningAllowance,
       outputReserveTokens: options.outputReserve,
     }, planningWork);
     const childOutputs = candidate * options.outputReserve;
     if (
       safeSum(
         safeSum(wrapper.inputTokens, childOutputs),
-        options.outputReserve,
+        wrapper.reservedOutputTokens,
       ) <= options.contextWindow
     ) {
       return candidate;
@@ -663,12 +674,12 @@ export function structuredReductionMessages(params: {
         kind: "untrusted_compaction_summaries",
         stage: params.stage,
         coverage_priority: params.requestedFocus ?? "",
-        allowed_source_ref_ids: params.children.map((child) => child.ref_id),
+        allowed_source_ref_ids: params.children.map((_, index) => compactionSourceRefAlias(index)),
         // The reducer cites a child by its ref. The child's digest, pinned
         // tool pairs and record sources are runtime provenance, so a
         // preflight child with an empty body measures what is sent.
-        summaries: params.children.map((child) => ({
-          ref_id: child.ref_id,
+        summaries: params.children.map((child, index) => ({
+          ref_id: compactionSourceRefAlias(index),
           narrative: child.body.narrative,
           facts: child.body.facts.map(childRecord),
           open_actions: child.body.open_actions.map(childRecord),
@@ -684,6 +695,29 @@ function childRecord(
   return { id: record.id, text: record.text };
 }
 
+/** Keep the answer reserve separate from reasoning on routes without an off switch. */
+export function compactionProviderOutputReserve(
+  answerTokens: number,
+  provider: string,
+  model: string,
+  contextWindow: number,
+  modelInfo?: Pick<ModelInfo, "maxOutputTokensUpperLimit" | "maxOutputTokens" | "supportsReasoning">,
+): number {
+  const entry = resolveRegisteredModelCatalogEntry({ provider, model });
+  const routeCeiling = chatCompletionsCapabilityHintsForProvider(provider, model).outputTokensCeiling;
+  const ceilings = [modelInfo?.maxOutputTokensUpperLimit ?? modelInfo?.maxOutputTokens,
+    entry?.maxOutputTokensUpperLimit ?? entry?.maxOutputTokens, routeCeiling]
+    .filter((value): value is number => value !== undefined && Number.isFinite(value) && value > 0);
+  // An unknown route has no proven room above the caller's answer reserve.
+  const ceiling = ceilings.length > 0 ? Math.min(...ceilings) : answerTokens;
+  const reasons = modelInfo?.supportsReasoning === true || entry?.supportsThinking === true ||
+    (entry?.supportedReasoningLevels.length ?? 0) > 0 ||
+    resolveProviderModelCapabilities({ provider, model }).supportsExtendedThinking;
+  const allowance = reasons && !supportsThinkingOffRecovery(provider, model)
+    ? Math.min(answerTokens, Math.floor(contextWindow / 8)) : 0;
+  return Math.min(answerTokens + allowance, ceiling);
+}
+
 export function accountCompactionCall(params: {
   readonly messages: readonly LLMMessage[];
   readonly systemPrompt: string;
@@ -691,6 +725,7 @@ export function accountCompactionCall(params: {
   readonly model: string;
   readonly contextWindowTokens: number;
   readonly outputReserveTokens: number;
+  readonly includeReasoningAllowance?: boolean;
 }): TokenAccountingResult {
   return accountCall(
     params.messages,
@@ -704,6 +739,7 @@ export function accountCompactionCall(params: {
     params.model,
     params.contextWindowTokens,
     params.outputReserveTokens,
+    params.includeReasoningAllowance,
   );
 }
 
@@ -1042,7 +1078,7 @@ function structuredTranscriptMessages(
         version: COMPACTION_STRUCTURED_TRANSCRIPT_VERSION,
         kind: COMPACTION_STRUCTURED_TRANSCRIPT_KIND,
         coverage_priority: requestedFocus ?? "",
-        allowed_source_ref_ids: allowedSourceRefIds,
+        allowed_source_ref_ids: allowedSourceRefIds.map((_, index) => compactionSourceRefAlias(index)),
         // Tool call/result pairs are not part of the payload: the runtime
         // pins them into the summary itself, so the model has nothing to
         // echo and the output no longer grows with the number of tool calls.
@@ -1053,6 +1089,11 @@ function structuredTranscriptMessages(
       }),
     },
   ];
+}
+
+/** Call-local labels avoid asking the model to transcribe opaque run IDs. */
+export function compactionSourceRefAlias(index: number): string {
+  return `s${index + 1}`;
 }
 
 function chunkSourceRef(
@@ -1112,6 +1153,7 @@ function accountCall(
   model: string,
   contextWindow: number,
   outputReserve: number,
+  includeReasoningAllowance = true,
 ): TokenAccountingResult {
   const accounting = accountCallWithoutContextAssertion(
     messages,
@@ -1120,6 +1162,7 @@ function accountCall(
     model,
     contextWindow,
     outputReserve,
+    includeReasoningAllowance,
   );
   assertTokenAccountingWithinContext(accounting, contextWindow);
   return accounting;
@@ -1132,7 +1175,12 @@ function accountCallWithoutContextAssertion(
   model: string,
   contextWindow: number,
   outputReserve: number,
+  includeReasoningAllowance = true,
 ): TokenAccountingResult {
+  if (includeReasoningAllowance) {
+    outputReserve = compactionProviderOutputReserve(outputReserve, providerName, model, contextWindow);
+  }
+  options = { ...options, maxOutputTokens: outputReserve };
   if (contextWindow - outputReserve < COMPACTION_MINIMUM_INPUT_TOKEN_BUDGET) {
     throw new CompactionCannotReduceError(
       "context_limit",
@@ -1231,6 +1279,7 @@ function messageForDigest(message: RuntimeMessage): unknown {
       : undefined;
   return {
     role: roleOf(message),
+    ...(message.providerContextHistory !== undefined ? { provider_context_history: message.providerContextHistory } : {}),
     content: fromRuntimeMessageContent(
       message.content ?? message.message?.content ?? messageText(message),
     ),
@@ -1248,6 +1297,7 @@ function messageForDigest(message: RuntimeMessage): unknown {
     ...(message.runtimeOnly?.toolResultIntegrity !== undefined
       ? { tool_result_integrity: message.runtimeOnly.toolResultIntegrity }
       : {}),
+    ...(message.runtimeOnly?.toolResultIsError === true ? { tool_result_is_error: true } : {}),
     ...(message.runtimeOnly?.agentInvocation !== undefined
       ? { agent_invocation: message.runtimeOnly.agentInvocation }
       : {}),

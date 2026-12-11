@@ -34,6 +34,7 @@
 import { basename } from "node:path";
 
 import type { Session } from "../session/session.js";
+import { isSelectableHistoryUserMessage, splitActiveHistory } from "../session/session.js";
 import type { TurnContext } from "../session/turn-context.js";
 import type {
   AssistantMessage,
@@ -139,6 +140,14 @@ function emitSavedMemoryNotice(
 
 interface CommitOptions {
   readonly querySource?: string;
+  /**
+   * The turn ends with a bounded stop that no further work can lift (shell
+   * tools are refused while unified exec is paused). Stop hooks still run,
+   * but a block neither injects its request nor re-enters the turn. It is
+   * read once the hooks have answered, so a stop that lands while a hook
+   * runs still holds and that hook's request never reaches the history.
+   */
+  readonly boundedStop?: () => boolean;
 }
 
 function querySourceForCommit(
@@ -463,6 +472,10 @@ export async function commit(
         type: "context_compacted",
         payload: {
           summary: `auto-compact boundary (turnId=${tracking.turnId})`,
+          activeUserMessageIds: splitActiveHistory(state.messages).activeHistory.flatMap((message) =>
+            isSelectableHistoryUserMessage(message) &&
+            typeof message.runtimeOnly?.responseItemId === "string"
+              ? [message.runtimeOnly.responseItemId] : []),
         },
       },
     });
@@ -497,7 +510,13 @@ export async function commit(
       querySourceForCommit(session, options),
     );
     const result = await evaluateStopHooks(state, ctx, session, signal);
-    if (result.blocking) {
+    // Read the bounded stop only now, with no await between this check and
+    // the request going into the history below.
+    if (result.blocking && options.boundedStop?.() === true) {
+      // The work the hook asks for cannot run while the stop holds; ending
+      // the turn with its reason takes precedence over the hook's request.
+      state.stopHookActive = false;
+    } else if (result.blocking) {
       if (state.stopHookBlockingCount >= MAX_STOP_HOOK_BLOCKS) {
         // I-17: stop-hook recursion cap tripped. Surface as an error
         // event + force-terminate with the blocking reason.
@@ -507,7 +526,7 @@ export async function commit(
             type: "error",
             payload: {
               cause: "stop_hook_loop",
-              message: `stop hooks blocked ${state.stopHookBlockingCount} times in a row — forcing terminal (${result.reason ?? "no_reason"})`,
+              message: `stop hooks blocked ${state.stopHookBlockingCount} times in a row: forcing terminal (${result.reason ?? "no_reason"})`,
             },
           },
         });

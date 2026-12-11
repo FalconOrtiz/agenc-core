@@ -12,10 +12,6 @@ const MINIMAL_REGISTRY_NAMES = [
   "hello",
   "status",
   "goal",
-  "login",
-  "logout",
-  "whoami",
-  "subscription",
   "usage",
   "grok-login",
   "grok-logout",
@@ -23,6 +19,7 @@ const MINIMAL_REGISTRY_NAMES = [
   "openai-logout",
   "cost",
   "model",
+  "update",
   "budget",
   "provider",
   "effort",
@@ -35,11 +32,11 @@ const MINIMAL_REGISTRY_NAMES = [
   "tasks",
   "todos",
   "config",
+  "theme",
   "keybindings",
   "hooks",
   "skills",
   "mcp",
-  "remote",
   "plugins",
   "memory",
   "resume",
@@ -67,10 +64,6 @@ const DAEMON_TUI_REGISTRY_NAMES = [
   "hello",
   "status",
   "goal",
-  "login",
-  "logout",
-  "whoami",
-  "subscription",
   "usage",
   "grok-login",
   "grok-logout",
@@ -78,6 +71,7 @@ const DAEMON_TUI_REGISTRY_NAMES = [
   "openai-logout",
   "cost",
   "model",
+  "update",
   "budget",
   "provider",
   "effort",
@@ -90,11 +84,11 @@ const DAEMON_TUI_REGISTRY_NAMES = [
   "tasks",
   "todos",
   "config",
+  "theme",
   "keybindings",
   "hooks",
   "skills",
   "mcp",
-  "remote",
   "plugins",
   "memory",
   "resume",
@@ -144,7 +138,6 @@ const REMOVED_TUI_COMMANDS = [
   "review",
   "sandbox",
   "terminal-setup",
-  "theme",
   "vim",
   "wiki",
 ] as const;
@@ -255,9 +248,9 @@ describe("CommandRegistry", () => {
     const registry = buildDefaultRegistry();
 
     expect(registry.has("provider")).toBe(true);
-    expect(registry.has("login")).toBe(true);
-    expect(registry.has("logout")).toBe(true);
-    expect(registry.find("account")?.name).toBe("whoami");
+    for (const name of ["login", "logout", "whoami", "account", "subscription", "remote"]) {
+      expect(registry.has(name), name).toBe(false);
+    }
     expect(registry.find("provider")?.name).toBe("provider");
     expect(registry.has("quit")).toBe(true);
     expect(registry.has("reset")).toBe(true);

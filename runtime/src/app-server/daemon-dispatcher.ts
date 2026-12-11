@@ -1,3 +1,4 @@
+import { PermissionModeTransitionPrecommitError } from "../permissions/permission-mode.js";
 import { PrintInvocation, validatePrintInvokeParams } from "./print-invocation.js";
 import { promoteOneShotRun } from "../durability/one-shot-durability.js";
 import { ROUTINE_SESSION_PREPARE_CAPABILITY, type RoutineSessionPreparation } from "../routines/session-preparation.js";
@@ -11,15 +12,15 @@ import { ROUTINE_SESSION_PREPARE_CAPABILITY, type RoutineSessionPreparation } fr
  */
 
 import { createHash, randomUUID } from "node:crypto";
+import { redactSecrets } from "../secrets/sanitizer.js";
 import type { PluginSettingsService } from "../plugins/settings-service.js";
 import type { PluginSettingsResult } from "./protocol/index.js";
 import { sessionMcpAttachmentIssue } from "../mcp-client/local-control.js";
 import { isAbsolute } from "node:path";
 import type { WhisperService } from "../audio/whisper.js";
 import { WhisperError } from "../audio/whisper-error.js";
-import { RemoteError, REMOTE_METHODS, type RemoteMethod } from "../remote/types.js";
+import { RemoteError } from "../remote/types.js";
 import type { RemoteAccessBoundary } from "../remote/access.js";
-import type { RemoteService } from "../remote/service.js";
 import type { OwnerTelegramService } from "../gateway/owner-telegram.js";
 import { OWNER_TELEGRAM_METHODS, type OwnerTelegramMethod } from "../gateway/owner-telegram-types.js";
 import { RoutineError, type RoutineService } from "../routines/service.js";
@@ -37,6 +38,7 @@ import type { RoutinePermissionAuthority } from "../routines/types.js";
 import type { RoutineUpdatedEvent } from "../routines/types.js";
 import { isSafeSessionIdSegment } from "../session/session-store.js";
 import { DaemonOperationTimeoutError } from "./operation-deadline.js";
+import { STARTUP_RESTORE_PROGRESS_METHOD } from "./startup-restore-progress.js";
 import {
   StartupSessionRestoreAbandonedError,
   type AgenCDaemonStartupRestoreGate,
@@ -72,10 +74,6 @@ import {
 } from "./command-exec.js";
 import type { AgenCHealthStateCounter } from "./health.js";
 import { createLazyDaemonHealth, type AgenCDaemonHealthHandlers } from "./lazy-health.js";
-import {
-  createAgenCDaemonAuthHandlers,
-  type AgenCDaemonAuthHandlers,
-} from "./auth.js";
 import type { AgenCRealtimeRpcHandlers } from "./realtime.js";
 import { createLazyRealtimeRpcService } from "./lazy-realtime.js";
 import {
@@ -89,14 +87,23 @@ import {
   AgenCCsvJobReviewError,
   type AgenCCsvJobReviewService,
 } from "./csv-job-review.js";
-import type { AuthBackend, AuthDaemonSocketIdentity } from "../auth/backend.js";
+import type { AuthDaemonSocketIdentity } from "./transport/auth.js";
 import {
   AgentRuntimeOptionsError,
   validateAgentRuntimeOptions,
 } from "../session/runtime-options.js";
 import { normalizeDaemonClientEnvOverrides } from "./client-env-snapshot.js";
 import { MAX_SESSION_PERMISSION_RULE_UTF8_BYTES } from "../permissions/session-rule-buckets.js";
+import { RUN_RUNTIME_REASONING_EFFORTS } from "../contracts/run-contracts.js";
+import { SKILL_INVOCATION_SOURCES } from "../session/skill-invocation.js";
 import { PermissionRuleMutationPrecommitError } from "../permissions/permission-updates.js";
+import {
+  TOOL_POLICY_METADATA_KEY,
+  TOOL_POLICY_MODE_CEILING_METADATA_KEY,
+  normalizeSessionToolPolicy,
+  sessionToolPolicyIssue,
+  type SessionToolPolicy,
+} from "../permissions/session-tool-policy.js";
 import {
   validateAndDedupeAdditionalWorkingDirectoryInputs,
 } from "../contracts/additional-working-directories.js";
@@ -119,6 +126,7 @@ import {
   AGENC_PORTAL_MOBILE_STATUS_PUSH_CAPABILITY,
   AGENC_CROSS_PROVIDER_CONSENT_CAPABILITY,
   AGENC_PENDING_APPROVALS_LIST_CAPABILITY,
+  AGENC_MESSAGE_STREAM_SKILL_INVOCATION_CAPABILITY,
   MAX_SESSION_SHELL_COMMAND_UTF8_BYTES,
   MAX_SESSION_SHELL_IDENTIFIER_UTF8_BYTES,
   MAX_SESSION_SHELL_RESULT_TEXT_UTF8_BYTES,
@@ -158,6 +166,8 @@ import {
   type DaemonReloadResult,
   type DaemonInstanceIdentity,
   type DaemonShutdownParams,
+  type DaemonShutdownIfIdleParams,
+  type ElicitationPendingParams,
   type ElicitationRespondParams,
   type FuzzyFileSearchParams,
   type InitializeParams,
@@ -200,6 +210,7 @@ import {
   type SessionShellExecuteResult,
   type SessionStatusLineExecuteParams,
   type SessionStatusLineExecuteResult,
+  type SessionSetProviderKeyParams,
   type SessionSetModelParams,
   type SessionSetPermissionModeParams,
   type SessionPermissionRuleMutationParams,
@@ -301,6 +312,9 @@ const MINIMUM_PROTOCOL_MINOR_BY_METHOD: Readonly<
   "project.trustStatus": 16,
   "project.trust": 16,
   "routine.session.prepare.respond": 17,
+  // Also gates the live elicitation_closed session events that name
+  // requests by occurrence (requiredMethodCapabilityForSessionEvent).
+  "elicitation.pending": 36,
 });
 
 const CSV_JOB_REVIEW_MAX_PAGE_SIZE = 100;
@@ -330,7 +344,6 @@ interface AgenCDaemonServerCapabilityInputs {
   readonly fuzzyFileSearch: AgenCFuzzyFileSearch;
   readonly commandExec: AgenCCommandExec;
   readonly allowUnadmittedCommandExecStart: boolean;
-  readonly authHandlers: AgenCDaemonAuthHandlers | undefined;
   readonly daemonControl: AgenCDaemonDispatcherOptions["daemonControl"];
   readonly daemonIdentity: AgenCDaemonDispatcherOptions["daemonIdentity"];
   readonly health: AgenCDaemonHealthHandlers;
@@ -339,7 +352,6 @@ interface AgenCDaemonServerCapabilityInputs {
   readonly workflow: AgenCDaemonDispatcherOptions["workflow"];
   readonly routines: RoutineService | undefined;
   readonly routinePreparation?: RoutineSessionPreparation;
-  readonly remote: Pick<RemoteService, "handle" | "stop"> | undefined;
   readonly ownerTelegram: Pick<OwnerTelegramService, "handle"> | undefined;
   readonly csvJobReview: AgenCCsvJobReviewService | undefined;
   readonly projectTrust: AgenCDaemonProjectTrustService | undefined;
@@ -352,7 +364,6 @@ function buildServerCapabilities(
   const agentManager = inputs.agentManager;
   const sessionManager = inputs.sessionManager;
   const methodCapabilities = {
-    ...Object.fromEntries(REMOTE_METHODS.map((method) => [method, inputs.remote !== undefined && inputs.initializeAuthenticator !== undefined])) as Record<RemoteMethod, boolean>,
     ...Object.fromEntries(OWNER_TELEGRAM_METHODS.map((method) => [method, inputs.ownerTelegram !== undefined && inputs.initializeAuthenticator !== undefined])) as Record<OwnerTelegramMethod, boolean>,
     initialize: true,
     "request.cancel": true,
@@ -424,8 +435,9 @@ function buildServerCapabilities(
     "tool.deny": hasMethod(agentManager, "denyTool"),
     "tool.cancel": hasMethod(agentManager, "cancelTool"),
     "elicitation.respond": hasMethod(agentManager, "respondToElicitation"),
+    "elicitation.pending": hasMethod(agentManager, "pendingElicitations"),
     "permission.list": hasMethod(agentManager, "listPermissions"),
-    // Same gate as remote.*: trust widens what sessions may do in a project.
+    // Same gate as telegram.*: trust widens what sessions may do in a project.
     "project.trustStatus":
       inputs.projectTrust !== undefined &&
       inputs.initializeAuthenticator !== undefined,
@@ -449,9 +461,11 @@ function buildServerCapabilities(
       hasMethod(inputs.daemonControl, "shutdown") &&
       inputs.initializeAuthenticator !== undefined &&
       inputs.daemonIdentity !== undefined,
-    "auth.login": inputs.authHandlers !== undefined,
-    "auth.whoami": inputs.authHandlers !== undefined,
-    "auth.logout": inputs.authHandlers !== undefined,
+    "daemon.shutdownIfIdle":
+      hasMethod(inputs.daemonControl, "shutdown") &&
+      hasMethod(inputs.daemonControl, "busyReason") &&
+      inputs.initializeAuthenticator !== undefined &&
+      inputs.daemonIdentity !== undefined,
     "session.partialCompactFromMessage": hasMethod(
       agentManager,
       "partialCompactFromMessage",
@@ -475,6 +489,7 @@ function buildServerCapabilities(
       agentManager,
       "executeSessionStatusLine",
     ),
+    "session.setProviderKey": hasMethod(agentManager, "setSessionProviderKey"),
     "session.setModel": hasMethod(agentManager, "setSessionModel"),
     "session.setPermissionMode": hasMethod(
       agentManager,
@@ -503,6 +518,10 @@ function buildServerCapabilities(
       agentManager,
       "disableMcpServerOnSession",
     ),
+    "session.mcp.removeServer": hasMethod(
+      agentManager,
+      "removeMcpServerOnSession",
+    ),
   } satisfies Record<AgenCDaemonKnownMethod, boolean>;
 
   const knownMethods = [
@@ -525,6 +544,7 @@ function buildServerCapabilities(
     ...(hasMethod(inputs.workflow, "startRun") ? { [AGENC_RUN_START_LIGHT_MODE_CAPABILITY]: true } : {}),
     ...(hasMethod(agentManager, "applyConfigToSession") ? { [AGENC_SESSION_APPLY_CONFIG_MODEL_VERBOSITY_CAPABILITY]: true } : {}),
     ...(hasMethod(agentManager, "applyConfigToSession") ? { [AGENC_SESSION_APPLY_CONFIG_REASONING_EFFORT_CLEAR_CAPABILITY]: true } : {}),
+    ...(hasMethod(agentManager, "streamAgentMessage") ? { [AGENC_MESSAGE_STREAM_SKILL_INVOCATION_CAPABILITY]: true } : {}),
   }) as AgenCDaemonServerCapabilities;
 }
 
@@ -557,6 +577,7 @@ export interface AgenCDaemonDispatcherOptions {
     | "reconnectMcpServerOnSession"
     | "enableMcpServerOnSession"
     | "disableMcpServerOnSession"
+    | "removeMcpServerOnSession"
     | "partialCompactFromMessage"
     | "rollbackCompaction"
     | "extendCompactionRollbackRetention"
@@ -564,6 +585,7 @@ export interface AgenCDaemonDispatcherOptions {
     | "previewFileRewind"
     | "rewindFilesToMessage"
     | "executeSessionShell"
+    | "setSessionProviderKey"
     | "setSessionModel"
     | "setSessionPermissionMode"
     | "mutateSessionPermissionRule"
@@ -578,11 +600,16 @@ export interface AgenCDaemonDispatcherOptions {
     readonly listSessionProcesses?: AgenCDaemonAgentManager["listSessionProcesses"];
     readonly stopSessionProcess?: AgenCDaemonAgentManager["stopSessionProcess"];
     readonly listPermissions?: AgenCDaemonAgentManager["listPermissions"];
+    readonly pendingElicitations?: AgenCDaemonAgentManager["pendingElicitations"];
     readonly getSessionHooksStatus?: AgenCDaemonAgentManager["getSessionHooksStatus"];
     readonly executeSessionStatusLine?: AgenCDaemonAgentManager["executeSessionStatusLine"];
     readonly setSessionHooksDisabled?: AgenCDaemonAgentManager["setSessionHooksDisabled"];
     readonly updateSessionGoal?: AgenCDaemonAgentManager["updateSessionGoal"];
     readonly getLiveSessionPermission?: AgenCDaemonAgentManager["getLiveSessionPermission"];
+    readonly getSessionToolPolicy?: AgenCDaemonAgentManager["getSessionToolPolicy"];
+    readonly peekRoutineSessionId?: AgenCDaemonAgentManager["peekRoutineSessionId"];
+    readonly peekOwnerSessionIds?: AgenCDaemonAgentManager["peekOwnerSessionIds"];
+    readonly peekOwnerAgentId?: AgenCDaemonAgentManager["peekOwnerAgentId"];
     readonly isLiveSessionToolCallExecuting?: AgenCDaemonAgentManager["isLiveSessionToolCallExecuting"];
   };
   readonly initializeAuthenticator?: (
@@ -620,7 +647,6 @@ export interface AgenCDaemonDispatcherOptions {
   readonly commandExec?: AgenCCommandExec;
   /** Isolated contract-test seam; production must never provide this token. */
   readonly unadmittedCommandExecStartOverride?: typeof TEST_ONLY_ALLOW_UNADMITTED_COMMAND_EXEC_START;
-  readonly authBackend?: AuthBackend;
   readonly daemonControl?: {
     reloadConfig(): DaemonReloadResult | Promise<DaemonReloadResult>;
     shutdown?(
@@ -628,6 +654,13 @@ export interface AgenCDaemonDispatcherOptions {
     ):
       | { readonly shuttingDown: true; readonly instanceId: string }
       | Promise<{ readonly shuttingDown: true; readonly instanceId: string }>;
+    /**
+     * `daemon.shutdownIfIdle`: why the daemon is busy, or undefined. Runs
+     * while the dispatcher holds every new request.
+     */
+    busyReason?(params: DaemonShutdownIfIdleParams): Promise<string | undefined>;
+    /** A last synchronous look (routine runs) just before the commit. */
+    busyReasonNow?(): string | undefined;
   };
   readonly health?: AgenCDaemonHealthHandlers;
   readonly realtime?: AgenCRealtimeRpcHandlers;
@@ -637,13 +670,12 @@ export interface AgenCDaemonDispatcherOptions {
   readonly workflow?: AgenCDaemonWorkflowStartService;
   readonly routines?: RoutineService;
   readonly routinePreparation?: RoutineSessionPreparation;
-  readonly remote?: Pick<RemoteService, "handle" | "stop">;
   readonly ownerTelegram?: Pick<OwnerTelegramService, "handle">;
   /** Workspace-scoped CSV unknown-outcome review service. */
   readonly csvJobReview?: AgenCCsvJobReviewService;
   /**
    * Project trust resolved the way sessions resolve it. Answered only on
-   * authenticated local connections, like `remote.*`.
+   * authenticated local connections, like `telegram.*`.
    */
   readonly projectTrust?: AgenCDaemonProjectTrustService;
   readonly pluginSettings?: PluginSettingsService;
@@ -689,6 +721,7 @@ export class AgenCDaemonJsonRpcDispatcher {
     | "reconnectMcpServerOnSession"
     | "enableMcpServerOnSession"
     | "disableMcpServerOnSession"
+    | "removeMcpServerOnSession"
     | "partialCompactFromMessage"
     | "rollbackCompaction"
     | "extendCompactionRollbackRetention"
@@ -696,6 +729,7 @@ export class AgenCDaemonJsonRpcDispatcher {
     | "previewFileRewind"
     | "rewindFilesToMessage"
     | "executeSessionShell"
+    | "setSessionProviderKey"
     | "setSessionModel"
     | "setSessionPermissionMode"
     | "mutateSessionPermissionRule"
@@ -710,11 +744,16 @@ export class AgenCDaemonJsonRpcDispatcher {
     readonly listSessionProcesses?: AgenCDaemonAgentManager["listSessionProcesses"];
     readonly stopSessionProcess?: AgenCDaemonAgentManager["stopSessionProcess"];
     readonly listPermissions?: AgenCDaemonAgentManager["listPermissions"];
+    readonly pendingElicitations?: AgenCDaemonAgentManager["pendingElicitations"];
     readonly getSessionHooksStatus?: AgenCDaemonAgentManager["getSessionHooksStatus"];
     readonly executeSessionStatusLine?: AgenCDaemonAgentManager["executeSessionStatusLine"];
     readonly setSessionHooksDisabled?: AgenCDaemonAgentManager["setSessionHooksDisabled"];
     readonly updateSessionGoal?: AgenCDaemonAgentManager["updateSessionGoal"];
     readonly getLiveSessionPermission?: AgenCDaemonAgentManager["getLiveSessionPermission"];
+    readonly getSessionToolPolicy?: AgenCDaemonAgentManager["getSessionToolPolicy"];
+    readonly peekRoutineSessionId?: AgenCDaemonAgentManager["peekRoutineSessionId"];
+    readonly peekOwnerSessionIds?: AgenCDaemonAgentManager["peekOwnerSessionIds"];
+    readonly peekOwnerAgentId?: AgenCDaemonAgentManager["peekOwnerAgentId"];
     readonly isLiveSessionToolCallExecuting?: AgenCDaemonAgentManager["isLiveSessionToolCallExecuting"];
   };
   readonly #initializeAuthenticator:
@@ -757,18 +796,12 @@ export class AgenCDaemonJsonRpcDispatcher {
   readonly #ownsFuzzyFileSearch: boolean;
   readonly #commandExec: AgenCCommandExec;
   readonly #allowUnadmittedCommandExecStart: boolean;
-  readonly #authHandlers: AgenCDaemonAuthHandlers | undefined;
-  readonly #daemonControl:
-    | {
-        reloadConfig(): DaemonReloadResult | Promise<DaemonReloadResult>;
-        shutdown?(instanceId: string):
-          | { readonly shuttingDown: true; readonly instanceId: string }
-          | Promise<{
-              readonly shuttingDown: true;
-              readonly instanceId: string;
-            }>;
-      }
-    | undefined;
+  readonly #daemonControl: AgenCDaemonDispatcherOptions["daemonControl"] | undefined;
+  /** Set while `daemon.shutdownIfIdle` checks; new requests wait on it. */
+  #requestHold: Promise<void> | undefined;
+  /** Set once `daemon.shutdownIfIdle` decided to stop; new requests are refused. */
+  #refusingRequests = false;
+  #requestsInFlight = 0;
   readonly #health: AgenCDaemonHealthHandlers;
   readonly #realtime: AgenCRealtimeRpcHandlers;
   readonly #whisper: WhisperService | undefined;
@@ -778,7 +811,6 @@ export class AgenCDaemonJsonRpcDispatcher {
   readonly #workflow: AgenCDaemonWorkflowStartService | undefined;
   readonly #routines: RoutineService | undefined;
   readonly #routinePreparation: RoutineSessionPreparation | undefined;
-  readonly #remote: Pick<RemoteService, "handle" | "stop"> | undefined;
   readonly #ownerTelegram: Pick<OwnerTelegramService, "handle"> | undefined;
   readonly #routineSubscriptions = new Map<AgenCDaemonJsonRpcConnection, () => void>();
   readonly #csvJobReview: AgenCCsvJobReviewService | undefined;
@@ -793,6 +825,8 @@ export class AgenCDaemonJsonRpcDispatcher {
     agentId?: string;
     stop(): Promise<void>;
   }>>();
+  /** Agents each connection created with a toolPolicy: that connection may change their MCP servers. */
+  readonly #policyAgentsByConnection = new WeakMap<AgenCDaemonJsonRpcConnection, Set<string>>();
   readonly #now: () => string;
 
   constructor(options: AgenCDaemonDispatcherOptions) {
@@ -824,22 +858,16 @@ export class AgenCDaemonJsonRpcDispatcher {
     this.#workflow = options.workflow;
     this.#routines = options.routines;
     this.#routinePreparation = options.routinePreparation;
-    this.#remote = options.remote;
     this.#ownerTelegram = options.ownerTelegram;
     this.#csvJobReview = options.csvJobReview;
     this.#projectTrust = options.projectTrust;
     this.#pluginSettings = options.pluginSettings;
     this.#startupRestores = options.startupRestores;
-    this.#authHandlers =
-      options.authBackend !== undefined
-        ? createAgenCDaemonAuthHandlers(options.authBackend)
-        : undefined;
     this.#daemonControl = options.daemonControl;
     this.#printHome = options.printHome;
     this.#serverCapabilities = buildServerCapabilities({
       printHome: options.printHome,
       agentManager: this.#agentManager,
-      authHandlers: this.#authHandlers,
       allowUnadmittedCommandExecStart: this.#allowUnadmittedCommandExecStart,
       commandExec: this.#commandExec,
       daemonControl: this.#daemonControl,
@@ -854,7 +882,6 @@ export class AgenCDaemonJsonRpcDispatcher {
       workflow: this.#workflow,
       routines: this.#routines,
       routinePreparation: this.#routinePreparation,
-      remote: this.#remote,
       ownerTelegram: this.#ownerTelegram,
       csvJobReview: this.#csvJobReview,
       projectTrust: this.#projectTrust,
@@ -958,6 +985,11 @@ export class AgenCDaemonJsonRpcDispatcher {
     try {
       const params = objectParams(message.params);
       if (method === "initialize") {
+        // Phone remote control is retired. A connector an older Core left
+        // running still asks to bridge a phone in; it never initializes.
+        if (params.remoteControlBridge === true) {
+          return errorResponse(id, -32000, "Phone remote control is no longer available", { code: "REMOTE_CONTROL_DISABLED" });
+        }
         if (!connection.beginInitialization()) {
           return errorResponse(id, -32000, "Already initialized", {
             code: "CONNECTION_ALREADY_INITIALIZED",
@@ -976,7 +1008,7 @@ export class AgenCDaemonJsonRpcDispatcher {
           const negotiated = negotiateInitializeProtocol(
             initializeParams,
             connection.remoteAccess ? {
-              ...Object.fromEntries(Object.entries(availableCapabilities).filter(([key]) => key !== AGENC_ROUTINE_SESSION_AUTHORITY_CAPABILITY && key !== AGENC_WORKFLOW_CONTINUATION_CAPABILITY && key !== AGENC_RUN_START_LIGHT_MODE_CAPABILITY)),
+              ...Object.fromEntries(Object.entries(availableCapabilities).filter(([key]) => key !== AGENC_ROUTINE_SESSION_AUTHORITY_CAPABILITY && key !== AGENC_WORKFLOW_CONTINUATION_CAPABILITY && key !== AGENC_RUN_START_LIGHT_MODE_CAPABILITY && key !== AGENC_MESSAGE_STREAM_SKILL_INVOCATION_CAPABILITY)),
               [AGENC_DAEMON_METHOD_CAPABILITIES_KEY]: Object.fromEntries(Object.entries(availableCapabilities[AGENC_DAEMON_METHOD_CAPABILITIES_KEY]).map(([key, value]) => [key, value && connection.remoteAccess!.allowsMethod(key)])) as AgenCDaemonMethodCapabilities,
               // Match the filtered routine methods in this remote-access view.
               ...(availableCapabilities[AGENC_ROUTINE_SESSION_AUTHORITY_CAPABILITY] && connection.remoteAccess.allowsMethod("routine.create") && connection.remoteAccess.allowsMethod("routine.update")
@@ -985,6 +1017,8 @@ export class AgenCDaemonJsonRpcDispatcher {
                 ? { [AGENC_WORKFLOW_CONTINUATION_CAPABILITY]: true as const } : {}),
               ...(availableCapabilities[AGENC_RUN_START_LIGHT_MODE_CAPABILITY] && connection.remoteAccess.allowsMethod("run.start")
                 ? { [AGENC_RUN_START_LIGHT_MODE_CAPABILITY]: true as const } : {}),
+              ...(availableCapabilities[AGENC_MESSAGE_STREAM_SKILL_INVOCATION_CAPABILITY] && connection.remoteAccess.allowsMethod("message.stream")
+                ? { [AGENC_MESSAGE_STREAM_SKILL_INVOCATION_CAPABILITY]: true as const } : {}),
             } : availableCapabilities,
           );
           if (!negotiated.supported) {
@@ -1040,11 +1074,6 @@ export class AgenCDaemonJsonRpcDispatcher {
         });
       }
 
-      if ((REMOTE_METHODS as readonly string[]).includes(method)) {
-        if (!this.#remote || !this.#initializeAuthenticator || connection.remoteAccess) return methodNotImplementedResponse(id, method);
-        await this.#waitForStartupRestores(method, params, INERT_ABORT_SIGNAL);
-        return successResponse(id, await this.#remote.handle(method as RemoteMethod, params));
-      }
       if ((OWNER_TELEGRAM_METHODS as readonly string[]).includes(method)) {
         if (!this.#ownerTelegram || !this.#initializeAuthenticator || connection.remoteAccess) return methodNotImplementedResponse(id, method);
         await this.#waitForStartupRestores(method, params, INERT_ABORT_SIGNAL);
@@ -1302,7 +1331,26 @@ export class AgenCDaemonJsonRpcDispatcher {
     // including ones added later, and the handler then runs unchanged.
     const restoring = this.#startupRestores?.waitForRequest(method, params, signal);
     if (restoring !== undefined) {
-      await restoring;
+      // Progress belongs to this request. Fresh sessions and health never
+      // wait for the backlog, and a client can cancel only its own waiter.
+      const progress = async (remaining: number): Promise<void> => {
+        try {
+          await connection.sendNotification?.({
+            jsonrpc: JSON_RPC_VERSION,
+            method: STARTUP_RESTORE_PROGRESS_METHOD,
+            params: { requestId: id, remaining },
+          });
+        } catch {
+          // Losing an optional progress notification cannot change recovery
+          // or leave the restore wait's rejection unobserved.
+        }
+      };
+      try {
+        await progress(this.#startupRestores?.pendingForRequest?.(method, params) ?? this.#startupRestores?.unsettled ?? 1);
+        await restoring;
+      } finally {
+        await progress(0);
+      }
       signal.throwIfAborted();
     }
     switch (method) {
@@ -1366,11 +1414,16 @@ export class AgenCDaemonJsonRpcDispatcher {
         if (this.#routines === undefined) return methodNotImplementedResponse(id, method);
         this.#assertRoutineVisible(connection, params);
         return successResponse(id, await this.#routines.cancel(params));
-      case "agent.create":
-        return successResponse(
-          id,
-          await this.#createConnectionAgent(connection, validateAgentCreateParams(params), signal),
-        );
+      case "agent.create": {
+        const validated = validateAgentCreateParams(params);
+        const created = await this.#createConnectionAgent(connection, validated, signal);
+        if (validated.toolPolicy !== undefined) {
+          const agents = this.#policyAgentsByConnection.get(connection) ?? new Set<string>();
+          agents.add(created.agentId);
+          this.#policyAgentsByConnection.set(connection, agents);
+        }
+        return successResponse(id, created);
+      }
       case "agent.list":
         return successResponse(
           id,
@@ -1622,13 +1675,13 @@ export class AgenCDaemonJsonRpcDispatcher {
             validateSessionMcpStatusParams(params),
           ),
         );
-      case "session.mcp.addServer":
-        return successResponse(
-          id,
-          await this.#agentManager.addMcpServerToSession(
-            validateSessionMcpAddServerParams(params),
-          ),
-        );
+      case "session.mcp.addServer": {
+        const validated = validateSessionMcpAddServerParams(params);
+        // A toolPolicy session's servers (and their noFsWriteTools grant) change only from its own client.
+        const unbound = await this.#approverBindingError(id, connection, method, validated.sessionId);
+        if (unbound !== undefined) return unbound;
+        return successResponse(id, await this.#agentManager.addMcpServerToSession(validated));
+      }
       case "plugin.settings.get":
       case "plugin.settings.set":
       case "plugin.settings.reset": {
@@ -1644,36 +1697,30 @@ export class AgenCDaemonJsonRpcDispatcher {
         if (validated.values === undefined || typeof validated.values !== "object" || Array.isArray(validated.values)) throw invalidParams("plugin.settings.set values must be an object");
         return successResponse(id, await this.#pluginSettings.set({ pluginId: validated.pluginId as string, values: validated.values as Record<string, string | number | boolean | string[]> }) as unknown as PluginSettingsResult);
       }
-      case "session.mcp.reconnectServer":
-        return successResponse(
-          id,
-          await this.#agentManager.reconnectMcpServerOnSession(
-            validateSessionMcpServerByNameParams(
-              params,
-              "session.mcp.reconnectServer",
-            ),
-          ),
-        );
-      case "session.mcp.enableServer":
-        return successResponse(
-          id,
-          await this.#agentManager.enableMcpServerOnSession(
-            validateSessionMcpServerByNameParams(
-              params,
-              "session.mcp.enableServer",
-            ),
-          ),
-        );
-      case "session.mcp.disableServer":
-        return successResponse(
-          id,
-          await this.#agentManager.disableMcpServerOnSession(
-            validateSessionMcpServerByNameParams(
-              params,
-              "session.mcp.disableServer",
-            ),
-          ),
-        );
+      case "session.mcp.reconnectServer": {
+        const validated = validateSessionMcpServerByNameParams(params, "session.mcp.reconnectServer");
+        const unbound = await this.#approverBindingError(id, connection, method, validated.sessionId);
+        if (unbound !== undefined) return unbound;
+        return successResponse(id, await this.#agentManager.reconnectMcpServerOnSession(validated));
+      }
+      case "session.mcp.enableServer": {
+        const validated = validateSessionMcpServerByNameParams(params, "session.mcp.enableServer");
+        const unbound = await this.#approverBindingError(id, connection, method, validated.sessionId);
+        if (unbound !== undefined) return unbound;
+        return successResponse(id, await this.#agentManager.enableMcpServerOnSession(validated));
+      }
+      case "session.mcp.disableServer": {
+        const validated = validateSessionMcpServerByNameParams(params, "session.mcp.disableServer");
+        const unbound = await this.#approverBindingError(id, connection, method, validated.sessionId);
+        if (unbound !== undefined) return unbound;
+        return successResponse(id, await this.#agentManager.disableMcpServerOnSession(validated));
+      }
+      case "session.mcp.removeServer": {
+        const validated = validateSessionMcpServerByNameParams(params, "session.mcp.removeServer");
+        const unbound = await this.#approverBindingError(id, connection, method, validated.sessionId);
+        if (unbound !== undefined) return unbound;
+        return successResponse(id, await this.#agentManager.removeMcpServerOnSession(validated));
+      }
       case "session.partialCompactFromMessage":
         return successResponse(
           id,
@@ -1747,6 +1794,21 @@ export class AgenCDaemonJsonRpcDispatcher {
           id,
           validateSessionShellExecuteResult(result, validated.commandId),
         );
+      }
+      case "session.setProviderKey": {
+        const validated = validateObjectShape(params, {
+          methodName: "session.setProviderKey",
+          stringFields: ["sessionId", "provider", "apiKey"],
+        });
+        for (const field of ["sessionId", "provider", "apiKey"]) {
+          validateRequiredString(validated, "session.setProviderKey", field);
+        }
+        if ((validated.apiKey as string).length > 32_768 || /\s/u.test(validated.apiKey as string)) {
+          throw invalidParams("session.setProviderKey requires a single API key token");
+        }
+        return successResponse(id, await this.#agentManager.setSessionProviderKey(
+          validated as SessionSetProviderKeyParams,
+        ));
       }
       case "session.setModel":
         return successResponse(
@@ -1925,13 +1987,12 @@ export class AgenCDaemonJsonRpcDispatcher {
             },
           ),
         );
-      case "tool.approve":
-        return successResponse(
-          id,
-          await this.#agentManager.approveTool(
-            validateToolApproveParams(params),
-          ),
-        );
+      case "tool.approve": {
+        const validated = validateToolApproveParams(params);
+        const unbound = await this.#approverBindingError(id, connection, method, validated.sessionId);
+        if (unbound !== undefined) return unbound;
+        return successResponse(id, await this.#agentManager.approveTool(validated));
+      }
       case "tool.deny":
         return successResponse(
           id,
@@ -1942,13 +2003,21 @@ export class AgenCDaemonJsonRpcDispatcher {
           id,
           await this.#agentManager.cancelTool(validateToolCancelParams(params)),
         );
-      case "elicitation.respond":
-        return successResponse(
-          id,
-          await this.#agentManager.respondToElicitation(
-            validateElicitationRespondParams(params),
-          ),
-        );
+      case "elicitation.respond": {
+        const validated = validateElicitationRespondParams(params);
+        const unbound = await this.#approverBindingError(id, connection, method, validated.sessionId);
+        if (unbound !== undefined) return unbound;
+        return successResponse(id, await this.#agentManager.respondToElicitation(validated));
+      }
+      case "elicitation.pending": {
+        if (this.#agentManager.pendingElicitations === undefined) {
+          return methodNotImplementedResponse(id, method);
+        }
+        const validated = validateElicitationPendingParams(params);
+        const unbound = await this.#approverBindingError(id, connection, method, validated.sessionId);
+        if (unbound !== undefined) return unbound;
+        return successResponse(id, await this.#agentManager.pendingElicitations(validated));
+      }
       case "permission.list":
         if (this.#agentManager.listPermissions === undefined) {
           return methodNotImplementedResponse(id, method);
@@ -1969,13 +2038,11 @@ export class AgenCDaemonJsonRpcDispatcher {
         return this.#reloadDaemonConfig(id);
       case "daemon.shutdown":
         return this.#shutdownDaemon(id, validateDaemonShutdownParams(params));
+      case "daemon.shutdownIfIdle":
+        return this.#shutdownDaemonIfIdle(id, validateDaemonShutdownIfIdleParams(params));
       case "project.trustStatus":
       case "project.trust":
         return this.#dispatchProjectTrust(id, method, connection, params);
-      case "auth.login":
-      case "auth.whoami":
-      case "auth.logout":
-        return this.#dispatchAuthMethod(id, method, connection);
       default:
         return methodNotImplementedResponse(id, method);
     }
@@ -2027,6 +2094,83 @@ export class AgenCDaemonJsonRpcDispatcher {
   }
 
   /**
+   * Request admission for {@link AgenCDaemonJsonRpcConnection.dispatch}: wait
+   * while an idle check runs, then refuse once the daemon decided to stop.
+   * The check itself is never held.
+   * @internal
+   */
+  async admitRequest(method: unknown): Promise<boolean> {
+    if (method !== "daemon.shutdownIfIdle") {
+      while (this.#requestHold !== undefined) await this.#requestHold;
+    }
+    if (this.#refusingRequests) return false;
+    this.#requestsInFlight += 1;
+    return true;
+  }
+
+  /** @internal */
+  finishRequest(): void {
+    this.#requestsInFlight -= 1;
+  }
+
+  /**
+   * Stop only when idle. New requests on every connection wait while the
+   * daemon checks, so nothing can start between the check and the decision;
+   * once it decides to stop they are refused, as after `daemon.shutdown`.
+   */
+  async #shutdownDaemonIfIdle(
+    id: RequestId,
+    params: DaemonShutdownIfIdleParams,
+  ): Promise<AgenCDaemonResponse> {
+    const control = this.#daemonControl;
+    if (
+      control === undefined ||
+      control.shutdown === undefined ||
+      control.busyReason === undefined ||
+      this.#daemonIdentity === undefined
+    ) {
+      return methodNotImplementedResponse(id, "daemon.shutdownIfIdle");
+    }
+    if (this.#initializeAuthenticator === undefined) {
+      return errorResponse(
+        id,
+        -32000,
+        "daemon shutdown requires authenticated daemon transport",
+        { code: "DAEMON_SHUTDOWN_AUTHENTICATION_REQUIRED" },
+      );
+    }
+    if (params.instanceId !== this.#daemonIdentity.instanceId) {
+      return errorResponse(id, -32000, "daemon instance identity changed", {
+        code: "DAEMON_INSTANCE_IDENTITY_MISMATCH",
+      });
+    }
+    // One check at a time.
+    while (this.#requestHold !== undefined) await this.#requestHold;
+    let release!: () => void;
+    this.#requestHold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const stay = (reason: string): AgenCDaemonResponse =>
+      successResponse(id, { shuttingDown: false, instanceId: params.instanceId, reason });
+    try {
+      // This request is in flight itself; anything else is a client at work.
+      if (this.#requestsInFlight > 1) return stay("a client request is in progress");
+      const reason = await control.busyReason(params);
+      if (reason !== undefined) return stay(reason);
+      // Held requests cannot have started; work begun without a request
+      // (a routine timer, a remote device) is read once more, synchronously.
+      if (this.#requestsInFlight > 1) return stay("a client request is in progress");
+      const late = control.busyReasonNow?.();
+      if (late !== undefined) return stay(late);
+      this.#refusingRequests = true;
+      return successResponse(id, await control.shutdown(params.instanceId));
+    } finally {
+      this.#requestHold = undefined;
+      release();
+    }
+  }
+
+  /**
    * Trust widens what every session in a project may do, so these methods
    * follow the strictest existing gate, the one `remote.*` and `telegram.*`
    * use: an authenticated local connection only. A browser or relay
@@ -2049,28 +2193,6 @@ export class AgenCDaemonJsonRpcDispatcher {
     return method === "project.trust"
       ? successResponse(id, await this.#projectTrust.trust(validated))
       : successResponse(id, this.#projectTrust.status(validated));
-  }
-
-  async #dispatchAuthMethod(
-    id: RequestId,
-    method: "auth.login" | "auth.whoami" | "auth.logout",
-    connection: AgenCDaemonJsonRpcConnection,
-  ): Promise<AgenCDaemonResponse> {
-    if (this.#authHandlers === undefined) {
-      return errorResponse(
-        id,
-        -32000,
-        "daemon auth backend is not configured",
-        { code: "AUTH_BACKEND_NOT_CONFIGURED" },
-      );
-    }
-    if (method === "auth.logout") this.#remote?.stop();
-    return successResponse(
-      id,
-      await this.#authHandlers[method]({
-        daemonConnection: connection.daemonSocketIdentity,
-      }),
-    );
   }
 
   async #attachAgent(
@@ -2121,6 +2243,66 @@ export class AgenCDaemonJsonRpcDispatcher {
         ...validated,
         reviewer: trustedReviewer(connection.daemonSocketIdentity, ownClientId),
       }),
+    );
+  }
+
+  /**
+   * A session created with a `toolPolicy` belongs to the client that attached
+   * to it: a tool approval or an elicitation answer can unlock what the model
+   * does next, and adding, replacing or toggling a session MCP server changes
+   * which code answers an allowlisted tool name (and who holds the policy's
+   * `noFsWriteTools` grant). So each must come from a connection holding an
+   * attached client of that very session, as `session.resolveToolCall` already
+   * requires. Another local client that only knows the ids is refused.
+   *
+   * Sessions without a policy keep their historic behaviour, because
+   * `agenc permissions approve` answers a pending request from a connection
+   * that never attached. Remote connections are authorized by their own grant
+   * (remote/access.ts) and hold no tracked client ids.
+   */
+  async #approverBindingError(
+    id: RequestId,
+    connection: AgenCDaemonJsonRpcConnection,
+    method:
+      | "tool.approve"
+      | "elicitation.respond"
+      | "elicitation.pending"
+      | "session.mcp.addServer"
+      | "session.mcp.reconnectServer"
+      | "session.mcp.enableServer"
+      | "session.mcp.disableServer"
+      | "session.mcp.removeServer",
+    sessionId: string,
+  ): Promise<AgenCDaemonResponse | undefined> {
+    if (connection.remoteAccess !== undefined) return undefined;
+    if (this.#agentManager.getSessionToolPolicy?.(sessionId) === undefined) return undefined;
+    // The connection that created the session with its toolPolicy may set up its MCP servers
+    // before any client attaches (a client may attach only on its first turn).
+    if (method.startsWith("session.mcp.")) {
+      const owner = this.#agentManager.peekOwnerAgentId?.(sessionId);
+      if (owner !== undefined && this.#policyAgentsByConnection.get(connection)?.has(owner) === true) return undefined;
+    }
+    // The caller may name the session, its agent, or another session of that agent (a live
+    // session id next to the one the client attached under); attachments are per session.
+    const candidates = new Set([
+      sessionId,
+      this.#agentManager.peekRoutineSessionId?.(sessionId) ?? sessionId,
+      ...(this.#agentManager.peekOwnerSessionIds?.(sessionId) ?? []),
+    ]);
+    for (const candidate of candidates) {
+      const attachedClientIds =
+        this.#clientMultiplexer === undefined
+          ? []
+          : await this.#clientMultiplexer.attachedClientIds(candidate);
+      if (connection.trackedClientIds.some((clientId) => attachedClientIds.includes(clientId))) {
+        return undefined;
+      }
+    }
+    return errorResponse(
+      id,
+      -32000,
+      `${method} requires a client attached to session ${sessionId} on this connection`,
+      { code: "SESSION_NOT_ATTACHED" },
     );
   }
 
@@ -2454,6 +2636,9 @@ export class AgenCDaemonJsonRpcDispatcher {
           sessionId: streamParams.sessionId,
           content: streamParams.content,
           ...(streamParams.exactOutput !== undefined ? { exactOutput: streamParams.exactOutput } : {}),
+          ...(streamParams.skillInvocation !== undefined
+            ? { skillInvocation: streamParams.skillInvocation }
+            : {}),
           ...displayUserMessageFromMetadata(
             "message.stream",
             streamParams.metadata,
@@ -2768,8 +2953,18 @@ export class AgenCDaemonJsonRpcConnection {
     if (this.printUsed && !["print.invoke", "print.admit", "print.ack", "print.cancel", "health.ping"].includes(String(message.method))) {
       return errorResponse(requestIdFromMessage(message), -32600, "print connection is reserved for its invocation");
     }
-    const admission = this.#limiter.tryStart(message);
+    if (!(await this.#dispatcher.admitRequest(message.method))) {
+      return errorResponse(requestIdFromMessage(message), -32000, "AgenC daemon is shutting down");
+    }
+    let admission: ReturnType<AgenCDaemonConnectionLimiter["tryStart"]>;
+    try {
+      admission = this.#limiter.tryStart(message);
+    } catch (error) {
+      this.#dispatcher.finishRequest();
+      throw error;
+    }
     if (!admission.admitted) {
+      this.#dispatcher.finishRequest();
       return admission.response!;
     }
     try {
@@ -2787,6 +2982,7 @@ export class AgenCDaemonJsonRpcConnection {
       return response;
     } finally {
       admission.release();
+      this.#dispatcher.finishRequest();
     }
   }
 
@@ -2862,6 +3058,7 @@ function validateInitializeParams(params: JsonObject): InitializeParams {
   const validated = validateObjectShape(params, {
     methodName: "initialize",
     stringFields: ["protocolVersion", "clientName", "authCookie"],
+    booleanFields: ["remoteControlBridge"],
     objectFields: ["protocol", "capabilities"],
   });
   if (validated.protocol !== undefined) {
@@ -2902,6 +3099,21 @@ function validateDaemonShutdownParams(
   });
   validateRequiredString(validated, "daemon.shutdown", "instanceId");
   return validated as DaemonShutdownParams;
+}
+
+function validateDaemonShutdownIfIdleParams(
+  params: JsonObject,
+): DaemonShutdownIfIdleParams {
+  const validated = validateObjectShape(params, {
+    methodName: "daemon.shutdownIfIdle",
+    stringFields: ["instanceId", "requesterAgentId"],
+    stringArrayFields: ["exemptAttachmentIds"],
+  });
+  validateRequiredString(validated, "daemon.shutdownIfIdle", "instanceId");
+  if (validated.exemptAttachmentIds !== undefined && validated.requesterAgentId === undefined) {
+    throw invalidParams("daemon.shutdownIfIdle exemptAttachmentIds needs requesterAgentId");
+  }
+  return validated as DaemonShutdownIfIdleParams;
 }
 
 function negotiateInitializeProtocol(
@@ -2980,9 +3192,18 @@ function parseProtocolVersion(
 function requiredMethodCapabilityForSessionEvent(
   event: JsonObject,
 ): AgenCDaemonKnownMethod | undefined {
-  return event.method === "event.mcp_status_changed"
-    ? "session.mcp.status"
-    : undefined;
+  if (event.method === "event.mcp_status_changed") return "session.mcp.status";
+  // A client reconciles closes against elicitation.pending; an older one
+  // would only drop the unknown session event type.
+  if (
+    event.method === "event.session_event" &&
+    isPlainJsonObject(event.params) &&
+    isPlainJsonObject(event.params.event) &&
+    event.params.event.type === "elicitation_closed"
+  ) {
+    return "elicitation.pending";
+  }
+  return undefined;
 }
 
 function cloneJsonObject(value: JsonObject | undefined): JsonObject {
@@ -3013,6 +3234,7 @@ function validateAgentCreateParams(params: JsonObject): AgentCreateParams {
       "objective",
       "resumeSessionId",
       "resumeRolloutPath",
+      "initialUserPromptText",
       "cwd",
       "model",
       "provider",
@@ -3027,6 +3249,7 @@ function validateAgentCreateParams(params: JsonObject): AgentCreateParams {
       "envOverrides",
       "runtimeOptions",
       "resumeSourceProof",
+      "toolPolicy",
     ],
     valueFields: [
       "taskTokenBudget",
@@ -3036,6 +3259,21 @@ function validateAgentCreateParams(params: JsonObject): AgentCreateParams {
       "initialDisplayUserMessage",
     ],
   });
+  let toolPolicy: SessionToolPolicy | undefined;
+  if (validated.toolPolicy !== undefined) {
+    const issue = sessionToolPolicyIssue(validated.toolPolicy);
+    if (issue !== undefined) {
+      throw invalidParams(`agent.create param 'toolPolicy' ${issue}`);
+    }
+    toolPolicy = normalizeSessionToolPolicy(validated.toolPolicy);
+  }
+  // The daemon persists the policy in agent metadata under these keys; a
+  // client-supplied copy would be indistinguishable from the real one.
+  for (const key of [TOOL_POLICY_METADATA_KEY, TOOL_POLICY_MODE_CEILING_METADATA_KEY]) {
+    if (isPlainJsonObject(validated.metadata) && Object.hasOwn(validated.metadata, key)) {
+      throw invalidParams(`agent.create param 'metadata.${key}' is reserved; use the 'toolPolicy' param`);
+    }
+  }
   for (const key of ["taskTokenBudget", "taskMaxCalls"] as const) {
     const value = validated[key];
     if (value !== undefined &&
@@ -3153,7 +3391,8 @@ function validateAgentCreateParams(params: JsonObject): AgentCreateParams {
     validated.resumeSessionId !== undefined &&
     (validated.initialContent !== undefined ||
       validated.deferInitialTurn !== undefined ||
-      validated.initialDisplayUserMessage !== undefined)
+      validated.initialDisplayUserMessage !== undefined ||
+      validated.initialUserPromptText !== undefined)
   ) {
     throw invalidParams(
       "agent.create param 'resumeSessionId' cannot be combined with initial turn content or metadata",
@@ -3170,7 +3409,8 @@ function validateAgentCreateParams(params: JsonObject): AgentCreateParams {
   if (
     validated.deferInitialTurn === true &&
     (validated.initialContent !== undefined ||
-      validated.initialDisplayUserMessage !== undefined)
+      validated.initialDisplayUserMessage !== undefined ||
+      validated.initialUserPromptText !== undefined)
   ) {
     throw invalidParams(
       "agent.create param 'deferInitialTurn' cannot be combined with initial turn content or metadata",
@@ -3219,6 +3459,7 @@ function validateAgentCreateParams(params: JsonObject): AgentCreateParams {
     envOverrides,
     runtimeOptions,
     ...(addDirs !== undefined ? { addDirs } : {}),
+    ...(toolPolicy !== undefined ? { toolPolicy } : {}),
   } as AgentCreateParams;
 }
 
@@ -3829,6 +4070,7 @@ function validateSessionResolveToolCallParams(
     methodName: "session.resolveToolCall",
     stringFields: [
       "sessionId",
+      "effectSessionId",
       "toolCallId",
       "disposition",
       "evidenceRef",
@@ -3839,6 +4081,9 @@ function validateSessionResolveToolCallParams(
     objectFields: ["attempt"],
   });
   validateRequiredString(validated, "session.resolveToolCall", "sessionId");
+  if (validated.effectSessionId !== undefined) {
+    validateRequiredString(validated, "session.resolveToolCall", "effectSessionId");
+  }
   const hasEvidenceFields = [
     "disposition",
     "evidenceRef",
@@ -4117,7 +4362,7 @@ function validateSessionFileRewindParams(
 ): SessionFileRewindParams {
   const validated = validateObjectShape(params, {
     methodName,
-    stringFields: ["sessionId"],
+    stringFields: ["sessionId", "userMessageId"],
     numberFields: ["messageOrdinal"],
   });
   validateRequiredString(validated, methodName, "sessionId");
@@ -4129,6 +4374,10 @@ function validateSessionFileRewindParams(
     throw invalidParams(
       `${methodName} messageOrdinal must be a non-negative integer`,
     );
+  }
+  if (validated.userMessageId !== undefined) {
+    validateRequiredString(validated, methodName, "userMessageId");
+    validateMaximumUtf8Bytes(validated.userMessageId, methodName, "userMessageId", 1024);
   }
   return validated as SessionFileRewindParams;
 }
@@ -4477,7 +4726,7 @@ function validateSessionApplyConfigParams(
   const validated = validateObjectShape(params, {
     methodName: "session.applyConfig",
     stringFields: ["sessionId", "profile"],
-    valueFields: ["reload", "modelVerbosity", "reasoningEffort"],
+    valueFields: ["reload", "modelVerbosity", "reasoningEffort", "taskBudgetLevel", "taskTokenBudget"],
   });
   validateRequiredString(validated, "session.applyConfig", "sessionId");
   // Null clears the session's effort so it follows the model default.
@@ -4501,6 +4750,16 @@ function validateSessionApplyConfigParams(
   if (validated.reload !== undefined && typeof validated.reload !== "boolean") {
     throw invalidParams("session.applyConfig param 'reload' must be a boolean");
   }
+  if (validated.taskBudgetLevel !== undefined &&
+      (typeof validated.taskBudgetLevel !== 'string' || !['eco', 'balanced', 'max'].includes(validated.taskBudgetLevel) || validated.taskTokenBudget !== undefined ||
+       validated.reasoningEffort !== undefined || validated.modelVerbosity !== undefined || validated.profile !== undefined)) {
+    throw invalidParams("session.applyConfig taskBudgetLevel must be eco, balanced, or max and cannot change other session settings");
+  }
+  if (validated.taskTokenBudget !== undefined &&
+      (typeof validated.taskTokenBudget !== "number" || !Number.isSafeInteger(validated.taskTokenBudget) || validated.taskTokenBudget < 0 ||
+       validated.reasoningEffort !== undefined || validated.modelVerbosity !== undefined || validated.profile !== undefined)) {
+    throw invalidParams("session.applyConfig taskTokenBudget must be a nonnegative whole token count and cannot change other session settings");
+  }
   return validated as SessionApplyConfigParams;
 }
 
@@ -4523,7 +4782,7 @@ function validateMessageStreamParams(params: JsonObject): MessageStreamParams {
   const validated = validateObjectShape(params, {
     methodName: "message.stream",
     stringFields: ["sessionId", "clientMessageId", "streamId", "ifBusy"],
-    objectFields: ["metadata"],
+    objectFields: ["metadata", "skillInvocation"],
     valueFields: ["content", "exactOutput"],
   });
   if (
@@ -4539,7 +4798,84 @@ function validateMessageStreamParams(params: JsonObject): MessageStreamParams {
   if (validated.exactOutput !== undefined && typeof validated.exactOutput !== "boolean") {
     throw invalidParams("message.stream param exactOutput must be a boolean");
   }
+  if (validated.skillInvocation !== undefined) {
+    validateMessageSkillInvocation(validated.skillInvocation as JsonObject);
+  }
   return validated as MessageStreamParams;
+}
+
+const MAX_SKILL_INVOCATION_NAME_LENGTH = 256;
+const MAX_SKILL_INVOCATION_MODEL_LENGTH = 256;
+const MAX_SKILL_INVOCATION_GRANTS = 64;
+
+/**
+ * Shape check for `message.stream` `skillInvocation`. The runner checks the
+ * values against the session (model catalog, effort support, grant syntax
+ * and managed policy) before the message is admitted.
+ */
+function validateMessageSkillInvocation(value: JsonObject): void {
+  const prefix = "message.stream param skillInvocation";
+  validateObjectShape(value, {
+    methodName: prefix,
+    stringFields: ["name", "source", "model", "effort"],
+    stringArrayFields: ["allowedTools"],
+  });
+  if (
+    value.source !== undefined &&
+    !(SKILL_INVOCATION_SOURCES as readonly unknown[]).includes(value.source)
+  ) {
+    throw invalidParams(
+      `${prefix}.source must be one of ${SKILL_INVOCATION_SOURCES.join(", ")}`,
+    );
+  }
+  if (
+    typeof value.name !== "string" ||
+    value.name.trim().length === 0 ||
+    value.name.length > MAX_SKILL_INVOCATION_NAME_LENGTH
+  ) {
+    throw invalidParams(
+      `${prefix}.name must be a skill name of 1 to ${MAX_SKILL_INVOCATION_NAME_LENGTH} characters`,
+    );
+  }
+  if (
+    value.model !== undefined &&
+    (typeof value.model !== "string" ||
+      value.model.trim().length === 0 ||
+      value.model.length > MAX_SKILL_INVOCATION_MODEL_LENGTH)
+  ) {
+    throw invalidParams(
+      `${prefix}.model must be a model name of 1 to ${MAX_SKILL_INVOCATION_MODEL_LENGTH} characters`,
+    );
+  }
+  if (
+    value.effort !== undefined &&
+    !(RUN_RUNTIME_REASONING_EFFORTS as readonly unknown[]).includes(value.effort)
+  ) {
+    throw invalidParams(
+      `Skill ${value.name} sets effort ${String(value.effort)}; a skill's effort must be one of ${RUN_RUNTIME_REASONING_EFFORTS.join(", ")}`,
+    );
+  }
+  const grants = value.allowedTools as readonly string[] | undefined;
+  if (
+    grants !== undefined &&
+    (grants.length > MAX_SKILL_INVOCATION_GRANTS ||
+      grants.some(
+        (grant) =>
+          grant.trim().length === 0 ||
+          Buffer.byteLength(grant, "utf8") > MAX_SESSION_PERMISSION_RULE_UTF8_BYTES,
+      ))
+  ) {
+    throw invalidParams(
+      `${prefix}.allowedTools must hold at most ${MAX_SKILL_INVOCATION_GRANTS} non-empty permission rules of at most ${MAX_SESSION_PERMISSION_RULE_UTF8_BYTES} bytes`,
+    );
+  }
+  if (
+    value.model === undefined &&
+    value.effort === undefined &&
+    (grants === undefined || grants.length === 0)
+  ) {
+    throw invalidParams(`${prefix} must set model, effort or allowedTools`);
+  }
 }
 
 function validateMessageContent(
@@ -4830,10 +5166,12 @@ function displayUserMessageFromMetadata(
   metadata: JsonObject | undefined,
 ): {
   readonly displayUserMessage?: string | null;
+  readonly userPromptText?: string;
 } {
   if (metadata === undefined) return {};
   const result: {
     displayUserMessage?: string | null;
+    userPromptText?: string;
   } = {};
   if ("displayUserMessage" in metadata) {
     const value = metadata.displayUserMessage;
@@ -4843,6 +5181,12 @@ function displayUserMessageFromMetadata(
       );
     }
     result.displayUserMessage = value;
+  }
+  if ("userPromptText" in metadata) {
+    if (typeof metadata.userPromptText !== "string") {
+      throw invalidParams(`${methodName} metadata 'userPromptText' must be a string`);
+    }
+    result.userPromptText = metadata.userPromptText;
   }
   return result;
 }
@@ -4969,7 +5313,7 @@ function validateElicitationRespondParams(
 ): ElicitationRespondParams {
   const validated = validateObjectShape(params, {
     methodName: "elicitation.respond",
-    stringFields: ["sessionId", "kind", "serverName"],
+    stringFields: ["sessionId", "kind", "serverName", "requestEventId"],
     objectFields: ["response"],
     valueFields: ["requestId"],
   });
@@ -4992,6 +5336,17 @@ function validateElicitationRespondParams(
     throw invalidParams("elicitation.respond requires response");
   }
   return validated as ElicitationRespondParams;
+}
+
+function validateElicitationPendingParams(
+  params: JsonObject,
+): ElicitationPendingParams {
+  const validated = validateObjectShape(params, {
+    methodName: "elicitation.pending",
+    stringFields: ["sessionId"],
+  });
+  validateRequiredString(validated, "elicitation.pending", "sessionId");
+  return validated as ElicitationPendingParams;
 }
 
 function validatePermissionListParams(
@@ -5278,6 +5633,11 @@ function mapDispatchError(
       code: error.code, operation: error.operation, timeoutMs: error.timeoutMs,
     });
   }
+  if (error instanceof PermissionModeTransitionPrecommitError) {
+    return errorResponse(id, -32602, error.message, {
+      code: "PERMISSION_MODE_TRANSITION_REJECTED", authorityPhase: "precommit",
+    });
+  }
   if (error instanceof PermissionRuleMutationPrecommitError) {
     return errorResponse(id, -32602, error.message, {
       code: "PERMISSION_RULE_MUTATION_REJECTED",
@@ -5312,6 +5672,12 @@ function mapDispatchError(
   if (error instanceof AgenCSessionLifecycleError) {
     return errorResponse(id, -32602, error.message, { code: error.code });
   }
+  // The daemon owns a bounded console sink. Keep internal handler failures
+  // diagnosable there, including their stack, without logging request params.
+  console.error(
+    "agenc: unexpected RPC handler exception:",
+    redactSecrets(error instanceof Error ? error.stack || error.message : String(error)),
+  );
   return errorResponse(
     id,
     -32603,

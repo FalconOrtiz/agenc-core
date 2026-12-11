@@ -9,10 +9,10 @@ import type {
   AdmissionReconcileInput,
   AdmissionReconcileResult,
   AdmissionRecoveryReport,
+  AdmissionToolCharges,
   AdmissionUsage,
   AdmissionUsageSummary,
   AdmissionUsageSnapshot,
-  AdmissionUsageTotals,
   PersistedAdmissionRecord,
   PersistedAdmissionStatus,
   RuntimeAdmissionRequest,
@@ -20,6 +20,8 @@ import type {
 import {
   admissionPeriodScopeKey,
   admissionRecordKey,
+  isToolModelCallStep,
+  TOOL_MODEL_CALL_PURPOSES,
 } from "../budget/admission-types.js";
 import type { BudgetReservation } from "../contracts/run-contracts.js";
 import {
@@ -104,6 +106,12 @@ export interface ClaimAdmissionOptions {
   readonly attached?: boolean;
   readonly now?: string;
 }
+
+/**
+ * What a dispatched plan call keeps in its job row until usage arrives. The
+ * usage summary reads it as billing details without usage (display only).
+ */
+const PLAN_ROUTE_RESULT_JSON = '{"billingMode":"plan"}';
 
 export interface MarkAdmissionDispatchedOptions {
   readonly dispatchedAt?: string;
@@ -275,50 +283,6 @@ interface ReservationRow {
   readonly resolution_reason: string | null;
   readonly created_at: string;
   readonly updated_at: string;
-}
-
-interface UsageAggregateRow {
-  readonly run_id: string;
-  readonly kind: string;
-  readonly model: string | null;
-  readonly provider: string | null;
-  readonly input_tokens: number;
-  readonly output_tokens: number;
-  readonly total_tokens: number;
-  readonly cost_nanos: number;
-  readonly held_cost_nanos: number;
-  readonly model_calls: number;
-  readonly unknown_count: number;
-  readonly estimated_count: number;
-}
-
-function sumUsageRows(rows: readonly UsageAggregateRow[]): AdmissionUsageTotals {
-  let costNanos = 0;
-  let heldCostNanos = 0;
-  let inputTokens = 0;
-  let outputTokens = 0;
-  let totalTokens = 0;
-  let modelCalls = 0;
-  let hasUnknownCost = false;
-  for (const row of rows) {
-    costNanos += row.cost_nanos;
-    heldCostNanos += row.held_cost_nanos;
-    inputTokens += row.input_tokens;
-    outputTokens += row.output_tokens;
-    totalTokens += row.total_tokens;
-    modelCalls += row.model_calls;
-    hasUnknownCost ||= row.unknown_count > 0;
-  }
-  return {
-    costUsd: nanosToUsd(costNanos),
-    heldCostUsd: nanosToUsd(heldCostNanos),
-    inputTokens,
-    outputTokens,
-    totalTokens,
-    modelCalls,
-    hasUnknownCost,
-    ...(rows.some(row => row.estimated_count > 0) ? { costEstimated: true } : {}),
-  };
 }
 
 interface CancellationJobPreStateRow {
@@ -565,11 +529,26 @@ export class ExecutionAdmissionRepository {
     } finally { this.#capturedAdmission = undefined; this.#capturedTimestamp = undefined; }
   }
 
+  /**
+   * Incremental usage views, one per (run, allocation scope). A view holds the
+   * scope's reservation rows; `dirty` names rows to read again before use.
+   * Every change to a reservation row or its scope links is written together
+   * with an admission journal row naming the reservation (the journal is the
+   * canonical record of admission), so a view stays exact by re-reading the
+   * reservations named in journal rows it has not yet applied, from whichever
+   * connection committed them. A write on this connection outside a tracked
+   * write transaction, a journal row that disappeared, or a backlog larger than
+   * a rebuild discards the views instead.
+   */
   readonly #usageViews = new Map<string, {
     readonly projection: AdmissionUsageProjection;
     readonly dirty: Set<string>;
   }>();
-  #usageDatabaseVersion: string | undefined;
+  /** This connection's total_changes() when the views were last brought up to date. */
+  #usageLocalChanges: number | undefined;
+  /** Journal sequence through which the views have applied every journal row. */
+  #usageJournalCursor: number | undefined;
+  #usageLocalChangesStatement?: SqliteStatement<[], { count: number }>;
 
   constructor(
     driver: StateSqliteDriver,
@@ -610,6 +589,16 @@ export class ExecutionAdmissionRepository {
           )
           .get(runId) !== undefined,
     );
+  }
+
+  /** Read-only eligibility probe; observations have no usage or durable job. */
+  observationDenial(request: RuntimeAdmissionRequest): string | undefined {
+    const deadlineAt = request.deadlineAt === undefined
+      ? undefined
+      : normalizeTimestamp(request.deadlineAt, "request.deadlineAt");
+    return this.#ancestorDenial(request)?.reason ??
+      (deadlineAt !== undefined && deadlineAt <= this.#timestamp()
+        ? "deadline_expired" : undefined);
   }
 
   isRunCancellationLocked(runId: string): boolean {
@@ -741,6 +730,35 @@ export class ExecutionAdmissionRepository {
         ...(allocation.max_tokens !== null ? { maxTokens: allocation.max_tokens } : {}),
         ...(allocation.max_model_calls !== null ? { maxModelCalls: allocation.max_model_calls } : {}),
       };
+    });
+  }
+
+  /** Explicit host/operator update. Spend, holds, call caps and effect state survive. */
+  setRootTaskTokenBudget(ownerRunId: string, key: string, tokens: number | undefined): void {
+    if (tokens !== undefined) normalizeNonNegativeInteger(tokens, "task token allowance");
+    this.#writeTransaction(() => {
+      const allocation = this.#requireAllocationLocked(key);
+      if (allocation.owner_run_id !== ownerRunId || allocation.parent_scope_key !== null) {
+        throw new ExecutionAdmissionStateError("Only the root operator can change its task allowance");
+      }
+      this.#driver.prepareState("UPDATE execution_admission_allocations SET max_tokens = ?, updated_at = ? WHERE scope_key = ?")
+        .run(tokens ?? null, this.#timestamp(), key);
+      // Queued work has no effect yet. Refresh only this shared token scope,
+      // preserving estimates, approvals, deadlines and every other cap.
+      const queued = this.#driver.prepareState<[], { id: string; input_json: string }>(
+        "SELECT id, input_json FROM agent_jobs WHERE status IN ('queued', 'approval_required') AND admission_run_id IS NOT NULL",
+      ).all();
+      for (const job of queued) {
+        const request = parseRequest(job.input_json);
+        if (!request.budgetScopes?.some(scope => scope.key === key)) continue;
+        const scopes = request.budgetScopes.map(scope => {
+          if (scope.key !== key) return scope;
+          const { maxTokens: _oldTokens, ...rest } = scope;
+          return { ...rest, ...(tokens !== undefined ? { maxTokens: tokens } : {}) };
+        });
+        this.#driver.prepareState("UPDATE agent_jobs SET input_json = ? WHERE id = ?")
+          .run(JSON.stringify({ ...request, budgetScopes: scopes }), job.id);
+      }
     });
   }
 
@@ -1144,13 +1162,16 @@ export class ExecutionAdmissionRepository {
              WHERE reservation_id = ? AND status = 'reserved'`,
             )
             .run(at, at, options.providerRequestId ?? null, reservationId);
+          // A call on a subscription plan (ChatGPT sign-in) records its
+          // billing route here, so a failure or cancellation that never
+          // reports usage is still known not to cost money. Display only.
           this.#driver
             .prepareState(
               `UPDATE agent_jobs
-             SET admission_dispatched_at = ?, updated_at = ?
+             SET admission_dispatched_at = ?, updated_at = ?, result_json = COALESCE(?, result_json)
              WHERE id = ? AND admission_reservation_id = ?`,
             )
-            .run(at, at, job.id, reservationId);
+            .run(at, at, options.details?.billingMode === "plan" ? PLAN_ROUTE_RESULT_JSON : null, job.id, reservationId);
           this.#appendJournalLocked({
             timestamp: at,
             jobId: job.id,
@@ -1766,6 +1787,43 @@ export class ExecutionAdmissionRepository {
     });
   }
 
+  /**
+   * What `runId`'s own tool calls were charged (AdmissionToolCharges) within
+   * the allocation `allocationKey`: the settled cost of its tool_exec
+   * reservations plus the model calls its tools made (isToolModelCallStep),
+   * whichever of the run's clients admitted them, so a run's total includes
+   * its task-bound clients' calls and a task's total only its own. Each
+   * reservation counts once. Delegated runs, unsettled reservations and
+   * charges without a price add nothing.
+   */
+  getToolCharges(runId: string, allocationKey: string): AdmissionToolCharges {
+    requireNonEmpty(runId, "runId");
+    requireNonEmpty(allocationKey, "allocationKey");
+    return this.#driver.transaction(() => {
+      const settled = `FROM execution_admission_reservations AS reservation
+         JOIN execution_admission_reservation_allocations AS allocation
+           ON allocation.reservation_id = reservation.reservation_id AND allocation.scope_key = ?
+         WHERE reservation.run_id = ? AND reservation.status IN ('reconciled', 'provider_overrun')
+           AND reservation.actual_cost_nanos IS NOT NULL`;
+      const tools = this.#driver.prepareState<[string, string], { cost_nanos: number }>(
+        `SELECT COALESCE(SUM(reservation.actual_cost_nanos), 0) AS cost_nanos ${settled}
+           AND reservation.kind = 'tool_exec'`,
+      ).get(allocationKey, runId)?.cost_nanos ?? 0;
+      // Narrowed by the purposes' text here; isToolModelCallStep decides.
+      const purposes = TOOL_MODEL_CALL_PURPOSES.map((purpose) => `${purpose}:`);
+      const candidates = this.#driver.prepareState<string[], { step_id: string; cost_nanos: number }>(
+        `SELECT reservation.step_id AS step_id, reservation.actual_cost_nanos AS cost_nanos ${settled}
+           AND reservation.kind = 'model_turn'
+           AND (${purposes.map(() => "instr(reservation.step_id, ?) > 0").join(" OR ")})`,
+      ).all(allocationKey, runId, ...purposes);
+      const models = candidates.reduce(
+        (sum, row) => isToolModelCallStep(row.step_id) ? sum + row.cost_nanos : sum,
+        0,
+      );
+      return { costUsd: nanosToUsd(tools + models) };
+    });
+  }
+
   getUsageSummary(runId: string, allocationKey: string, directOnly = false): AdmissionUsageSummary {
     requireNonEmpty(runId, "runId");
     requireNonEmpty(allocationKey, "allocationKey");
@@ -1775,65 +1833,18 @@ export class ExecutionAdmissionRepository {
           "SELECT COALESCE(MAX(sequence), 0) AS sequence FROM execution_admission_journal",
         )
         .get()?.sequence ?? 0;
-      const rows = this.#driver
-        .prepareState<string[], UsageAggregateRow>(
-          `SELECT reservation.run_id, reservation.kind, reservation.model, reservation.provider,
-             COALESCE(SUM(CASE WHEN reservation.status IN ('reconciled', 'provider_overrun', 'held_unknown')
-               THEN COALESCE(reservation.actual_input_tokens, 0) ELSE 0 END), 0) AS input_tokens,
-             COALESCE(SUM(CASE WHEN reservation.status IN ('reconciled', 'provider_overrun', 'held_unknown')
-               THEN COALESCE(reservation.actual_output_tokens, 0) ELSE 0 END), 0) AS output_tokens,
-             COALESCE(SUM(CASE WHEN reservation.status IN ('reconciled', 'provider_overrun', 'held_unknown')
-               THEN COALESCE(reservation.actual_tokens, 0) ELSE 0 END), 0) AS total_tokens,
-             COALESCE(SUM(CASE WHEN reservation.status IN ('reconciled', 'provider_overrun')
-               THEN COALESCE(reservation.actual_cost_nanos, 0) ELSE 0 END), 0) AS cost_nanos,
-             COALESCE(SUM(CASE WHEN reservation.status IN ('reserved', 'dispatched', 'held_unknown') OR
-               (reservation.status = 'provider_overrun' AND reservation.actual_cost_nanos IS NULL)
-               THEN reservation.reserved_cost_nanos ELSE 0 END), 0) AS held_cost_nanos,
-             SUM(CASE WHEN reservation.kind = 'model_turn'
-               AND reservation.status IN ('reconciled', 'provider_overrun', 'held_unknown')
-               AND reservation.actual_tokens IS NOT NULL THEN 1 ELSE 0 END) AS model_calls,
-             SUM(CASE WHEN reservation.status = 'held_unknown' OR
-               (reservation.status IN ('reconciled', 'provider_overrun') AND reservation.actual_cost_nanos IS NULL)
-               THEN 1 ELSE 0 END) AS unknown_count,
-             SUM(CASE WHEN reservation.resolution_reason = 'estimated_model_price' THEN 1 ELSE 0 END) AS estimated_count
-           FROM execution_admission_reservations AS reservation
-           JOIN execution_admission_reservation_allocations AS allocation
-             ON allocation.reservation_id = reservation.reservation_id AND allocation.scope_key = ?
-           WHERE reservation.status != 'voided'
-             ${directOnly ? "AND reservation.run_id = ?" : ""}
-           GROUP BY reservation.run_id, reservation.kind, reservation.model, reservation.provider
-           ORDER BY reservation.run_id, reservation.kind, reservation.model, reservation.provider`,
-        )
-        .all(...(directOnly ? [allocationKey, runId] : [allocationKey]));
-      const modelRows = new Map<string, UsageAggregateRow[]>();
-      const agentRows = new Map<string, UsageAggregateRow[]>();
-      for (const row of rows) {
-        if (row.kind === "model_turn") {
-          const key = JSON.stringify([row.provider, row.model]);
-          const group = modelRows.get(key) ?? [];
-          group.push(row);
-          modelRows.set(key, group);
-        }
-        if (row.run_id !== runId) {
-          const group = agentRows.get(row.run_id) ?? [];
-          group.push(row);
-          agentRows.set(row.run_id, group);
-        }
-      }
-      return {
-        runId,
-        sequence,
-        ...sumUsageRows(rows),
-        models: [...modelRows.values()].map((group) => ({
-          model: group[0]!.model ?? "unknown",
-          ...(group[0]!.provider !== null ? { provider: group[0]!.provider! } : {}),
-          ...sumUsageRows(group),
-        })),
-        agents: [...agentRows].map(([agentRunId, group]) => ({
-          runId: agentRunId,
-          ...sumUsageRows(group),
-        })),
-      };
+      const projection = new AdmissionUsageProjection();
+      const rows = this.#driver.prepareState<string[], UsageReservation>(
+        `SELECT reservation.*, job.result_json AS usage_details_json
+         FROM execution_admission_reservations AS reservation
+         JOIN execution_admission_reservation_allocations AS allocation
+           ON allocation.reservation_id = reservation.reservation_id AND allocation.scope_key = ?
+         LEFT JOIN agent_jobs AS job ON job.id = reservation.job_id
+         WHERE reservation.status != 'voided'
+           ${directOnly ? "AND reservation.run_id = ?" : ""}`,
+      ).iterate(...(directOnly ? [allocationKey, runId] : [allocationKey]));
+      for (const row of rows) projection.append(row);
+      return projection.capture(runId, sequence).read();
     });
   }
 
@@ -1841,13 +1852,21 @@ export class ExecutionAdmissionRepository {
   captureUsageSummary(runId: string, allocationKey: string): AdmissionUsageSnapshot {
     requireNonEmpty(runId, "runId");
     requireNonEmpty(allocationKey, "allocationKey");
+    // Inside a caller's transaction the rows read may never commit, and a
+    // journal sequence read there may be reused after a rollback. Answer from
+    // the table without letting that state into the views.
+    if (this.#driver.state.inTransaction) {
+      return captureMaterializedUsage(this.getUsageSummary(runId, allocationKey));
+    }
     return this.#driver.transaction(() => {
-      const version = this.#usageVersion();
-      if (version !== this.#usageDatabaseVersion) this.#usageViews.clear();
-      this.#usageDatabaseVersion = version;
+      const sequence = this.#driver.prepareState<[], { sequence: number }>(
+        "SELECT COALESCE(MAX(sequence), 0) AS sequence FROM execution_admission_journal",
+      ).get()?.sequence ?? 0;
+      this.#catchUpUsageViews(sequence);
       const key = JSON.stringify([runId, allocationKey]);
       let view = this.#usageViews.get(key);
-      const select = `SELECT reservation.* FROM execution_admission_reservations AS reservation
+      const select = `SELECT reservation.*, job.result_json AS usage_details_json FROM execution_admission_reservations AS reservation
+        LEFT JOIN agent_jobs AS job ON job.id = reservation.job_id
         JOIN execution_admission_reservation_allocations AS allocation
         ON allocation.reservation_id = reservation.reservation_id
         WHERE allocation.scope_key = ? AND reservation.status != 'voided'`;
@@ -1871,9 +1890,6 @@ export class ExecutionAdmissionRepository {
           return captureMaterializedUsage(this.getUsageSummary(runId, allocationKey));
         }
       }
-      const sequence = this.#driver.prepareState<[], { sequence: number }>(
-        "SELECT COALESCE(MAX(sequence), 0) AS sequence FROM execution_admission_journal",
-      ).get()?.sequence ?? 0;
       return view.projection.capture(runId, sequence);
     });
   }
@@ -1882,11 +1898,55 @@ export class ExecutionAdmissionRepository {
     this.#usageViews.delete(JSON.stringify([runId, allocationKey]));
   }
 
-  #usageVersion(): string {
-    // These inspect SQLite connection metadata, never a deferred projection.
-    const external = this.#driver.state.pragma("data_version", { simple: true });
-    const changes = this.#driver.state.prepare<[], { count: number }>("SELECT total_changes() AS count").get()?.count;
-    return `${external}:${changes}`;
+  /**
+   * Bring every view up to `sequence`, the journal maximum of this read
+   * snapshot: mark the reservations named by journal rows since the cursor
+   * dirty, from any connection. Commits by other connections that do not
+   * touch admission (the session's rollout projection, durability rows) leave
+   * the journal unchanged and so cost nothing here.
+   */
+  #catchUpUsageViews(sequence: number): void {
+    const local = this.#usageLocalChanges;
+    const cursor = this.#usageJournalCursor;
+    this.#usageLocalChanges = this.#usageLocalVersion();
+    this.#usageJournalCursor = sequence;
+    if (this.#usageViews.size === 0) return;
+    if (
+      this.#usageLocalChanges !== local ||
+      cursor === undefined ||
+      sequence < cursor ||
+      sequence - cursor > MAX_USAGE_PROJECTION_RESERVATIONS
+    ) {
+      this.#usageViews.clear();
+      return;
+    }
+    if (sequence === cursor) return;
+    const rows = this.#driver
+      .prepareState<[number, number], { readonly reservation_id: string | null }>(
+        `SELECT reservation_id FROM execution_admission_journal
+         WHERE sequence > ? AND sequence <= ? ORDER BY sequence`,
+      )
+      .all(cursor, sequence);
+    // Sequences are AUTOINCREMENT and never reused, so a missing one is a
+    // removed row whose change is unknown.
+    if (rows.length !== sequence - cursor) {
+      this.#usageViews.clear();
+      return;
+    }
+    for (const view of this.#usageViews.values()) {
+      for (const row of rows) {
+        if (row.reservation_id !== null) view.dirty.add(row.reservation_id);
+      }
+    }
+  }
+
+  /** Rows changed by this connection, including writes outside admission. */
+  #usageLocalVersion(): number {
+    // Connection metadata, read on the raw connection (no write-behind barrier).
+    const statement = this.#usageLocalChangesStatement ??= this.#driver.state.prepare<[], { count: number }>(
+      "SELECT total_changes() AS count",
+    );
+    return statement.get()!.count;
   }
 
   /** Read a consistent budget snapshot without creating or reserving a scope. */
@@ -2016,7 +2076,6 @@ export class ExecutionAdmissionRepository {
 
   #writeTransaction<T>(operation: () => T): T {
     const outermost = this.#writeDepth === 0;
-    let usageVersionBefore: string | undefined;
     // Nested inside a transaction this repository did not open: whether its
     // rows commit is not observable here, so the buffer cannot be trusted.
     if (outermost && this.#driver.state.inTransaction) this.#journalBufferExact = false;
@@ -2025,9 +2084,14 @@ export class ExecutionAdmissionRepository {
     let result: T;
     try {
       result = this.#driver.transactionImmediate(() => {
-        if (outermost && this.#usageViews.size > 0) {
-          usageVersionBefore = this.#usageVersion();
-          if (this.#usageDatabaseVersion !== usageVersionBefore) this.#usageViews.clear();
+        // Another write on this connection since the views were last brought
+        // up to date changed rows they cannot name.
+        if (
+          outermost &&
+          this.#usageViews.size > 0 &&
+          this.#usageLocalVersion() !== this.#usageLocalChanges
+        ) {
+          this.#usageViews.clear();
         }
         return operation();
       });
@@ -2047,13 +2111,10 @@ export class ExecutionAdmissionRepository {
           if (event.reservationId !== undefined) view.dirty.add(event.reservationId);
         }
       }
-      if (this.#usageViews.size > 0) {
-        const versionAfter = this.#usageVersion();
-        // Another connection may commit just after our write lock releases.
-        // Never credit that writer's change to our own incremental deltas.
-        if (usageVersionBefore?.split(":")[0] !== versionAfter.split(":")[0]) this.#usageViews.clear();
-        this.#usageDatabaseVersion = versionAfter;
-      }
+      // This connection's own rows are now named above. Other connections'
+      // journal rows, including any committed right after this write released
+      // its lock, are caught up from the journal at the next capture.
+      if (this.#usageViews.size > 0) this.#usageLocalChanges = this.#usageLocalVersion();
       for (const event of this.#openJournal) this.#committedJournal.push(event);
       this.#openJournal = [];
     }
@@ -2657,8 +2718,9 @@ export class ExecutionAdmissionRepository {
       .run(
         finalStatus,
         actualTokens === null
-          ? null
+          ? (job.result_json === PLAN_ROUTE_RESULT_JSON ? PLAN_ROUTE_RESULT_JSON : null)
           : JSON.stringify({
+              ...((input.kind === "reported" || input.kind === "provider_overrun") ? normalizeUsage(input.usage).billingDetails : {}),
               inputTokens: actualInputTokens,
               outputTokens: actualOutputTokens,
               totalTokens: actualTokens,
@@ -2930,7 +2992,7 @@ export class ExecutionAdmissionRepository {
                  WHEN 'dispatched' THEN 'held_unknown'
                  ELSE 'cancelled'
                END,
-               result_json = NULL,
+               result_json = CASE WHEN job.result_json = '${PLAN_ROUTE_RESULT_JSON}' THEN job.result_json ELSE NULL END,
                error = CASE (
                  SELECT reservation.status
                  FROM execution_admission_reservations AS reservation
@@ -3983,7 +4045,17 @@ function normalizeUsage(usage: AdmissionUsage): AdmissionUsage {
   checkedTokenSum(inputTokens, outputTokens);
   const costUsd =
     usage.costUsd === null ? null : nanosToUsd(usdToNanos(usage.costUsd));
-  return { inputTokens, outputTokens, costUsd };
+  const details = usage.billingDetails;
+  return { inputTokens, outputTokens, costUsd,
+    ...(details === undefined ? {} : { billingDetails: {
+      billingMode: details.billingMode === "plan" ? "plan" as const : "metered" as const,
+      ...(details.apiEquivalentUnknown === true ? { apiEquivalentUnknown: true } : {}),
+      ...(details.cachedInputTokens === undefined ? {} : { cachedInputTokens:
+        Math.min(inputTokens, normalizeNonNegativeInteger(details.cachedInputTokens, "usage.cachedInputTokens")) }),
+      ...(details.apiEquivalentUsd === undefined ? {} : { apiEquivalentUsd: nanosToUsd(usdToNanos(details.apiEquivalentUsd)) }),
+      ...(details.offPeakEligibleCostUsd === undefined ? {} : { offPeakEligibleCostUsd: nanosToUsd(usdToNanos(details.offPeakEligibleCostUsd)) }),
+    } }),
+  };
 }
 
 function requireNonEmpty(value: string, field: string): string {

@@ -4,26 +4,26 @@ This artifact records bounded current and historical-reference observations.
 Every row is informational: no result is a performance threshold or gate.
 Generated inputs are synthetic and created only for the benchmark process.
 
-- JSON SHA-256: `3dafa7fb8ae7c3ce7c3ad22192d5257511f183b9c6a625f4163b47b6315fab36`
-- Source revision: `d23e7d4a86e0b83285314f896cf1ab9d5c8ee35a`
-- Production tree: `runtime/src` at Git object `236f88851517f0190a81813e56ed471290af8c90`
-- Loaded production closure: `91` module bindings across `2` cases
+- JSON SHA-256: `e116a45d0f60a354ad7a2a839cbc6f14453dcfac2ed86d2cd9fd7e020abc7435`
+- Source revision: `076c90c6e4fce5c9e56f3ea37a94048b7e04ee07`
+- Production tree: `runtime/src` at Git object `4e6e1e09683ad3173cc1e933b6106caa1b45ee7d`
+- Loaded production closure: `108` module bindings across `2` cases
 - Plan SHA-256: `672538014498283c935efce76c0a5244abd280aadaeb5a03a9d835f041db2ebe`
-- Node/npm: `v26.5.0` / `11.17.0`
-- OS/CPU: `linux 7.0.0-34-generic x64` / `AMD Ryzen 9 9900X 12-Core Processor` (24 logical)
-- RAM: `32214446080` bytes
+- Node/npm: `v26.12.1` / `11.17.0`
+- OS/CPU: `linux 7.0.0-43-generic x64` / `AMD Ryzen 9 9900X 12-Core Processor` (24 logical)
+- RAM: `31945961472` bytes
 - Source filesystem: type `61267`, block `4096` bytes
 - Fixture filesystem: type `61267`, block `4096` bytes
-- SQLite/ripgrep: `3.53.3` / `ripgrep 15.0.0 (rev 3a612f88b8)`
+- SQLite/ripgrep: `3.54.0` / `ripgrep 15.0.0 (rev 3a612f88b8)`
 
 | Case | Input | Status | Median ms | MAD ms | Worker peak RSS bytes | RSS lower-bound bytes |
 | --- | ---: | --- | ---: | ---: | ---: | ---: |
-| `csv_scheduler_progress_scan` | `rowCount=1000` | `completed` | 74.678 | 0.970 | 217784320 | 217784320 |
-| `csv_scheduler_progress_scan` | `rowCount=2000` | `completed` | 153.001 | 2.934 | 242614272 | 242614272 |
-| `csv_scheduler_progress_scan` | `rowCount=4000` | `completed` | 309.089 | 3.323 | 211525632 | 210812928 |
-| `patch_delete_parser_historical_comparison` | `hunkCount=8000` | `completed` | 2.372 | 0.201 | 91918336 | 91918336 |
-| `patch_delete_parser_historical_comparison` | `hunkCount=16000` | `completed` | 4.972 | 0.254 | 107601920 | 107405312 |
-| `patch_delete_parser_historical_comparison` | `hunkCount=32000` | `completed` | 9.800 | 0.540 | 128782336 | 128782336 |
+| `csv_scheduler_progress_scan` | `rowCount=1000` | `completed` | 114.357 | 9.764 | 183623680 | 183623680 |
+| `csv_scheduler_progress_scan` | `rowCount=2000` | `completed` | 195.518 | 10.862 | 196034560 | 195952640 |
+| `csv_scheduler_progress_scan` | `rowCount=4000` | `completed` | 379.430 | 13.659 | 210173952 | 206241792 |
+| `patch_delete_parser_historical_comparison` | `hunkCount=8000` | `completed` | 2.611 | 0.298 | 88145920 | 88145920 |
+| `patch_delete_parser_historical_comparison` | `hunkCount=16000` | `completed` | 5.468 | 0.467 | 103284736 | 103088128 |
+| `patch_delete_parser_historical_comparison` | `hunkCount=32000` | `completed` | 12.180 | 1.448 | 122773504 | 122576896 |
 
 ## Assessment notes
 
@@ -36,7 +36,7 @@ Run on the same pinned runtime and machine state; compare medians, MAD,
 operation counts, and relative scaling rather than one wall-clock sample.
 
 ```sh
-npm run benchmark:fnd-baseline --workspace=@tetsuo-ai/runtime -- --source-revision d23e7d4a86e0b83285314f896cf1ab9d5c8ee35a --output /tmp/agenc-fnd-baseline.v1.json --markdown-output /tmp/agenc-fnd-baseline.v1.md
+npm run benchmark:fnd-baseline --workspace=@tetsuo-ai/runtime -- --source-revision 076c90c6e4fce5c9e56f3ea37a94048b7e04ee07 --output /tmp/agenc-fnd-baseline.v1.json --markdown-output /tmp/agenc-fnd-baseline.v1.md
 npm run check:fnd-benchmark-baseline --workspace=@tetsuo-ai/runtime
 ```
 

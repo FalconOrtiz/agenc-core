@@ -28,6 +28,7 @@ import type {
   NetworkApprovalContext,
   ParsedApprovalCommand,
 } from "../../sandbox/escalation/approvals.js";
+import { approvalRequestPermissions } from "../approval-request-permissions.js";
 import type {
   ExecPolicyAmendment,
   NetworkPolicyAmendment,
@@ -41,6 +42,7 @@ import {
   type PermissionDecisionHookInput,
 } from "../../tools/hooks.js";
 import { buildShellApprovalKey, canonicalJsonKey } from "../approval-cache.js";
+import { resolve as resolvePath } from "node:path";
 import {
   defaultExecApprovalRequirement as defaultExecApprovalRequirementFromPermissions,
   type ApprovalPolicy as PermissionsApprovalPolicy,
@@ -52,6 +54,7 @@ import {
   reviewDecisionIsAllow,
   type ReviewDecision,
 } from "../review-decision.js";
+import { fileGrantTargets } from "../../tools/bound-targets.js";
 import { getAskRuleForTool, getDenyRuleForTool } from "../rules.js";
 import { hookDispatcherApprovalSource } from "../tool-approval.js";
 import type {
@@ -241,6 +244,8 @@ export function defaultExecApprovalRequirement(
 }
 
 export interface ApprovalCtx {
+  /** A human-only filesystem attestation; cached separately from tool-use approvals. */
+  readonly mcpFilesystemApproval?: import("../../tools/runtimes/mcp-filesystem-approval.js").McpFilesystemApprovalScope;
   readonly invocation: ToolInvocation;
   readonly callId: string;
   /** Canonical identity of this permission occurrence, not the tool invocation. */
@@ -254,6 +259,29 @@ export interface ApprovalCtx {
   readonly signal?: AbortSignal;
   readonly guardianReviewId?: string;
   readonly retryReason?: string;
+  /**
+   * The permission layer asked because of a safety check: a protected path
+   * or an ambiguous path shape. A person answers each such call; a session
+   * grant neither answers nor records it. The journaled request lists the
+   * `single_call` permission for it, from which daemon clients set this
+   * flag to say on the card that approving for the session covers this
+   * call only.
+   */
+  readonly safetyCheck?: boolean;
+  /**
+   * Approving runs the call without the OS sandbox: the separate question the
+   * orchestrator asks after the sandbox refused a call. Clients show it as
+   * that question, never as an ordinary tool approval, and a session grant
+   * of it never answers for the sandboxed call (or the reverse).
+   */
+  readonly runsWithoutSandbox?: boolean;
+  /**
+   * A session grant answers every later call of this tool, whatever its
+   * arguments. Daemon clients read it from the request's `mcp_no_fs_writes`
+   * permission (the server side has `mcpFilesystemApproval`) and say so on
+   * the card. Display only: the approval cache never reads it.
+   */
+  readonly sessionGrantCoversAllCalls?: boolean;
   readonly cwd?: string;
   readonly command?: readonly string[];
   readonly parsedCommand?: ParsedApprovalCommand;
@@ -484,7 +512,8 @@ async function resolveApproval(
   opts: RequestApprovalOpts,
 ): Promise<RequestApprovalResult> {
   const signal = opts.signal ?? opts.ctx.signal;
-  const requiresUserInteraction = opts.ctx.requiresUserInteraction === true;
+  const mcpFilesystemApproval = opts.ctx.mcpFilesystemApproval;
+  const requiresUserInteraction = opts.ctx.requiresUserInteraction === true || mcpFilesystemApproval !== undefined;
   if (alreadyAborted(signal)) {
     return { decision: { kind: "abort" }, source: "aborted" };
   }
@@ -567,19 +596,28 @@ async function resolveApproval(
     // Automatic reviewers may only grant the current call. Session grants and
     // policy amendments require an authoritative human resolver, and a prior
     // automatic decision must never be replayed for a later call.
-    const approvalCache = shouldUseGuardian || requiresUserInteraction
+    const approvalCache =
+      shouldUseGuardian ||
+      (requiresUserInteraction && mcpFilesystemApproval === undefined) ||
+      opts.ctx.safetyCheck === true
       ? null
       : resolveApprovalCache(opts.ctx.invocation);
     const approvalKeys =
-      approvalCache !== null
-        ? buildApprovalCacheKeys(
-            toolFromApprovalCtx(opts.ctx),
-            opts.ctx.invocation,
-            opts.args ?? {},
+      mcpFilesystemApproval !== undefined
+        ? [{ kind: "mcp_no_fs_writes", ...mcpFilesystemApproval }]
+        : approvalCache !== null
+        ? approvalCacheKeysForRequest(
+            opts.ctx,
+            buildApprovalCacheKeys(
+              toolFromApprovalCtx(opts.ctx),
+              opts.ctx.invocation,
+              opts.args ?? {},
+            ),
           )
         : [];
     let fetchedResult: RequestApprovalResult | undefined;
     const fetchApprovalResult = async (): Promise<RequestApprovalResult> => {
+      if (alreadyAborted(signal)) return { decision: { kind: "abort" }, source: "aborted" };
       if (!activeApprovalTurnStillMatches(opts.ctx, opts.getActiveTurnId)) {
         throw new ModalApprovalError("stale_modal_decision");
       }
@@ -721,8 +759,7 @@ function beginDurableApprovalJournal(
             ? { crossProvider: input as unknown as import("../../app-server/protocol/index.js").CrossProviderSpawnDisclosure }
             : {}),
           turnId: opts.ctx.turnId,
-          permissions: opts.ctx.approvalKind === "cross_provider_spawn"
-            ? ["cross_provider_spawn"] : ["tool.use"],
+          permissions: approvalRequestPermissions(opts.ctx),
           ...(opts.ctx.retryReason !== undefined
             ? { reason: opts.ctx.retryReason }
             : {}),
@@ -899,12 +936,17 @@ export async function arbitratePermissionMode(
         : {}),
     }));
   if (merged) {
-    // SEC-02: PreToolUse `allow` means "skip the human prompt", not "skip deny
-    // floors". Whole-tool settings deny/ask are already re-checked inside
-    // mergeHookPermissionDecision; content rules, unattended denylist, and
-    // tool safetyCheck still run through the evaluator when available.
+    // SEC-02: a PreToolUse `allow` means "skip the human prompt", not "skip
+    // deny floors"; a PreToolUse `ask` means "a person decides", not "let an
+    // ordinary card answer a call the tool's own check would refuse or must
+    // hold open for a safety reason". Whole-tool settings deny/ask are already
+    // re-checked inside mergeHookPermissionDecision; for a hook allow OR ask,
+    // the tool's own deny, its safetyCheck and its required interaction still
+    // run through the evaluator when available, so a path deny stays a deny
+    // and a protected-path call keeps its single-call status whatever the hook
+    // said.
     if (
-      merged.behavior === "allow" &&
+      (merged.behavior === "allow" || merged.behavior === "ask") &&
       opts.includeEvaluator !== false &&
       canUseTool &&
       permissionContext
@@ -948,20 +990,25 @@ export async function arbitratePermissionMode(
           mergedDecision: merged,
         };
       }
-      return {
-        kind: "allow",
-        args:
-          floorDecision.behavior === "allow" || floorDecision.behavior === "ask"
-            ? (floorDecision.updatedInput ?? merged.args ?? opts.args)
-            : (merged.args ?? opts.args),
-        source: "pre-tool-use-hook",
-        reasonCode: hookPermissionReasonCode("allow", merged.decisionReason),
-        ...(merged.message !== undefined ? { message: merged.message } : {}),
-        ...(merged.decisionReason !== undefined
-          ? { decisionReason: merged.decisionReason }
-          : {}),
-        mergedDecision: merged,
-      };
+      // The floor did not refuse or require a person: the hook's own verdict
+      // stands. An allow skips the prompt; an ask still shows its card, but
+      // now only after the floor had its say.
+      if (merged.behavior === "allow") {
+        return {
+          kind: "allow",
+          args:
+            floorDecision.behavior === "allow" || floorDecision.behavior === "ask"
+              ? (floorDecision.updatedInput ?? merged.args ?? opts.args)
+              : (merged.args ?? opts.args),
+          source: "pre-tool-use-hook",
+          reasonCode: hookPermissionReasonCode("allow", merged.decisionReason),
+          ...(merged.message !== undefined ? { message: merged.message } : {}),
+          ...(merged.decisionReason !== undefined
+            ? { decisionReason: merged.decisionReason }
+            : {}),
+          mergedDecision: merged,
+        };
+      }
     }
     return {
       kind: merged.behavior,
@@ -1086,8 +1133,9 @@ export async function requestToolUserApproval(
       ? buildApprovalCacheKeys(opts.tool, opts.invocation, opts.args)
       : [];
 
-  const fetchModalDecision = async (): Promise<ModalDecision> =>
-    await new Promise<ModalDecision>((resolve) => {
+  const fetchModalDecision = async (): Promise<ModalDecision> => {
+    if (opts.signal.aborted) return { behavior: "abort", decisionAtTurnId: opts.currentTurnId };
+    return await new Promise<ModalDecision>((resolve) => {
       let settled = false;
       const onAbort = () => {
         if (settled) return;
@@ -1130,6 +1178,7 @@ export async function requestToolUserApproval(
         },
       );
     });
+  };
 
   let fetchedReviewDecision: ReviewDecision | undefined;
   const resolveModalReviewDecision = async (): Promise<ReviewDecision> => {
@@ -1346,6 +1395,20 @@ function resolveApprovalCache(
   return store && typeof store.withCachedApproval === "function" ? store : null;
 }
 
+/**
+ * A session grant of a request to run a call without the sandbox is kept apart
+ * from grants of the call itself: approving the sandboxed call for the session
+ * never answers a later request to run it unsandboxed, nor the reverse.
+ */
+function approvalCacheKeysForRequest(
+  ctx: ApprovalCtx,
+  keys: readonly unknown[],
+): readonly unknown[] {
+  return ctx.runsWithoutSandbox === true
+    ? keys.map((key) => ({ runWithoutSandbox: key }))
+    : keys;
+}
+
 function buildApprovalCacheKeys(
   tool: Tool,
   invocation: ToolInvocation,
@@ -1402,13 +1465,34 @@ function buildApprovalCacheKeys(
       ];
     }
   }
+  let scopedArgs = args;
+  let resolvedTargets: readonly string[] | undefined;
+  if ((tool.name === "Write" || tool.name === "Edit") &&
+      typeof args.file_path === "string" && args.file_path.length > 0) {
+    // The card promises this tool on this file for the session. Replacement
+    // text is the operation, not its permission scope. Retain other options,
+    // cwd and execution policies so a grant cannot authorize another action.
+    // The file is the one the path reaches through its links when asked: a
+    // link re-pointed at another file (a git hook) asks again. Its name is
+    // kept byte for byte: two POSIX names that normalize alike are two files.
+    const filePath = resolvePath(cwd, args.file_path);
+    scopedArgs = { ...args, file_path: filePath };
+    resolvedTargets = fileGrantTargets(filePath);
+    if (tool.name === "Write") delete scopedArgs.content;
+    else {
+      delete scopedArgs.old_string;
+      delete scopedArgs.new_string;
+      delete scopedArgs.replace_all;
+    }
+  }
   return [
     {
       toolName: tool.name,
       cwd,
       sandboxMode: invocation.turn.sandboxPolicy.value,
       approvalPolicy: invocation.turn.approvalPolicy.value,
-      args,
+      args: scopedArgs,
+      ...(resolvedTargets !== undefined ? { resolvedTargets } : {}),
     },
   ];
 }

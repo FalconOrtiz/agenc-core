@@ -7,6 +7,7 @@
  * root tool-registry is removed.
  */
 
+import type { SessionToolPolicy } from "../../permissions/session-tool-policy.js";
 import type { FunctionCallOutputContentItem } from "../../tools/context.js";
 import type { Tool as RuntimeTool } from "../../tools/types.js";
 
@@ -49,5 +50,21 @@ export interface ToolRegistry {
   toLLMTools(): LLMTool[];
   dispatch(toolCall: LLMToolCall, options?: { readonly prepareArguments?: (args: Record<string, unknown>, tool: RuntimeTool) => Record<string, unknown>; readonly advertisedToolNames?: readonly string[]; readonly abortSignal?: AbortSignal }): Promise<ToolDispatchResult>;
   getDiscoveredToolNames?(): ReadonlySet<string>;
+  /** Discovered tools the request carries only because they were discovered (deferred-tools notice). */
+  getLoadedDeferredToolNames?(): ReadonlySet<string>;
+  /** Native DeepSeek Light's compact core catalog has switched to the full core schemas (persisted with the prompt cache state). */
+  isCoreCatalogExpanded?(): boolean;
+  /** Present the full core schemas from now on: a switch restored with the conversation. */
+  expandCoreCatalog?(): void;
   discoverToolNames?(toolNames: readonly string[]): void;
+  /** Catalog tools that load through system.searchTools; fixed per session. */
+  getDeferredToolNames?(): ReadonlySet<string>;
+  /** Compact tool and permission wording (a standard session with the default deferral). */
+  readonly compactPresentation?: boolean;
+  /**
+   * The session's fixed tool policy (`agent.create` `toolPolicy`), when it has
+   * one. Session-level surfaces that are not tools (skill listings, slash
+   * commands) read it to stay inside the same boundary.
+   */
+  readonly toolPolicy?: SessionToolPolicy;
 }

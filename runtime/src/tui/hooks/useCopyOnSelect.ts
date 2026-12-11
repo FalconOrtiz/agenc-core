@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'react'
-import { useTheme } from '../components/design-system/ThemeProvider'
+import { useTheme } from '../components/design-system/ThemeProvider.js'
 import type { useSelection } from '../ink/hooks/use-selection.js'
-import { getExecutionAuthoritySettings } from '../../utils/settings/settings.js'
+import { useSettings } from './useSettings.js'
 import { getTheme } from '../../utils/theme.js' // upstream-import: keep target is owned by another Z-PURGE item
 
 type Selection = ReturnType<typeof useSelection>
@@ -28,6 +28,11 @@ export function useCopyOnSelect(
   isActive: boolean,
   onCopied?: (text: string) => void,
 ): void {
+  // Mouse notifications run outside execution authority. Read this display
+  // preference from the live TUI projection, including configuration reloads.
+  const enabled = useSettings().tui?.copyOnSelect ?? true
+  const enabledRef = useRef(enabled)
+  enabledRef.current = enabled
   // Tracks whether the *previous* notification had a visible selection with
   // isDragging=false (i.e., we already auto-copied it). Without this, the
   // finish→clear transition would look like a fresh selection-gone-idle
@@ -65,9 +70,7 @@ export function useCopyOnSelect(
       // finds no native selection (mouse tracking disabled it). Auto-copy
       // on mouse-up makes cmd+c a no-op that leaves the clipboard intact
       // with the right content, so paste works as expected.
-      const enabled =
-        getExecutionAuthoritySettings().tui?.copyOnSelect ?? true
-      if (!enabled) return
+      if (!enabledRef.current) return
 
       const text = selection.copySelectionNoClear()
       // Whitespace-only (e.g., blank-line multi-click) — not worth a
@@ -85,7 +88,8 @@ export function useCopyOnSelect(
 
 /**
  * Pipe the theme's selectionBg color into the Ink StylePool so the
- * selection overlay renders a solid blue bg instead of SGR-7 inverse.
+ * selection overlay renders the theme's solid selection colors instead of
+ * SGR-7 inverse.
  * Ink is theme-agnostic (layering: colorize.ts "theme resolution happens
  * at component layer, not here") — this is the bridge. Fires on mount
  * (before any mouse input is possible) and again whenever the theme flips,
@@ -94,6 +98,10 @@ export function useCopyOnSelect(
 export function useSelectionBgColor(selection: Selection): void {
   const [themeName] = useTheme()
   useEffect(() => {
-    selection.setSelectionBgColor(getTheme(themeName).selectionBg)
+    const theme = getTheme(themeName)
+    selection.setSelectionBgColor(theme.selectionBg)
+    // Themes pair the selection bg with one fg so every selected cell stays
+    // readable, whatever gray it was drawn in.
+    selection.setSelectionFgColor(theme.selectionFg)
   }, [selection, themeName])
 }

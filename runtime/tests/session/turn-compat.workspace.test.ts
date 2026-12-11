@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { createAgentRoleWorkspace } from '../../src/agents/role.js'
+import { resolveHomeContext } from '../../src/config/home.js'
 import {
   createProvider,
   preserveProviderFactoryState,
@@ -54,6 +55,21 @@ describe('turn compatibility exec lifetime', () => {
     })
     return { parent, manager, toolUseContext, create, launch }
   }
+
+  it('does not inherit a root print loss window into a compatibility child #3011', async () => {
+    const f = fixture()
+    Object.assign(f.parent.services, { runtimeOptions: { ...f.parent.services.runtimeOptions, relaxedOneShot: true } })
+    try {
+      const child = await f.create()
+      expect(child.session.services.runtimeOptions.relaxedOneShot).toBe(false)
+      expect(f.parent.services.runtimeOptions.relaxedOneShot).toBe(true)
+      await child.session.shutdown()
+      await child.disposeOwnedProvider()
+    } finally {
+      await f.parent.shutdown()
+      await f.manager.closeAll()
+    }
+  })
 
   it('retains yielded work across turns, closes descendants, and keeps the parent reusable', async () => {
     const f = fixture()
@@ -291,6 +307,47 @@ describe('turn compatibility catalog boundary', () => {
     expect(parentBroker.cwd).toBe(authority)
   })
 
+  it('gives the compatibility child its own copy of the parent tool authority at creation', async () => {
+    const cwd = tempRoot('compat-authority')
+    const parentEnvironment = Object.freeze({
+      OPENAI_API_KEY: 'parent-key',
+      HTTPS_PROXY: 'http://parent-proxy.test:8080',
+    })
+    const credentialHome = resolveHomeContext({ AGENC_HOME: join(cwd, 'home') })
+    const parent = mkRuntimeSession({
+      cwd,
+      services: { providerEnvironment: parentEnvironment, credentialHome },
+    }).session
+
+    const turn = await createTurnCompatSession(parent, {
+      messages: [],
+      systemPrompt: asSystemPrompt(['system']),
+      userContext: {},
+      systemContext: {},
+      canUseTool: async () => ({ behavior: 'allow' }),
+      toolUseContext: foregroundToolContext(cwd, [], undefined),
+      querySource: 'repl_main_thread',
+    })
+
+    // Explicit at creation: the parent's values in an object of the child's own.
+    expect(turn.session.services.providerEnvironment).toEqual(parentEnvironment)
+    expect(turn.session.services.providerEnvironment).not.toBe(parentEnvironment)
+    expect(Object.isFrozen(turn.session.services.providerEnvironment)).toBe(true)
+    expect(turn.session.services.credentialHome).toBe(credentialHome)
+    // Its own live provider state, seeded from the parent's: keys added in
+    // either session afterwards stay in that session.
+    const childState = turn.session.providerService
+    expect(childState).not.toBe(parent.providerService)
+    expect(childState.environment()).toEqual(parentEnvironment)
+    expect(childState.credentialHome()).toBe(credentialHome)
+    await parent.providerService.useSessionApiKey('grok', 'parent-xai-key')
+    expect(childState.environment().XAI_API_KEY).toBeUndefined()
+    await childState.useSessionApiKey('grok', 'child-xai-key')
+    expect(parent.providerService.environment().XAI_API_KEY).toBe('parent-xai-key')
+    await turn.session.shutdown()
+    await turn.disposeOwnedProvider()
+  })
+
   it('copies model tool input as own data, never through an inherited setter', async () => {
     // Assigning a key onto `{}` runs any setter the prototype chain defines
     // for it; Object.prototype's own `__proto__` accessor is the built-in
@@ -343,6 +400,33 @@ describe('turn compatibility catalog boundary', () => {
 
     await turn.session.shutdown()
     await parent.shutdown()
+  })
+
+  it('preserves local capability validation and accounting projection in stateless providers', async () => {
+    const cwd = tempRoot('compat-capability')
+    const validateRequest = vi.fn()
+    const projectRequestForAccounting = vi.fn((messages, options) => ({ messages, options }))
+    const provider = { ...testProvider('structural-test', async () => {}), validateRequest, projectRequestForAccounting }
+    const parent = mkRuntimeSession({ cwd, provider }).session
+    const turn = await createTurnCompatSession(parent, {
+      messages: [], systemPrompt: asSystemPrompt(['system']), userContext: {}, systemContext: {},
+      canUseTool: async () => ({ behavior: 'allow' }),
+      toolUseContext: foregroundToolContext(cwd, [], undefined), querySource: 'repl_main_thread',
+    })
+    try {
+      const childProvider = turn.session.services.provider
+      const messages = [{ role: 'user' as const, content: 'child' }]
+      const options = { tools: [], maxOutputTokens: 64 }
+      expect(childProvider.validateRequest).toBeTypeOf('function')
+      await childProvider.validateRequest!(messages, options)
+      expect(validateRequest).toHaveBeenCalledWith(messages, options)
+      expect(childProvider.projectRequestForAccounting?.(messages, options)).toEqual({ messages, options })
+      expect(projectRequestForAccounting).toHaveBeenCalledWith(messages, options)
+    } finally {
+      await turn.session.shutdown()
+      await turn.disposeOwnedProvider()
+      await parent.shutdown()
+    }
   })
 
   it('inherits the live permission context instead of inventing bypass authority', async () => {

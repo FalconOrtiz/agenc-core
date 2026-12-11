@@ -13,7 +13,6 @@ import { ensureAgentControl } from "../../bin/delegate-tool.js";
 import type { AgentControl } from "../../agents/control.js";
 import type { ManagedThread } from "../../agents/thread-manager.js";
 import { runAgent } from "../../agents/run-agent.js";
-import type { AuthBackend } from "../../auth/backend.js";
 import type { LLMMessage } from "../../llm/types.js";
 import type { ToolRecoveryCategory } from "../../tools/types.js";
 import { stableStringify } from "../../utils/stableStringify.js";
@@ -28,6 +27,7 @@ import type {
 } from "../../session/session.js";
 import type { Event } from "../../session/event-log.js";
 import type { SessionSubmitOptions } from "../../session/autonomous-mode.js";
+import type { SkillInvocationSettings } from "../../session/skill-invocation.js";
 import type {
   SessionElicitationResponseParams,
 } from "../../elicitation/respond.js";
@@ -61,6 +61,7 @@ import type {
   SessionShellExecuteResult,
   SessionStatusLineExecuteParams,
   SessionStatusLineExecuteResult,
+  ElicitationPendingResult,
 } from "../protocol/index.js";
 import type { AgenCRealtimeThreadBinding } from "../realtime.js";
 import type { AgenCRealtimeCallClientLike } from "../realtime-transport.js";
@@ -84,6 +85,8 @@ import type {
   ResumeRolloutDescriptorLease,
 } from "../../session/session-store.js";
 import type { AgentRuntimeOptions } from "../../session/runtime-options.js";
+import type { SessionToolPolicy } from "../../permissions/session-tool-policy.js";
+import type { PermissionMode } from "../../permissions/types.js";
 
 export interface AgenCBackgroundAgentStartParams {
   readonly signal?: AbortSignal;
@@ -99,9 +102,13 @@ export interface AgenCBackgroundAgentStartParams {
   readonly initialContent?: MessageContent;
   readonly deferInitialTurn?: boolean;
   readonly initialDisplayUserMessage?: string | null;
+  /** Expanded human input for first-turn decisions, before skill/hook transforms. */
+  readonly initialUserPromptText?: string;
   readonly metadata?: JsonObject;
   readonly unattendedAllow: readonly string[];
   readonly unattendedDeny: readonly string[];
+  /** Fixed tool allowlist for this session (`agent.create` `toolPolicy`). */
+  readonly toolPolicy?: SessionToolPolicy;
   readonly permissionMode?:
     | "default"
     | "plan"
@@ -131,6 +138,11 @@ export interface AgenCBackgroundAgentStartResult {
   readonly rolloutPath?: string;
   readonly rolloutDev?: string;
   readonly rolloutIno?: string;
+  /**
+   * Widest permission mode a frozen session (`toolPolicy.frozenPermissionMode`)
+   * may reach. The lifecycle persists it so a restore keeps the same ceiling.
+   */
+  readonly toolPolicyModeCeiling?: PermissionMode;
 }
 
 export interface AgenCBackgroundAgentRestoreParams {
@@ -290,10 +302,13 @@ export interface AgenCBackgroundAgentSessionEventBinding {
 
 export interface AgenCBackgroundAgentMessageParams {
   readonly exactOutput?: boolean;
+  /** Settings of the skill the user started this turn with (`message.stream`). */
+  readonly skillInvocation?: SkillInvocationSettings;
   readonly sessionId: string;
   readonly content: MessageContent;
   readonly originalContent: MessageContent;
   readonly displayUserMessage?: string | null;
+  readonly userPromptText?: string;
   readonly messageId: string;
   readonly streamId: string;
   readonly acceptedAt: string;
@@ -310,14 +325,12 @@ export interface AgenCBackgroundAgentMessageResult {
   readonly terminal?: AgenCBackgroundAgentMessageTerminal;
 }
 
-export interface AgenCBackgroundAgentMessageTerminal extends JsonObject {
-  readonly code: 0 | 1 | 130;
-  readonly message?: string;
-}
+export type AgenCBackgroundAgentMessageTerminal = import("../protocol/index.js").MessageSendTerminalResult;
 
 export type AgenCBackgroundAgentMessageErrorCode =
   | "TURN_IN_PROGRESS"
   | "CLIENT_MESSAGE_ID_CONFLICT"
+  | "INVALID_ARGUMENT"
   | "PROMPT_BLOCKED"
   | "SESSION_HISTORY_BLOCKED";
 
@@ -383,6 +396,7 @@ export interface AgenCBackgroundAgentExtendCompactionRetentionParams {
 
 export interface AgenCBackgroundAgentConversationRewindParams {
   readonly sessionId: string;
+  readonly userMessageId?: string;
   readonly messageOrdinal: number;
   /** When aborted (request.cancel), refuse mid-flight rewind work (todo-108). */
   readonly signal?: AbortSignal;
@@ -450,6 +464,8 @@ export interface AgenCBackgroundAgentSetHooksDisabledResult {
 }
 
 export interface AgenCBackgroundAgentApplyConfigParams {
+  readonly taskBudgetLevel?: "eco" | "balanced" | "max";
+  readonly taskTokenBudget?: number;
   readonly sessionId: string;
   /** Null clears the session's effort so it follows the model default. */
   readonly reasoningEffort?: string | null;
@@ -459,6 +475,7 @@ export interface AgenCBackgroundAgentApplyConfigParams {
 }
 
 export interface AgenCBackgroundAgentApplyConfigResult {
+  readonly taskTokenBudget?: number;
   readonly applied: boolean;
   readonly provider?: string;
   readonly model?: string;
@@ -562,6 +579,8 @@ export interface AgenCBackgroundAgentRunner {
     agentId: string,
     params: ResolveDurableEffectReviewOptions,
   ): Promise<ResolveDurableEffectReviewResult>;
+  /** Canonical root and durably recorded descendants this agent may review. */
+  effectReviewSessionIds?(agentId: string): readonly string[];
   addMcpServer?(
     agentId: string,
     params: AgenCBackgroundAgentMcpAddServerParams,
@@ -575,6 +594,10 @@ export interface AgenCBackgroundAgentRunner {
     params: AgenCBackgroundAgentMcpServerByNameParams,
   ): Promise<McpServerMutationResult>;
   disableMcpServer?(
+    agentId: string,
+    params: AgenCBackgroundAgentMcpServerByNameParams,
+  ): Promise<McpServerMutationResult>;
+  removeMcpServer?(
     agentId: string,
     params: AgenCBackgroundAgentMcpServerByNameParams,
   ): Promise<McpServerMutationResult>;
@@ -603,6 +626,10 @@ export interface AgenCBackgroundAgentRunner {
     agentId: string,
     params: AgenCBackgroundAgentConversationRewindParams,
   ): Promise<SessionRewindFilesToMessageResult>;
+  setAgentProviderKey?(
+    agentId: string,
+    params: { readonly provider: string; readonly apiKey: string },
+  ): Promise<void>;
   setAgentModel?(
     agentId: string,
     params: AgenCBackgroundAgentSetModelParams,
@@ -667,6 +694,13 @@ export interface AgenCBackgroundAgentRunner {
     agentId: string,
     params: AgenCBackgroundAgentElicitationResponseParams,
   ): Promise<boolean>;
+  /** The live session's pending elicitation requests, or null without one. */
+  pendingElicitations?(
+    agentId: string,
+  ): Promise<{
+    readonly asOfSequence: ElicitationPendingResult["asOfSequence"];
+    readonly pending: ElicitationPendingResult["pending"];
+  } | null>;
   listPermissions?(agentId: string): Promise<PermissionListResult | null>;
   /**
    * The CURRENT permission mode in a runnable agent's own permission
@@ -878,7 +912,6 @@ export interface AgenCDelegateBackgroundAgentRunnerOptions {
   readonly durableResumeTimeoutMs?: number;
   readonly bootstrap?: AgenCBootstrapFunction;
   readonly ensureAgentControl?: AgenCEnsureAgentControlFunction;
-  readonly authBackend?: AuthBackend;
   readonly executionAdmissionKernel?: ExecutionAdmissionKernel;
   readonly csvAgentJobsRepositories?: CsvAgentJobsRepositoryProvider;
   readonly env?: NodeJS.ProcessEnv;
@@ -895,9 +928,7 @@ export interface AgenCDelegateBackgroundAgentRunnerOptions {
 export type AgenCDelegateBackgroundAgentRunnerRuntimeConfig = Pick<
   AgenCDelegateBackgroundAgentRunnerOptions,
   "realtimeCallClient" | "realtimeConnectTransport"
-> & {
-  readonly authBackend: AuthBackend | undefined;
-};
+>;
 
 function stringRecordField(
   record: Record<string, unknown> | undefined,

@@ -57,10 +57,10 @@ export const RETRY_TRUNCATED_TOOL_CONTENT =
   "Retry with complete valid JSON, not a continuation of the partial string. " +
   "Keep arguments short and within the configured output budget. Do not claim that a child spawned without a successful spawn result.";
 
-const RETRY_REFERENCED_HANDOFF_CONTENT =
+export const RETRY_REFERENCED_HANDOFF_CONTENT =
   " For spawn_agent use message_ref to copy the current user message or a delimited excerpt without regenerating it.";
 
-const RESUME_META_CONTENT =
+export const RESUME_META_CONTENT =
   "Continue generating directly from where you left off. Do not apologize, do not restart, do not add preamble. Pick up at the next token.";
 
 export const RETRY_REASONING_ONLY_CONTENT =
@@ -141,6 +141,8 @@ export interface RunMaxOutputTokensOpts {
   readonly escalatedMaxOutputTokens?: number;
   /** Present only with `reasoning_cap_recovery = "escalate_thinking"` on a supported route. */
   readonly reasoningCapEscalation?: ReasoningCapEscalation;
+  /** Output ceiling on the paid sample, including request-level caps. */
+  readonly currentMaxOutputTokens?: number;
 }
 
 /**
@@ -543,6 +545,10 @@ export function runMaxOutputTokensRecovery(
   const referencedHandoffsOnly = truncatedTools &&
     canReferenceMessage && state.truncatedToolCallNames!.every(name => name === "spawn_agent");
   const escalateAllowed = opts.escalateAllowed !== false && !referencedHandoffsOnly;
+  const escalatedLimit = opts.escalatedMaxOutputTokens ?? ESCALATED_MAX_OUTPUT_TOKENS;
+  // Keep the paid partial output when retrying cannot raise its ceiling.
+  const raisesLimit = opts.currentMaxOutputTokens === undefined ||
+    escalatedLimit > opts.currentMaxOutputTokens;
   // Visible-output and truncated-tool retries retain their cumulative budget.
   // Only native thinking-off recovery spending can be forgiven after a
   // completed productive recovery sample. Mixed unproductive retries still
@@ -587,8 +593,9 @@ export function runMaxOutputTokensRecovery(
     return { kind: "escalate" };
   }
 
-  // Step 1: escalate path — first attempt, override unset.
-  if (overrideUnset && escalateAllowed) {
+  // Step 1: escalate path — first attempt, override unset, and only when the
+  // retry can actually raise the output ceiling.
+  if (overrideUnset && escalateAllowed && raisesLimit) {
     qualifyReasoningCapRecovery(state, reasoningRecovery);
     state.reasoningOnlyRecoveryPending = reasoningOnly ? true : undefined;
     state.maxOutputTokensOverride =

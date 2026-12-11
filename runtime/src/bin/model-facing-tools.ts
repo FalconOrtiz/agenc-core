@@ -1,7 +1,15 @@
+import { resolveStandaloneDeepSeek, standaloneToolsConfig } from "../tools/system/deepseek-standalone.js";
+import {
+  ollamaFetchBudgetMs,
+  runOllamaWebFetch,
+  OLLAMA_WEB_FETCH_USD_PER_REQUEST,
+} from "../llm/providers/ollama-cloud/web-fetch.js";
+import { providerFetchSkipReason } from "../llm/providers/shared/provider-fetch-url.js";
+import { configuredSearchChain, runConfiguredSearchProviders } from "../tools/WebSearchTool/providers/live.js";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
-import { extname, isAbsolute, join, resolve } from "node:path";
+import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { lookup as dnsLookup } from "node:dns";
 import { isIP } from "node:net";
 import type { LookupFunction } from "node:net";
@@ -46,6 +54,7 @@ import type {
 } from "../llm/types.js";
 import { runAdmittedModelCall } from "../budget/admitted-model-call.js";
 import { AdmissionDeniedError } from "../budget/admission-client.js";
+import type { ToolModelCallPurpose } from "../budget/admission-types.js";
 import { TaskBudgetReachedError } from "../session/task-budget.js";
 import type { GrokCapabilityConfig } from "../config/schema.js";
 import {
@@ -55,16 +64,59 @@ import {
   resolveXaiLiveWebSearchOptions,
   resolveXaiLiveXSearchOptions,
 } from "../llm/xai-capability-config.js";
-import { isTrustedXaiOauthInferenceBaseUrl } from "../services/xai/oauth.js";
+import { isXaiOauthBearer } from "../utils/xaiOauthCredentials.js";
+import {
+  resolveToolCallAuthority,
+  sessionXaiRoute,
+  type ToolCallAuthority,
+  toolCallFetchOptions,
+  type ToolCallAuthorityResolution,
+  toolCallSession,
+  type ToolCallSessionRef,
+  withToolCallTransport,
+} from "../tools/system/session-provider-authority.js";
 import {
   BUILT_IN_PROVIDER_BASE_URLS,
   BUILT_IN_PROVIDER_DEFAULT_MODELS,
 } from "../llm/registry/provider-info.js";
 import {
+  buildDeepSeekSearchQuery,
+  DEEPSEEK_SEARCH_USD_PER_REQUEST,
+  DEEPSEEK_WEB_SEARCH_ENV,
+  deepSeekSearchEndpoint,
+  isOfficialDeepSeekApiHost,
+  resolveDeepSeekWebSearchSetting,
+  runDeepSeekSearch,
+} from "../llm/providers/deepseek/web-search.js";
+import {
+  DEEPSEEK_FETCH_USD_PER_REQUEST,
+  DEEPSEEK_WEB_FETCH_ENV,
+  deepSeekFetchBudgetMs,
+  deepSeekFetchEndpoint,
+  deepSeekFetchSkipReason,
+  resolveDeepSeekWebFetchSetting,
+  runDeepSeekFetch,
+} from "../llm/providers/deepseek/web-fetch.js";
+import { deepSeekTimeoutReason } from "../llm/providers/deepseek/tool-api.js";
+import {
   resolveProviderBaseURLEnvironment,
 } from "../llm/registry/provider-ingress.js";
+import {
+  GATEWAY_SEARCH_MAX_OUTPUT_TOKENS,
+  GATEWAY_SEARCH_PROMPT_TOKENS_CEILING,
+  ollamaWebSearchCostUsd,
+  OPENROUTER_EXA_SEARCH_USD_PER_REQUEST,
+  runOllamaWebSearch,
+  runOpenRouterWebSearch,
+  runVeniceWebSearch,
+  VENICE_WEB_SEARCH_USD_PER_REQUEST,
+  type GatewaySearchOutcome,
+  type TokenRates,
+} from "../llm/providers/gateway-web-search.js";
+import { DEFAULT_MODEL_COSTS, resolveModelCostEntry } from "../session/cost.js";
 import type { Tool, ToolResult } from "../tools/types.js";
 import { validationErrorToolResult } from "../tools/results.js";
+import { isRuntimeInjectedArgKey } from "../tools/strict-args.js";
 import {
   DEADLINE_RESERVE_SPAWN_REFUSAL,
   inDeadlineReserve,
@@ -80,6 +132,7 @@ import {
 import type { UnifiedExecProcessManagerLike } from "../unified-exec/types.js";
 import { processOwnerIdFromToolArgs, execOwnerBindingFromToolArgs } from "../unified-exec/process-ownership.js";
 import { runtimeSandboxForExec } from "../tools/system/exec-command.js";
+import { trackOwnShellChanges } from "../tools/system/own-shell-changes.js";
 import {
   formatUnifiedExecToolContent,
   unifiedExecCodeModeResult,
@@ -91,6 +144,7 @@ import {
 import { delegate } from "../agents/delegate.js";
 import {
   runAgentsOnCsv,
+  agentJobStateDatabasePath,
   recordAgentJobResultAsync,
   CsvJobRecoverySupervisor,
   type AgentJobProgressEmitter,
@@ -137,7 +191,21 @@ import {
   createImagineVideoTool,
   hasImagineVideoBackend,
 } from "../tools/system/imagine-video.js";
-import { getRuleByContentsForTool } from "../permissions/rules.js";
+import {
+  createImagineSpeechTool,
+  hasImagineSpeechBackend,
+} from "../tools/system/imagine-speech.js";
+import {
+  createImagineEditTool,
+  hasImagineEditBackend,
+} from "../tools/system/imagine-edit.js";
+import {
+  getAskRuleForTool,
+  getContentRulesForTool,
+  getDenyRuleForTool,
+  getRuleByContentsForTool,
+  toolAlwaysAllowedRule,
+} from "../permissions/rules.js";
 import type {
   PermissionResult,
   PermissionRuleValue,
@@ -160,9 +228,16 @@ import {
   waitForInitialization,
 } from "../services/lsp/manager.js";
 import { readSandboxExecutionBroker } from "../sandbox/execution-broker.js";
-import { readToolRuntimeContext } from "../tools/runtimes/context.js";
+import {
+  bundledSkillRefusalMessage,
+  sessionToolPolicyAllowsBundledSkill,
+  type SessionToolPolicy,
+} from "../permissions/session-tool-policy.js";
+import { readInvokingSession, readToolRuntimeContext } from "../tools/runtimes/context.js";
 import { registerSessionCronMutation } from "../tools/runtimes/session-cron.js";
-import { openStateDatabases } from "../state/sqlite-driver.js";
+import { openStateDatabases, resolveStateDatabasePaths } from "../state/sqlite-driver.js";
+import { WORKFLOW_HANDOFF_STORE_DIRNAME } from "../state/database-paths.js";
+import { canonicalAuthorityPath } from "../sandbox/desktop-authority-protection.js";
 import { resolveSecureStorageHome } from "../utils/secureStorage/home.js";
 import { getCACertificates } from "../utils/caCerts.js";
 import { getMTLSConfig } from "../utils/mtls.js";
@@ -207,6 +282,7 @@ export interface ModelFacingToolOptions {
   readonly outputSchema?: Record<string, unknown>;
   /** `[tools]` block from config.toml (env vars win over these). */
   readonly toolsConfig?: {
+    readonly web_search_provider?: string;
     readonly web_search_endpoint?: string;
     readonly web_search_endpoint_kind?: string;
     readonly [k: string]: unknown;
@@ -214,12 +290,31 @@ export interface ModelFacingToolOptions {
   /** `[providers.grok]` capability profile for the independent xAI tool backend. */
   readonly grokCapabilities?: GrokCapabilityConfig;
   /**
+   * `[providers.deepseek] web_search`. Unset means auto: a deepseek session on
+   * DeepSeek's own API host searches through DeepSeek's Search API unless a
+   * search endpoint is configured. `AGENC_DEEPSEEK_WEB_SEARCH` in the session
+   * environment wins.
+   */
+  readonly deepseekWebSearch?: boolean;
+  /**
+   * `[providers.deepseek] web_fetch`. Unset means auto: a deepseek session on
+   * DeepSeek's own API host fetches pages through DeepSeek's Fetch API.
+   * `AGENC_DEEPSEEK_WEB_FETCH` in the session environment wins.
+   */
+  readonly deepseekWebFetch?: boolean;
+  readonly webSearchEnabled?: () => boolean;
+  /**
    * Session provider slug retained for embedding compatibility. Tool
    * availability must not be gated by the provider that performs reasoning.
    */
   readonly sessionProvider?: string;
   /** Session inference base URL retained for embedding compatibility. */
   readonly sessionBaseURL?: string;
+  /**
+   * The session's fixed tool policy. Bundled skills are available to a session
+   * with one only when it enables them by name.
+   */
+  readonly toolPolicy?: SessionToolPolicy;
 }
 
 function requireModelFacingRequestEnvironment(
@@ -257,6 +352,16 @@ function json(content: unknown, isError?: boolean): ToolResult {
   };
 }
 
+/** Whether `store` is one of `declared`, compared as the sandbox compares paths. */
+function sameStoreTarget(store: string, declared: readonly string[]): boolean {
+  try {
+    const target = canonicalAuthorityPath(store);
+    return declared.some((entry) => canonicalAuthorityPath(entry) === target);
+  } catch {
+    return false;
+  }
+}
+
 /** A refusal made before the tool touched anything; see preEffectRefusal. */
 function refusal(content: unknown): ToolResult {
   return validationErrorToolResult(
@@ -289,6 +394,7 @@ function toolMetadata(
     readonly deferred?: boolean;
     readonly hiddenByDefault?: boolean;
     readonly keywords?: readonly string[];
+    readonly fixedWriteTargets?: () => readonly string[];
   } = {},
 ): Tool["metadata"] {
   return {
@@ -299,7 +405,34 @@ function toolMetadata(
     deferred: opts.deferred ?? false,
     keywords: opts.keywords ?? [family],
     preferredProfiles: ["coding", "operator", "general"],
+    ...(opts.fixedWriteTargets !== undefined
+      ? { fixedWriteTargets: opts.fixedWriteTargets }
+      : {}),
   };
+}
+
+/**
+ * The stores WorkflowTool writes itself: it opens the project state and logs
+ * databases (`openStateDatabases`, same options) and keeps step handoffs in
+ * the project's `workflow-handoffs` directory. Each step runs as a delegated
+ * agent whose own tool calls are checked by its own sandbox, as with
+ * spawn_agent. Without a resolvable AgenC home nothing is declared and the
+ * runtime sandbox keeps refusing the call.
+ */
+function workflowStoreWriteTargets(opts: ModelFacingToolOptions): readonly string[] {
+  try {
+    const paths = resolveStateDatabasePaths({
+      cwd: opts.workspaceRoot,
+      agencHome: stateRoot(opts),
+    });
+    return [
+      paths.stateDbPath,
+      paths.logsDbPath,
+      join(paths.projectDir, WORKFLOW_HANDOFF_STORE_DIRNAME),
+    ];
+  } catch {
+    return [];
+  }
 }
 
 function stringValue(value: unknown): string | undefined {
@@ -386,7 +519,14 @@ function resolveWorkspacePath(
     ? resolve(input)
     : resolve(opts.workspaceRoot, input);
   const root = resolve(opts.workspaceRoot);
-  if (resolved !== root && !resolved.startsWith(`${root}/`)) {
+  // Separator-agnostic containment: a backslash-separated child must not be
+  // rejected, and a sibling like `<root>-evil` must not pass a prefix check.
+  const contained = relative(root, resolved);
+  const escapes =
+    contained === ".." ||
+    contained.startsWith(`..${sep}`) ||
+    isAbsolute(contained);
+  if (escapes) {
     throw new Error(`path is outside the workspace: ${input}`);
   }
   return resolved;
@@ -849,10 +989,10 @@ function isUsableWebSearchUrl(rawUrl: string): boolean {
   }
 }
 
-function filterWebSearchResults(
-  results: readonly WebSearchResultEntry[],
+function filterWebSearchResults<T extends WebSearchResultEntry>(
+  results: readonly T[],
   filters: WebSearchFilters,
-): readonly WebSearchResultEntry[] {
+): readonly T[] {
   return results.filter((entry) => {
     if (
       filters.allowedDomains.length > 0 &&
@@ -952,86 +1092,121 @@ function extractGrokNativeSourceResults(
   return [...results.values()];
 }
 
-function currentSessionProvider(
-  opts: ModelFacingToolOptions,
-): LLMProvider | undefined {
-  const session = opts.getSession();
-  return (session?.services as { provider?: LLMProvider } | undefined)
-    ?.provider;
-}
-
 interface XaiToolBackend {
   readonly apiKey: string;
   readonly baseURL: string;
   readonly model: string;
-  readonly credentialHome: ReturnType<typeof resolveSecureStorageHome>;
+  readonly credentialHome?: ReturnType<typeof resolveSecureStorageHome>;
+  /** Which credential `apiKey` is, so the rebuilt provider keeps that selection. */
+  readonly authMode: "oauth" | "api_key";
   readonly timeoutMs?: number;
+  /**
+   * The caller's transport for the rebuilt provider: a Grok session's own
+   * provider fetch (a pinned child transport, for example), or plain fetch,
+   * with the session's proxy, client certificate and CA trust.
+   */
+  readonly fetchImpl: typeof fetch;
+  /**
+   * The same transport for the rebuilt provider's sign-in refresh and
+   * discovery, on plain fetch: a provider's pinned fetch only reaches its
+   * inference endpoint.
+   */
+  readonly authFetchImpl: typeof fetch;
+}
+
+/** A session provider's own fetch, when its factory options name one. */
+function providerFetch(provider: LLMProvider): typeof fetch | undefined {
+  const candidate = readProviderFactoryOptions(provider).extra?.fetchImpl;
+  return typeof candidate === "function" ? candidate as typeof fetch : undefined;
 }
 
 /**
  * Resolve the xAI service used by xAI-backed client tools independently from
  * the model that is running the main turn. A Meta/OpenAI/Anthropic session may
  * call XSearch or Imagine without its own credential ever crossing into xAI.
+ * Everything comes from `session`, the session making the call (see
+ * invokingSession): a Grok session uses its own xAI authority exactly as its
+ * model calls do (key or sign-in, URL, selection and credential home, model);
+ * any other session gets a separate xAI backend resolved as that session
+ * would, from its own environment (GROK_AUTH_MODE included) and credential
+ * home, on a direct xAI host. A session without its own authority gets an
+ * error, never the registry's (session-provider-authority.ts).
  */
 function resolveXaiToolBackend(
   opts: ModelFacingToolOptions,
-): XaiToolBackend | undefined {
-  const environment = requireModelFacingRequestEnvironment(opts);
-  const credentialHome = resolveSecureStorageHome(
-    environment,
-    opts.agencHome,
-  );
-  const currentProvider = currentSessionProvider(opts);
-  const currentIsGrok = readProviderIdentity(currentProvider) === "grok";
-  const currentFactory = currentIsGrok && currentProvider
-    ? readProviderFactoryOptions(currentProvider)
-    : undefined;
-  const sessionApiKey =
-    typeof currentFactory?.apiKey === "string"
-      ? currentFactory.apiKey
-      : undefined;
-  const configuredBaseURL = resolveProviderBaseURLEnvironment(
-    "grok",
-    environment,
-  )?.value;
-  const baseURL = currentFactory !== undefined
-    ? (currentFactory?.baseURL ?? BUILT_IN_PROVIDER_BASE_URLS.grok)
-    : (configuredBaseURL ?? BUILT_IN_PROVIDER_BASE_URLS.grok);
-  if (currentFactory === undefined && !isDirectXaiInferenceHost(baseURL)) {
-    return undefined;
+  call: ToolCallSessionRef<Session>,
+): XaiToolBackend | { readonly error: string } | undefined {
+  const currentProvider = sessionLLMProvider(call.session);
+  const grokSession = currentProvider !== undefined && readProviderIdentity(currentProvider) === "grok";
+  const registryEnvironment = requireModelFacingRequestEnvironment(opts);
+  const authority = resolveToolCallAuthority("XSearch", call, {
+    env: registryEnvironment,
+    home: resolveSecureStorageHome(registryEnvironment, opts.agencHome),
+  }, !grokSession);
+  if ("error" in authority) return authority;
+  if (grokSession && currentProvider !== undefined) {
+    const route = sessionXaiRoute(currentProvider, BUILT_IN_PROVIDER_BASE_URLS.grok);
+    if (route === undefined || "error" in route) return undefined;
+    const factory = readProviderFactoryOptions(currentProvider);
+    const model = supportsProviderNativeXSearch({
+      provider: "grok",
+      model: factory.model,
+      xSearch: true,
+    })
+      ? factory.model!
+      : BUILT_IN_PROVIDER_DEFAULT_MODELS.grok;
+    return {
+      apiKey: route.bearer,
+      baseURL: route.baseURL,
+      model,
+      authMode: route.authMode,
+      ...(route.credentialHome !== undefined ? { credentialHome: route.credentialHome } : {}),
+      ...(factory.timeoutMs !== undefined ? { timeoutMs: factory.timeoutMs } : {}),
+      fetchImpl: withToolCallTransport(providerFetch(currentProvider) ?? fetch, authority),
+      authFetchImpl: withToolCallTransport(fetch, authority),
+    };
   }
+  const environment = authority.environment;
+  // Present whenever the authority resolved (it was required above).
+  const credentialHome = authority.credentialHome;
+  if (credentialHome === undefined) return undefined;
+  const baseURL = resolveProviderBaseURLEnvironment("grok", environment)?.value ??
+    BUILT_IN_PROVIDER_BASE_URLS.grok;
+  if (!isDirectXaiInferenceHost(baseURL)) return undefined;
   const apiKey = tryResolveXaiBearerTokenForBaseUrl(
-    credentialHome, environment, baseURL, sessionApiKey,
+    credentialHome, environment, baseURL,
   ).bearer;
   if (apiKey === undefined) return undefined;
-
-  const currentModel = currentFactory?.model;
-  const model = supportsProviderNativeXSearch({
-    provider: "grok",
-    model: currentModel,
-    xSearch: true,
-  })
-    ? currentModel!
-    : BUILT_IN_PROVIDER_DEFAULT_MODELS.grok;
   return {
     apiKey,
     baseURL,
-    model,
+    model: BUILT_IN_PROVIDER_DEFAULT_MODELS.grok,
     credentialHome,
-    ...(currentFactory?.timeoutMs !== undefined
-      ? { timeoutMs: currentFactory.timeoutMs }
-      : {}),
+    authMode: isXaiOauthBearer(credentialHome, apiKey) ? "oauth" : "api_key",
+    // A separate backend: plain fetch on the calling session's transport.
+    fetchImpl: withToolCallTransport(fetch, authority),
+    authFetchImpl: withToolCallTransport(fetch, authority),
   };
 }
 
+function isXaiToolBackend(
+  value: XaiToolBackend | { readonly error: string } | undefined,
+): value is XaiToolBackend {
+  return value !== undefined && !("error" in value);
+}
+
+/**
+ * A model call a tool makes for the session that called it, admitted on that
+ * session: its budget, its run in the admission ledger and its step ids. A
+ * sub-agent's call is the sub-agent's, never the parent's (invokingSession).
+ */
 async function runAdmittedModelFacingCall(
-  opts: ModelFacingToolOptions,
+  session: Session | null,
   provider: LLMProvider,
   messages: LLMMessage[],
   options: LLMChatOptions,
-  purpose: "web_search" | "x_search" | "web_fetch_extraction",
+  purpose: ToolModelCallPurpose,
 ): Promise<LLMResponse> {
-  const session = opts.getSession();
   if (session === null) {
     throw new AdmissionDeniedError("model_facing_session_unavailable");
   }
@@ -1055,9 +1230,11 @@ async function runAdmittedModelFacingCall(
 
 function buildGrokNativeWebSearchProvider(
   opts: ModelFacingToolOptions,
+  session: Session | null,
   filters: WebSearchFilters,
+  authority: ToolCallAuthority,
 ): LLMProvider | undefined {
-  const currentProvider = currentSessionProvider(opts);
+  const currentProvider = sessionLLMProvider(session);
   if (readProviderIdentity(currentProvider) !== "grok" || !currentProvider) {
     return undefined;
   }
@@ -1078,6 +1255,10 @@ function buildGrokNativeWebSearchProvider(
   );
   const extra: ProviderFactoryOptions["extra"] = {
     ...(factoryOptions.extra ?? {}),
+    // The session's own provider fetch, on the session's transport, and the
+    // same transport for a sign-in refresh and its discovery.
+    fetchImpl: withToolCallTransport(providerFetch(currentProvider) ?? fetch, authority),
+    authFetchImpl: withToolCallTransport(fetch, authority),
     webSearch: true,
     searchMode: "on",
     ...(webSearchOptions !== undefined ? { webSearchOptions } : {}),
@@ -1130,12 +1311,16 @@ async function runGrokNativeWebSearch(
   query: string,
   maxResults: number,
   filters: WebSearchFilters,
+  authority: ToolCallAuthority,
 ): Promise<ToolResult | undefined> {
-  const provider = buildGrokNativeWebSearchProvider(opts, filters);
+  // A Grok session searches with its own key, and a child of a Grok parent
+  // never with the parent's.
+  const session = invokingSession(opts, args);
+  const provider = buildGrokNativeWebSearchProvider(opts, session, filters, authority);
   if (!provider) return undefined;
   try {
     const response = await runAdmittedModelFacingCall(
-      opts,
+      session,
       provider,
       [
         {
@@ -1186,6 +1371,515 @@ async function runGrokNativeWebSearch(
   }
 }
 
+function configuredWebSearchEndpoint(
+  opts: ModelFacingToolOptions,
+  environment: ProviderEnvironment,
+): string | undefined {
+  return (
+    stringValue(environment.AGENC_WEB_SEARCH_ENDPOINT) ??
+    stringValue(opts.toolsConfig?.web_search_endpoint)
+  );
+}
+
+/**
+ * The authority a WebSearch call's separate search backends and requests use:
+ * the invoking session's (session-provider-authority.ts), so a configured
+ * endpoint with its key, the keyed search providers, the search chain and
+ * the transport (proxy, client certificate, CA trust) all come from that one
+ * session. A sub-agent without its own gets an error, never the registry's.
+ */
+function webSearchAuthority(
+  opts: ModelFacingToolOptions,
+  call: ToolCallSessionRef<Session>,
+): ToolCallAuthorityResolution {
+  return resolveToolCallAuthority("WebSearch", call, {
+    env: requireModelFacingRequestEnvironment(opts),
+  });
+}
+
+/** The same for web_fetch: its provider fetches and every request it sends. */
+function webFetchAuthority(
+  opts: ModelFacingToolOptions,
+  call: ToolCallSessionRef<Session>,
+): ToolCallAuthorityResolution {
+  return resolveToolCallAuthority(WEB_FETCH_TOOL_NAME, call, {
+    env: requireModelFacingRequestEnvironment(opts),
+  });
+}
+
+/**
+ * The session running this tool call. A sub-agent reuses its parent's tool
+ * objects, whose captured `getSession` returns the parent, so a provider
+ * choice read from there would use the parent's provider, key and permission
+ * mode. The runtime attaches the invoking session to every dispatched call
+ * (a child call carries the child's session); fall back to the captured one
+ * only when a call arrives without that context.
+ */
+function invokingSession(
+  opts: ModelFacingToolOptions,
+  args: Readonly<Record<string, unknown>> | undefined,
+): Session | null {
+  return readInvokingSession(args) ?? opts.getSession();
+}
+
+/**
+ * The same session with whether it is the one this registry was built for:
+ * only that session may use the registry's captured environment and home
+ * (session-provider-authority.ts).
+ */
+function invokingCall(
+  opts: ModelFacingToolOptions,
+  args: Readonly<Record<string, unknown>> | undefined,
+): ToolCallSessionRef<Session> {
+  return toolCallSession(readInvokingSession(args) as Session | undefined, opts.getSession);
+}
+
+function sessionLLMProvider(session: Session | null): LLMProvider | undefined {
+  return (session?.services as { provider?: LLMProvider } | undefined)?.provider;
+}
+
+function standaloneAuthority(opts: ModelFacingToolOptions, call: ToolCallSessionRef<Session>) {
+  const env = requireModelFacingRequestEnvironment(opts);
+  return resolveToolCallAuthority("DeepSeek tools", call, {
+    env, home: resolveSecureStorageHome(env, opts.agencHome),
+  });
+}
+
+function standaloneSearchSelected(opts: ModelFacingToolOptions, call: ToolCallSessionRef<Session>, environment: ProviderEnvironment): boolean {
+  return (environment.WEB_SEARCH_PROVIDER?.trim() || standaloneToolsConfig(call, opts.toolsConfig)?.web_search_provider) === "deepseek";
+}
+
+interface DeepSeekWebSearchBackend {
+  readonly endpoint: string;
+  readonly apiKey: string;
+}
+
+/**
+ * DeepSeek's Search API for a deepseek session (llm/providers/deepseek/
+ * web-search.ts). It reuses the session's own key and host, so the key never
+ * reaches a host the session does not already call. Auto mode needs DeepSeek's
+ * own API host and leaves a configured search endpoint in charge.
+ */
+function resolveDeepSeekWebSearchBackend(
+  opts: ModelFacingToolOptions,
+  session: Session | null,
+  environment: ProviderEnvironment,
+): DeepSeekWebSearchBackend | undefined {
+  const setting = resolveDeepSeekWebSearchSetting(
+    opts.env?.[DEEPSEEK_WEB_SEARCH_ENV],
+    opts.webSearchEnabled?.() === true ? true : opts.deepseekWebSearch,
+  );
+  if (setting === "off") return undefined;
+  const provider = sessionLLMProvider(session);
+  if (provider === undefined || readProviderIdentity(provider) !== "deepseek") {
+    return undefined;
+  }
+  const factoryOptions = readProviderFactoryOptions(provider);
+  const apiKey = stringValue(factoryOptions.apiKey);
+  if (apiKey === undefined) return undefined;
+  const baseURL =
+    stringValue(factoryOptions.baseURL) ?? BUILT_IN_PROVIDER_BASE_URLS.deepseek;
+  if (
+    setting === "auto" &&
+    (!isOfficialDeepSeekApiHost(baseURL) ||
+      configuredWebSearchEndpoint(opts, environment) !== undefined)
+  ) {
+    return undefined;
+  }
+  const endpoint = deepSeekSearchEndpoint(baseURL);
+  return endpoint === undefined ? undefined : { endpoint, apiKey };
+}
+
+interface DeepSeekWebFetchBackend {
+  readonly endpoint: string;
+  readonly apiKey: string;
+}
+
+/**
+ * DeepSeek's Fetch API for a deepseek session (llm/providers/deepseek/
+ * web-fetch.ts), with the session's own key and host like its search. Auto
+ * mode needs DeepSeek's own API host; `1` / `true` also uses a proxy base URL.
+ */
+function resolveDeepSeekWebFetchBackend(
+  opts: ModelFacingToolOptions,
+  session: Session | null,
+): DeepSeekWebFetchBackend | undefined {
+  const setting = resolveDeepSeekWebFetchSetting(
+    opts.env?.[DEEPSEEK_WEB_FETCH_ENV],
+    opts.deepseekWebFetch,
+  );
+  if (setting === "off") return undefined;
+  const provider = sessionLLMProvider(session);
+  if (provider === undefined || readProviderIdentity(provider) !== "deepseek") {
+    return undefined;
+  }
+  const factoryOptions = readProviderFactoryOptions(provider);
+  const apiKey = stringValue(factoryOptions.apiKey);
+  if (apiKey === undefined) return undefined;
+  const baseURL =
+    stringValue(factoryOptions.baseURL) ?? BUILT_IN_PROVIDER_BASE_URLS.deepseek;
+  if (setting === "auto" && !isOfficialDeepSeekApiHost(baseURL)) return undefined;
+  const endpoint = deepSeekFetchEndpoint(baseURL);
+  return endpoint === undefined ? undefined : { endpoint, apiKey };
+}
+
+/** The session's live permission context, or undefined when it cannot be read. */
+function sessionToolPermissionContext(
+  session: Session | null,
+): ToolPermissionContext | undefined {
+  const holder = session as unknown as {
+    readonly permissionModeRegistry?: { readonly current?: () => unknown };
+    readonly services?: {
+      readonly permissionModeRegistry?: { readonly current?: () => unknown };
+    };
+  } | null;
+  const registry =
+    holder?.permissionModeRegistry ?? holder?.services?.permissionModeRegistry;
+  if (registry === undefined || typeof registry.current !== "function") {
+    return undefined;
+  }
+  try {
+    const current = registry.current();
+    return typeof current === "object" && current !== null
+      ? (current as ToolPermissionContext)
+      : undefined;
+  } catch {
+    // The registry fences reads while a new context is published; an
+    // unreadable context is treated as one that asks.
+    return undefined;
+  }
+}
+
+/** Whether any permission rule names web_fetch: allow, ask or deny, by domain or for the whole tool. */
+function hasWebFetchPermissionRule(context: ToolPermissionContext): boolean {
+  return (
+    (["allow", "ask", "deny"] as const).some(
+      (behavior) => getContentRulesForTool(context, WEB_FETCH_TOOL_NAME, behavior).length > 0,
+    ) ||
+    toolAlwaysAllowedRule(context, WEB_FETCH_TOOL_NAME) !== null ||
+    getAskRuleForTool(context, WEB_FETCH_TOOL_NAME) !== null ||
+    getDenyRuleForTool(context, WEB_FETCH_TOOL_NAME) !== null
+  );
+}
+
+/**
+ * Whether this session lets web_fetch hand pages to a provider's own fetch
+ * (DeepSeek's Fetch API, Ollama Cloud's web fetch) at all. Both follow
+ * redirects on the provider's servers and do not report them, so only the
+ * starting URL can be checked: a redirect to another host, to a host a rule
+ * denies or asks about, or down to plain http is followed there, where the
+ * local fetcher refuses each of them. A provider fetch is therefore used only
+ * where no per-domain decision exists to bypass: the session never asks
+ * (`bypassPermissions`), so no domain needs an approval, and no web_fetch rule
+ * is in effect (the session's rules after settings loading; a rule loading
+ * discards governs neither fetcher). Every other session keeps the local
+ * fetcher, which checks each redirect.
+ */
+function providerFetchPolicyAllows(session: Session | null): boolean {
+  const context = sessionToolPermissionContext(session);
+  if (context === undefined || context.mode !== "bypassPermissions") return false;
+  return !hasWebFetchPermissionRule(context);
+}
+
+type ProviderFetchKind = "deepseek" | "ollama";
+
+/**
+ * The provider's own rule for a URL it may get: a public DNS name with no
+ * credentials (providerFetchSkipReason); DeepSeek also refuses URLs over
+ * 8,192 characters.
+ */
+function providerFetchUrlSkipReason(kind: ProviderFetchKind, url: string): string | undefined {
+  return kind === "deepseek" ? deepSeekFetchSkipReason(url) : providerFetchSkipReason(url);
+}
+
+type ProviderFetchUrlCheck = "send" | "local" | "timed_out";
+
+/**
+ * Whether web_fetch may hand `url` to the session's provider fetch. The URL
+ * has already passed the permission check and normalizeUrl (https, no
+ * credentials, no private or loopback literal). The provider then gets it
+ * only when the local fetcher would dial it too: a public DNS name
+ * (providerFetchUrlSkipReason) that resolves to no private, loopback or
+ * link-local address here. A URL on the built-in preapproved list stays
+ * local, because only the local fetcher can keep its redirects inside the
+ * preapproved scope. Anything refused here takes the local path, which
+ * applies its own rules and reports them. `budget` is the fetch's own timer,
+ * already running, so a stalled resolver uses up the fetch's time instead of
+ * holding the call.
+ */
+async function checkProviderFetchUrl(
+  kind: ProviderFetchKind,
+  url: string,
+  budget: AbortSignal,
+  effectSignal: AbortSignal | undefined,
+  allowPreapproved = false,
+): Promise<ProviderFetchUrlCheck> {
+  if (providerFetchUrlSkipReason(kind, url) !== undefined) return "local";
+  const parsed = new URL(url);
+  if (!allowPreapproved && isPreapprovedHost(parsed.hostname, parsed.pathname)) return "local";
+  try {
+    await assertLiveWebFetchHostAllowed(
+      parsed.hostname,
+      effectSignal === undefined ? budget : AbortSignal.any([effectSignal, budget]),
+    );
+  } catch {
+    effectSignal?.throwIfAborted();
+    return budget.aborted ? "timed_out" : "local";
+  }
+  return "send";
+}
+
+type ProviderWebFetchBackend =
+  | { readonly kind: "ollama"; readonly apiKey: string }
+  | { readonly kind: "deepseek"; readonly endpoint: string; readonly apiKey: string };
+
+type WebFetchBackend = ProviderWebFetchBackend | { readonly kind: "local" };
+
+const LOCAL_WEB_FETCH: WebFetchBackend = Object.freeze({ kind: "local" });
+
+/**
+ * The fetcher a web_fetch call uses, decided from the invoking session and
+ * the URL the same way for admission and for execution, so the reservation
+ * matches the call: the session's provider fetch (Ollama Cloud's for a
+ * direct Ollama Cloud session, DeepSeek's for a DeepSeek session) when the
+ * permission gate allows it and the URL is one the provider may get (the
+ * DNS check still runs at execution); otherwise the local fetcher, which is
+ * free.
+ */
+function webFetchBackend(
+  opts: ModelFacingToolOptions,
+  session: Session | null,
+  rawUrl: unknown,
+): WebFetchBackend {
+  const ollamaKey = ollamaWebFetchKey(sessionLLMProvider(session));
+  const deepseek = ollamaKey === undefined
+    ? resolveDeepSeekWebFetchBackend(opts, session)
+    : undefined;
+  const provider: ProviderWebFetchBackend | undefined = ollamaKey !== undefined
+    ? { kind: "ollama", apiKey: ollamaKey }
+    : deepseek !== undefined
+      ? { kind: "deepseek", ...deepseek }
+      : undefined;
+  if (provider === undefined || !providerFetchPolicyAllows(session)) return LOCAL_WEB_FETCH;
+  const url = stringValue(rawUrl);
+  if (url === undefined) return LOCAL_WEB_FETCH;
+  let normalized: string;
+  try {
+    normalized = normalizeUrl(url);
+  } catch {
+    return LOCAL_WEB_FETCH;
+  }
+  if (providerFetchUrlSkipReason(provider.kind, normalized) !== undefined) return LOCAL_WEB_FETCH;
+  const parsed = new URL(normalized);
+  if (isPreapprovedHost(parsed.hostname, parsed.pathname)) return LOCAL_WEB_FETCH;
+  return provider;
+}
+
+function webFetchBackendMaxCostUsd(backend: WebFetchBackend): number {
+  // At most one DeepSeek request is billed: only a 200 with content is, and
+  // a 200 is never retried.
+  return backend.kind === "ollama"
+    ? OLLAMA_WEB_FETCH_USD_PER_REQUEST
+    : backend.kind === "deepseek"
+      ? DEEPSEEK_FETCH_USD_PER_REQUEST
+      : 0;
+}
+
+/**
+ * Which fetcher admission priced each web_fetch call for, by invoking
+ * session and call id. Execution uses a provider fetch only when admission
+ * reserved that provider's fee for that call, so a call admitted as free is
+ * never billed, and the live permission gate still has the last word.
+ */
+const webFetchAdmissions = new WeakMap<object, Map<string, WebFetchBackend["kind"]>>();
+const WEB_FETCH_ADMISSIONS_PER_SESSION = 256;
+
+function noteWebFetchAdmission(
+  session: Session | null,
+  args: Readonly<Record<string, unknown>>,
+  priced: WebFetchBackend["kind"],
+): void {
+  const callId = readToolRuntimeContext(args as Record<string, unknown>)?.callId;
+  if (session === null || callId === undefined) return;
+  let calls = webFetchAdmissions.get(session);
+  if (calls === undefined) {
+    calls = new Map();
+    webFetchAdmissions.set(session, calls);
+  }
+  calls.delete(callId);
+  calls.set(callId, priced);
+  if (calls.size > WEB_FETCH_ADMISSIONS_PER_SESSION) {
+    const oldest = calls.keys().next().value;
+    if (oldest !== undefined) calls.delete(oldest);
+  }
+}
+
+function takeWebFetchAdmission(
+  session: Session | null,
+  args: Readonly<Record<string, unknown>>,
+): WebFetchBackend["kind"] | undefined {
+  const callId = readToolRuntimeContext(args as Record<string, unknown>)?.callId;
+  if (session === null || callId === undefined) return undefined;
+  const calls = webFetchAdmissions.get(session);
+  const priced = calls?.get(callId);
+  calls?.delete(callId);
+  return priced;
+}
+
+/** An Ollama Cloud, OpenRouter or Venice session's own search route. */
+interface GatewayWebSearchBackend {
+  readonly provider: "ollama-cloud" | "openrouter" | "venice";
+  readonly apiKey: string;
+  readonly baseURL: string;
+  readonly model: string;
+  readonly rates: TokenRates | undefined;
+  /** OpenRouter: the session sends `provider.zdr`, so its search does too. */
+  readonly zeroDataRetention: boolean;
+}
+
+const GATEWAY_SEARCH_BASE_URLS: Readonly<Record<GatewayWebSearchBackend["provider"], string>> = {
+  "ollama-cloud": "https://ollama.com/v1",
+  openrouter: "https://openrouter.ai/api/v1",
+  venice: "https://api.venice.ai/api/v1",
+};
+
+/**
+ * The session's own provider search, used before the configured chain like
+ * DeepSeek's: an Ollama Cloud, OpenRouter or Venice session searches with its
+ * own key (never the managed route's, never another provider's). An explicit
+ * search endpoint or a named search provider keeps priority.
+ */
+function resolveGatewayWebSearchBackend(
+  opts: ModelFacingToolOptions,
+  session: Session | null,
+  environment: ProviderEnvironment,
+): GatewayWebSearchBackend | undefined {
+  const provider = sessionLLMProvider(session);
+  if (provider === undefined) return undefined;
+  const identity = readProviderIdentity(provider);
+  if (identity !== "ollama-cloud" && identity !== "openrouter" && identity !== "venice") return undefined;
+  if (configuredWebSearchEndpoint(opts, environment) !== undefined) return undefined;
+  const mode = configuredSearchChain(environment, opts.toolsConfig).mode;
+  if (mode !== "auto" && mode !== "native") return undefined;
+  const factoryOptions = readProviderFactoryOptions(provider);
+  if (factoryOptions.extra?.managedGateway === true || factoryOptions.extra?.managedCredential === true) return undefined;
+  const apiKey = stringValue(factoryOptions.apiKey);
+  if (apiKey === undefined) return undefined;
+  const live = (session?.services as { providerService?: { current?: () => { model?: unknown } } } | undefined)
+    ?.providerService?.current?.();
+  const model = stringValue(live?.model) ?? stringValue(factoryOptions.model);
+  if (model === undefined) return undefined;
+  const baseURL = (stringValue(factoryOptions.baseURL) ?? GATEWAY_SEARCH_BASE_URLS[identity]).replace(/\/+$/, "");
+  // Ollama's search lives on ollama.com only; a session pointed elsewhere has no route.
+  if (identity === "ollama-cloud" && baseURL !== GATEWAY_SEARCH_BASE_URLS["ollama-cloud"]) return undefined;
+  const price = resolveModelCostEntry({ provider: identity, model }, DEFAULT_MODEL_COSTS)?.entry;
+  const rates = price === undefined
+    ? undefined
+    : { inputUsdPerToken: price.inputUsdPer1K / 1000, outputUsdPerToken: price.outputUsdPer1K / 1000 };
+  const zeroDataRetention = identity === "openrouter" && factoryOptions.extra?.zeroDataRetention === true;
+  return { provider: identity, apiKey, baseURL, model, rates, zeroDataRetention };
+}
+
+/** Native fetch only uses the invoking session's direct Ollama Cloud key. */
+function ollamaWebFetchKey(provider: LLMProvider | undefined): string | undefined {
+  if (!provider || readProviderIdentity(provider) !== "ollama-cloud") return undefined;
+  const config = readProviderFactoryOptions(provider);
+  if (config.extra?.managedGateway === true || config.extra?.managedCredential === true) return undefined;
+  if ((stringValue(config.baseURL) ?? "https://ollama.com/v1").replace(/\/+$/, "") !== "https://ollama.com/v1") return undefined;
+  return stringValue(config.apiKey);
+}
+
+/** The most one gateway search can cost, or null when the session model has no price. */
+function gatewaySearchCeilingUsd(backend: GatewayWebSearchBackend, maxResults: number): number | null {
+  if (backend.provider === "ollama-cloud") return ollamaWebSearchCostUsd(maxResults);
+  if (backend.rates === undefined) return null;
+  const tokens = GATEWAY_SEARCH_PROMPT_TOKENS_CEILING * backend.rates.inputUsdPerToken +
+    GATEWAY_SEARCH_MAX_OUTPUT_TOKENS * backend.rates.outputUsdPerToken;
+  return (backend.provider === "openrouter" ? OPENROUTER_EXA_SEARCH_USD_PER_REQUEST : VENICE_WEB_SEARCH_USD_PER_REQUEST) + tokens;
+}
+
+async function runGatewayWebSearch(
+  backend: GatewayWebSearchBackend,
+  input: {
+    readonly query: string;
+    readonly maxResults: number;
+    readonly filters: WebSearchFilters;
+    readonly signal?: AbortSignal;
+    /** The calling session's transport: proxy, client certificate and key, CA trust. */
+    readonly fetchOptions: Readonly<Record<string, unknown>>;
+  },
+): Promise<GatewaySearchOutcome> {
+  const common = {
+    apiKey: backend.apiKey,
+    query: input.query,
+    maxResults: input.maxResults,
+    fetchOptions: input.fetchOptions,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  };
+  if (backend.provider === "ollama-cloud") return await runOllamaWebSearch(common);
+  if (backend.provider === "openrouter") {
+    return await runOpenRouterWebSearch({
+      ...common,
+      baseURL: backend.baseURL,
+      model: backend.model,
+      allowedDomains: [...input.filters.allowedDomains],
+      blockedDomains: [...input.filters.blockedDomains],
+      zeroDataRetention: backend.zeroDataRetention,
+    });
+  }
+  return await runVeniceWebSearch({
+    ...common,
+    baseURL: backend.baseURL,
+    model: backend.model,
+    ...(backend.rates === undefined ? {} : { rates: backend.rates }),
+  });
+}
+
+function webSearchResultLimit(args: Record<string, unknown>): number {
+  return Math.max(1, Math.min(numberValue(args.max_results) ?? MAX_SEARCH_RESULTS, MAX_SEARCH_RESULTS));
+}
+
+/**
+ * WebSearch's charge bound. A configured endpoint is unpriced; DeepSeek's
+ * search is $0.00075 per successful request; an Ollama Cloud, OpenRouter or
+ * Venice session's own search costs what its provider lists; the keyless
+ * chain is free. The Grok native path reserves its own model call.
+ */
+const standaloneSearchAdmissions = new WeakMap<object, Set<string>>();
+
+function noteStandaloneSearchAdmission(session: Session | null, args: Record<string, unknown>, selected: boolean): void {
+  const id = readToolRuntimeContext(args)?.callId;
+  if (session === null || id === undefined) return;
+  const calls = standaloneSearchAdmissions.get(session) ?? new Set<string>();
+  calls.delete(id);
+  if (selected) calls.add(id);
+  if (calls.size > 256) calls.delete(calls.values().next().value!);
+  standaloneSearchAdmissions.set(session, calls);
+}
+
+function webSearchMaxCostUsd(opts: ModelFacingToolOptions, args: Record<string, unknown>): number | null {
+  const call = invokingCall(opts, args);
+  const session = call.session;
+  const authority = webSearchAuthority(opts, call);
+  // The call fails closed and spends nothing.
+  if ("error" in authority) return 0;
+  const environment = authority.transportEnvironment;
+  const standalone = standaloneSearchSelected(opts, call, environment);
+  noteStandaloneSearchAdmission(session, args, standalone);
+  if (standalone) return DEEPSEEK_SEARCH_USD_PER_REQUEST;
+  if (configuredWebSearchEndpoint(opts, environment) !== undefined ||
+      configuredSearchChain(environment, opts.toolsConfig).providers.length > 0) return null;
+  const gateway = resolveGatewayWebSearchBackend(opts, session, environment);
+  if (gateway !== undefined) {
+    const filters = webSearchFilters(args);
+    const filtered = filters.allowedDomains.length > 0 || filters.blockedDomains.length > 0;
+    return gatewaySearchCeilingUsd(gateway, filtered ? 10 : webSearchResultLimit(args));
+  }
+  return resolveDeepSeekWebSearchBackend(opts, session, environment) !== undefined
+    ? DEEPSEEK_SEARCH_USD_PER_REQUEST
+    : 0;
+}
+
 function xSearchOptionsFromArgs(
   args: Record<string, unknown>,
 ): LLMXSearchConfig | undefined {
@@ -1233,13 +1927,16 @@ function xSearchOptionsFromArgs(
   };
 }
 
-function isXSearchBackendEnabled(opts: ModelFacingToolOptions): boolean {
+function isXSearchBackendEnabled(
+  opts: ModelFacingToolOptions,
+  session: Session | null,
+): boolean {
   if (
     isXaiLiveXSearchEnabled(opts.grokCapabilities)
   ) {
     return true;
   }
-  const currentProvider = currentSessionProvider(opts);
+  const currentProvider = sessionLLMProvider(session);
   if (!currentProvider) return false;
   const factoryOptions = readProviderFactoryOptions(currentProvider);
   return factoryOptions.extra?.xSearch === true;
@@ -1247,10 +1944,12 @@ function isXSearchBackendEnabled(opts: ModelFacingToolOptions): boolean {
 
 function buildGrokNativeXSearchProvider(
   opts: ModelFacingToolOptions,
+  call: ToolCallSessionRef<Session>,
   xSearchOptions: LLMXSearchConfig | undefined,
 ): LLMProvider | undefined {
-  const backend = resolveXaiToolBackend(opts);
-  if (backend === undefined || !isXSearchBackendEnabled(opts)) {
+  const session = call.session;
+  const backend = resolveXaiToolBackend(opts, call);
+  if (backend === undefined || "error" in backend || !isXSearchBackendEnabled(opts, session)) {
     return undefined;
   }
   if (
@@ -1278,10 +1977,15 @@ function buildGrokNativeXSearchProvider(
     };
   })();
   const extra: ProviderFactoryOptions["extra"] = {
+    // The resolved API key stays the credential: without this the factory
+    // would swap it for a stored sign-in. A sign-in needs no flag, since the
+    // factory reads the same grant from the same credential home.
+    ...(backend.authMode === "api_key" ? { authMode: "api_key" as const } : {}),
+    // Every request the rebuilt provider sends uses the caller's transport,
+    // its sign-in refresh and discovery included.
+    fetchImpl: backend.fetchImpl,
+    authFetchImpl: backend.authFetchImpl,
     // One-shot only: native x_search, no dual continuous web search spam.
-    ...(!isTrustedXaiOauthInferenceBaseUrl(backend.baseURL)
-      ? { authMode: "api_key" as const }
-      : {}),
     webSearch: false,
     xSearch: true,
     ...(mergedXSearchOptions !== undefined
@@ -1291,7 +1995,7 @@ function buildGrokNativeXSearchProvider(
   const providerFactory = opts.providerFactory ?? createProvider;
   try {
     return providerFactory("grok", {
-      credentialHome: backend.credentialHome,
+      ...(backend.credentialHome !== undefined ? { credentialHome: backend.credentialHome } : {}),
       apiKey: backend.apiKey,
       baseURL: backend.baseURL,
       model: backend.model,
@@ -1341,7 +2045,13 @@ async function runGrokNativeXSearch(
   args: Record<string, unknown>,
   query: string,
 ): Promise<ToolResult> {
-  if (resolveXaiToolBackend(opts) === undefined) {
+  const call = invokingCall(opts, args);
+  const session = call.session;
+  const backend = resolveXaiToolBackend(opts, call);
+  if (backend !== undefined && "error" in backend) {
+    return json({ error: backend.error }, true);
+  }
+  if (backend === undefined) {
     return json(
       {
         error:
@@ -1350,7 +2060,7 @@ async function runGrokNativeXSearch(
       true,
     );
   }
-  if (!isXSearchBackendEnabled(opts)) {
+  if (!isXSearchBackendEnabled(opts, session)) {
     return json(
       {
         error:
@@ -1360,7 +2070,7 @@ async function runGrokNativeXSearch(
     );
   }
   const xSearchOptions = xSearchOptionsFromArgs(args);
-  const provider = buildGrokNativeXSearchProvider(opts, xSearchOptions);
+  const provider = buildGrokNativeXSearchProvider(opts, call, xSearchOptions);
   if (!provider) {
     return json(
       {
@@ -1372,7 +2082,7 @@ async function runGrokNativeXSearch(
   }
   try {
     const response = await runAdmittedModelFacingCall(
-      opts,
+      session,
       provider,
       [
         {
@@ -1607,6 +2317,14 @@ function webFetchMappedIPv4(address: string): string | null {
   return null;
 }
 
+/**
+ * Refuse a key the tool does not take. Keys the runtime injects (`__callId`
+ * and the `__agenc*` channel) are tolerated, as in tools/strict-args.ts: a
+ * subagent's dispatch adds them as plain properties (the signed session id,
+ * the home), and a CSV worker's report_agent_job_result was refused for
+ * `__agencSessionIdSig`, a key the model never wrote. Model-supplied
+ * `__agenc*` keys are stripped before a child's call reaches here.
+ */
 function strictArgs(
   args: Record<string, unknown>,
   opts: {
@@ -1620,7 +2338,7 @@ function strictArgs(
     SESSION_ID_ARG,
   ]);
   for (const key of Object.keys(args)) {
-    if (!allowed.has(key)) {
+    if (!allowed.has(key) && !isRuntimeInjectedArgKey(key)) {
       return refusal({ error: `unknown field \`${key}\`` });
     }
   }
@@ -1700,6 +2418,23 @@ function createMultiAgentV2RuntimeTools(
     opts.csvAgentJobsRepositories ?? UNCONFIGURED_CSV_AGENT_JOBS_REPOSITORIES;
   const roleWorkspace =
     opts.roleCatalog?.workspace ?? createAgentRoleWorkspace(opts.workspaceRoot);
+  /**
+   * Where report_agent_job_result and resolve_csv_job_review write: rows of
+   * this workspace's project state database, the one the repository authority
+   * opens for it (`<agenc-home>/projects/<key>/agenc-state_1.sqlite`). No
+   * argument names a path. Declaring it lets the runtime sandbox verify the
+   * real store; undeclared, every worker report was refused as unverifiable
+   * and each CSV item ended as an unknown outcome. An authority that cannot
+   * name its store declares nothing, and the calls stay refused.
+   */
+  const csvJobStoreWriteTargets = (): readonly string[] => {
+    try {
+      const store = csvAgentJobsRepositories.stateDatabasePath?.(opts.workspaceRoot);
+      return store === undefined ? [] : [store];
+    } catch {
+      return [];
+    }
+  };
 
   const emit = (
     session: Session,
@@ -1738,6 +2473,9 @@ function createMultiAgentV2RuntimeTools(
     const sessionOrError = getSessionOrError(opts);
     if (!("conversationId" in sessionOrError)) return sessionOrError;
     const session = sessionOrError;
+    // The row workers call report_agent_job_result with no discovery step, and
+    // they see this session's tool list: load it here when it is deferred.
+    session.services.registry?.discoverToolNames?.(["report_agent_job_result"]);
     // A run in its deadline reserve (#2503) finishes with what it has.
     if (inDeadlineReserve(session)) {
       return validationErrorToolResult(
@@ -2064,6 +2802,15 @@ function createMultiAgentV2RuntimeTools(
     if (stop !== undefined && typeof stop !== "boolean") {
       return json({ error: "stop must be a boolean" }, true);
     }
+    // The result is written to the job's own state database. Only this
+    // workspace's store was verified by the sandbox for this call, so a job
+    // that records elsewhere is refused before anything is written.
+    const jobStore = agentJobStateDatabasePath(jobId);
+    if (jobStore !== undefined && !sameStoreTarget(jobStore, csvJobStoreWriteTargets())) {
+      return refusal({
+        error: `job ${jobId} records its results outside this workspace's job store`,
+      });
+    }
     const outcome = await recordAgentJobResultAsync({
       jobId,
       itemId,
@@ -2356,9 +3103,10 @@ function createMultiAgentV2RuntimeTools(
     ...multiAgentV2Tools,
     // The CSV job family is deferred (metadata.deferred): a coding turn almost
     // never touches it, and its six schemas cost about 4 KB of every request.
-    // system.searchTools still lists and loads them; report_agent_job_result
-    // stays visible because the row subagents spawned by the job must call it
-    // without a discovery step.
+    // system.searchTools still lists and loads them. The row subagents spawned
+    // by a job must call report_agent_job_result without a discovery step:
+    // standard sessions defer it too (tools/rare-tool-deferral.ts), so a job
+    // loads it into the session's tool list before it spawns them.
     {
       name: "spawn_agents_on_csv",
       description:
@@ -2425,6 +3173,7 @@ function createMultiAgentV2RuntimeTools(
       metadata: toolMetadata("agent", {
         mutating: true,
         keywords: ["agent", "job", "report", "result"],
+        fixedWriteTargets: csvJobStoreWriteTargets,
       }),
       recoveryCategory: "side-effecting",
       inputSchema: {
@@ -2566,6 +3315,7 @@ function createMultiAgentV2RuntimeTools(
         mutating: true,
         deferred: true,
         keywords: ["agent", "job", "csv", "review", "resolve"],
+        fixedWriteTargets: csvJobStoreWriteTargets,
       }),
       requiresApproval: true,
       recoveryCategory: "side-effecting",
@@ -2826,7 +3576,7 @@ function createSkillInvocationRuntimeTool(opts: ModelFacingToolOptions): Tool {
       additionalProperties: false,
     },
     checkPermissions: async (input, context) =>
-      checkSkillPermissions(input, context),
+      checkSkillPermissions(input, context, opts.toolPolicy),
     // Recording the invocation is the tool's only effect, so every refusal
     // below is made before it. A bare error from a side-effecting tool is
     // filed as an unknown outcome and gates the whole session (#2190).
@@ -2847,6 +3597,12 @@ function createSkillInvocationRuntimeTool(opts: ModelFacingToolOptions): Tool {
       if (!rendered) {
         // Bundled skills live in the runtime registry, not the local loader.
         const bundled = await findBundledSkillCommand(skillName);
+        if (
+          bundled !== null &&
+          !sessionToolPolicyAllowsBundledSkill(opts.toolPolicy, bundled.name)
+        ) {
+          return refusal({ error: bundledSkillRefusalMessage(bundled.name) });
+        }
         if (bundled?.getPromptForCommand !== undefined) {
           if (bundled.disableModelInvocation === true) {
             return refusal({
@@ -2871,7 +3627,12 @@ function createSkillInvocationRuntimeTool(opts: ModelFacingToolOptions): Tool {
         // Bundled skills are loadable through the branch above, so they belong
         // in the list the model is told about — otherwise it is shown a
         // narrower world than `/skills` shows the user.
-        const bundledNames = (await listBundledSkillNames()).filter(
+        const bundledNames = (
+          await listBundledSkillNames(
+            opts.toolPolicy,
+            sessionOrError.services.configStore?.current?.(),
+          )
+        ).filter(
           (name) => !(outcome.availableSkills ?? []).some((s) => s.name === name),
         );
         return refusal({
@@ -2977,14 +3738,22 @@ async function findBundledSkillCommand(name: string): Promise<
   }
 }
 
-/** Names of every model-invocable skill in the bundled registry. */
-async function listBundledSkillNames(): Promise<string[]> {
+/**
+ * Names of every model-invocable skill in the bundled registry that this
+ * session lists: not the ones its toolPolicy withholds, and not the ones that
+ * stay unlisted until the operator enables them.
+ */
+async function listBundledSkillNames(
+  toolPolicy: SessionToolPolicy | undefined,
+  config: unknown,
+): Promise<string[]> {
   try {
     const loaded = (await import(
       "../skills/bundledSkills.js"
     )) as unknown as Record<string, unknown>;
     const getBundledSkills = loaded.getBundledSkills;
     if (typeof getBundledSkills !== "function") return [];
+    const isListed = loaded.isBundledSkillListed;
     const commands = (getBundledSkills as () => unknown)();
     if (!Array.isArray(commands)) return [];
     const invocable = (list: unknown): string[] =>
@@ -2994,7 +3763,13 @@ async function listBundledSkillNames(): Promise<string[]> {
             typeof command.name === "string" &&
             command.name.length > 0 &&
             command.disableModelInvocation !== true &&
-            command.isHidden !== true
+            command.isHidden !== true &&
+            sessionToolPolicyAllowsBundledSkill(toolPolicy, command.name) &&
+            (typeof isListed !== "function" ||
+              (isListed as (name: string, config: unknown) => boolean)(
+                command.name,
+                config,
+              ))
               ? [command.name]
               : [],
           )
@@ -3080,6 +3855,7 @@ function formatLoadedSkillForModel(skillName: string, content: string): string {
 async function checkSkillPermissions(
   input: unknown,
   context: ToolEvaluatorContext,
+  toolPolicy: SessionToolPolicy | undefined,
 ) {
   const skillName = normalizeSkillName(
     stringValue((input as { skill?: unknown })?.skill) ??
@@ -3133,14 +3909,30 @@ async function checkSkillPermissions(
     };
   }
 
-  const skill =
-    (await context.session.services.skillsManager.resolveSkill?.(skillName)) ??
-    // resolveSkill is typed to exclude the bundled source, so fall back to the
-    // runtime registry before declaring a shipped skill unknown. The bundled
-    // Command carries the same capability fields the auto-allow check reads,
-    // so it goes through the identical policy below — no special case.
-    (await findBundledSkillCommand(skillName)) ??
-    null;
+  const localSkill =
+    await context.session.services.skillsManager.resolveSkill?.(skillName);
+  // resolveSkill is typed to exclude the bundled source, so fall back to the
+  // runtime registry before declaring a shipped skill unknown. The bundled
+  // Command carries the same capability fields the auto-allow check reads,
+  // so it goes through the identical policy below — no special case.
+  const bundledSkill =
+    localSkill === undefined || localSkill === null
+      ? await findBundledSkillCommand(skillName)
+      : null;
+  if (
+    bundledSkill !== null &&
+    !sessionToolPolicyAllowsBundledSkill(toolPolicy, bundledSkill.name)
+  ) {
+    return {
+      behavior: "deny" as const,
+      message: bundledSkillRefusalMessage(bundledSkill.name),
+      decisionReason: {
+        type: "other" as const,
+        reason: "bundled skill not enabled by the session tool policy",
+      },
+    };
+  }
+  const skill = localSkill ?? bundledSkill ?? null;
   if (skill === null) {
     return {
       behavior: "deny" as const,
@@ -3361,12 +4153,13 @@ const WEB_FETCH_EXTRACTION_PREVIEW_CHARS = 2_000;
 
 /**
  * Run the caller's `prompt` against fetched page content through the
- * session provider and return the extraction, or undefined when no
- * provider is available or the call fails (callers fall back to raw
- * content — never worse than the old echo behavior).
+ * provider of the session that called web_fetch (a sub-agent's own, never
+ * its parent's) and return the extraction, or undefined when no provider is
+ * available or the call fails (callers fall back to raw content, never
+ * worse than the old echo behavior).
  */
 async function runWebFetchExtraction(
-  opts: ModelFacingToolOptions,
+  session: Session | null,
   input: {
     readonly url: string;
     readonly content: string;
@@ -3374,7 +4167,7 @@ async function runWebFetchExtraction(
     readonly signal?: AbortSignal;
   },
 ): Promise<string | undefined> {
-  const provider = currentSessionProvider(opts);
+  const provider = sessionLLMProvider(session);
   if (!provider) return undefined;
   try {
     const cappedContent =
@@ -3382,7 +4175,7 @@ async function runWebFetchExtraction(
         ? `${input.content.slice(0, WEB_FETCH_EXTRACTION_INPUT_CHARS)}\n\n[content truncated for extraction]`
         : input.content;
     const response = await runAdmittedModelFacingCall(
-      opts,
+      session,
       provider,
       [
         {
@@ -3410,7 +4203,116 @@ async function runWebFetchExtraction(
   }
 }
 
+/** A fetched page, before web_fetch's caps and prompt handling. */
+interface FetchedWebPage {
+  /** Fields that lead the result, e.g. the backend that fetched the page. */
+  readonly head?: Readonly<Record<string, unknown>>;
+  /** The origin's HTTP status; DeepSeek's fetch does not report it. */
+  readonly status?: number;
+  readonly ok: boolean;
+  /** The normalized request URL. */
+  readonly url: string;
+  /** Where same-host redirects ended; DeepSeek's fetch does not report it. */
+  readonly finalUrl?: string;
+  /** The origin's Content-Type; DeepSeek's fetch does not report it. */
+  readonly contentType?: string;
+  readonly preapproved: boolean;
+  readonly renderedAs: "markdown" | "text" | "passthrough";
+  /** The page text after HTML conversion. */
+  readonly body: string;
+  /** Set when the local byte cap cut the raw response. */
+  readonly bytesReadBeforeCap?: number;
+  /** Set when a head field (DeepSeek's page title) was cut to its cap. */
+  readonly headTruncated?: boolean;
+}
+
+/**
+ * What web_fetch returns for a fetched page, whichever backend fetched it:
+ * the character cap with its truncation marker, then the optional `prompt`
+ * extraction with the full text saved to disk, run on `session` (the session
+ * that called web_fetch).
+ */
+async function webFetchPagePayload(
+  session: Session | null,
+  page: FetchedWebPage,
+  input: {
+    readonly maxChars: number;
+    readonly prompt: string | undefined;
+    readonly signal: AbortSignal | undefined;
+  },
+): Promise<Record<string, unknown>> {
+  const { maxChars, prompt } = input;
+  const { body } = page;
+  let textBody = body;
+  if (body.length > maxChars) {
+    textBody = `${body.slice(0, maxChars)}\n\n[truncated ${body.length - maxChars} chars]`;
+  } else if (page.bytesReadBeforeCap !== undefined) {
+    textBody = `${body}\n\n[truncated response after ${page.bytesReadBeforeCap} bytes]`;
+  }
+  const described = {
+    ...(page.head ?? {}),
+    ...(page.status !== undefined ? { status: page.status } : {}),
+    ok: page.ok,
+    url: page.url,
+    ...(page.finalUrl !== undefined ? { final_url: page.finalUrl } : {}),
+    ...(page.contentType !== undefined ? { content_type: page.contentType } : {}),
+    preapproved: page.preapproved,
+    rendered_as: page.renderedAs,
+    truncated:
+      page.bytesReadBeforeCap !== undefined ||
+      body.length > maxChars ||
+      page.headTruncated === true,
+    prompt,
+  };
+  // Prompt-driven extraction: distill large pages instead of
+  // dumping the full markdown into context. Raw content is
+  // persisted to disk so the agent can still read it in full.
+  if (
+    page.ok &&
+    prompt !== undefined &&
+    prompt.trim().length > 0 &&
+    textBody.length >= WEB_FETCH_EXTRACTION_MIN_CHARS
+  ) {
+    const extracted = await runWebFetchExtraction(session, {
+      url: page.finalUrl ?? page.url,
+      content: textBody,
+      prompt,
+      ...(input.signal !== undefined ? { signal: input.signal } : {}),
+    });
+    if (extracted !== undefined) {
+      let fullContentPath: string | undefined;
+      try {
+        const { persistToolResult } =
+          await import("../utils/toolResultStorage.js");
+        const persisted = await persistToolResult(
+          textBody,
+          `webfetch-${randomUUID()}`,
+        );
+        if (!("error" in persisted)) {
+          fullContentPath = persisted.filepath;
+        }
+      } catch {
+        /* extraction still useful without the persisted copy */
+      }
+      return {
+        ...described,
+        extracted,
+        ...(fullContentPath !== undefined
+          ? { full_content_path: fullContentPath }
+          : {}),
+        content_preview: textBody.slice(
+          0,
+          WEB_FETCH_EXTRACTION_PREVIEW_CHARS,
+        ),
+      };
+    }
+  }
+  return { ...described, content: textBody };
+}
+
 function createWebFetchTool(opts: ModelFacingToolOptions): Tool {
+  // One warning per registry: later failures still note it in the result.
+  let deepseekFetchWarned = false;
   return {
     name: WEB_FETCH_TOOL_NAME,
     description:
@@ -3421,12 +4323,27 @@ function createWebFetchTool(opts: ModelFacingToolOptions): Tool {
     isReadOnly: true,
     concurrencyClass: { kind: "shared_read" },
     recoveryCategory: "idempotent",
-    // The fetch itself is an unpriced HTTPS request, and the optional prompt
-    // extraction is charged at the model boundary (runAdmittedModelFacingCall).
-    // Without an explicit zero bound the default unpriced estimate held every
-    // successful fetch as missing_tool_usage and marked the whole session's
-    // cost unknown.
-    admissionEstimate: () => ({ maxInputTokens: 0, maxOutputTokens: 0, maxCostUsd: 0 }),
+    // Direct HTTPS fetch is free; a provider fetch (Ollama Cloud, DeepSeek)
+    // reserves its listed fee. Optional extraction is charged at the model
+    // boundary (runAdmittedModelFacingCall). Without an explicit zero bound
+    // the default unpriced estimate held every successful fetch as
+    // missing_tool_usage and marked the whole session's cost unknown.
+    admissionEstimate: (args) => {
+      const call = invokingCall(opts, args);
+      // A call without its session's own authority fails closed and spends nothing.
+      if ("error" in webFetchAuthority(opts, call)) {
+        return { maxInputTokens: 0, maxOutputTokens: 0, maxCostUsd: 0 };
+      }
+      const session = call.session;
+      const selected = standaloneToolsConfig(call, opts.toolsConfig)?.web_fetch_provider;
+      if (selected === "deepseek") {
+        noteWebFetchAdmission(session, args, "deepseek");
+        return { maxInputTokens: 0, maxOutputTokens: 0, maxCostUsd: DEEPSEEK_FETCH_USD_PER_REQUEST };
+      }
+      const backend = selected === "local" ? LOCAL_WEB_FETCH : webFetchBackend(opts, session, args.url);
+      noteWebFetchAdmission(session, args, backend.kind);
+      return { maxInputTokens: 0, maxOutputTokens: 0, maxCostUsd: webFetchBackendMaxCostUsd(backend) };
+    },
     inputSchema: {
       type: "object",
       properties: {
@@ -3438,8 +4355,14 @@ function createWebFetchTool(opts: ModelFacingToolOptions): Tool {
       required: ["url"],
       additionalProperties: false,
     },
-    checkPermissions: (input, context) =>
-      checkWebFetchPermissions(input, context),
+    checkPermissions: (input, context) => {
+      const decision = checkWebFetchPermissions(input, context);
+      const call = toolCallSession(context.session, opts.getSession);
+      if (standaloneToolsConfig(call, opts.toolsConfig)?.web_fetch_provider !== "deepseek" || decision.behavior === "deny") return decision;
+      return { behavior: "ask", updatedInput: ("updatedInput" in decision ? decision.updatedInput : undefined) ?? input as Record<string, unknown>,
+        message: "Send this URL to DeepSeek Fetch? DeepSeek retrieves the page and follows redirects on its servers.",
+        decisionReason: { type: "other", reason: "standalone DeepSeek fetch" } };
+    },
     execute: async (args) => {
       const effectSignal = abortSignalFromArgs(args);
       effectSignal?.throwIfAborted();
@@ -3462,7 +4385,150 @@ function createWebFetchTool(opts: ModelFacingToolOptions): Tool {
         MIN_FETCH_BYTES,
         Math.min(MAX_FETCH_BYTES, maxChars * 4),
       );
+      const prompt = stringValue(args.prompt);
+      let providerFetchFallback: string | undefined;
+      let deepseekFetchFallback: string | undefined;
+      let providerFetchCost: number | null = 0;
+      const resultWithCharge = (result: ToolResult): ToolResult => providerFetchCost === null ? result : ({ ...result,
+        admissionUsage: { inputTokens: 0, outputTokens: 0, costUsd: providerFetchCost } });
+      // Every result after a DeepSeek fetch that did not answer says why.
+      const finish = (payload: Record<string, unknown>, isError?: boolean): ToolResult =>
+        resultWithCharge(json(
+          deepseekFetchFallback === undefined
+            ? payload
+            : { deepseek_fetch_fallback: deepseekFetchFallback, ...payload },
+          isError,
+        ));
+      // The session that called web_fetch: a sub-agent's own, never the
+      // parent's whose tool object this is. Its environment is also every
+      // request's transport (proxy, client certificate and key, CA trust);
+      // a sub-agent without its own fails closed.
+      const call = invokingCall(opts, args);
+      const session = call.session;
+      const authority = webFetchAuthority(opts, call);
+      if ("error" in authority) return resultWithCharge(json({ error: authority.error }, true));
+      const selected = standaloneToolsConfig(call, opts.toolsConfig)?.web_fetch_provider;
+      if (selected === "deepseek") {
+        const permissionContext = sessionToolPermissionContext(session);
+        if (permissionContext !== undefined && hasWebFetchPermissionRule(permissionContext)) {
+          return finish({ error: "DeepSeek Fetch cannot enforce web_fetch domain rules across server-side redirects. Select web_fetch_provider = local to use those rules." }, true);
+        }
+        const backendAuthority = standaloneAuthority(opts, call);
+        if ("error" in backendAuthority) return finish({ error: backendAuthority.error }, true);
+        const backend = resolveStandaloneDeepSeek(backendAuthority, call, "fetch");
+        if ("error" in backend) return finish({ error: backend.error }, true);
+        const admitted = takeWebFetchAdmission(session, args);
+        if (readToolRuntimeContext(args)?.callId !== undefined && admitted !== "deepseek") {
+          return finish({ error: "DeepSeek Fetch was not admitted at its current price. Retry the call." }, true);
+        }
+        const budgetMs = deepSeekFetchBudgetMs(numberValue(args.timeout_ms) ?? DEFAULT_TIMEOUT_MS);
+        const budgetStartedAt = Date.now();
+        const check = await checkProviderFetchUrl("deepseek", normalized, AbortSignal.timeout(budgetMs), effectSignal, true);
+        if (check !== "send") return finish({ error: "DeepSeek Fetch requires a public URL whose DNS check completes within the request budget." }, true);
+        const outcome = await runDeepSeekFetch({ ...backend, rateLimit: true, url: normalized, timeoutMs: budgetMs, budgetStartedAt,
+          signal: effectSignal, fetchOptions: toolCallFetchOptions(backendAuthority) });
+        providerFetchCost = outcome.billed === null ? null : outcome.billed ? DEEPSEEK_FETCH_USD_PER_REQUEST : 0;
+        if (outcome.kind !== "content") return finish({ error: outcome.billed === null
+          ? "DeepSeek Fetch returned an unusable successful response; billing is unknown."
+          : outcome.kind === "empty" ? "DeepSeek Fetch returned no page content." : "DeepSeek Fetch failed. Try later or select the local backend." }, true);
+        return finish(await webFetchPagePayload(session, {
+          head: { source: "deepseek_fetch", provider: "deepseek", title: outcome.title },
+          ok: true, url: normalized, preapproved: false, renderedAs: "markdown", body: outcome.content,
+          ...(outcome.titleTruncated ? { headTruncated: true } : {}),
+        }, { maxChars, prompt, signal: effectSignal }));
+      }
       try {
+        // The session's provider fetch (DeepSeek's Fetch API, Ollama Cloud's
+        // web fetch) only in a session that never asks and has no web_fetch
+        // rules. A failure or an empty page falls through to the local
+        // fetcher, which says why.
+        const admitted = takeWebFetchAdmission(session, args);
+        const backend = selected === "local" ? LOCAL_WEB_FETCH : webFetchBackend(opts, session, normalized);
+        // A dispatched call needs admission's record for this same provider
+        // fetch (one evicted or never written means no fee was reserved); a
+        // call without runtime context (direct use) follows the live decision.
+        const dispatched = readToolRuntimeContext(args)?.callId !== undefined;
+        const providerFetch = backend.kind !== "local" &&
+          (dispatched ? admitted === backend.kind : admitted === undefined || admitted === backend.kind)
+          ? backend
+          : undefined;
+        const deepseek = providerFetch?.kind === "deepseek" ? providerFetch : undefined;
+        if (deepseek !== undefined) {
+          // The fetch's own time budget starts before the URL checks, so a
+          // stalled resolver cannot hold the call past timeout_ms.
+          const budgetMs = deepSeekFetchBudgetMs(numberValue(args.timeout_ms) ?? DEFAULT_TIMEOUT_MS);
+          const budgetStartedAt = Date.now();
+          const budget = AbortSignal.timeout(budgetMs);
+          const check = await checkProviderFetchUrl("deepseek", normalized, budget, effectSignal);
+          const outcome = check === "send"
+            ? await runDeepSeekFetch({
+                endpoint: deepseek.endpoint,
+                apiKey: deepseek.apiKey,
+                url: normalized,
+                timeoutMs: budgetMs,
+                budgetStartedAt,
+                ...(effectSignal !== undefined ? { signal: effectSignal } : {}),
+                fetchOptions: toolCallFetchOptions(authority),
+              })
+            : check === "timed_out"
+              ? { kind: "failed" as const, reason: deepSeekTimeoutReason(budgetMs), billed: false as const, attempts: 0 }
+              : undefined;
+          if (outcome?.billed === null) providerFetchCost = null;
+          else if (outcome?.billed === true) providerFetchCost = DEEPSEEK_FETCH_USD_PER_REQUEST;
+          if (outcome?.kind === "content") {
+            return finish(await webFetchPagePayload(session, {
+              head: {
+                source: "deepseek_fetch",
+                provider: "deepseek",
+                ...(outcome.title.length > 0 ? { title: outcome.title } : {}),
+              },
+              ok: true,
+              url: normalized,
+              preapproved: false,
+              renderedAs: "markdown",
+              body: outcome.content,
+              ...(outcome.titleTruncated ? { headTruncated: true } : {}),
+            }, { maxChars, prompt, signal: effectSignal }));
+          }
+          if (outcome !== undefined) {
+            deepseekFetchFallback = outcome.kind === "failed" ? outcome.reason : "no page content";
+            if (outcome.kind === "failed" && !deepseekFetchWarned) {
+              deepseekFetchWarned = true;
+              opts.emitWarning?.({
+                cause: "deepseek_web_fetch_failed",
+                message: `DeepSeek web fetch failed (${outcome.reason}); web_fetch used the local fetcher instead.`,
+              });
+            }
+          }
+        }
+        if (providerFetch?.kind === "ollama") {
+          // Ollama follows redirects on its servers too: the same gate and
+          // URL checks as DeepSeek, inside the fetch's own time budget.
+          const budgetMs = ollamaFetchBudgetMs(numberValue(args.timeout_ms));
+          const budgetStartedAt = Date.now();
+          const check = await checkProviderFetchUrl(
+            "ollama", normalized, AbortSignal.timeout(budgetMs), effectSignal);
+          if (check === "send") {
+            const page = await runOllamaWebFetch({ apiKey: providerFetch.apiKey, url: normalized, signal: effectSignal,
+              timeoutMs: Math.max(1, budgetMs - (Date.now() - budgetStartedAt)),
+              fetchOptions: toolCallFetchOptions(authority) });
+            providerFetchCost = page.costUsd;
+            if (page.kind === "content") {
+              const content = page.content.slice(0, maxChars);
+              const extracted = prompt && content.length >= WEB_FETCH_EXTRACTION_MIN_CHARS
+                ? await runWebFetchExtraction(session, { url: normalized, content, prompt, signal: effectSignal }) : undefined;
+              // Ollama does not report the final URL or origin HTTP status. Do not
+              // invent either from its successful API response, or trust links as fetches.
+              return resultWithCharge(json({ source: "ollama-cloud_web_fetch", provider: "ollama-cloud",
+                url: normalized, title: page.title, content, links: page.links,
+                truncated: page.content.length > maxChars, ...(extracted ? { extracted, prompt } : {}) }));
+            }
+            providerFetchFallback = page.reason;
+          } else if (check === "timed_out") {
+            // The same duration wording as DeepSeek's fallback reasons.
+            providerFetchFallback = deepSeekTimeoutReason(budgetMs);
+          }
+        }
         const initialParsed = new URL(normalized);
         const initialPreapproved = isPreapprovedHost(
           initialParsed.hostname,
@@ -3472,7 +4538,7 @@ function createWebFetchTool(opts: ModelFacingToolOptions): Tool {
           normalized,
           numberValue(args.timeout_ms) ?? DEFAULT_TIMEOUT_MS,
           {
-            environment: requireModelFacingRequestEnvironment(opts),
+            environment: authority.transportEnvironment,
             ...(effectSignal !== undefined ? { signal: effectSignal } : {}),
             validateWebFetchUrls: true,
             allowWebFetchRedirect: (nextUrl) => {
@@ -3517,82 +4583,23 @@ function createWebFetchTool(opts: ModelFacingToolOptions): Tool {
           body = raw.text;
           renderedAs = "passthrough";
         }
-        let textBody = body;
-        if (body.length > maxChars) {
-          textBody = `${body.slice(0, maxChars)}\n\n[truncated ${body.length - maxChars} chars]`;
-        } else if (raw.truncated) {
-          textBody = `${body}\n\n[truncated response after ${raw.bytesRead} bytes]`;
-        }
-        // Prompt-driven extraction: distill large pages instead of
-        // dumping the full markdown into context. Raw content is
-        // persisted to disk so the agent can still read it in full.
-        const prompt = stringValue(args.prompt);
-        if (
-          response.ok &&
-          prompt !== undefined &&
-          prompt.trim().length > 0 &&
-          textBody.length >= WEB_FETCH_EXTRACTION_MIN_CHARS
-        ) {
-          const extracted = await runWebFetchExtraction(opts, {
-            url: finalUrl,
-            content: textBody,
-            prompt,
-            ...(effectSignal !== undefined ? { signal: effectSignal } : {}),
-          });
-          if (extracted !== undefined) {
-            let fullContentPath: string | undefined;
-            try {
-              const { persistToolResult } =
-                await import("../utils/toolResultStorage.js");
-              const persisted = await persistToolResult(
-                textBody,
-                `webfetch-${randomUUID()}`,
-              );
-              if (!("error" in persisted)) {
-                fullContentPath = persisted.filepath;
-              }
-            } catch {
-              /* extraction still useful without the persisted copy */
-            }
-            return json({
-              status: response.status,
-              ok: response.ok,
-              url: normalized,
-              final_url: finalUrl,
-              content_type: contentType,
-              preapproved,
-              rendered_as: renderedAs,
-              truncated: raw.truncated || body.length > maxChars,
-              prompt,
-              extracted,
-              ...(fullContentPath !== undefined
-                ? { full_content_path: fullContentPath }
-                : {}),
-              content_preview: textBody.slice(
-                0,
-                WEB_FETCH_EXTRACTION_PREVIEW_CHARS,
-              ),
-            });
-          }
-        }
-        return json(
-          {
-            status: response.status,
-            ok: response.ok,
-            url: normalized,
-            final_url: finalUrl,
-            content_type: contentType,
-            preapproved,
-            rendered_as: renderedAs,
-            truncated: raw.truncated || body.length > maxChars,
-            prompt,
-            content: textBody,
-          },
-          response.ok ? undefined : true,
-        );
+        const payload = await webFetchPagePayload(session, {
+          ...(providerFetchFallback ? { head: { provider_fetch_fallback: providerFetchFallback } } : {}),
+          status: response.status,
+          ok: response.ok,
+          url: normalized,
+          finalUrl,
+          contentType,
+          preapproved,
+          renderedAs,
+          body,
+          ...(raw.truncated ? { bytesReadBeforeCap: raw.bytesRead } : {}),
+        }, { maxChars, prompt, signal: effectSignal });
+        // An extraction implies an ok response; a failed status is an error.
+        return finish(payload, response.ok ? undefined : true);
       } catch (error) {
         effectSignal?.throwIfAborted();
-        return json({ error: `fetch failed: ${errorMessage(error)}` }, true);
+        return finish({ error: `fetch failed: ${errorMessage(error)}` }, true);
       }
     },
   };
@@ -3602,9 +4609,10 @@ type WebSearchEndpointKind = "duckduckgo" | "searxng" | "brave" | "json";
 
 function webSearchEndpointKind(
   opts: ModelFacingToolOptions,
+  environment: ProviderEnvironment,
 ): WebSearchEndpointKind {
   const raw = (
-    stringValue(opts.env?.AGENC_WEB_SEARCH_KIND) ??
+    stringValue(environment.AGENC_WEB_SEARCH_KIND) ??
     stringValue(opts.toolsConfig?.web_search_endpoint_kind)
   )?.toLowerCase();
   if (raw === "searxng" || raw === "brave" || raw === "json") return raw;
@@ -3823,10 +4831,11 @@ async function runDuckDuckGoHtmlSearch(
 }
 
 function createWebTools(opts: ModelFacingToolOptions): readonly Tool[] {
-  const requestEnvironment = requireModelFacingRequestEnvironment(opts);
   // Bootstrap keeps this registry across provider switches. Resolve optional
   // xAI credentials only when its deferred tool is actually requested.
   const deferXSearch = opts.getSession() === null;
+  // One warning per registry: later failures still note it in the result.
+  let deepseekSearchWarned = false;
   const tools: Tool[] = [
     createWebFetchTool(opts),
     {
@@ -3839,14 +4848,10 @@ function createWebTools(opts: ModelFacingToolOptions): readonly Tool[] {
       isReadOnly: true,
       concurrencyClass: { kind: "shared_read" },
       recoveryCategory: "idempotent",
-      admissionEstimate: () => ({
+      admissionEstimate: (args) => ({
         maxInputTokens: 0,
         maxOutputTokens: 0,
-        maxCostUsd:
-          stringValue(opts.env?.AGENC_WEB_SEARCH_ENDPOINT) !== undefined ||
-          stringValue(opts.toolsConfig?.web_search_endpoint) !== undefined
-            ? null
-            : 0,
+        maxCostUsd: webSearchMaxCostUsd(opts, args),
       }),
       inputSchema: {
         type: "object",
@@ -3865,29 +4870,158 @@ function createWebTools(opts: ModelFacingToolOptions): readonly Tool[] {
         const query = stringValue(args.query);
         if (!query) return json({ error: "query is required" }, true);
         const filters = webSearchFilters(args);
-        const endpoint =
-          stringValue(opts.env?.AGENC_WEB_SEARCH_ENDPOINT) ??
-          stringValue(opts.toolsConfig?.web_search_endpoint);
-        const maxResults = Math.max(
-          1,
-          Math.min(
-            numberValue(args.max_results) ?? MAX_SEARCH_RESULTS,
-            MAX_SEARCH_RESULTS,
-          ),
-        );
+        // Every separate search backend and every request resolves from the
+        // session making the call, never the session this registry was built
+        // for; a sub-agent without its own authority fails closed.
+        const call = invokingCall(opts, args);
+        const session = call.session;
+        const authority = webSearchAuthority(opts, call);
+        if ("error" in authority) {
+          return {
+            ...json({ error: authority.error }, true),
+            admissionUsage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
+          };
+        }
+        const requestEnvironment = authority.transportEnvironment;
+        if (standaloneSearchSelected(opts, call, requestEnvironment)) {
+          const charged = (result: ToolResult, billed: boolean | null = false): ToolResult => billed === null ? result : ({ ...result,
+            admissionUsage: { inputTokens: 0, outputTokens: 0, costUsd: billed ? DEEPSEEK_SEARCH_USD_PER_REQUEST : 0 } });
+          const callId = readToolRuntimeContext(args)?.callId;
+          if (callId !== undefined && (session === null || !standaloneSearchAdmissions.get(session)?.delete(callId))) {
+            return charged(json({ error: "DeepSeek Search was not admitted at its current price. Retry the call." }, true));
+          }
+          const backendAuthority = standaloneAuthority(opts, call);
+          if ("error" in backendAuthority) return charged(json({ error: backendAuthority.error }, true));
+          const backend = resolveStandaloneDeepSeek(backendAuthority, call, "search");
+          if ("error" in backend) return charged(json({ error: backend.error }, true));
+          const shaped = buildDeepSeekSearchQuery(query, filters);
+          const maxResults = webSearchResultLimit(args);
+          const outcome = await runDeepSeekSearch({ ...backend, rateLimit: true, query: shaped.query,
+            count: filters.allowedDomains.length || filters.blockedDomains.length ? 10 : maxResults,
+            signal: effectSignal, fetchOptions: toolCallFetchOptions(backendAuthority) });
+          if (outcome.kind === "failed") return charged(json({ error: outcome.billed === null
+            ? "DeepSeek Search returned an unusable successful response; billing is unknown."
+            : "DeepSeek Search failed. Try later or select another backend." }, true), outcome.billed);
+          return charged(json({ query, ...(shaped.shortened ? { query_sent: shaped.query } : {}),
+            source: "deepseek_search", provider: "deepseek",
+            results: outcome.kind === "empty" ? [] : filterWebSearchResults(outcome.hits, filters).slice(0, maxResults),
+          }), outcome.billed);
+        }
+        const endpoint = configuredWebSearchEndpoint(opts, requestEnvironment);
+        const chain = configuredSearchChain(requestEnvironment, opts.toolsConfig);
+        const maxResults = webSearchResultLimit(args);
         const nativeResult = await runGrokNativeWebSearch(
           opts,
           args,
           query,
           maxResults,
           filters,
+          authority,
         );
         if (nativeResult !== undefined) {
           return nativeResult;
         }
+        // DeepSeek's Search API for a deepseek session. A failure or an empty
+        // answer falls through to the chain below, which says why.
+        const deepseek = resolveDeepSeekWebSearchBackend(opts, session, requestEnvironment);
+        // A paid fallback is unpriced. An early DeepSeek success still has an exact receipt.
+        const gateway = resolveGatewayWebSearchBackend(opts, session, requestEnvironment);
+        const reportsDeepSeekCharge = (deepseek !== undefined || gateway !== undefined) &&
+          endpoint === undefined && chain.providers.length === 0;
+        let deepseekBilled: boolean | null = false;
+        let deepseekFallback: string | undefined;
+        // What the session's own provider search charged, when it ran.
+        let gatewayCharge = 0;
+        const withDeepSeekCharge = (result: ToolResult, deepseekOnly = false): ToolResult =>
+          deepseekBilled !== null && (reportsDeepSeekCharge || deepseekOnly)
+            ? {
+                ...result,
+                admissionUsage: {
+                  inputTokens: 0,
+                  outputTokens: 0,
+                  costUsd: (deepseekBilled ? DEEPSEEK_SEARCH_USD_PER_REQUEST : 0) + gatewayCharge,
+                },
+              }
+            : result;
+        if (deepseek !== undefined) {
+          const shaped = buildDeepSeekSearchQuery(query, filters);
+          const filtered =
+            filters.allowedDomains.length > 0 || filters.blockedDomains.length > 0;
+          const outcome = await runDeepSeekSearch({
+            endpoint: deepseek.endpoint,
+            apiKey: deepseek.apiKey,
+            query: shaped.query,
+            count: filtered ? 10 : maxResults,
+            ...(effectSignal !== undefined ? { signal: effectSignal } : {}),
+            fetchOptions: toolCallFetchOptions(authority),
+          });
+          deepseekBilled = outcome.billed;
+          const results = outcome.kind === "results"
+            ? filterWebSearchResults(outcome.hits, filters).slice(0, maxResults)
+            : [];
+          if (results.length > 0) {
+            return withDeepSeekCharge(json({
+              query,
+              ...(shaped.shortened ? { query_sent: shaped.query } : {}),
+              source: "deepseek_search",
+              provider: "deepseek",
+              results,
+            }), true);
+          }
+          deepseekFallback = outcome.kind === "failed"
+            ? outcome.reason
+            : outcome.kind === "empty"
+              ? "no results"
+              : "no results matched the domain filters";
+          if (outcome.kind === "failed" && !deepseekSearchWarned) {
+            deepseekSearchWarned = true;
+            opts.emitWarning?.({
+              cause: "deepseek_web_search_failed",
+              message: `DeepSeek web search failed (${outcome.reason}); WebSearch used its fallback search instead.`,
+            });
+          }
+        }
+        // An Ollama Cloud, OpenRouter or Venice session searches with its own
+        // key first; a failure or an empty answer falls through to the chain.
+        let gatewayFallback: string | undefined;
+        if (gateway !== undefined) {
+          const filtered =
+            filters.allowedDomains.length > 0 || filters.blockedDomains.length > 0;
+          const outcome = await runGatewayWebSearch(gateway, {
+            query,
+            maxResults: filtered ? 10 : maxResults,
+            filters,
+            fetchOptions: toolCallFetchOptions(authority),
+            ...(effectSignal !== undefined ? { signal: effectSignal } : {}),
+          });
+          gatewayCharge = outcome.costUsd ?? 0;
+          const results = outcome.kind === "results"
+            ? filterWebSearchResults(outcome.hits, filters).slice(0, maxResults)
+            : [];
+          if (results.length > 0) {
+            return withDeepSeekCharge(json({
+              query,
+              source: `${gateway.provider}_web_search`,
+              provider: gateway.provider,
+              results,
+              ...(outcome.costUsd === undefined ? {} : { cost_usd: outcome.costUsd }),
+            }), true);
+          }
+          gatewayFallback = outcome.kind === "failed"
+            ? outcome.reason
+            : outcome.kind === "empty"
+              ? "no results"
+              : "no results matched the domain filters";
+        }
+        const finish = (payload: Record<string, unknown>): ToolResult =>
+          withDeepSeekCharge(json({
+            ...payload,
+            ...(deepseekFallback === undefined ? {} : { deepseek_search_fallback: deepseekFallback }),
+            ...(gatewayFallback === undefined ? {} : { provider_search_fallback: gatewayFallback }),
+          }));
         // 1. Explicitly configured endpoint (env or config-bridged).
-        if (endpoint !== undefined) {
-          const kind = webSearchEndpointKind(opts);
+        if (endpoint !== undefined && chain.mode === "auto") {
+          const kind = webSearchEndpointKind(opts, requestEnvironment);
           const configured = await runConfiguredEndpointSearch(
             endpoint,
             kind,
@@ -3899,7 +5033,7 @@ function createWebTools(opts: ModelFacingToolOptions): readonly Tool[] {
             configured.results,
             filters,
           ).slice(0, maxResults);
-          return json({
+          return finish({
             query,
             source: endpoint,
             kind,
@@ -3912,6 +5046,34 @@ function createWebTools(opts: ModelFacingToolOptions): readonly Tool[] {
               : {}),
           });
         }
+        // Shared keyed adapters use this session's environment, never the TUI's.
+        const configuredProvider = await runConfiguredSearchProviders({
+          chain,
+          environment: requestEnvironment,
+          ...(endpoint !== undefined ? { endpoint } : {}),
+          input: {
+            query,
+            max_results: maxResults,
+            allowed_domains: [...filters.allowedDomains],
+            blocked_domains: [...filters.blockedDomains],
+          },
+          ...(effectSignal !== undefined ? { signal: effectSignal } : {}),
+        });
+        if (configuredProvider !== undefined) {
+          return finish({
+            query,
+            source: configuredProvider.providerName,
+            provider: configuredProvider.providerName,
+            results: filterWebSearchResults(configuredProvider.hits.map(hit => ({
+              title: hit.title,
+              url: hit.url,
+              snippet: (hit.description ?? "").slice(0, 600),
+            })), filters).slice(0, maxResults),
+          });
+        }
+        if (chain.mode === "native") {
+          return json({ error: "No native web search backend is available for this session" }, true);
+        }
         // 2. Keyless real-SERP default: DuckDuckGo HTML.
         const htmlResults = filterWebSearchResults(
           await runDuckDuckGoHtmlSearch(
@@ -3922,7 +5084,7 @@ function createWebTools(opts: ModelFacingToolOptions): readonly Tool[] {
           filters,
         ).slice(0, maxResults);
         if (htmlResults.length > 0) {
-          return json({
+          return finish({
             query,
             source: "duckduckgo_html",
             results: htmlResults,
@@ -3944,7 +5106,7 @@ function createWebTools(opts: ModelFacingToolOptions): readonly Tool[] {
           parseDuckDuckGoInstantAnswer(raw),
           filters,
         ).slice(0, maxResults);
-        return json({
+        return finish({
           query,
           source: "duckduckgo_instant_answer",
           results,
@@ -3997,7 +5159,7 @@ function createWebTools(opts: ModelFacingToolOptions): readonly Tool[] {
   // native x_search is an xAI wire capability.
   const includeXSearch =
     isXaiLiveXSearchEnabled(opts.grokCapabilities) &&
-    (deferXSearch || resolveXaiToolBackend(opts) !== undefined);
+    (deferXSearch || isXaiToolBackend(resolveXaiToolBackend(opts, toolCallSession(undefined, opts.getSession))));
   if (!includeXSearch) {
     return tools.filter((t) => t.name !== "XSearch");
   }
@@ -5021,6 +6183,7 @@ function createCronAndWorkflowTools(
         mutating: true,
         deferred: true,
         keywords: ["workflow", "run", "pipeline", "fan-out"],
+        fixedWriteTargets: () => workflowStoreWriteTargets(opts),
       }),
       requiresApproval: true,
       recoveryCategory: "side-effecting",
@@ -5073,7 +6236,7 @@ function createCronAndWorkflowTools(
           });
           const artifactStore = new WorkflowHandoffArtifactStore({
             driver,
-            trustedRoot: join(driver.projectDir, "workflow-handoffs"),
+            trustedRoot: join(driver.projectDir, WORKFLOW_HANDOFF_STORE_DIRNAME),
           });
           await artifactStore.recoverIntents();
           const { runAgentWorkflowV2 } =
@@ -5167,7 +6330,7 @@ function createPowerShellTool(opts: ModelFacingToolOptions): readonly Tool[] {
           args as Record<string, unknown>,
           opts.workspaceRoot,
         );
-        const output = await opts.unifiedExecManager!.execCommand({
+        const output = await trackOwnShellChanges(args as Record<string, unknown>, { command, cwd: opts.workspaceRoot, runtimeSandbox }, () => opts.unifiedExecManager!.execCommand({
           cmd: command,
           shell,
           workdir: opts.workspaceRoot,
@@ -5177,7 +6340,7 @@ function createPowerShellTool(opts: ModelFacingToolOptions): readonly Tool[] {
           ownerBinding: execOwnerBindingFromToolArgs(args as Record<string, unknown>),
           ...(ownerId !== undefined ? { ownerId } : {}),
           ...(runtimeSandbox !== undefined ? { runtimeSandbox } : {}),
-        });
+        }));
         return {
           content: formatUnifiedExecToolContent(output),
           isError:
@@ -5219,6 +6382,13 @@ export function createModelFacingTools(
     scopedOpts.getSession() === null || hasImagineImageBackend(imagineOptions);
   const includeImagineVideo =
     scopedOpts.getSession() === null || hasImagineVideoBackend(imagineOptions);
+  // Always deferred (found through system.searchTools): an OpenRouter or
+  // Venice session speaks, and a Venice session edits or upscales images,
+  // with its own key; no other session can call them.
+  const includeImagineSpeech =
+    scopedOpts.getSession() === null || hasImagineSpeechBackend(imagineOptions);
+  const includeImagineEdit =
+    scopedOpts.getSession() === null || hasImagineEditBackend(imagineOptions);
 
   return [
     ...createMultiAgentV2RuntimeTools(scopedOpts),
@@ -5235,6 +6405,8 @@ export function createModelFacingTools(
           createImagineVideoTool(imagineOptions),
         ]
       : []),
+    ...(includeImagineSpeech ? [createImagineSpeechTool(imagineOptions)] : []),
+    ...(includeImagineEdit ? [createImagineEditTool(imagineOptions)] : []),
     createNotebookReadTool(scopedOpts),
     createNotebookEditTool(scopedOpts),
     createLspTool(scopedOpts),

@@ -190,6 +190,10 @@ describe("getPermissionsSection", () => {
     expect(out).toContain("`sandbox_permissions` with the value `\"require_escalated\"`");
     expect(out).toContain("Keep file changes inside the workspace");
     expect(out).toContain("such as starting an app's binary directly");
+    // exec_command's notice for protected .git metadata offers one retry of
+    // the operation the user asked for; the mode's text must allow it.
+    expect(out).toContain("one retry of an operation the user explicitly asked for that the sandbox refused on a protected path, such as a git command on protected .git metadata");
+    expect(out).toContain("do not write protected files another way");
     // An escalated command skips the shell write guards: the text must not
     // invite escalating writes.
     expect(out).not.toMatch(/write the sandbox forbids/u);
@@ -221,6 +225,31 @@ describe("getPermissionsSection", () => {
     // No sandbox to leave: the never text stays as it was.
     expect(out).toContain(APPROVAL_POLICY_NEVER.replace(/\n+$/, ""));
     expect(out).not.toContain(APPROVAL_POLICY_BYPASS_ESCALATION.replace(/\n+$/, ""));
+  });
+
+  // --dangerously-bypass-approvals-and-sandbox (and --bypass-approvals on a host
+  // with no sandbox) drops the sandbox but keeps the configured workspace-write
+  // network policy. Nothing blocks the network then; the text said "restricted"
+  // and DeepSeek stopped instead of installing what a task needed.
+  test("danger-full-access says the network is enabled whatever the configured policy says", () => {
+    for (const mode of ["bypassPermissions", "default", "acceptEdits", "plan"] as const) {
+      const out = getPermissionsSection(ctxForMode(mode), {
+        sandboxPolicy: "danger_full_access",
+        networkSandboxPolicy: { enabled: false },
+      })!;
+      expect(out).toContain("No filesystem sandboxing - all commands are permitted. Network access is enabled.");
+      expect(out).not.toContain("Network access is restricted");
+    }
+  });
+
+  test("an external sandbox decides the network itself unless the policy enables it", () => {
+    const out = (enabled: boolean) => getPermissionsSection(ctxForMode("default"), {
+      sandboxPolicy: "external_sandbox",
+      networkSandboxPolicy: { enabled },
+    })!;
+    expect(out(false)).toContain("AgenC does not widen or replace that sandbox. Network access is set by that sandbox.");
+    expect(out(false)).not.toContain("Network access is restricted");
+    expect(out(true)).toContain("Network access is enabled.");
   });
 
 

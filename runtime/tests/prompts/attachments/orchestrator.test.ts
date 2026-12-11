@@ -46,6 +46,9 @@ describe("attachments orchestrator", () => {
       "dateChangeProducer",
       "instructionUpdateProducer",
       "criticalReminderProducer",
+      "productHelpProducer",
+      "workspaceFilesProducer",
+      "memoryOnRequestProducer",
       "outputStyleProducer",
       "relevantMemoriesProducer",
       "changedFilesProducer",
@@ -54,6 +57,7 @@ describe("attachments orchestrator", () => {
       "mcpResourcesProducer",
       "fileMentionsProducer",
       "skillListingProducer",
+      "delegationRequestProducer",
     ]);
     expect(__INTERNAL.localReadOnlyProducerNames).toEqual([]);
   });

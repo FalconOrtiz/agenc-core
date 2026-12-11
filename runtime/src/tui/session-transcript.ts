@@ -1,5 +1,9 @@
+import { emptyReadNotice, userFacingResultText, withoutCallIds } from "./user-facing-tool-text.js";
 import { randomUUID } from "node:crypto";
-import { useEffect, useMemo, useReducer } from "react";
+import { EMPTY_TURN_EFFICIENCY, advanceTurnEfficiency, type TurnEfficiency, type TurnEfficiencyState } from "./turn-efficiency.js";
+import { selectableUserMessagesFilter } from "./components/message-selector-filter.js";
+import { useEffect, useLayoutEffect, useMemo, useReducer, useRef } from "react";
+import { getInkInstance } from "./ink/instances.js";
 
 import type { LLMMessage, StreamingToolUse } from "../llm/types.js";
 import {
@@ -10,21 +14,36 @@ import {
 import type { Event } from "../session/event-log.js";
 import type { AdmissionUsageSummary } from "../budget/admission-types.js";
 import { latestSessionUsage } from "../session/usage-summary.js";
+import {
+  EMPTY_PROMPT_CACHE_TALLY,
+  addPromptCacheUsage,
+  promptCacheSharePercent,
+  type PromptCacheTally,
+} from "../session/prompt-cache-share.js";
 import type {
   HistoryReplacedEvent,
   RuntimeTranscriptMessage,
 } from "../session/transcript-replacement.js";
 import type { AgenCBridgeSession } from "./session-types.js";
-import { clampMarkerLine, looksLikeRawToolError, summarizeToolError } from "./tool-error-text.js";
+import { clampMarkerLine, looksLikeRawToolError, summarizeToolError, unwrapToolError } from "./tool-error-text.js";
 import { nonEmptyString } from "../utils/stringUtils.js";
+import { modelToolAliasTarget } from "../tools/model-tool-aliases.js";
 import { formatRealtimeItemSummary } from "./realtime/state.js";
 import {
   isPermissionDeniedToolResult,
-  PERMISSION_DENIED_TOOL_RESULT_MESSAGE,
+  PERMISSION_DENIED_DISPLAY_TEXT,
 } from "./tool-result-denial.js";
 import { classifyTurnTerminal } from "../contracts/turn-terminal.js";
 import { escapeXml } from "../utils/xml.js";
 import { makeAssistantTextMessage, makeToolUseMessage } from "./synthetic-assistant-message.js";
+import {
+  askUserQuestionErrorDisplay,
+  formatAskUserQuestionDisplay,
+  QUESTIONS_ANSWERED_TEXT,
+  resolveAskUserQuestionDisplay,
+  type AskUserQuestionDisplay,
+} from "../tools/ask-user-question/display.js";
+import { skillLoadReceipt, unfinishedToolCallNotice, userFacingToolResultText } from "../tools/user-facing-result.js";
 export { makeAssistantTextMessage, makeToolUseMessage } from "./synthetic-assistant-message.js";
 
 /**
@@ -87,6 +106,8 @@ export interface AdaptedTranscript {
    * `turn_start`.
    */
   readonly turnStreamedChars: number;
+  /** Authoritative per-attempt warning; cleared by output or a request boundary. */
+  readonly streamQuietWarning?: string | null;
   /**
    * Most recent provider-reported usage from a `token_count` event, in the
    * assistant-message usage-block shape the context-percentage derivation
@@ -109,6 +130,7 @@ export interface AdaptedTranscript {
    * makes the header chrome update on the same render as the completed turn.
    */
   readonly sessionCostUsd: number;
+  readonly turnEfficiency: TurnEfficiency | null;
   readonly sessionUsage?: AdmissionUsageSummary | null;
 }
 
@@ -296,6 +318,8 @@ const USER_VISIBLE_WARNING_CAUSES: ReadonlySet<string> = new Set([
   // User action / configuration
   "mcp_auth_required",
   "model_token_limit_config",
+  "light_request",
+  "task_budget_near_limit",
   "user_prompt_submit_hook_blocked",
   "user_prompt_submit_hook_stopped",
   "user_prompt_submit_hook_threw",
@@ -305,9 +329,11 @@ const USER_VISIBLE_WARNING_CAUSES: ReadonlySet<string> = new Set([
   "mid_turn_compact_failed",
   "pre_sampling_compact_failed",
   "auto_compact_failed",
-  "auto_compact_degraded",
   "output_reservation_squeezed",
+  "context_fit_shortened",
   "effect_review_required",
+  "exec_unavailable",
+  "exec_resumed",
   "empty_response_retry",
   "deadline_reserve",
   "deadline_reached",
@@ -317,6 +343,10 @@ const USER_VISIBLE_WARNING_CAUSES: ReadonlySet<string> = new Set([
   "max_output_tokens_exhausted",
   "prompt_too_long_exhausted",
   "stop_hook_loop",
+  // A tool call ran before file history had its "before" state on record,
+  // after a wait the user saw as a pause. A later rewind may not undo that
+  // call. Reported once per session.
+  "file_history_capture_timeout",
   // `/goal`: the runtime, not the agent, decides when a goal is met. Each
   // round's verdict and every stop explain why the turn kept going or ended.
   "goal_round",
@@ -326,11 +356,21 @@ const USER_VISIBLE_WARNING_CAUSES: ReadonlySet<string> = new Set([
   "goal_blocked",
   "goal_impossible",
   "goal_judge_unavailable",
-  // Provider / mode change the user just observed
-  "provider_switched",
+  "goal_worktree_baseline_unavailable",
+  // Successful model switches already have command feedback. Raw provider
+  // transition diagnostics stay in the event log, including no-op switches.
+  // Rejections and resumed-model changes still need user-visible guidance.
   "provider_switch_rejected",
   "mode_changed",
+  "permission_mode_queued",
+  "permission_mode_unconfirmed",
+  "permission_mode_sync_failed",
   "resumed_with_different_model",
+  // A skill started by name runs without some of its settings: an older
+  // daemon, managed-only policy, or a resume after the skill changed.
+  "skill_settings_need_daemon_restart",
+  "skill_tool_grants_withheld",
+  "durable_resume_skill_settings_dropped",
   // Input mutation
   "file_mention_attachment_dropped",
   "image_error",
@@ -338,7 +378,6 @@ const USER_VISIBLE_WARNING_CAUSES: ReadonlySet<string> = new Set([
   "schema_validation_failed",
   "malformed_tool_call",
   "daemon_connection_state",
-  "stream_idle_warning",
 ]);
 
 /**
@@ -503,7 +542,7 @@ function plainGlobProjection(result: string): {
  * virtual list's height cache (M-TUI-1). The optional `uuid` param keeps
  * external callers unchanged.
  */
-export function makeUserMessage(content: unknown, uuid: string = randomUUID()): any {
+export function makeUserMessage(content: unknown, uuid: string = randomUUID(), messageTimestamp: string = timestamp()): any {
   return {
     type: "user",
     message: {
@@ -511,7 +550,7 @@ export function makeUserMessage(content: unknown, uuid: string = randomUUID()): 
       content: textFromContent(content) || "(empty)",
     },
     uuid,
-    timestamp: timestamp(),
+    timestamp: messageTimestamp,
   };
 }
 
@@ -797,6 +836,18 @@ function pushToolUse(
   out.push(makeToolUseMessage(callId, toolName, input, nextUuid()));
 }
 
+function isInterruptedAdmissionResult(value: unknown): boolean {
+  const parsed = typeof value === "string" ? safeJson(value) : value;
+  const message = typeof parsed === "string" ? parsed : payloadRecord(parsed).error;
+  return typeof message === "string" && /^(?:AdmissionDeniedError: )?execution admission cancelled: interrupted$/u.test(message);
+}
+
+function truncatedToolArgumentsError(value: unknown): string | null {
+  const parsed = payloadRecord(typeof value === "string" ? safeJson(value) : value);
+  return parsed.code === "tool_arguments_truncated" && parsed.executed === false &&
+    typeof parsed.error === "string" ? unfinishedToolCallNotice(parsed) ?? parsed.error : null;
+}
+
 function pushToolResult(
   out: any[],
   openTools: Set<string>,
@@ -806,11 +857,14 @@ function pushToolResult(
   nextUuid: () => string,
   isError = false,
   rawResult: unknown = result,
+  metadata?: Record<string, unknown>,
+  toolUseResult?: unknown,
+  toolName?: string,
 ): void {
   if (!openTools.has(callId)) {
     settledToolCallIds.add(callId);
     if (isPermissionDeniedToolResult(rawResult) || isPermissionDeniedToolResult(result)) {
-      out.push(makeSystemMessage(PERMISSION_DENIED_TOOL_RESULT_MESSAGE, "warning", nextUuid()));
+      out.push(makeSystemMessage(PERMISSION_DENIED_DISPLAY_TEXT, "warning", nextUuid()));
       return;
     }
     if (!isError && isLineNumberedFileReadResult(rawResult)) {
@@ -832,12 +886,17 @@ function pushToolResult(
       );
       return;
     }
+    const unfinished = isError ? unfinishedToolCallNotice(rawResult) : undefined;
+    if (unfinished !== undefined) {
+      out.push(makeSystemMessage(unfinished, "warning", nextUuid()));
+      return;
+    }
     // Keep the recovered RESULT payload visible (that's what the operator needs)
     // but drop the opaque call_… correlation id and the framework-internal
     // "without matching start" phrasing from the user-facing lead-in.
     out.push(
       makeSystemMessage(
-        `A tool result arrived out of order and was recovered: ${stringResult(rawResult)}`,
+        `A tool result arrived out of order and was recovered: ${isError ? summarizeToolError(stringResult(rawResult)) : userFacingResultText(stringResult(rawResult), toolName)}`,
         isError ? "error" : "warning",
         nextUuid(),
       ),
@@ -846,7 +905,57 @@ function pushToolResult(
   }
   openTools.delete(callId);
   settledToolCallIds.add(callId);
-  out.push(makeToolResultMessage(callId, result, isError, nextUuid()));
+  const message = makeToolResultMessage(callId, result, isError, nextUuid());
+  if (!isError && metadata?.ui !== undefined) message.fileMutation = metadata.ui;
+  if (toolUseResult !== undefined) message.toolUseResult = toolUseResult;
+  out.push(message);
+}
+
+/** A turn abort names its cause in words, not as the protocol's reason code. */
+function turnAbortReasonText(reason: string): string {
+  if (reason === "approval_denied") return "permission request denied";
+  return /^[a-z]+(?:_[a-z]+)+$/u.test(reason) ? reason.replaceAll("_", " ") : reason;
+}
+
+/** Input of the open tool call `callId`, read back from its transcript row. */
+function toolUseInputForCall(out: readonly any[], callId: string): unknown {
+  for (let index = out.length - 1; index >= 0; index -= 1) {
+    const content = out[index]?.message?.content;
+    if (out[index]?.type !== "assistant" || !Array.isArray(content)) continue;
+    for (const block of content) {
+      if (block?.type === "tool_use" && block.id === callId) return block.input;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The AskUserQuestion result text is written for the model ("User has
+ * answered your questions: ... You can now continue with the user's answers
+ * in mind."). The row shows each question with its chosen answer instead,
+ * from the result metadata or, for sessions recorded before the metadata
+ * existed, parsed from that text. The model's own copy is untouched.
+ */
+function askUserQuestionRowDisplay(
+  out: readonly any[],
+  callId: string,
+  payload: Record<string, unknown>,
+  isError: boolean,
+): { readonly text: string; readonly display?: AskUserQuestionDisplay } | null {
+  const raw = stringResult(payload.result);
+  if (isError) {
+    const text = askUserQuestionErrorDisplay(raw);
+    return text === null ? null : { text };
+  }
+  const input = payloadRecord(toolUseInputForCall(out, callId));
+  const display = resolveAskUserQuestionDisplay({
+    result: raw,
+    metadata: payload.metadata,
+    questions: input.questions,
+  });
+  return display === null
+    ? { text: QUESTIONS_ANSWERED_TEXT }
+    : { text: formatAskUserQuestionDisplay(display), display };
 }
 
 function streamedToolInput(entry: StreamingToolUse): unknown {
@@ -1057,6 +1166,12 @@ function usageFromTokenCountPayload(payload: Record<string, unknown>): ModelUsag
     singleCall: true,
     // A turn served in fast mode bills at the model's fast-mode rates.
     ...(payload.speed === "fast" ? { speed: "fast" as const } : {}),
+    // The provider's own charge for the call, when it reported one.
+    ...(payload.billingMode === "plan" ? { billingMode: "plan" as const } : {}),
+    ...(typeof payload.providerCostUsd === "number" && Number.isFinite(payload.providerCostUsd) &&
+      payload.providerCostUsd >= 0
+      ? { providerCostUsd: payload.providerCostUsd }
+      : {}),
   };
 }
 
@@ -1065,6 +1180,69 @@ function tokenCountCostUsd(event: SessionTranscriptEvent): number {
   if (unwrapped.type !== "token_count") return 0;
   const usage = usageFromTokenCountPayload(payloadRecord(unwrapped.payload));
   return computeUsdCostWithResolution(usage, DEFAULT_MODEL_COSTS).costUsd;
+}
+
+/** The session's prompt-cache tally after one event; only `token_count` adds. */
+function promptCacheAfter(tally: PromptCacheTally, event: SessionTranscriptEvent): PromptCacheTally {
+  const unwrapped = unwrap(event);
+  return unwrapped.type === "token_count"
+    ? addPromptCacheUsage(tally, payloadRecord(unwrapped.payload))
+    : tally;
+}
+
+/**
+ * Model calls dispatched in each turn, counted as events reach the store. The
+ * store keeps only the newest `MAX_TRANSCRIPT_EVENTS` events, so a turn longer
+ * than that window lost its first calls from the "done in ... · N model calls"
+ * line (186 shown for 331 in a two-and-a-half-hour turn). Like the cost and
+ * prompt-cache tallies it survives the window and transcript clears.
+ */
+interface ModelCallTally {
+  /** The turn a dispatched model call belongs to: the last one started and not yet ended. */
+  readonly openTurnId: string | null;
+  /** Calls per turn id, the newest `MAX_TALLIED_TURNS` turns. */
+  readonly byTurn: ReadonlyMap<string, number>;
+}
+
+const EMPTY_MODEL_CALL_TALLY: ModelCallTally = { openTurnId: null, byTurn: new Map() };
+const MAX_TALLIED_TURNS = 256;
+
+/** The tally after one event; only turn boundaries and dispatched model turns change it. */
+function modelCallsAfter(tally: ModelCallTally, event: SessionTranscriptEvent): ModelCallTally {
+  const { type, payload: rawPayload } = unwrap(event);
+  const payload = payloadRecord(rawPayload);
+  switch (type) {
+    case "turn_start":
+    case "turn_started": {
+      if (typeof payload.turnId !== "string") {
+        return tally.openTurnId === null ? tally : { ...tally, openTurnId: null };
+      }
+      if (tally.byTurn.has(payload.turnId)) {
+        return tally.openTurnId === payload.turnId ? tally : { ...tally, openTurnId: payload.turnId };
+      }
+      const byTurn = new Map(tally.byTurn).set(payload.turnId, 0);
+      for (const turnId of byTurn.keys()) {
+        if (byTurn.size <= MAX_TALLIED_TURNS) break;
+        byTurn.delete(turnId);
+      }
+      return { openTurnId: payload.turnId, byTurn };
+    }
+    case "turn_complete":
+    case "turn_failed":
+    case "turn_aborted":
+      return tally.openTurnId !== null &&
+        (payload.turnId === undefined || payload.turnId === tally.openTurnId)
+        ? { ...tally, openTurnId: null }
+        : tally;
+    case "execution_admission": {
+      if (payload.event !== "dispatched" || payload.kind !== "model_turn") return tally;
+      const turnId = tally.openTurnId;
+      if (turnId === null || !tally.byTurn.has(turnId)) return tally;
+      return { ...tally, byTurn: new Map(tally.byTurn).set(turnId, tally.byTurn.get(turnId)! + 1) };
+    }
+    default:
+      return tally;
+  }
 }
 
 function compactWhitespace(value: string): string {
@@ -1146,12 +1324,16 @@ function collabAgentLabel(
   const id = nonEmptyString(threadId);
   if (!id) return "agent";
   const metadata = agents.get(id);
-  return (
-    metadata?.agentNickname ??
-    metadata?.agentRoleDisplayName ??
-    metadata?.agentRole ??
-    shortThreadId(id)
-  );
+  const pathName = metadata?.agentPath?.split("/").filter((part) => part.length > 0).at(-1);
+  const named = metadata?.agentNickname ?? metadata?.agentRoleDisplayName ?? metadata?.agentRole ??
+    (pathName !== undefined && pathName !== "root" ? pathName.replaceAll("_", " ") : undefined);
+  if (named !== undefined) return named;
+  // No nickname or role arrived with the events (a resumed session before
+  // the names are rebuilt). A thread id means nothing to the user: name the
+  // agent by a stable local number, in the order agents first appear.
+  if (metadata === undefined) updateCollabAgent(agents, id);
+  const ordinal = [...agents.keys()].indexOf(id) + 1;
+  return ordinal > 0 ? `agent ${ordinal}` : "agent";
 }
 
 function promptDetail(prompt: unknown): string | null {
@@ -1213,8 +1395,9 @@ function collabStatusState(status: unknown): CollabAgentMessageState {
       return "error";
     case "running":
     case "pending_init":
-    case "interrupted":
       return "running";
+    // An interrupted agent has stopped working; its row must not keep a
+    // running glyph (the task panel already treats it as stopped).
     default:
       return "info";
   }
@@ -1359,18 +1542,113 @@ function collabMailboxUpdateDetails(updates: unknown): readonly string[] {
   });
 }
 
-function collectSettledCollabSpawnCallIds(
+/** The end event of each collab call, keyed by the call's begin event type. */
+const COLLAB_END_EVENT_BY_BEGIN: Readonly<Record<string, string>> = {
+  collab_agent_spawn_begin: "collab_agent_spawn_end",
+  collab_agent_interaction_begin: "collab_agent_interaction_end",
+  collab_waiting_begin: "collab_waiting_end",
+  collab_close_begin: "collab_close_end",
+  collab_resume_begin: "collab_resume_end",
+};
+
+/**
+ * Collab calls whose end event is in the stream, as `<end type>:<callId>`.
+ * Their begin row ("Spawning agent", "Waiting for agents", "Closing …") is
+ * replaced by the end row, so a finished call leaves one settled row instead
+ * of a begin row that keeps its running glyph.
+ */
+function collectSettledCollabCalls(
   events: readonly SessionTranscriptEvent[],
 ): ReadonlySet<string> {
-  const callIds = new Set<string>();
+  const endTypes = new Set(Object.values(COLLAB_END_EVENT_BY_BEGIN));
+  const calls = new Set<string>();
   for (const raw of events) {
     const event = unwrap(raw);
-    if (event.type !== "collab_agent_spawn_end") continue;
-    const payload = payloadRecord(event.payload);
-    const callId = payload.callId;
-    if (typeof callId === "string") callIds.add(callId);
+    if (typeof event.type !== "string" || !endTypes.has(event.type)) continue;
+    const callId = payloadRecord(event.payload).callId;
+    if (typeof callId === "string") calls.add(`${event.type}:${callId}`);
   }
-  return callIds;
+  return calls;
+}
+
+function isSettledCollabCall(
+  settled: ReadonlySet<string>,
+  beginType: string,
+  callId: string,
+): boolean {
+  const endType = COLLAB_END_EVENT_BY_BEGIN[beginType];
+  return endType !== undefined && settled.has(`${endType}:${callId}`);
+}
+
+/** collab_agent_status carries the task status word, not the agent status object. */
+function collabStatusFromTaskStatus(status: unknown): unknown {
+  if (typeof status !== "string") return status;
+  switch (status) {
+    case "pending":
+    case "running":
+      return { status: "running" };
+    // A finished child reports "idle" (it stays reusable, so the task never
+    // turns terminal); the task panel already counts idle as completed.
+    case "idle":
+    case "completed":
+      return { status: "completed" };
+    case "failed":
+      return { status: "errored" };
+    case "killed":
+      return { status: "shutdown" };
+    default:
+      return { status };
+  }
+}
+
+/** The last status the collab events report for each agent thread. */
+function collectLatestCollabStatuses(
+  events: readonly SessionTranscriptEvent[],
+): ReadonlyMap<string, unknown> {
+  const latest = new Map<string, unknown>();
+  const note = (threadId: unknown, status: unknown): void => {
+    if (typeof threadId === "string" && status !== undefined && status !== null) {
+      latest.set(threadId, status);
+    }
+  };
+  for (const raw of events) {
+    const event = unwrap(raw);
+    const payload = payloadRecord(event.payload);
+    switch (event.type) {
+      case "collab_agent_spawn_end":
+        note(payload.newThreadId, payload.status);
+        break;
+      case "collab_agent_status":
+        note(payload.threadId, collabStatusFromTaskStatus(payload.status));
+        break;
+      case "collab_agent_interaction_end":
+      case "collab_resume_end":
+        note(payload.receiverThreadId, payload.status);
+        break;
+      case "collab_close_end":
+        note(payload.receiverThreadId, { status: "shutdown" });
+        break;
+      case "collab_waiting_end": {
+        if (Array.isArray(payload.agentStatuses)) {
+          for (const entry of payload.agentStatuses) {
+            if (entry && typeof entry === "object") {
+              const record = entry as Record<string, unknown>;
+              note(record.threadId, record.status);
+            }
+          }
+        }
+        if (payload.statuses && typeof payload.statuses === "object" && !Array.isArray(payload.statuses)) {
+          for (const [threadId, status] of Object.entries(payload.statuses as Record<string, unknown>)) {
+            note(threadId, status);
+          }
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  return latest;
 }
 
 function formatElicitationSummary(type: string, payload: Record<string, unknown>): string {
@@ -1425,6 +1703,10 @@ export function formatStructuredToolResult(
   eventType: string,
   payload: Record<string, unknown>,
 ): readonly { readonly type: "text"; readonly text: string }[] {
+  toolName = modelToolAliasTarget(toolName) ?? toolName;
+  if (payload.isError === true && eventType === "tool_call_completed") {
+    return [{ type: "text", text: unwrapToolError(stringResult(payload.result)) }];
+  }
   // Skill loads return the ENTIRE skill prompt as the tool result — 12k+
   // characters of instructions for the model, not conversation. Rendering it
   // verbatim buries the chat under the full skill text on every invocation
@@ -1434,16 +1716,8 @@ export function formatStructuredToolResult(
   // not model-invocable) are short JSON errors with no <command-name> tag and
   // still render verbatim.
   if (toolName === "Skill") {
-    const raw = stringResult(payload.result);
-    const name = /<command-name>([^<]{1,120})<\/command-name>/.exec(raw)?.[1];
-    if (name !== undefined) {
-      return [
-        {
-          type: "text",
-          text: `Loaded skill ${name} (${raw.length} chars of instructions, hidden from chat)`,
-        },
-      ];
-    }
+    const receipt = skillLoadReceipt(stringResult(payload.result));
+    if (receipt !== undefined) return [{ type: "text", text: receipt }];
   }
   if (eventType === "exec_command_end") {
     const stdout = typeof payload.stdout === "string" ? payload.stdout : "";
@@ -1516,7 +1790,10 @@ export function formatStructuredToolResult(
         return [{ type: "text", text: `<read-lines>1-${lineCount}</read-lines>` }];
       }
       if (count === 0 || result.length === 0) {
-        return [{ type: "text", text: "<read-content></read-content>" }];
+        const note = emptyReadNotice(result);
+        return [{ type: "text", text: note === undefined || note === "Empty file"
+          ? "<read-content></read-content>"
+          : `<read-note>${escapeXml(note)}</read-note>` }];
       }
     }
     if (
@@ -1711,7 +1988,9 @@ export function formatStructuredToolResult(
     }
   }
 
-  return [{ type: "text", text: clampGenericToolResult(stringResult(result)) }];
+  // Keep the bounded result body available to the expanded transcript.
+  // Renderers summarize it for the ordinary chat view.
+  return [{ type: "text", text: stringResult(result) }];
 }
 
 /**
@@ -1732,8 +2011,9 @@ export function formatStructuredToolResult(
 const GENERIC_RESULT_MAX_CHARS = 200;
 const GENERIC_RESULT_HEAD_LINES = 1;
 
-// The `[exec exit_code=…]` trailer a shell result ends with.
-const EXEC_TRAILER_AT_END_RE = /\n*(\[exec exit_code=-?\d+[^\]]*\])\s*$/u;
+// The `[exec …]` footer a shell result ends with (`exit_code=…`, or
+// `yielded=true` for a command still running when the call returned).
+const EXEC_TRAILER_AT_END_RE = /\n*(\[exec [^\]\n]*\])\s*$/u;
 
 export function clampGenericToolResult(text: string): string {
   if (text.length <= GENERIC_RESULT_MAX_CHARS) return text;
@@ -1831,7 +2111,9 @@ function collapseRepeatedSystemLines(messages: any[]): any[] {
     if (
       isNotice &&
       repeatedContent === message.content &&
-      previous?.level === message.level
+      previous?.level === message.level &&
+      message.content !== "Turn interrupted." &&
+      message.content !== "Tool execution cancelled: interrupted."
     ) {
       count += 1;
       collapsed[collapsed.length - 1] = {
@@ -1847,12 +2129,33 @@ function collapseRepeatedSystemLines(messages: any[]): any[] {
   return collapsed;
 }
 
+const STREAM_WARNING_RESET_EVENTS = new Set([
+  "turn_start", "turn_started", "turn_complete", "turn_completed",
+  "turn_failed", "turn_aborted", "history_cleared", "history_replaced",
+  "stream_error", "tool_call_started", "tool_input_block_start",
+]);
+
 export function adaptTranscriptEvents(
   events: readonly SessionTranscriptEvent[],
   startupMessages: readonly LLMMessage[] = [],
+  /** Calls per turn counted as events arrived (the store's tally), for turns longer than `events`. */
+  modelCallsByTurn?: ReadonlyMap<string, number>,
+  efficiencyBeforeEvents: TurnEfficiencyState = EMPTY_TURN_EFFICIENCY,
 ): AdaptedTranscript {
   const orderedEvents = orderSequencedEvents(events);
-  const settledCollabSpawnCallIds = collectSettledCollabSpawnCallIds(orderedEvents);
+  const settledCollabCalls = collectSettledCollabCalls(orderedEvents);
+  const latestCollabStatuses = collectLatestCollabStatuses(orderedEvents);
+  // A row built from an agent's status at the time of its event ("Spawned",
+  // "Sent input", "Resumed") takes the latest status the stream reports for
+  // that agent, so a finished agent's row stops showing a running glyph.
+  const settleCollabState = (
+    state: CollabAgentMessageState,
+    threadId: unknown,
+  ): CollabAgentMessageState => {
+    if (state !== "running" || typeof threadId !== "string") return state;
+    const latest = latestCollabStatuses.get(threadId);
+    return latest === undefined ? state : collabStatusState(latest);
+  };
   const out: any[] = startupMessages.map((message, index) =>
     // Startup messages have no source event; key them by position so their
     // uuids are also stable across re-projections.
@@ -1862,6 +2165,7 @@ export function adaptTranscriptEvents(
   const toolNames = new Set<string>();
   const runningToolNames = new Map<string, string>();
   const settledToolCallIds = new Set<string>();
+  const directShellErrorCallIds = new Set<string>();
   const suppressedToolResults = new Set<string>();
   const suppressedStreamingToolCallIds = new Set<string>();
   const suppressedStreamingToolInputIndexes = new Map<number, string>();
@@ -1870,22 +2174,36 @@ export function adaptTranscriptEvents(
   const collabAgents = new Map<string, CollabAgentDisplay>();
   const streamingToolUses: StreamingToolUse[] = [];
   let streamingText = "";
+  const provisionalTextUuids = new Set<string>();
   let realtimeStreamingText = "";
   let turnStreamedChars = 0;
+  let streamQuietWarning: string | null = null;
   let latestUsage: AdaptedTranscript["latestUsage"] = null;
   let sessionCostUsd = 0;
   let sessionUsage: AdmissionUsageSummary | null = null;
   let streamingThinking: AdaptedTranscript["streamingThinking"] = null;
   let lastThinkingText = "";
-  let currentTurnId: string | null = null;
+  let currentTurnId: string | null = efficiencyBeforeEvents.turnId;
+  let efficiency = efficiencyBeforeEvents;
+  // Standalone projections use the same tally as the store. A supplied tally
+  // is authoritative, so the live store never counts calls a second time.
+  let projectedModelCalls = EMPTY_MODEL_CALL_TALLY;
   let currentTurnTimestamp: string | undefined;
-  // Model calls dispatched since the current turn started, for the quiet
-  // "done in 5.5s · 3 model calls" line under each finished turn.
-  let currentTurnModelCalls = 0;
   let currentTurnAssistantMessageIndexes: number[] = [];
   let lastAssistantText = "";
   let lastAssistantTextForActiveTurn = "";
-  let isStreaming = false;
+  let isStreaming = efficiencyBeforeEvents.current !== null;
+  const interruptionNotices = new Set<string>();
+  let admissionCancellationNoticeUuid: string | null = null;
+  let pendingTaskBudgetNotice: { message: string; uuid: string } | null = null;
+  let nextActiveUserOrdinal: number | undefined;
+
+  const flushPendingTaskBudgetNotice = (): void => {
+    if (pendingTaskBudgetNotice !== null) {
+      out.push(makeSystemMessage(pendingTaskBudgetNotice.message, "warning", pendingTaskBudgetNotice.uuid));
+      pendingTaskBudgetNotice = null;
+    }
+  };
 
   const persistAssistantText = (
     content: string,
@@ -1902,7 +2220,9 @@ export function adaptTranscriptEvents(
   };
 
   const flushStreamingText = (nextUuid: () => string): void => {
+    const previousLength = out.length;
     persistAssistantText(streamingText, nextUuid);
+    if (out.length > previousLength) provisionalTextUuids.add(out[out.length - 1].uuid);
     streamingText = "";
   };
 
@@ -1924,11 +2244,30 @@ export function adaptTranscriptEvents(
     }
   };
 
+  const appendTurnFooter = (
+    payload: Record<string, unknown>, nextUuid: () => string, timestamp: string,
+    turn: TurnEfficiencyState["current"], fallbackTurnId: string | null,
+  ): void => {
+    if (typeof payload.durationMs !== "number" || !Number.isFinite(payload.durationMs) || payload.durationMs < 0) return;
+    const turnId = typeof payload.turnId === "string" ? payload.turnId : fallbackTurnId;
+    out.push({
+      type: "system", subtype: "turn_duration", durationMs: payload.durationMs,
+      modelCalls: turnId === null ? undefined : (modelCallsByTurn ?? projectedModelCalls.byTurn).get(turnId) ?? 0,
+      turnUsage: turn?.usage ?? null,
+      timestamp, uuid: nextUuid(), isMeta: false,
+    });
+  };
+
+  let pendingUserTimestampIndex: number | undefined;
   for (const raw of orderedEvents) {
     const event = unwrap(raw);
     if (seen.has(event.key)) continue;
     seen.add(event.key);
     const payload = payloadRecord(event.payload);
+    if (modelCallsByTurn === undefined) projectedModelCalls = modelCallsAfter(projectedModelCalls, raw);
+    const finishedTurnEfficiency = efficiency.current;
+    const finishedTurnId = currentTurnId;
+    efficiency = advanceTurnEfficiency(efficiency, event.type, payload);
     // Stable row identity (M-TUI-1): each message projected from this event
     // gets a uuid of `${event.key}:${blockIndex}` from a per-event counter, so
     // re-projecting the same event list (every streaming delta) yields the
@@ -1940,11 +2279,25 @@ export function adaptTranscriptEvents(
     let blockIndex = 0;
     const nextUuid = (): string => `${event.key}:${blockIndex++}`;
 
+    if (STREAM_WARNING_RESET_EVENTS.has(event.type) ||
+      (event.type === "execution_admission" && payload.event === "dispatched") ||
+      ((event.type === "agent_message_delta" || event.type === "assistant_thinking_delta") &&
+        typeof payload.delta === "string" && payload.delta.length > 0) ||
+      (event.type === "tool_input_delta" &&
+        ((typeof payload.partialJson === "string" && payload.partialJson.length > 0) ||
+         (typeof payload.partial_json === "string" && payload.partial_json.length > 0))) ||
+      (event.type === "assistant_text" && typeof payload.content === "string" && payload.content.length > 0)) {
+      streamQuietWarning = null;
+    }
     switch (event.type) {
       case "session_usage":
         sessionUsage = latestSessionUsage(sessionUsage, event);
         break;
       case "history_cleared":
+        pendingUserTimestampIndex = undefined;
+        provisionalTextUuids.clear();
+        nextActiveUserOrdinal = undefined;
+        pendingTaskBudgetNotice = null;
         out.length = 0;
         seen.clear();
         seen.add(event.key);
@@ -1952,6 +2305,7 @@ export function adaptTranscriptEvents(
         toolNames.clear();
         runningToolNames.clear();
         settledToolCallIds.clear();
+        directShellErrorCallIds.clear();
         suppressedToolResults.clear();
         suppressedStreamingToolCallIds.clear();
         suppressedStreamingToolInputIndexes.clear();
@@ -1970,6 +2324,10 @@ export function adaptTranscriptEvents(
         isStreaming = false;
         break;
       case "history_replaced": {
+        pendingUserTimestampIndex = undefined;
+        provisionalTextUuids.clear();
+        nextActiveUserOrdinal = undefined;
+        pendingTaskBudgetNotice = null;
         out.length = 0;
         seen.clear();
         seen.add(event.key);
@@ -1977,6 +2335,7 @@ export function adaptTranscriptEvents(
         toolNames.clear();
         runningToolNames.clear();
         settledToolCallIds.clear();
+        directShellErrorCallIds.clear();
         suppressedToolResults.clear();
         suppressedStreamingToolCallIds.clear();
         suppressedStreamingToolInputIndexes.clear();
@@ -2023,9 +2382,13 @@ export function adaptTranscriptEvents(
       }
       case "turn_start":
       case "turn_started":
+        provisionalTextUuids.clear();
         if (typeof payload.turnId !== "string" || payload.turnId !== currentTurnId) {
+          flushPendingTaskBudgetNotice();
           lastAssistantText = "";
           lastAssistantTextForActiveTurn = "";
+          interruptionNotices.clear();
+          admissionCancellationNoticeUuid = null;
         }
         isStreaming = true;
         streamingText = "";
@@ -2033,8 +2396,11 @@ export function adaptTranscriptEvents(
         currentTurnId =
           typeof payload.turnId === "string" ? payload.turnId : currentTurnId;
         currentTurnTimestamp = timestampFromUnixMillis(payload.startedAt);
+        if (pendingUserTimestampIndex !== undefined) {
+          out[pendingUserTimestampIndex].timestamp = currentTurnTimestamp ?? "";
+          pendingUserTimestampIndex = undefined;
+        }
         currentTurnAssistantMessageIndexes = [];
-        currentTurnModelCalls = 0;
         // Clear streaming tool state when a new turn boundary arrives. Any
         // partially-streamed tool inputs from the previous turn are abandoned
         // because they will never receive a matching completion event in this
@@ -2098,18 +2464,7 @@ export function adaptTranscriptEvents(
             }
           }
         }
-        if (typeof payload.durationMs === "number" && payload.durationMs >= 0) {
-          out.push({
-            type: "system",
-            subtype: "turn_duration",
-            durationMs: payload.durationMs,
-            ...(currentTurnModelCalls > 0 ? { modelCalls: currentTurnModelCalls } : {}),
-            timestamp: completionTimestamp,
-            uuid: nextUuid(),
-            isMeta: false,
-          });
-        }
-        currentTurnModelCalls = 0;
+        appendTurnFooter(payload, nextUuid, completionTimestamp, finishedTurnEfficiency, finishedTurnId);
         currentTurnTimestamp = undefined;
         currentTurnAssistantMessageIndexes = [];
         streamingText = "";
@@ -2164,13 +2519,30 @@ export function adaptTranscriptEvents(
         suppressedStreamingToolCallIds.clear();
         suppressedStreamingToolInputIndexes.clear();
         pendingToolInputDeltas.clear();
-        out.push(event.type === "turn_failed"
-          ? makeSystemMessage(stringResult(payload.message), "error", nextUuid())
-          : makeSystemMessage(`Turn aborted: ${stringResult(payload.reason)}`, "warning", nextUuid()));
+        if (event.type === "turn_failed" && payload.code === "task_budget" && lastAssistantText.startsWith("Partial result: stopped at the task budget.")) {
+          pendingTaskBudgetNotice = null;
+        } else if (event.type === "turn_aborted" && payload.reason === "interrupted") {
+          if (!interruptionNotices.has("turn")) {
+            interruptionNotices.add("turn");
+            out.push(makeSystemMessage("Turn interrupted.", "warning", nextUuid()));
+          }
+        } else {
+          out.push(event.type === "turn_failed"
+            ? makeSystemMessage(stringResult(payload.message), "error", nextUuid())
+            : makeSystemMessage(`Turn aborted: ${turnAbortReasonText(stringResult(payload.reason))}`, "warning", nextUuid()));
+        }
+        appendTurnFooter(payload, nextUuid, timestampFromUnixMillis(payload.completedAt) ?? "", finishedTurnEfficiency, finishedTurnId);
         break;
       case "execution_admission":
-        if (payload.event === "dispatched" && payload.kind === "model_turn") {
-          currentTurnModelCalls += 1;
+        if (payload.event === "denied" && payload.kind === "model_turn" && payload.reason === "budget_exceeded") {
+          const details = payloadRecord(payload.details);
+          const used = typeof details.usedTokens === "number" ? details.usedTokens + (typeof details.heldTokens === "number" ? details.heldTokens : 0) : null;
+          const max = typeof details.maxTokens === "number" ? details.maxTokens : null;
+          pendingTaskBudgetNotice = { uuid: nextUuid(), message:
+            used !== null && max !== null
+              ? `The task used ${used} of ${max} tokens. Type /budget to raise or remove the cap for this session, then continue.`
+              : "A budget limit stopped this task. Type /budget to review the task allowance, then continue. Independent spending limits still apply." };
+          break;
         }
         // A denied model turn is the ONLY admission outcome a person must see:
         // the turn then "completes" in a few hundred ms with an empty
@@ -2194,7 +2566,10 @@ export function adaptTranscriptEvents(
           );
         }
         break;
-      case "user_message":
+      case "user_message": {
+        flushPendingTaskBudgetNotice();
+        interruptionNotices.clear();
+        admissionCancellationNoticeUuid = null;
         // A submitted user message is a hard visible turn boundary. Some
         // daemon streams can miss or de-dupe lifecycle events between prompts,
         // so close any live assistant text here before accumulating the next
@@ -2203,9 +2578,25 @@ export function adaptTranscriptEvents(
         lastAssistantText = "";
         if (typeof payload.queuedCommandUuid === "string") {
           durableQueuedPromptUuids.add(payload.queuedCommandUuid);
+          const text = payload.displayText ?? payload.message;
+          // The canonical failed tool row already displays this shell error.
+          // Keep its durable user-shell context without a second visible row.
+          if (directShellErrorCallIds.has(payload.queuedCommandUuid) &&
+              typeof text === "string" && text.startsWith("<bash-stdout>")) break;
         }
-        out.push(makeUserMessage(payload.displayText ?? payload.message, nextUuid()));
+        const userMessage = {
+          ...makeUserMessage(payload.displayText ?? payload.message, nextUuid(),
+            typeof payload.acceptedAt === "string" && Number.isFinite(Date.parse(payload.acceptedAt))
+              ? payload.acceptedAt : ""),
+          canonicalUserMessageId: payload.canonicalUserMessageId ?? payload.messageId ?? payload.queuedCommandUuid ?? (raw as { id?: string }).id,
+        };
+        if (nextActiveUserOrdinal !== undefined && selectableUserMessagesFilter(userMessage)) {
+          userMessage.activeConversationOrdinal = nextActiveUserOrdinal++;
+        }
+        pendingUserTimestampIndex = userMessage.timestamp === "" ? out.length : undefined;
+        out.push(userMessage);
         break;
+      }
       case "queued_command":
         if (
           typeof payload.uuid === "string" &&
@@ -2334,6 +2725,8 @@ export function adaptTranscriptEvents(
         realtimeStreamingText = "";
         break;
       case "agent_message":
+        provisionalTextUuids.clear();
+        if (typeof payload.message === "string" && payload.message.startsWith("Partial result: stopped at the task budget.")) pendingTaskBudgetNotice = null;
         if (typeof payload.message === "string" && payload.message !== lastAssistantText) {
           const subagent = parseSubagentNotification(payload.message);
           if (subagent !== null) {
@@ -2352,6 +2745,7 @@ export function adaptTranscriptEvents(
         streamingText = "";
         break;
       case "tool_call":
+        flushStreamingText(nextUuid);
         if (
           "toolCall" in raw &&
           raw.toolCall &&
@@ -2379,21 +2773,49 @@ export function adaptTranscriptEvents(
           raw.toolCall &&
           typeof raw.toolCall === "object"
         ) {
-          const toolCall = raw.toolCall as { readonly id?: string };
+          const toolCall = raw.toolCall as { readonly id?: string; readonly name?: string };
+          // A phase result carries its own error flag and metadata. It used
+          // to be recorded as a success whatever it said, and its text
+          // skipped the user-facing projection the canonical event gets.
+          const phaseResult = payloadRecord("result" in raw ? raw.result : undefined);
+          const phaseIsError = phaseResult.isError === true;
+          const phaseCallId = toolCall.id ?? randomUUID();
+          const phaseToolName = typeof toolCall.name === "string"
+            ? modelToolAliasTarget(toolCall.name) ?? toolCall.name
+            : undefined;
+          const phaseRaw = "result" in raw ? raw.result : "";
+          const phaseQuestionRow = phaseToolName === "AskUserQuestion"
+            ? askUserQuestionRowDisplay(out, phaseCallId, {
+                result: stringResult(phaseRaw),
+                metadata: phaseResult.metadata,
+              }, phaseIsError)
+            : null;
+          const phaseUserFacing = phaseQuestionRow?.text ?? (phaseToolName === "AskUserQuestion"
+            ? undefined
+            : userFacingToolResultText({
+                toolName: phaseToolName,
+                result: stringResult(phaseRaw),
+                metadata: phaseResult.metadata,
+                isError: phaseIsError,
+              }));
           pushToolResult(
             out,
             openTools,
             settledToolCallIds,
-            toolCall.id ?? randomUUID(),
-            "result" in raw ? raw.result : "",
+            phaseCallId,
+            phaseUserFacing ?? phaseRaw,
             nextUuid,
-            false,
+            phaseIsError,
+            phaseRaw,
+            undefined,
+            phaseQuestionRow?.display,
           );
         }
         break;
       case "tool_call_started":
       case "mcp_tool_call_begin":
       case "exec_command_begin": {
+        flushStreamingText(nextUuid);
         const callId =
           typeof payload.callId === "string" ? payload.callId : null;
         if (callId === null) break;
@@ -2438,6 +2860,7 @@ export function adaptTranscriptEvents(
         break;
       }
       case "tool_input_block_start": {
+        flushStreamingText(nextUuid);
         // Provider-emitted (R6) when a tool_use content
         // block begins streaming. Matches the content_block_start case in
         // messages.ts:3024-3037 that appends a new element to the
@@ -2571,6 +2994,30 @@ export function adaptTranscriptEvents(
         const callId =
           typeof payload.callId === "string" ? payload.callId : null;
         if (callId === null) break;
+        // A capped argument stream never reached execution. It has no durable
+        // tool start (and collaboration input cells are deliberately hidden),
+        // so settle it explicitly instead of reporting reordering or losing
+        // the retry notice behind collaboration-row suppression.
+        // Result data may contain the same fields. Only the runtime's error
+        // completion without a durable start represents an unexecuted handoff.
+        // Collaboration starts live in suppressedToolResults, not openTools.
+        const truncatedArguments = event.type === "tool_call_completed" &&
+          payload.isError === true && !openTools.has(callId) &&
+          !suppressedToolResults.has(callId)
+          ? truncatedToolArgumentsError(payload.result)
+          : null;
+        if (truncatedArguments !== null) {
+          if (!settledToolCallIds.has(callId)) {
+            out.push(makeSystemMessage(truncatedArguments, "warning", nextUuid()));
+          }
+          openTools.delete(callId);
+          runningToolNames.delete(callId);
+          suppressedToolResults.delete(callId);
+          discardStreamingToolUse(callId);
+          clearSuppressedStreamingToolInput(callId);
+          settledToolCallIds.add(callId);
+          break;
+        }
         if (
           suppressedToolResults.has(callId) ||
           suppressedStreamingToolCallIds.has(callId)
@@ -2609,7 +3056,25 @@ export function adaptTranscriptEvents(
             : event.type === "mcp_tool_call_end"
               ? "MCP"
               : "tool");
-        const result = formatStructuredToolResult(toolName, event.type, payload);
+        if (settledToolCallIds.has(callId)) break;
+        if (isError && payloadRecord(payload.metadata).source === "direct") {
+          directShellErrorCallIds.add(callId);
+        }
+        const interruptedAdmission = isError && isInterruptedAdmissionResult(payload.result);
+        if (interruptedAdmission) {
+          interruptionNotices.add("admission");
+          // The failed tool row owns this notice. Remove a standalone error
+          // that arrived earlier, so either delivery order produces one row.
+          if (admissionCancellationNoticeUuid !== null) {
+            const index = out.findIndex(message => message.uuid === admissionCancellationNoticeUuid);
+            if (index !== -1) {
+              out.splice(index, 1);
+              currentTurnAssistantMessageIndexes = currentTurnAssistantMessageIndexes.map(value => value > index ? value - 1 : value);
+            }
+            admissionCancellationNoticeUuid = null;
+          }
+        }
+        const result = interruptedAdmission ? "Tool execution cancelled: interrupted." : formatStructuredToolResult(toolName, event.type, payload);
         // The EnterPlanMode tool result carries the full plan-mode
         // instructions for the MODEL ("In plan mode, you should: … DO NOT
         // write or edit any files except the plan file"). Rendering that
@@ -2617,8 +3082,21 @@ export function adaptTranscriptEvents(
         // system prompt — show the state change instead. The model still
         // receives the full text on its own result channel; this only
         // changes what the transcript displays.
-        const displayResult =
-          toolName === "EnterPlanMode" ? "Entered plan mode" : result;
+        const questionRow = toolName === "AskUserQuestion" && !interruptedAdmission
+          ? askUserQuestionRowDisplay(out, callId, payload, isError)
+          : null;
+        // Other tools whose result text is written for the model (plan mode
+        // instructions, "User has approved your plan. You can now start
+        // coding...") show the user-facing line from the shared table.
+        const userFacing = questionRow?.text ?? (interruptedAdmission || toolName === "AskUserQuestion"
+          ? undefined
+          : userFacingToolResultText({
+              toolName: modelToolAliasTarget(toolName) ?? toolName,
+              result: typeof payload.result === "string" ? payload.result : undefined,
+              metadata: payload.metadata,
+              isError,
+            }));
+        const displayResult = userFacing ?? result;
         pushToolResult(
           out,
           openTools,
@@ -2627,7 +3105,12 @@ export function adaptTranscriptEvents(
           displayResult,
           nextUuid,
           isError,
-          payload.result,
+          interruptedAdmission ? result : payload.result,
+          metadataRecord(payload),
+          questionRow?.display,
+          // The event's own tool name, when it has one: a result that lost
+          // its call row still gets that tool's user-facing text.
+          typeof payload.toolName === "string" ? modelToolAliasTarget(payload.toolName) ?? payload.toolName : undefined,
         );
         runningToolNames.delete(callId);
         // Remove the matching streaming-tool-use element so the
@@ -2640,9 +3123,25 @@ export function adaptTranscriptEvents(
         clearSuppressedStreamingToolInput(callId);
         break;
       }
-      case "context_compacted":
-        out.push(makeSystemMessage("Context compacted", "info", nextUuid()));
+      case "active_conversation":
+      case "context_compacted": {
+        if (Array.isArray(payload.activeUserMessageIds) &&
+            payload.activeUserMessageIds.every((id: unknown) => typeof id === "string")) {
+          const ids = payload.activeUserMessageIds as string[];
+          for (let i = 0; i < out.length; i++) {
+            const message = out[i];
+            if (message?.type !== "user" || message.isMeta || message.isCompactSummary) continue;
+            const ordinal = ids.indexOf(message.canonicalUserMessageId);
+            out[i] = { ...message, isVisibleInTranscriptOnly: ordinal < 0,
+              activeConversationOrdinal: ordinal < 0 ? undefined : ordinal };
+          }
+          nextActiveUserOrdinal = ids.length;
+        }
+        if (event.type === "context_compacted") {
+          out.push(makeSystemMessage(typeof payload.displayText === "string" ? payload.displayText : "Context compacted", "info", nextUuid()));
+        }
         break;
+      }
       case "token_count":
         sessionCostUsd += computeUsdCostWithResolution(
           usageFromTokenCountPayload(payload),
@@ -2671,6 +3170,19 @@ export function adaptTranscriptEvents(
         break;
       }
       case "warning": {
+        if (payload.cause === "stream_idle_resumed") {
+          streamQuietWarning = null;
+          break;
+        }
+        if (payload.cause === "stream_idle_warning") {
+          const effort = payloadRecord(payload.details).reasoningEffort;
+          const effortLabel = typeof effort === "string" &&
+            ["none", "minimal", "low", "medium", "high", "xhigh", "max"].includes(effort)
+              ? ` (${effort === "none" ? "effort off" : `${effort} effort`})`
+              : "";
+          streamQuietWarning = `${stringResult(payload.message)}${effortLabel}`;
+          break;
+        }
         // Allow-list of warning causes that surface to the user's
         // transcript. Every other cause stays in the daemon log and
         // observability sinks only — most of the 89 causes the
@@ -2689,7 +3201,10 @@ export function adaptTranscriptEvents(
             ? ((payload as { cause: string }).cause)
             : undefined;
         if (!cause || !USER_VISIBLE_WARNING_CAUSES.has(cause)) break;
-        out.push(makeSystemMessage(stringResult(payload.message), "warning", nextUuid()));
+        const message = ["auto_compact_failed", "mid_turn_compact_failed", "pre_sampling_compact_failed"].includes(cause)
+          ? "The conversation could not be shortened enough for the next reply. Try /compact, or start a new conversation with /clear."
+          : stringResult(payload.message);
+        out.push(makeSystemMessage(message, "warning", nextUuid()));
         break;
       }
       case "background_agent_status":
@@ -2697,9 +3212,46 @@ export function adaptTranscriptEvents(
         out.push(makeSystemMessage(formatBackgroundAgentStatus(payload), "info", nextUuid()));
         break;
       case "error":
-      case "stream_error":
-        out.push(makeSystemMessage(stringResult(payload.message), "error", nextUuid()));
+      case "stream_error": {
+        if (event.type === "stream_error" && payload.cause === "stream_attempt_discarded") {
+          // A tool input may have flushed provisional text into a row. Drop
+          // those rows too, while retaining earlier committed model output.
+          for (let index = out.length - 1; index >= 0; index -= 1) {
+            if (!provisionalTextUuids.has(out[index]?.uuid)) continue;
+            out.splice(index, 1);
+            currentTurnAssistantMessageIndexes = currentTurnAssistantMessageIndexes
+              .filter(value => value !== index).map(value => value > index ? value - 1 : value);
+          }
+          provisionalTextUuids.clear();
+          lastAssistantText = "";
+          lastAssistantTextForActiveTurn = "";
+          streamingText = "";
+          streamingThinking = null;
+          streamingToolUses.length = 0;
+          pendingToolInputDeltas.clear();
+          suppressedStreamingToolInputIndexes.clear();
+          break;
+        }
+        // Keep a failed attempt's partial answer before its failure notice.
+        // The next attempt must start with a fresh streaming accumulator.
+        if (event.type === "stream_error") flushStreamingText(nextUuid);
+        // A correlated tool failure is already displayed on its call row.
+        if (typeof payload.callId === "string" &&
+          (openTools.has(payload.callId) || settledToolCallIds.has(payload.callId))) break;
+        const message = stringResult(payload.message);
+        if (/^(?:AdmissionDeniedError: )?execution admission cancelled: interrupted$/u.test(message)) {
+          if (!interruptionNotices.has("admission")) {
+            interruptionNotices.add("admission");
+            admissionCancellationNoticeUuid = nextUuid();
+            out.push(makeSystemMessage("Tool execution cancelled: interrupted.", "error", admissionCancellationNoticeUuid));
+          }
+        } else {
+          // Correlation ids ("streamed tool Write (call_abc) reached ...")
+          // mean nothing to a user; the tool name stays.
+          out.push(makeSystemMessage(withoutCallIds(message), "error", nextUuid()));
+        }
         break;
+      }
       case "slash_result": {
         // Format SlashCommandResult based on its kind instead of
         // JSON.stringifying the raw object — otherwise the user sees
@@ -2749,7 +3301,7 @@ export function adaptTranscriptEvents(
         const callId =
           typeof payload.callId === "string" ? payload.callId : null;
         if (callId === null) break;
-        if (settledCollabSpawnCallIds.has(callId)) break;
+        if (isSettledCollabCall(settledCollabCalls, "collab_agent_spawn_begin", callId)) break;
         openTools.add(callId);
         const details = [
           promptDetail(payload.prompt),
@@ -2783,7 +3335,7 @@ export function adaptTranscriptEvents(
           makeCollabAgentMessage(
             label === "agent" ? "Agent spawn failed" : `Spawned ${label}`,
             details,
-            collabStatusState(status),
+            settleCollabState(collabStatusState(status), payload.newThreadId),
             nextUuid(),
           ),
         );
@@ -2793,6 +3345,7 @@ export function adaptTranscriptEvents(
         const callId =
           typeof payload.callId === "string" ? payload.callId : null;
         if (callId === null) break;
+        if (isSettledCollabCall(settledCollabCalls, "collab_agent_interaction_begin", callId)) break;
         openTools.add(callId);
         const label = collabAgentLabel(collabAgents, payload.receiverThreadId);
         const detail = promptDetail(payload.prompt);
@@ -2826,7 +3379,7 @@ export function adaptTranscriptEvents(
           makeCollabAgentMessage(
             `Sent input to ${label}`,
             details,
-            collabStatusState(status),
+            settleCollabState(collabStatusState(status), payload.receiverThreadId),
             nextUuid(),
           ),
         );
@@ -2836,12 +3389,13 @@ export function adaptTranscriptEvents(
         const callId =
           typeof payload.callId === "string" ? payload.callId : null;
         if (callId === null) break;
-        openTools.add(callId);
         if (Array.isArray(payload.receiverAgents)) {
           for (const agent of payload.receiverAgents) {
             updateCollabAgentFromRef(collabAgents, agent);
           }
         }
+        if (isSettledCollabCall(settledCollabCalls, "collab_waiting_begin", callId)) break;
+        openTools.add(callId);
         const ids = Array.isArray(payload.receiverThreadIds)
           ? payload.receiverThreadIds.filter((id) => typeof id === "string")
           : [];
@@ -2861,8 +3415,9 @@ export function adaptTranscriptEvents(
         if (callId === null) break;
         openTools.delete(callId);
         const details: string[] = [];
-        const timedOut = payload.timedOut === true || payload.timed_out === true;
-        let finalState: CollabAgentMessageState = timedOut ? "info" : "success";
+        const interrupted = payload.interrupted === true;
+        const timedOut = !interrupted && (payload.timedOut === true || payload.timed_out === true);
+        let finalState: CollabAgentMessageState = timedOut || interrupted ? "info" : "success";
         const noteStatus = (status: unknown): void => {
           if (collabStatusState(status) === "error") finalState = "error";
         };
@@ -2891,10 +3446,10 @@ export function adaptTranscriptEvents(
         details.push(...collabMailboxUpdateDetails(payload.mailboxUpdates));
         out.push(
           makeCollabAgentMessage(
-            timedOut ? "Wait call timed out" : "Finished waiting",
+            interrupted ? "Wait interrupted" : timedOut ? "Wait call timed out" : "Finished waiting",
             details.length > 0
               ? details
-              : [timedOut ? "Agents may still be running" : "No agents completed yet"],
+              : [interrupted ? "Waiting stopped before a result arrived" : timedOut ? "Agents may still be running" : "No agents completed yet"],
             finalState,
             nextUuid(),
           ),
@@ -2905,12 +3460,13 @@ export function adaptTranscriptEvents(
         const callId =
           typeof payload.callId === "string" ? payload.callId : null;
         if (callId === null) break;
-        openTools.add(callId);
         updateCollabAgentFromPayload(collabAgents, payload, "receiverThreadId", {
           nickname: "receiverAgentNickname",
           role: "receiverAgentRole",
           roleDisplayName: "receiverAgentRoleDisplayName",
         });
+        if (isSettledCollabCall(settledCollabCalls, "collab_close_begin", callId)) break;
+        openTools.add(callId);
         out.push(
           makeCollabAgentMessage(
             `Closing ${collabAgentLabel(collabAgents, payload.receiverThreadId)}`,
@@ -2945,12 +3501,13 @@ export function adaptTranscriptEvents(
         const callId =
           typeof payload.callId === "string" ? payload.callId : null;
         if (callId === null) break;
-        openTools.add(callId);
         updateCollabAgentFromPayload(collabAgents, payload, "receiverThreadId", {
           nickname: "receiverAgentNickname",
           role: "receiverAgentRole",
           roleDisplayName: "receiverAgentRoleDisplayName",
         });
+        if (isSettledCollabCall(settledCollabCalls, "collab_resume_begin", callId)) break;
+        openTools.add(callId);
         out.push(
           makeCollabAgentMessage(
             `Resuming ${collabAgentLabel(collabAgents, payload.receiverThreadId)}`,
@@ -2975,7 +3532,7 @@ export function adaptTranscriptEvents(
           makeCollabAgentMessage(
             `Resumed ${collabAgentLabel(collabAgents, payload.receiverThreadId)}`,
             [`status: ${collabStatusSummary(payload.status)}`],
-            collabStatusState(payload.status),
+            settleCollabState(collabStatusState(payload.status), payload.receiverThreadId),
             nextUuid(),
           ),
         );
@@ -2995,6 +3552,7 @@ export function adaptTranscriptEvents(
     }
   }
 
+  flushPendingTaskBudgetNotice();
   return {
     messages: collapseRepeatedSystemLines(out),
     streamingText:
@@ -3010,6 +3568,11 @@ export function adaptTranscriptEvents(
     streamingToolUses,
     streamingThinking,
     turnStreamedChars,
+    turnEfficiency: efficiency.current === null ? null : {
+      ...efficiency.current,
+      modelCalls: efficiency.turnId === null ? 0 : (modelCallsByTurn ?? projectedModelCalls.byTurn).get(efficiency.turnId) ?? 0,
+    },
+    streamQuietWarning,
     latestUsage,
     sessionCostUsd: sessionUsage?.costUsd ?? sessionCostUsd,
     sessionUsage,
@@ -3017,6 +3580,8 @@ export function adaptTranscriptEvents(
 }
 
 interface TranscriptState {
+  /** Constant-size turn totals for events evicted from the front of the ring. */
+  readonly efficiencyBeforeEvents: TurnEfficiencyState;
   readonly events: readonly SessionTranscriptEvent[];
   readonly keys: ReadonlySet<string>;
   /**
@@ -3028,6 +3593,10 @@ interface TranscriptState {
   readonly maxSeq: number | null;
   readonly sessionCostUsd: number;
   readonly sessionUsage: AdmissionUsageSummary | null;
+  /** Like `sessionCostUsd`, survives the event ring buffer and clears. */
+  readonly promptCache: PromptCacheTally;
+  /** Model calls per turn, counted as events arrived; survives the ring buffer too. */
+  readonly modelCalls: ModelCallTally;
 }
 
 type TranscriptAction =
@@ -3264,19 +3833,24 @@ function trimFoldedKeys(keys: Set<string>, foldedKeys: string[]): void {
 function evictOldestEvents(
   events: SessionTranscriptEvent[],
   keys: Set<string>,
-): void {
-  if (events.length <= MAX_TRANSCRIPT_EVENTS) return;
+  efficiencyBeforeEvents: TurnEfficiencyState,
+): TurnEfficiencyState {
+  if (events.length <= MAX_TRANSCRIPT_EVENTS) return efficiencyBeforeEvents;
   const dropCount = events.length - MAX_TRANSCRIPT_EVENTS;
   const dropped = events.splice(0, dropCount);
   for (const event of dropped) {
     keys.delete(eventKey(event));
+    const unwrapped = unwrap(event);
+    efficiencyBeforeEvents = advanceTurnEfficiency(efficiencyBeforeEvents, unwrapped.type, payloadRecord(unwrapped.payload));
   }
+  return efficiencyBeforeEvents;
 }
 
 function buildTranscriptState(
   unorderedEvents: readonly SessionTranscriptEvent[],
   /** Folded delta keys to keep recognizing when rebuilding a live store. */
   carriedFoldedKeys: readonly string[] = [],
+  efficiencyBeforeEvents: TurnEfficiencyState = EMPTY_TURN_EFFICIENCY,
 ): TranscriptState {
   const keys = new Set<string>();
   const foldedKeys: string[] = [];
@@ -3284,10 +3858,13 @@ function buildTranscriptState(
   let maxSeq: number | null = null;
   let sessionCostUsd = 0;
   let sessionUsage: AdmissionUsageSummary | null = null;
+  let promptCache = EMPTY_PROMPT_CACHE_TALLY;
+  let modelCalls = EMPTY_MODEL_CALL_TALLY;
 
   for (const event of orderSequencedEvents(unorderedEvents)) {
     const key = eventKey(event);
     if (isTranscriptResetEvent(event)) {
+      efficiencyBeforeEvents = EMPTY_TURN_EFFICIENCY;
       keys.clear();
       foldedKeys.length = 0;
       events.length = 0;
@@ -3301,6 +3878,8 @@ function buildTranscriptState(
     keys.add(key);
     sessionCostUsd += tokenCountCostUsd(event);
     sessionUsage = latestSessionUsage(sessionUsage, event);
+    promptCache = promptCacheAfter(promptCache, event);
+    modelCalls = modelCallsAfter(modelCalls, event);
     pushStoredEvent(events, clampEventForStorage(event), keys, foldedKeys);
     maxSeq = maxEventSeq(maxSeq, event);
   }
@@ -3316,9 +3895,9 @@ function buildTranscriptState(
     trimFoldedKeys(keys, foldedKeys);
   }
 
-  evictOldestEvents(events, keys);
+  efficiencyBeforeEvents = evictOldestEvents(events, keys, efficiencyBeforeEvents);
 
-  return { events, keys, foldedKeys, maxSeq, sessionCostUsd, sessionUsage };
+  return { events, keys, foldedKeys, maxSeq, sessionCostUsd, sessionUsage, promptCache, modelCalls, efficiencyBeforeEvents };
 }
 
 function reducer(state: TranscriptState, action: TranscriptAction): TranscriptState {
@@ -3337,12 +3916,15 @@ function reducer(state: TranscriptState, action: TranscriptAction): TranscriptSt
         const rebuilt = buildTranscriptState(
           [...state.events, action.event],
           isTranscriptResetEvent(action.event) ? [] : state.foldedKeys,
+          state.efficiencyBeforeEvents,
         );
         return {
           ...rebuilt,
           sessionCostUsd:
             state.sessionCostUsd + tokenCountCostUsd(action.event),
           sessionUsage: latestSessionUsage(state.sessionUsage, action.event),
+          promptCache: promptCacheAfter(state.promptCache, action.event),
+          modelCalls: modelCallsAfter(state.modelCalls, action.event),
         };
       }
 
@@ -3357,15 +3939,18 @@ function reducer(state: TranscriptState, action: TranscriptAction): TranscriptSt
       const foldedKeys = [...state.foldedKeys];
       keys.add(key);
       pushStoredEvent(events, clampEventForStorage(action.event), keys, foldedKeys);
-      evictOldestEvents(events, keys);
+      const efficiencyBeforeEvents = evictOldestEvents(events, keys, state.efficiencyBeforeEvents);
 
       return {
+        efficiencyBeforeEvents,
         events,
         keys,
         foldedKeys,
         maxSeq: seq === null ? state.maxSeq : maxEventSeq(state.maxSeq, action.event),
         sessionCostUsd: state.sessionCostUsd + tokenCountCostUsd(action.event),
         sessionUsage: latestSessionUsage(state.sessionUsage, action.event),
+        promptCache: promptCacheAfter(state.promptCache, action.event),
+        modelCalls: modelCallsAfter(state.modelCalls, action.event),
       };
     }
     case "appendBatch": {
@@ -3389,6 +3974,8 @@ function reducer(state: TranscriptState, action: TranscriptAction): TranscriptSt
         const knownKeys = new Set(state.keys);
         let addedCostUsd = 0;
         let sessionUsage = state.sessionUsage;
+        let promptCache = state.promptCache;
+        let modelCalls = state.modelCalls;
         const fresh: SessionTranscriptEvent[] = [];
         for (const event of action.events) {
           const key = eventKey(event);
@@ -3397,17 +3984,22 @@ function reducer(state: TranscriptState, action: TranscriptAction): TranscriptSt
           fresh.push(event);
           addedCostUsd += tokenCountCostUsd(event);
           sessionUsage = latestSessionUsage(sessionUsage, event);
+          promptCache = promptCacheAfter(promptCache, event);
+          modelCalls = modelCallsAfter(modelCalls, event);
         }
         // Known events stay out of the rebuild: a replayed delta sorts ahead
         // of the stored event it was folded into, and would be added twice.
         const rebuilt = buildTranscriptState(
           [...state.events, ...fresh],
           fresh.some(isTranscriptResetEvent) ? [] : state.foldedKeys,
+          state.efficiencyBeforeEvents,
         );
         return {
           ...rebuilt,
           sessionCostUsd: state.sessionCostUsd + addedCostUsd,
           sessionUsage,
+          promptCache,
+          modelCalls,
         };
       }
       const keys = state.keys as Set<string>;
@@ -3415,6 +4007,8 @@ function reducer(state: TranscriptState, action: TranscriptAction): TranscriptSt
       let maxSeq = state.maxSeq;
       let sessionCostUsd = state.sessionCostUsd;
       let sessionUsage = state.sessionUsage;
+      let promptCache = state.promptCache;
+      let modelCalls = state.modelCalls;
       for (const event of action.events) {
         const key = eventKey(event);
         if (keys.has(key)) continue;
@@ -3422,6 +4016,8 @@ function reducer(state: TranscriptState, action: TranscriptAction): TranscriptSt
         keys.add(key);
         sessionCostUsd += tokenCountCostUsd(event);
         sessionUsage = latestSessionUsage(sessionUsage, event);
+        promptCache = promptCacheAfter(promptCache, event);
+        modelCalls = modelCallsAfter(modelCalls, event);
         const seq = eventSeq(event);
         maxSeq = seq === null ? maxSeq : maxEventSeq(maxSeq, event);
       }
@@ -3429,8 +4025,8 @@ function reducer(state: TranscriptState, action: TranscriptAction): TranscriptSt
       const events = [...state.events];
       const foldedKeys = [...state.foldedKeys];
       for (const event of pending) pushStoredEvent(events, event, keys, foldedKeys);
-      evictOldestEvents(events, keys);
-      return { events, keys, foldedKeys, maxSeq, sessionCostUsd, sessionUsage };
+      const efficiencyBeforeEvents = evictOldestEvents(events, keys, state.efficiencyBeforeEvents);
+      return { events, keys, foldedKeys, maxSeq, sessionCostUsd, sessionUsage, promptCache, modelCalls, efficiencyBeforeEvents };
     }
   }
 }
@@ -3446,6 +4042,9 @@ export function createSessionTranscriptStateForTesting(
       maxSeq: null,
       sessionCostUsd: 0,
       sessionUsage: null,
+      promptCache: EMPTY_PROMPT_CACHE_TALLY,
+      modelCalls: EMPTY_MODEL_CALL_TALLY,
+      efficiencyBeforeEvents: EMPTY_TURN_EFFICIENCY,
     },
     { kind: "reset", events },
   );
@@ -3514,7 +4113,25 @@ export function useSessionTranscript(
     maxSeq: null,
     sessionCostUsd: 0,
     sessionUsage: null,
+    promptCache: EMPTY_PROMPT_CACHE_TALLY,
+    modelCalls: EMPTY_MODEL_CALL_TALLY,
+    efficiencyBeforeEvents: EMPTY_TURN_EFFICIENCY,
   });
+
+  // A wholesale replacement can shrink a tall, scrolled transcript to a
+  // summary. Repaint the committed scene instead of trusting cached terminal
+  // cells from the old history. Ordinary streaming updates keep their fast path.
+  const head = state.events[0];
+  const replacementKey = head !== undefined && isTranscriptResetEvent(head)
+    ? eventKey(head) : null;
+  const previousReplacementKey = useRef<string | null>(null);
+  const hadTranscriptEvents = useRef(false);
+  useLayoutEffect(() => {
+    if (replacementKey !== null && replacementKey !== previousReplacementKey.current &&
+        hadTranscriptEvents.current) getInkInstance()?.forceRedraw();
+    previousReplacementKey.current = replacementKey;
+    hadTranscriptEvents.current = state.events.length > 0;
+  }, [replacementKey, state.events]);
 
   useEffect(() => {
     dispatch({ kind: "reset", events: initialEvents(session) });
@@ -3591,7 +4208,9 @@ export function useSessionTranscript(
   }, [session]);
 
   return useMemo(() => {
-    const adapted = adaptTranscriptEvents(state.events, startupMessages);
+    // The store's per-turn call tally survives the event window, so a long
+    // turn's "done" line counts every call it made.
+    const adapted = adaptTranscriptEvents(state.events, startupMessages, state.modelCalls.byTurn, state.efficiencyBeforeEvents);
     // `state.sessionCostUsd` survives the event ring buffer and transcript
     // clear/replacement events; the adapter's local total covers standalone
     // callers and matches this value until old events are evicted.
@@ -3599,6 +4218,7 @@ export function useSessionTranscript(
       ...adapted,
       sessionCostUsd: state.sessionUsage?.costUsd ?? state.sessionCostUsd,
       sessionUsage: state.sessionUsage,
+      promptCacheShare: promptCacheSharePercent(state.promptCache),
     };
-  }, [state.events, state.sessionCostUsd, state.sessionUsage, startupMessages]);
+  }, [state.events, state.efficiencyBeforeEvents, state.sessionCostUsd, state.sessionUsage, state.promptCache, state.modelCalls, startupMessages]);
 }

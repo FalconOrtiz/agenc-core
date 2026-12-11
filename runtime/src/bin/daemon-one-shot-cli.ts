@@ -1,8 +1,11 @@
+import { isBuiltInCommandName } from "../commands/builtin-command-names.js";
 import "../bootstrap/node-env.js";
+import { readDaemonDisconnectEvidence } from "../app-server/daemon-disconnect-evidence.js";
+import { readLocalByokCredential } from "../auth/native-credentials.js";
 import { resolveCliCwdForStartup } from "./cli-cwd.js";
 import { requireProjectTrustForTui } from "./project-trust-preflight.js";
 import { cliStartupErrorMessage } from "./cli-process-main.js";
-import { mkdirSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync } from "node:fs";
 import { normalize } from "node:path";
 import { randomUUID } from "node:crypto";
 import { APPROVAL_DENIED_ABORT_REASON, classifyTurnTerminal, type TurnTerminal } from "../contracts/turn-terminal.js";
@@ -11,6 +14,7 @@ import { readPromptStdin } from "./prompt-stdin.js";
 import type { LLMMessage } from "../llm/types.js";
 import { normalizeUserImageInput, userImageInputsToContentParts } from "../prompts/attachments/user-image-input.js";
 import { resolveAgentRuntimeOptions, type AgentRuntimeOptions } from "../session/runtime-options.js";
+import { withDefaultLightMode } from "../session/light-mode-default.js";
 import { goalKickoffPrompt, goalSetRequestParams } from "../commands/goal.js";
 import { parseGoalCommand } from "../goal/intake.js";
 import { ConfigStore } from "../config/store.js";
@@ -25,6 +29,7 @@ import { createStartupSandboxBypassNoticeWriter, resolveStartupSandboxBypass, wr
 import { installAgenCShutdownSignalHandlers } from "../lifecycle/signal-handlers.js";
 import { registerProcessOutputErrorHandlers } from "../utils/process.js";
 import { isRecord } from "../utils/record.js";
+import { AGENC_DAEMON_PID_MAX_BYTES, resolveAgenCDaemonPidPath } from "../app-server/daemon-discovery.js";
 
 const DEFAULT_ONE_SHOT_DEPS: AgenCDaemonCliDeps = {
   createConnectedTuiClient: createConnectedAgenCJsonLineDaemonTuiClient,
@@ -53,6 +58,7 @@ export type AgenCDaemonCliDeps = {
   readonly resumeTui: (
     args: ResumeTUIArgs,
     startupCliFlags?: StartupCliFlags,
+    options?: { readonly throwOnOpenFailure?: boolean },
   ) => Promise<number>;
 };
 
@@ -303,37 +309,147 @@ type ConnectedDaemonTuiClient = Awaited<
   ReturnType<typeof createConnectedAgenCJsonLineDaemonTuiClient>
 >;
 
+/** Terminal control RPCs share this budget, independent of the work's signal. */
+export const DAEMON_AGENT_CLEANUP_BUDGET_MS = 5_000;
+/** How often terminal cleanup re-checks whether the recorded daemon still runs. */
+export const DAEMON_CLEANUP_LIVENESS_POLL_MS = 25;
+
+function processMayStillRun(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EPERM") return false;
+  }
+  if (process.platform !== "linux") return true;
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    const state = stat.charAt(stat.lastIndexOf(")") + 2);
+    return state !== "Z" && state !== "X";
+  } catch (error) {
+    // Exited between the signal probe and the read; any other error stays conservative.
+    return (error as NodeJS.ErrnoException).code !== "ENOENT";
+  }
+}
+
+/**
+ * Liveness of the daemon recorded for this AgenC home when cleanup reaches the
+ * fallback client. The probe turns false only after that recorded process has
+ * exited: a graceful shutdown already stopped every agent, and no other process
+ * can host it. The pid is captured once, so a later pid-file removal by
+ * `daemon stop` does not hide the exit. Without a recorded pid, or on Windows,
+ * this returns null and cleanup keeps its previous bounded fallback.
+ */
+export function recordedDaemonLivenessProbe(
+  env: NodeJS.ProcessEnv,
+): (() => Promise<boolean>) | null {
+  if (process.platform === "win32") return null;
+  let raw: string;
+  try {
+    // Synchronous and bounded like readAgenCDaemonPid: a regular file, never a link.
+    const path = resolveAgenCDaemonPidPath(env);
+    const stat = lstatSync(path);
+    if (!stat.isFile() || stat.size > AGENC_DAEMON_PID_MAX_BYTES) return null;
+    raw = readFileSync(path, "utf8");
+  } catch {
+    return null;
+  }
+  const canonical = raw.endsWith("\n") ? raw.slice(0, -1) : raw;
+  if (!/^[1-9]\d*$/u.test(canonical)) return null;
+  const pid = Number(canonical);
+  if (!Number.isSafeInteger(pid) || pid <= 1) return null;
+  return async () => processMayStillRun(pid);
+}
+
+function pauseUnlessAborted(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
+
 export async function stopDaemonAgentBestEffort(params: {
   readonly deps: AgenCDaemonCliDeps;
   readonly daemonClient?: ConnectedDaemonTuiClient | null;
   readonly env: NodeJS.ProcessEnv;
   readonly agentId: string;
   readonly reason: string;
-}): Promise<void> {
+  /** Daemon liveness probe for tests; defaults to the recorded daemon pid. */
+  readonly daemonMayHostAgent?: (env: NodeJS.ProcessEnv) => Promise<boolean>;
+}): Promise<boolean> {
   const stopParams: AgentStopParams = {
     agentId: params.agentId,
     reason: params.reason,
   };
-  if (params.daemonClient !== undefined && params.daemonClient !== null) {
-    try {
-      await params.daemonClient.request("agent.stop", stopParams);
-      return;
-    } catch {
-      /* fall through to one-shot stop client */
+  const controller = new AbortController();
+  const deadline = performance.now() + DAEMON_AGENT_CLEANUP_BUDGET_MS;
+  const timer = setTimeout(() => controller.abort("agent cleanup deadline"), DAEMON_AGENT_CLEANUP_BUDGET_MS);
+  try {
+    if (params.daemonClient !== undefined && params.daemonClient !== null) {
+      try {
+        // The terminal owner must not join a 30s reconnect or replay sessions.
+        // A separate fallback transport can recover stop within the same budget.
+        await params.daemonClient.request("agent.stop", stopParams, { signal: controller.signal, reconnect: false });
+        return true;
+      } catch {
+        /* fall through to one-shot stop client */
+      }
     }
+    const remaining = Math.floor(deadline - performance.now());
+    if (controller.signal.aborted || remaining <= 0) return false;
+    const injected = params.daemonMayHostAgent;
+    const probe = injected !== undefined
+      ? () => injected(params.env)
+      : recordedDaemonLivenessProbe(params.env);
+    if (probe === null) {
+      await params.deps.stopPromptAgent({ ...stopParams, reason: params.reason, env: params.env, signal: controller.signal, timeoutMs: remaining });
+      return true;
+    }
+    const mayHost = (): Promise<boolean> => probe().catch(() => true);
+    // The fallback client retries a missing endpoint until its budget ends. Once
+    // the recorded daemon has exited (for example an external `daemon stop`
+    // while the turn waits on a retry backoff), no agent remains to stop and
+    // the CLI must not outlive its daemon by the whole cleanup budget.
+    if (!(await mayHost())) return true;
+    if (controller.signal.aborted) return false;
+    const watch = new AbortController();
+    let daemonGone = false;
+    const watcher = (async () => {
+      while (!watch.signal.aborted) {
+        await pauseUnlessAborted(DAEMON_CLEANUP_LIVENESS_POLL_MS, watch.signal);
+        if (watch.signal.aborted) return;
+        if (!(await mayHost())) {
+          daemonGone = true;
+          controller.abort("daemon exited during agent cleanup");
+          return;
+        }
+      }
+    })();
+    try {
+      await params.deps.stopPromptAgent({ ...stopParams, reason: params.reason, env: params.env, signal: controller.signal, timeoutMs: remaining });
+      return true;
+    } catch {
+      return daemonGone;
+    } finally {
+      watch.abort();
+      await watcher;
+    }
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
   }
-  await params.deps
-    .stopPromptAgent({
-      agentId: params.agentId,
-      reason: params.reason,
-      env: params.env,
-    })
-    .catch(() => {
-      /* best effort */
-    });
 }
 
-type DaemonOneShotFinalStatus = {
+type DaemonOneShotFinalStatus = Pick<TurnTerminal, "durationMs" | "remainingDeadlineMs" | "transportFailure" | "usableFinalAnswer"> & {
   readonly code: number;
   readonly message?: string;
   /** `turn_failed` code (`compact_failed`, `max_turns`, …); absent for run death. */
@@ -347,6 +463,11 @@ type OneShotJsonResult = {
   readonly sessionId: string;
   readonly agentId: string;
   readonly exitCode: number;
+  readonly failureCode?: string;
+  readonly durationMs?: number;
+  readonly remainingDeadlineMs?: number;
+  readonly transportFailure?: TurnTerminal["transportFailure"];
+  readonly usableFinalAnswer?: boolean;
   /** Continuation turns started after a `compact_failed` stop (#2497). */
   readonly compactFailedRetries?: number;
   readonly finalMessage: string;
@@ -456,6 +577,49 @@ export function oneShotFinalMessageRemainder(
 
 function writeOneShotJsonLine(value: unknown, io: OneShotIo): void {
   io.stdout.write(`${JSON.stringify(value)}\n`);
+}
+
+/**
+ * The run's totals from one `session_usage` event, in the shape of the
+ * result's `tokenUsage`. That event is the admission ledger's own summary:
+ * every model call the run paid for, auxiliary and tool calls included, at
+ * the price the ledger settled. Null for any other event, for another
+ * agent's event, and for a payload that is not a complete summary.
+ */
+function oneShotSessionUsage(
+  event: unknown,
+  agentId: string,
+): JsonObject | null {
+  const params = daemonEventParams(event);
+  if (params === null) return null;
+  if (typeof params.agentId === "string" && params.agentId !== agentId) return null;
+  const nested = isJsonRecord(params.event) ? params.event : null;
+  if (nested?.type !== "session_usage" || !isJsonRecord(nested.payload)) return null;
+  const { inputTokens, outputTokens, totalTokens, costUsd, hasUnknownCost, costEstimated } = nested.payload;
+  const counts = [inputTokens, outputTokens, totalTokens, costUsd];
+  if (!counts.every((value) => typeof value === "number" && Number.isFinite(value) && value >= 0)) return null;
+  if (typeof hasUnknownCost !== "boolean") return null;
+  return {
+    inputTokens,
+    outputTokens,
+    totalTokens,
+    costUsd,
+    costKnown: !hasUnknownCost,
+    ...(costEstimated === true ? { costEstimated: true } : {}),
+    // What the status line and /cost show next to the accounting cost: the
+    // billed estimate (off-peak hours applied) and the plan calls, which
+    // costUsd leaves out, with their API-equivalent reference value.
+    ...(isUsageAmount(nested.payload.billedEstimateUsd) ? { billedEstimateUsd: nested.payload.billedEstimateUsd } : {}),
+    ...(Number.isSafeInteger(nested.payload.planCalls) && (nested.payload.planCalls as number) > 0
+      ? { planCalls: nested.payload.planCalls,
+        ...(isUsageAmount(nested.payload.apiEquivalentUsd) && nested.payload.apiEquivalentUsd > 0 ? { apiEquivalentUsd: nested.payload.apiEquivalentUsd } : {}),
+        ...(nested.payload.apiEquivalentUnknown === true ? { apiEquivalentUnknown: true } : {}) }
+      : {}),
+  } as JsonObject;
+}
+
+function isUsageAmount(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 
 function oneShotSnapshotFields(
@@ -732,6 +896,10 @@ function oneShotStatusForTerminal(terminal: TurnTerminal): DaemonOneShotFinalSta
   }
   return {
     code: oneShotExitCodeForTerminal(terminal),
+    durationMs: terminal.durationMs,
+    remainingDeadlineMs: terminal.remainingDeadlineMs,
+    transportFailure: terminal.transportFailure,
+    usableFinalAnswer: terminal.usableFinalAnswer,
     ...(terminal.message !== undefined ? { message: terminal.message } : {}),
     ...(terminal.outcome === "errored" ? { failureCode: terminal.failureCode } : {}),
   };
@@ -742,15 +910,17 @@ function oneShotStatusForTerminal(terminal: TurnTerminal): DaemonOneShotFinalSta
  * RPC result, or a status without its turn event. The denial is recognized
  * there too, so the run's outcome does not depend on which arrives first.
  */
-function oneShotStatusForRpcTerminal(terminal: {
-  readonly code: number;
-  readonly message?: string;
-}): DaemonOneShotFinalStatus {
+function oneShotStatusForRpcTerminal(terminal: import("../app-server/protocol/index.js").MessageSendTerminalResult): DaemonOneShotFinalStatus {
   if (terminal.code === 130 && terminal.message === APPROVAL_DENIED_ABORT_REASON) {
     return { code: terminal.code, approvalDenied: true };
   }
   return {
-    code: terminal.code,
+    code: oneShotExitCodeForTerminal({ ...terminal, outcome: terminal.code === 1 ? "errored" : "completed" }),
+    failureCode: terminal.failureCode,
+    durationMs: terminal.durationMs,
+    remainingDeadlineMs: terminal.remainingDeadlineMs,
+    transportFailure: terminal.transportFailure,
+    usableFinalAnswer: terminal.usableFinalAnswer,
     ...(terminal.message !== undefined ? { message: terminal.message } : {}),
   };
 }
@@ -788,6 +958,7 @@ interface DaemonOneShotRunOutcome {
  * event, or from the `terminal` the `message.stream` RPC returns.
  */
 export async function awaitDaemonOneShotRun(params: {
+  readonly env?: NodeJS.ProcessEnv;
   readonly daemonClient: Awaited<
     ReturnType<AgenCDaemonCliDeps["createConnectedTuiClient"]>
   >;
@@ -804,6 +975,7 @@ export async function awaitDaemonOneShotRun(params: {
   readonly deadlineAt?: number;
 }): Promise<DaemonOneShotRunOutcome> {
   const { daemonClient, sessionId, outputFormat } = params;
+  const runStartedAt = Date.now();
   const io: OneShotIo = params.io ?? process;
   let unsubscribeEvents: (() => void) | null = null;
   let unsubscribeConnection: (() => void) | null = null;
@@ -815,6 +987,10 @@ export async function awaitDaemonOneShotRun(params: {
   // complete message so the two are never written twice.
   let streamedMessage = "";
   const collectedEvents: unknown[] = [];
+  // The latest ledger summary of this run. The result reports it, so its
+  // totals are the ones the events before it carried. The snapshot's counter
+  // covers only the main loop and is priced apart from the ledger.
+  let sessionUsage: JsonObject | undefined;
   const printedCompletionWarnings = new Set<string>();
   // In continue mode the stream id we choose is the daemon's turn id, so
   // terminal events of any other turn (a replayed history item, an unrelated
@@ -863,6 +1039,7 @@ export async function awaitDaemonOneShotRun(params: {
         Pick<OneShotJsonResult, "tokenUsage">
       > => {
         if (outputFormat === "text") return {};
+        if (sessionUsage !== undefined) return { tokenUsage: sessionUsage };
         try {
           return oneShotSnapshotFields(
             await daemonClient.request("session.snapshot", { sessionId }),
@@ -874,6 +1051,7 @@ export async function awaitDaemonOneShotRun(params: {
       const writeFinalResult = async (result: {
         readonly exitCode: number;
         readonly finalMessage: string;
+        readonly terminal?: DaemonOneShotFinalStatus;
       }): Promise<void> => {
         if (outputFormat === "text") return;
         const snapshotFields = await snapshotFieldsForStructuredOutput();
@@ -884,6 +1062,11 @@ export async function awaitDaemonOneShotRun(params: {
           agentId: params.agentId,
           exitCode: result.exitCode,
           finalMessage: result.finalMessage,
+          failureCode: result.terminal?.failureCode,
+          durationMs: result.terminal?.durationMs ?? Math.max(0, Date.now() - runStartedAt),
+          remainingDeadlineMs: result.terminal?.remainingDeadlineMs,
+          transportFailure: result.terminal?.transportFailure,
+          usableFinalAnswer: result.terminal?.usableFinalAnswer ?? (result.exitCode === 0 && result.finalMessage.trim().length > 0),
           ...(retriesUsed > 0 ? { compactFailedRetries: retriesUsed } : {}),
           deniedPermissionRequestIds: [...deniedPermissionRequestIds],
           ...snapshotFields,
@@ -949,7 +1132,12 @@ export async function awaitDaemonOneShotRun(params: {
         if (
           finalStatus.code !== 0 &&
           finalStatus.message !== undefined &&
-          finalStatus.message.length > 0
+          finalStatus.message.length > 0 &&
+          // The budget summary is durable assistant output. Its terminal
+          // failure repeats it (possibly truncated), rather than adding an
+          // error. Keep the failure exit code without printing it twice.
+          !(outputFormat === "text" && finalStatus.failureCode === "task_budget" &&
+            printedAssistantOutput && assistantOutput.includes(finalStatus.message))
         ) {
           io.stderr.write(`${finalStatus.message}\n`);
         }
@@ -986,6 +1174,7 @@ export async function awaitDaemonOneShotRun(params: {
         await writeFinalResult({
           exitCode: finalStatus.code,
           finalMessage,
+          terminal: finalStatus,
         });
         settle({ code: finalStatus.code });
       };
@@ -1024,6 +1213,17 @@ export async function awaitDaemonOneShotRun(params: {
       unsubscribeConnection = daemonClient.subscribeToConnectionState(
         (state) => {
           if (state.status === "disconnected") {
+            if (settled || finalizing) return;
+            const evidence = readDaemonDisconnectEvidence(params.env);
+            const diagnostic = { type: "result", sessionId, agentId: params.agentId,
+              exitCode: 1, failureCode: "daemon_disconnected", finalMessage: "Daemon connection closed",
+              durationMs: Math.max(0, Date.now() - runStartedAt), usableFinalAnswer: false,
+              ...(params.deadlineAt !== undefined ? { remainingDeadlineMs: Math.max(0, params.deadlineAt - Date.now()) } : {}),
+              daemonEvidence: evidence };
+            if (outputFormat !== "text") writeOneShotJsonLine(diagnostic, io);
+            io.stderr.write(outputFormat === "text"
+              ? "Connection to AgenC closed before the answer finished.\n"
+              : `agenc: daemon disconnect evidence ${JSON.stringify(evidence)}\n`);
             settle({
               error: new Error(state.message ?? "daemon connection closed"),
             });
@@ -1066,6 +1266,8 @@ export async function awaitDaemonOneShotRun(params: {
               });
             return;
           }
+
+          sessionUsage = oneShotSessionUsage(event, params.agentId) ?? sessionUsage;
 
           const chunk = daemonOneShotMessageChunk(event);
           if (chunk !== null) {
@@ -1395,6 +1597,7 @@ async function runDaemonOneShotPrompt(params: {
     }
 
     const run = await awaitDaemonOneShotRun({
+      env: params.env,
       daemonClient,
       ...(params.io !== undefined ? { io: params.io } : {}),
       sessionId,
@@ -1429,10 +1632,11 @@ async function runDaemonOneShotPrompt(params: {
       }),
     });
     cancelled = run.cancelled;
-    completed = !cancelled;
-    return goal !== undefined && !cancelled
+    const exitCode = goal !== undefined && !cancelled
       ? await printModeGoalExitCode(daemonClient, sessionId, run.code, params.signal, params.io)
       : run.code;
+    completed = !cancelled && exitCode === 0;
+    return exitCode;
   } catch (error) {
     if (params.signal.aborted) cancelled = true;
     throw error;
@@ -1443,13 +1647,14 @@ async function runDaemonOneShotPrompt(params: {
     // after collecting the terminal snapshot so the daemon can release those
     // resources on both success and failure.
     if (startedAgentId !== null) {
-      await stopDaemonAgentBestEffort({
+      const confirmed = await stopDaemonAgentBestEffort({
         deps: params.deps,
         daemonClient,
         env: params.env,
         agentId: startedAgentId,
         reason: oneShotStopReason(cancelled, completed),
       });
+      if (!confirmed) (params.io?.stderr ?? process.stderr).write("Warning: agent cleanup was not confirmed within the shutdown budget.\n");
     }
     await daemonClient.close().catch(() => {
       /* best effort */
@@ -1538,9 +1743,14 @@ export async function oneShotCLI(
     const platformTempRoot = invocation === undefined ? undefined : normalize(
       sessionEnv.TMPDIR || sessionEnv.TMP || sessionEnv.TEMP || "/tmp",
     );
+    // An explicit --light/--standard only. A fresh print run settles an unset
+    // mode from config.toml `light_mode` and the Light default once config is
+    // loaded; a continued session keeps the mode it recorded.
     const runtimeOptions = resolveAgentRuntimeOptions(sessionEnv, {
       simpleMode: startupCliFlags.simpleMode === true,
-    ...(startupCliFlags.lightMode === true ? { lightMode: true } : {}),
+      ...(startupCliFlags.lightMode !== undefined
+        ? { lightMode: startupCliFlags.lightMode }
+        : {}),
       dangerouslyBypassApprovalsAndSandbox:
         sandboxBypass.dangerouslyBypassApprovalsAndSandbox,
       // Print mode has no human attached: every permission request is
@@ -1562,6 +1772,13 @@ export async function oneShotCLI(
         ? userMessage
         : await resolveUserMessage(signal, oneShotArgv, invocation?.stdin ?? process.stdin);
     throwIfAborted("resolveUserMessage");
+    // Built-in UI commands must never become paid model prompts, including
+    // continued sessions and stream-json stdin. /goal has its own print route.
+    const slashName = /^\s*\/([a-zA-Z][a-zA-Z0-9:_-]*)(?:\(MCP\))?(?:\s|$)/u.exec(resolvedUserMessage)?.[1];
+    if (slashName !== undefined && slashName !== "goal" && isBuiltInCommandName(slashName)) {
+      io.stderr.write(`agenc: /${slashName} is only available in the TUI; open agenc interactively to run it.\n`);
+      return 1;
+    }
 
     const cliCwd = resolveCliCwdForStartup(sessionEnv, { cwdFn: cwd });
     if (!cliCwd.ok) {
@@ -1603,6 +1820,12 @@ export async function oneShotCLI(
     const profileName = resolvedStartupProfileName(startupCliFlags, sessionEnv);
     const startup = resolveCanonicalStartupSelection({
       config,
+      env: sessionEnv,
+      metadata: {
+        catalogHome: configStore.homeContext.path,
+        readSavedApiKey: provider => readLocalByokCredential(configStore.homeContext, provider)?.apiKey,
+      },
+      ...(startupCliFlags.model !== undefined ? { explicitModel: startupCliFlags.model } : {}),
       ...(profileName !== undefined ? { profileName } : {}),
     });
     const resolvedStartupImages =
@@ -1698,7 +1921,7 @@ export async function oneShotCLI(
       ...(invocation !== undefined ? { clientId: invocation.clientId } : {}),
       prompt: daemonPrompt,
       env: sessionEnv,
-      runtimeOptions,
+      runtimeOptions: withDefaultLightMode(runtimeOptions, config.light_mode),
       cwd: daemonCwd,
       outputFormat,
       model: startup.model,

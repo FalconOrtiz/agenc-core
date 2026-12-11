@@ -3,10 +3,11 @@
  * Split out of background-agent-runner.ts as a pure move.
  */
 
+import { userFacingToolResultText } from "../../tools/user-facing-result.js";
 import type { LLMContentPart } from "../../llm/types.js";
 import type { AgentStatus as ThreadAgentStatus } from "../../agents/status.js";
 import type { Event } from "../../session/event-log.js";
-import { classifyTurnTerminal, createTurnFailedEvent } from "../../contracts/turn-terminal.js";
+import { classifyTurnTerminal, createTurnFailedEvent, turnTerminalResult } from "../../contracts/turn-terminal.js";
 import type {
   AgenCDaemonSessionNotification,
   AgentRunStatus,
@@ -170,10 +171,7 @@ function messageTerminalFromDaemonEvent(
   expectedTurnId: string | undefined,
 ): AgenCBackgroundAgentMessageTerminal | undefined {
   const terminal = classifyTurnTerminal(event, { expectedTurnId });
-  return terminal === undefined ? undefined : {
-    code: terminal.code,
-    ...(terminal.message !== undefined ? { message: terminal.message } : {}),
-  };
+  return terminal === undefined ? undefined : turnTerminalResult(terminal);
 }
 
 /**
@@ -211,6 +209,40 @@ function scopeDirectShellDaemonEvent(
     return event;
   }
   return { ...event, statusProjection: "session_only" };
+}
+
+/**
+ * The copy of a session event that goes to attached CLIENTS (TUI, desktop
+ * app, SDK subscribers). Clients print a completed tool's `result`. For the
+ * few tools whose result text is written for the model (AskUserQuestion's
+ * "User has answered your questions ... You can now continue", plan mode
+ * texts, a Skill load's whole prompt) that copy carries the user-facing line
+ * instead; `metadata` is unchanged.
+ *
+ * Only the client fan-out may use this. The daemon's own observers
+ * (snapshot policy, routines, recovery) and the journal keep the original
+ * event: a snapshot's tool result can be replayed to the model after a
+ * restart, so it must stay the text the model was given.
+ */
+export function clientFacingSessionEvent<T extends JsonObject>(notification: T): T {
+  if (notification.method !== "event.session_event") return notification;
+  const params = notification.params;
+  if (!isJsonObject(params)) return notification;
+  const event = params.event;
+  if (!isJsonObject(event) || event.type !== "tool_call_completed") return notification;
+  const payload = event.payload;
+  if (!isJsonObject(payload)) return notification;
+  const text = userFacingToolResultText({
+    toolName: typeof payload.toolName === "string" ? payload.toolName : undefined,
+    result: payload.result,
+    metadata: payload.metadata,
+    isError: payload.isError === true,
+  });
+  if (text === undefined || text === payload.result) return notification;
+  return {
+    ...notification,
+    params: { ...params, event: { ...event, payload: { ...payload, result: text } } },
+  };
 }
 
 export function notificationFromDaemonEvent(
@@ -672,7 +704,9 @@ function toolRequestInputFromPayload(
  * notification fan-out can deliver. Currently:
  *
  *   - elicitation/user-input requests (`request_user_input`,
- *     `mcp_elicitation_request`, `mcp_elicitation_complete`)
+ *     `mcp_elicitation_request`, `mcp_elicitation_complete`) and
+ *     `elicitation_closed`, which tells clients to close a request the
+ *     session answered or stopped waiting for
  *   - durable user transcript messages emitted by runtime turns
  *   - collab-agent lifecycle events emitted by `spawn_agent`,
  *     `wait_agent`, `send_message`, and `close_agent`
@@ -706,6 +740,7 @@ const COLLAB_AGENT_SESSION_EVENT_TYPES: ReadonlySet<string> = new Set([
  */
 const CANONICAL_CORE_SESSION_EVENT_TYPES: ReadonlySet<string> = new Set([
   "history_cleared",
+  "context_compacted",
   "transcript_epoch",
   "agent_message_delta",
   "tool_call_started",
@@ -834,6 +869,40 @@ export function daemonEventFromUnboundSessionEvent(event: {
       payload: {
         serverName: payload.serverName,
         elicitationId: payload.elicitationId,
+      },
+    };
+  }
+  if (
+    type === "elicitation_closed" &&
+    isJsonObject(payload) &&
+    typeof payload.requestEventId === "string" &&
+    payload.requestEventId.length > 0 &&
+    (payload.kind === "request_user_input" || payload.kind === "mcp") &&
+    (typeof payload.requestId === "string" ||
+      typeof payload.requestId === "number") &&
+    typeof payload.turnId === "string" &&
+    (payload.outcome === "answered" || payload.outcome === "withdrawn")
+  ) {
+    return {
+      id,
+      eventId,
+      ...(sequence !== undefined ? { sequence } : {}),
+      type,
+      payload: {
+        // The closed request's own event id: the occurrence a client matches.
+        requestEventId: payload.requestEventId,
+        ...(typeof payload.requestEventSeq === "number" &&
+        Number.isSafeInteger(payload.requestEventSeq) &&
+        payload.requestEventSeq >= 0
+          ? { requestEventSeq: payload.requestEventSeq }
+          : {}),
+        kind: payload.kind,
+        requestId: payload.requestId,
+        ...(typeof payload.serverName === "string"
+          ? { serverName: payload.serverName }
+          : {}),
+        turnId: payload.turnId,
+        outcome: payload.outcome,
       },
     };
   }
