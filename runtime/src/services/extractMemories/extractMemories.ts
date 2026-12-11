@@ -35,6 +35,7 @@ import {
 import type { Session, SessionServices } from "../../session/session.js";
 import type { TurnContext } from "../../session/turn-context.js";
 import { resolveHomeContext } from "../../config/home.js";
+import { fileEditTargetKey, fileEditTargetPath } from "../../tools/system/file-edit-target.js";
 import {
   isSkillCandidatesDisabledByEnv,
   parseSkillCandidateProposals,
@@ -52,10 +53,11 @@ import { withSignedAllowedRoots } from "../../agents/_deps/filesystem-args.js";
 import { canWritePathWithCwd } from "../../sandbox/engine/index.js";
 import {
   agencHomeCarveOutAllowsWrite,
+  isSessionDurableMemoryWritePath,
   permissionProfileForLiveSandboxPolicies,
 } from "../../tools/runtimes/sandboxing.js";
-import { isDurableMemoryWritePath } from "../../permissions/path-validation.js";
 import type { AgentPath } from "../../agents/registry.js";
+import { MEMORY_EXTRACTION_AGENT_NAME } from "../../agents/internal-agents.js";
 import {
   createMemoryExtractionTriggerState,
   DEFAULT_MIN_ELIGIBLE_TURNS,
@@ -98,12 +100,9 @@ export const MEMORY_EXTRACTION_TOOL_ALLOWLIST: readonly string[] = [
   ...READ_TOOL_NAMES,
   ...WRITE_TOOL_NAMES,
 ];
-/**
- * Delegate agent names must be lowercase letters, digits and underscores
- * (assertValidAgentName); the hyphenated name was rejected at spawn and the
- * extraction never ran.
- */
-export const MEMORY_EXTRACTION_AGENT_NAME = "memory_extraction";
+// The name lives with the other internal agent names so clients can tell the
+// extraction child from the user's agents.
+export { MEMORY_EXTRACTION_AGENT_NAME };
 
 const DEFAULT_MAX_TURNS = 5;
 /**
@@ -452,9 +451,9 @@ export function createAutoMemoryToolPolicy(
     }
 
     if (WRITE_TOOL_NAMES.has(tool.name)) {
-      const filePath = resolveMemoryPath(input.file_path, writeRoot);
+      const filePath = resolveMemoryPath(fileEditTargetPath(input), writeRoot);
       if (!filePath) {
-        const readable = resolveMemoryPathInRoots(input.file_path, readRoots);
+        const readable = resolveMemoryPathInRoots(fileEditTargetPath(input), readRoots);
         return deny(
           readable
             ? `${tool.name} may only write to this session's project memory directory: ${writeRoot}. The other memory roots are readable but not writable from memory extraction.`
@@ -471,7 +470,7 @@ export function createAutoMemoryToolPolicy(
           "secret_in_memory_write",
         );
       }
-      return allowWithMemoryRoots({ ...input, file_path: filePath }, [writeRoot]);
+      return allowWithMemoryRoots({ ...input, [fileEditTargetKey(input)]: filePath }, [writeRoot]);
     }
 
     return deny(
@@ -489,8 +488,10 @@ function writtenContent(input: Record<string, unknown>): string {
   if (typeof input.new_string === "string") parts.push(input.new_string);
   if (Array.isArray(input.edits)) {
     for (const edit of input.edits) {
-      const candidate = (edit as { new_string?: unknown } | null)?.new_string;
-      if (typeof candidate === "string") parts.push(candidate);
+      const record = edit as { new_string?: unknown; newText?: unknown } | null;
+      for (const candidate of [record?.new_string, record?.newText]) {
+        if (typeof candidate === "string") parts.push(candidate);
+      }
     }
   }
   return parts.join("\n");
@@ -507,7 +508,7 @@ function createChildWriteTracker(memoryDir: string): ChildWriteTracker {
     onProgress(event) {
       if (event.kind === "tool_call" && WRITE_TOOL_NAMES.has(event.toolName)) {
         const args = parseMemoryToolArguments(event.arguments);
-        const filePath = resolveMemoryPath(args.file_path, memoryDir);
+        const filePath = resolveMemoryPath(fileEditTargetPath(args), memoryDir);
         if (filePath) {
           pathsByCallId.set(event.callId, filePath);
         }
@@ -909,8 +910,9 @@ export function initExtractMemories(
       !canWritePathWithCwd(profile.fileSystem, memoryDir, ctx.cwd, sessionTempRoot) &&
       // The file tools may write the durable memory roots under
       // workspace_write; the extractor's Write calls go through the same
-      // runtime sandbox check, so admit exactly what it admits.
-      !(isDurableMemoryWritePath(memoryDir) &&
+      // runtime sandbox check, so admit exactly what it admits: this
+      // session's own memory directories, not the daemon process's.
+      !(isSessionDurableMemoryWritePath(session.services, memoryDir, ctx.cwd) &&
         agencHomeCarveOutAllowsWrite(profile.fileSystem, memoryDir, ctx.cwd, sessionTempRoot))
     )) {
       // A child path allowlist cannot grant filesystem authority. Do not

@@ -359,6 +359,16 @@ function daemonHarness(
 }
 
 describe("deferred daemon input ownership", () => {
+  it("preserves expanded human text separately from paste display on cold first submit", async () => {
+    const harness = daemonHarness();
+    const session = await createDeferredInputSession({ baseSession: harness.baseSession, deps: harness.deps, preparePrompt: async ({ message }) => message });
+    const text = "Build these independent items:\n1. health\n2. version";
+    await session.submit(text, { displayUserMessage: "[Pasted text #1 +2 lines]", userPromptText: text });
+    expect(harness.startPromptAgent).toHaveBeenCalledWith(expect.objectContaining({
+      initialContent: text, initialDisplayUserMessage: "[Pasted text #1 +2 lines]", initialUserPromptText: text,
+    }));
+  });
+
   it("waits for an in-flight cold startup before committing a permission mode", async () => {
     const harness = daemonHarness();
     let releaseStartup!: () => void;
@@ -880,10 +890,16 @@ describe("deferred daemon input ownership", () => {
       "already closed",
     );
     expect(client.request).toHaveBeenCalledOnce();
-    expect(client.request).toHaveBeenCalledWith("agent.stop", {
-      agentId: "agent-closing",
-      reason: "tui_startup_failed",
-    });
+    // The startup-failure stop uses the bounded cleanup: the live connection
+    // only, under the cleanup budget's signal.
+    expect(client.request).toHaveBeenCalledWith(
+      "agent.stop",
+      {
+        agentId: "agent-closing",
+        reason: "tui_startup_failed",
+      },
+      expect.objectContaining({ reconnect: false, signal: expect.any(AbortSignal) }),
+    );
     expect(client.close).toHaveBeenCalledOnce();
     expect(stopPromptAgent).not.toHaveBeenCalled();
   });
@@ -1158,5 +1174,24 @@ describe("deferred daemon input ownership", () => {
       queuedText("new-session attachment"),
     ]);
     expect(session.rollbackIdleInputAdmission(afterRollback.token)).toBe(true);
+  });
+});
+
+
+describe("daemon startup failure recovery", () => {
+  it("names the cause and daemon start command, then retries creation on the next Enter", async () => {
+    const harness = daemonHarness();
+    const original = harness.deps.startPromptAgent;
+    const startPromptAgent = vi.fn(original)
+      .mockRejectedValueOnce(new Error("protected directory chain permits untrusted mutation: /private/home; remove group/world write access before retrying"));
+    const session = await createDeferredInputSession({
+      deps: { ...harness.deps, startPromptAgent },
+      preparePrompt: async ({ message }) => message,
+    });
+    const failed = session.submit("pong");
+    await expect(failed).rejects.toThrow("untrusted mutation");
+    await expect(failed).rejects.toThrow("agenc daemon start");
+    await expect(session.submit("pong")).resolves.toBeUndefined();
+    expect(startPromptAgent).toHaveBeenCalledTimes(2);
   });
 });

@@ -18,7 +18,6 @@ import {
   type ReadSavedProviderApiKey,
 } from "../llm/provider-options.js";
 import type { LLMProvider } from "../llm/types.js";
-import type { AuthBackend, AuthSubscriptionTier } from "../auth/backend.js";
 import {
   resolveBuiltInProviderInfo,
   resolveBuiltInProviderRegionalEndpoint,
@@ -51,7 +50,6 @@ export interface ProviderBinding {
 export interface PreparedProviderBinding {
   readonly binding: ProviderBinding;
   readonly expectedRevision: number;
-  readonly managedDefaultOutputCap: boolean;
   readonly billingSource?: "byok" | "sign_in" | "managed" | "local";
   readonly authProfile?: "api_key" | "sign_in" | "managed" | "local" | "aws_sigv4";
   readonly signInModelCapabilities?: SignInChildModelCapabilities;
@@ -65,9 +63,6 @@ export interface ApprovedChildAuthority {
 
 export interface ProviderPreparationRuntime {
   readonly signal?: AbortSignal;
-  readonly managedKeysEnabled?: boolean;
-  readonly freeManagedCredential?: boolean;
-  readonly applyManagedDefaultOutputCap?: boolean;
 }
 
 export interface ProviderPreparationRequest {
@@ -211,9 +206,7 @@ export class SessionProviderService {
   readonly #sessionApiKeys = new Map<string, string>();
   readonly #credentialHome: ProviderFactoryOptions["credentialHome"];
   readonly #readSavedApiKey: ReadSavedProviderApiKey | undefined;
-  readonly #authBackend: AuthBackend | undefined;
   readonly #sessionId: string | undefined;
-  readonly #subscriptionTier: AuthSubscriptionTier | undefined;
   readonly #resolvePreparationRequest:
     | ResolveProviderPreparationRequest
     | undefined;
@@ -226,10 +219,13 @@ export class SessionProviderService {
     readonly initialProviderName?: string;
     readonly initialModel?: string;
     readonly environment?: ProviderEnvironment;
+    /**
+     * Where this session's stored sign-ins live, set when the session is
+     * created; otherwise the initial provider's own credential home.
+     */
+    readonly credentialHome?: ProviderFactoryOptions["credentialHome"];
     readonly readSavedApiKey?: ReadSavedProviderApiKey;
-    readonly authBackend?: AuthBackend;
     readonly sessionId?: string;
-    readonly subscriptionTier?: AuthSubscriptionTier;
     readonly resolvePreparationRequest?: ResolveProviderPreparationRequest;
     readonly crossProviderProvenance?: boolean;
     readonly destinationLock?: ProviderSelection;
@@ -250,11 +246,9 @@ export class SessionProviderService {
       initialBinding.factoryOptions.extra?.canonicalEndpointRequired === true;
     this.#destinationLock = params.destinationLock === undefined
       ? undefined : Object.freeze({ ...params.destinationLock });
-    this.#credentialHome = initialBinding.factoryOptions.credentialHome;
+    this.#credentialHome = params.credentialHome ?? initialBinding.factoryOptions.credentialHome;
     this.#readSavedApiKey = params.readSavedApiKey;
-    this.#authBackend = params.authBackend;
     this.#sessionId = params.sessionId;
-    this.#subscriptionTier = params.subscriptionTier;
     this.#resolvePreparationRequest = params.resolvePreparationRequest;
   }
 
@@ -262,8 +256,18 @@ export class SessionProviderService {
     return this.#binding;
   }
 
+  /**
+   * This session's live provider environment: what it was created with plus
+   * any key the user added since (useSessionApiKey). Tools read it at call
+   * time, so an added or rotated key applies to them at once.
+   */
   environment(): ProviderEnvironment {
     return this.#environment;
+  }
+
+  /** Where this session's stored sign-ins live. */
+  credentialHome(): ProviderFactoryOptions["credentialHome"] {
+    return this.#credentialHome;
   }
 
   /** Explicit user ingress. Memory only; never changes process or shell environment. */
@@ -300,11 +304,13 @@ export class SessionProviderService {
       initialProvider: provider,
       initialProviderName: selection.provider,
       initialModel: selection.model,
+      // The child's own state, seeded from this session's current one: the
+      // constructor snapshots the environment, so later changes to either
+      // session's keys never reach the other.
       environment: this.#environment,
+      ...(this.#credentialHome !== undefined ? { credentialHome: this.#credentialHome } : {}),
       ...(this.#readSavedApiKey !== undefined ? { readSavedApiKey: this.#readSavedApiKey } : {}),
-      ...(this.#authBackend !== undefined ? { authBackend: this.#authBackend } : {}),
       ...(this.#sessionId !== undefined ? { sessionId: this.#sessionId } : {}),
-      ...(this.#subscriptionTier !== undefined ? { subscriptionTier: this.#subscriptionTier } : {}),
       ...(this.#resolvePreparationRequest !== undefined
         ? { resolvePreparationRequest: this.#resolvePreparationRequest } : {}),
       crossProviderProvenance: this.#crossProviderProvenance || destinationLock !== undefined || pinnedChildProviders.has(provider) ||
@@ -315,12 +321,12 @@ export class SessionProviderService {
 
   /** Local-only destination preview for the consent card. No credential is
    * refreshed, vended, or sent to a provider from this method. */
-  async previewChildDestination(selection: ProviderSelection, concreteDestination?: ProviderSelection): Promise<{
+  async previewChildDestination(selection: ProviderSelection): Promise<{
     readonly endpoint: string;
     readonly authProfile: "api_key" | "sign_in" | "managed" | "local" | "aws_sigv4";
     readonly billingSource: "byok" | "sign_in" | "managed" | "local";
   }> {
-    return this.#previewChildDestination(selection, concreteDestination, false);
+    return this.#previewChildDestination(selection, false);
   }
 
   /** Local readiness only. Never refreshes credentials or probes a remote model.
@@ -334,18 +340,15 @@ export class SessionProviderService {
     readonly connected: boolean;
     readonly billingSource?: "byok" | "sign_in" | "managed" | "local";
   }> {
-    // A managed route needs a concrete destination and separate consent. It is
-    // not an independently connected model candidate for local routing.
-    if (selection.provider === "agenc") return { connected: false };
     try {
-      const preview = await this.#previewChildDestination(selection, undefined, true);
+      const preview = await this.#previewChildDestination(selection, true);
       return { connected: true, billingSource: preview.billingSource };
     } catch {
       return { connected: false };
     }
   }
 
-  async #previewChildDestination(selection: ProviderSelection, concreteDestination: ProviderSelection | undefined,
+  async #previewChildDestination(selection: ProviderSelection,
     requireConnected: boolean): Promise<{
       readonly endpoint: string;
       readonly authProfile: "api_key" | "sign_in" | "managed" | "local" | "aws_sigv4";
@@ -353,18 +356,6 @@ export class SessionProviderService {
     }> {
     const provider = resolveBuiltInProviderSlug(selection.provider);
     if (provider === undefined) throw new Error(`unknown provider "${selection.provider}"`);
-    if (provider === "agenc") {
-      if (concreteDestination === undefined) throw new Error("Managed AgenC child needs a concrete destination");
-      const info = resolveBuiltInProviderInfo(concreteDestination.provider);
-      if (info === undefined) throw new Error("Managed AgenC child resolved an unknown destination");
-      const routeInfo = resolveBuiltInProviderInfo("agenc")!;
-      const routeBaseURL = resolveProviderBaseURLEnvironment("agenc", this.#environment)?.value;
-      if (routeBaseURL !== undefined && new URL(routeBaseURL).href.replace(/\/+$/u, "") !==
-          new URL(routeInfo.baseURL).href.replace(/\/+$/u, "")) {
-        throw new Error("Cross-provider managed AgenC child requires its default endpoint");
-      }
-      return { endpoint: info.baseURL, authProfile: "managed", billingSource: "managed" };
-    }
     const info = resolveBuiltInProviderInfo(provider)!;
     const preparation = await this.#resolvePreparationRequest?.(selection);
     if (preparation === undefined) throw new Error(`${provider} provider switch has no canonical preparation request`);
@@ -374,13 +365,7 @@ export class SessionProviderService {
       ...requested, ...(credentialHome !== undefined ? { credentialHome } : {}), model: selection.model,
     }, this.#environment, {
       ...(this.#readSavedApiKey !== undefined ? { readSavedApiKey: this.#readSavedApiKey } : {}),
-      ...(this.#authBackend !== undefined ? { authBackend: this.#authBackend } : {}),
       ...(this.#sessionId !== undefined ? { sessionId: this.#sessionId } : {}),
-      ...(this.#subscriptionTier !== undefined ? { subscriptionTier: this.#subscriptionTier } : {}),
-      ...(preparation.runtime?.managedKeysEnabled !== undefined
-        ? { managedKeysEnabled: preparation.runtime.managedKeysEnabled } : {}),
-      ...(preparation.runtime?.freeManagedCredential !== undefined
-        ? { freeManagedCredential: preparation.runtime.freeManagedCredential } : {}),
     });
     if (requireConnected) requireProviderRuntimeCredential(provider, authority);
     const authProfile = authority.managedCredential ? "managed" as const
@@ -434,32 +419,16 @@ export class SessionProviderService {
     return this.#prepare(selection, requested, runtime, false);
   }
 
-  async resolveManagedChildDestination(model: string): Promise<ProviderSelection> {
-    if (this.#authBackend === undefined || this.#sessionId === undefined) {
-      throw new Error("AgenC managed child needs an authenticated session");
-    }
-    const inferred = await this.#authBackend.inferAgencModel({
-      provider: "agenc", requestedModel: model, sessionId: this.#sessionId,
-      ...(this.#subscriptionTier !== undefined ? { subscriptionTier: this.#subscriptionTier } : {}),
-    });
-    const provider = resolveBuiltInProviderSlug(inferred.provider);
-    if (provider === undefined || provider === "agenc" || !inferred.model?.trim()) {
-      throw new Error("AgenC managed child resolved an invalid concrete destination");
-    }
-    return Object.freeze({ provider, model: inferred.model.trim() });
-  }
-
   /** Prepare a child, pinning durable cross-provider children to the registry endpoint. */
   async prepareChild(
     selection: ProviderSelection,
     requested?: ProviderFactoryOptions,
     runtime: ProviderPreparationRuntime = {},
     crossProviderProvenance = false,
-    approvedConcreteDestination?: ProviderSelection,
     approvedAuthority?: ApprovedChildAuthority,
   ): Promise<PreparedProviderBinding> {
     return this.#prepare(selection, requested, runtime, true, crossProviderProvenance,
-      approvedConcreteDestination, approvedAuthority);
+      approvedAuthority);
   }
 
   async #prepare(
@@ -468,7 +437,6 @@ export class SessionProviderService {
     runtime: ProviderPreparationRuntime,
     child: boolean,
     crossProviderProvenance = false,
-    approvedConcreteDestination?: ProviderSelection,
     approvedAuthority?: ApprovedChildAuthority,
   ): Promise<PreparedProviderBinding> {
     const provider = resolveBuiltInProviderSlug(selection.provider);
@@ -491,15 +459,8 @@ export class SessionProviderService {
     const sessionApiKey = this.#sessionApiKeys.get(provider);
     const requestedOptions = sessionApiKey === undefined ? preparation.requested
       : { ...preparation.requested, apiKey: sessionApiKey };
-    const runtimeOptions = preparation.runtime ?? {};
     const canonicalEndpointRequired = this.#crossProviderProvenance ||
       (child && (crossProviderProvenance || provider !== this.#binding.provider));
-    if (child && canonicalEndpointRequired && provider === "agenc" &&
-        (approvedConcreteDestination === undefined ||
-         approvedConcreteDestination.provider === "agenc" ||
-         !approvedConcreteDestination.model.trim())) {
-      throw new Error("Managed AgenC child requires an approved concrete provider and model execution plan");
-    }
     let signInModelCapabilities: SignInChildModelCapabilities | undefined;
     if (canonicalEndpointRequired) {
       const info = resolveBuiltInProviderInfo(provider)!;
@@ -571,25 +532,13 @@ export class SessionProviderService {
       ...(this.#readSavedApiKey !== undefined
         ? { readSavedApiKey: this.#readSavedApiKey }
         : {}),
-      ...(this.#authBackend !== undefined
-        ? { authBackend: this.#authBackend }
-        : {}),
       ...(this.#sessionId !== undefined ? { sessionId: this.#sessionId } : {}),
-      ...(this.#subscriptionTier !== undefined
-        ? { subscriptionTier: this.#subscriptionTier }
-        : {}),
-      ...(runtimeOptions.managedKeysEnabled !== undefined
-        ? { managedKeysEnabled: runtimeOptions.managedKeysEnabled }
-        : {}),
-      ...(runtimeOptions.freeManagedCredential !== undefined
-        ? { freeManagedCredential: runtimeOptions.freeManagedCredential }
-        : {}),
     };
     // Resolve once from local state. Reuse this choice for live preparation so
     // credentials cannot change between the consent check and discovery.
     const localAuthority = await resolveProviderLocalCredentialAuthority(
       provider, credentialOptions, this.#environment, credentialRuntime);
-    const authProfile = provider === "agenc" || localAuthority.managedCredential
+    const authProfile = localAuthority.managedCredential
       ? "managed" as const
       : localAuthority.factoryOptions.extra?.authMode === "oauth"
         ? "sign_in" as const
@@ -603,9 +552,8 @@ export class SessionProviderService {
       : authProfile === "local" ? "local" as const : "byok" as const;
     if (approvedAuthority !== undefined) {
       if (!canonicalEndpointRequired) throw new Error("approved child authority requires a pinned endpoint");
-      const locallyResolvedEndpoint = provider === "agenc"
-        ? resolveBuiltInProviderInfo(approvedConcreteDestination!.provider)?.baseURL
-        : localAuthority.factoryOptions.baseURL ?? resolveBuiltInProviderInfo(provider)?.baseURL;
+      const locallyResolvedEndpoint =
+        localAuthority.factoryOptions.baseURL ?? resolveBuiltInProviderInfo(provider)?.baseURL;
       const normalize = (value: string | undefined): string | undefined => {
         if (value === undefined) return undefined;
         try { return new URL(value).href.replace(/\/+$/u, ""); }
@@ -675,17 +623,6 @@ export class SessionProviderService {
             oauth: { ...authority.factoryOptions.extra?.oauth as Record<string, unknown>,
               maxRefreshAttempts: 1 },
           } : {}),
-          ...(provider === "agenc" ? {
-            ...(approvedConcreteDestination !== undefined
-              ? { approvedConcreteDestination: Object.freeze({ ...approvedConcreteDestination }) } : {}),
-            agencDelegateFetchFactory: (concreteProvider: ProviderName): typeof fetch =>
-              createPinnedProviderFetch(
-                [resolveBuiltInProviderInfo(concreteProvider)!.baseURL],
-                typeof authority.factoryOptions.extra?.fetchImpl === "function"
-                  ? authority.factoryOptions.extra.fetchImpl as typeof fetch
-                  : fetch,
-              ),
-          } : {}),
         } }
       : authority.factoryOptions;
     if (canonicalEndpointRequired && (provider === "grok" || provider === "openai") &&
@@ -746,9 +683,6 @@ export class SessionProviderService {
       authProfile,
       ...(signInModelCapabilities !== undefined ? { signInModelCapabilities } : {}),
       billingSource,
-      managedDefaultOutputCap:
-        authority.managedCredential &&
-        runtimeOptions.applyManagedDefaultOutputCap === true,
       binding,
     });
   }

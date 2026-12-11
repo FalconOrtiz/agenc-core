@@ -11,6 +11,36 @@ import { pickToolResultDispatch } from "../tool-result-routing.js";
 import { createHistoryReplacedEvent } from "../../session/transcript-replacement.js";
 
 describe("AgenC TUI session transcript", () => {
+  test.each([
+    ["low", " (low effort)"],
+    ["xhigh", " (xhigh effort)"],
+    ["none", " (effort off)"],
+    [undefined, ""],
+    ["untrusted effort label", ""],
+  ])("uses captured warning metadata for effort %s", (effort, suffix) => {
+    const message = "no output from the model for 10 minutes";
+    const transcript = adaptTranscriptEvents([{ id: "quiet-effort", msg: {
+      type: "warning", payload: { cause: "stream_idle_warning", message,
+        details: { reasoningEffort: effort } },
+    } }]);
+    expect(transcript.streamQuietWarning).toBe(`${message}${suffix}`);
+  });
+  test.each([
+    { type: "agent_message_delta", payload: { delta: "answer" } },
+    { type: "assistant_thinking_delta", payload: { delta: "reasoning" } },
+    { type: "tool_input_delta", payload: { index: 0, partialJson: "{}" } },
+    { type: "warning", payload: { cause: "stream_idle_resumed", message: "Model output resumed." } },
+    { type: "turn_complete", payload: {} },
+    { type: "stream_error", payload: { cause: "stream_idle", message: "no bytes" } },
+  ])("clears the status warning on $type", event => {
+    const warning = { id: "quiet", msg: { type: "warning", payload: {
+      cause: "stream_idle_warning", message: "no output from the model for 10 minutes",
+    } } };
+    expect(adaptTranscriptEvents([warning]).streamQuietWarning).toBe(warning.msg.payload.message);
+    const transcript = adaptTranscriptEvents([warning, { id: "resumed", msg: event }]);
+    expect(transcript.streamQuietWarning).toBeNull();
+    expect(JSON.stringify(transcript.messages)).not.toContain("no output from the model");
+  });
   test("maps AgenC user and streaming assistant events into renderable messages", () => {
     const transcript = adaptTranscriptEvents([
       {
@@ -856,14 +886,9 @@ describe("AgenC TUI session transcript", () => {
     expect(transcript.messages).toMatchObject([
       {
         subtype: "collab_agent",
-        title: "Waiting for thread-1",
-        state: "running",
-      },
-      {
-        subtype: "collab_agent",
         title: "Wait call timed out",
         state: "info",
-        details: ["thread-1: Running"],
+        details: ["agent 1: Running"],
       },
     ]);
   });
@@ -1650,9 +1675,9 @@ describe("AgenC TUI session transcript", () => {
       expect(transcript.inProgressToolUseIDs.size).toBe(0);
       expect(transcript.messages.filter((m) => m.type === "user")).toHaveLength(0);
       expect(transcript.messages).toMatchObject([
-        { type: "system", subtype: "collab_agent", title: "Spawned thread-1" },
-        { type: "system", subtype: "collab_agent", title: "Sent input to thread-1" },
-        { type: "system", subtype: "collab_agent", title: "Closed thread-1" },
+        { type: "system", subtype: "collab_agent", title: "Spawned agent 1" },
+        { type: "system", subtype: "collab_agent", title: "Sent input to agent 1" },
+        { type: "system", subtype: "collab_agent", title: "Closed agent 1" },
       ]);
     });
 
@@ -1738,7 +1763,7 @@ describe("AgenC TUI session transcript", () => {
       ]);
 
       const allText = JSON.stringify(transcript.messages);
-      expect(allText).toContain("Permission request denied by user.");
+      expect(allText).toContain("Permission denied.");
       expect(allText).not.toContain("arrived out of order and was recovered");
       expect(allText).not.toContain("{\\\"error\\\":\\\"rejected by user\\\"}");
     });
@@ -1759,7 +1784,7 @@ describe("AgenC TUI session transcript", () => {
       ]);
 
       const allText = JSON.stringify(transcript.messages);
-      expect(allText).toContain("Permission request denied by user.");
+      expect(allText).toContain("Permission denied.");
       expect(allText).not.toContain("arrived out of order and was recovered");
       expect(allText).not.toContain("rejected by user");
     });
@@ -2077,13 +2102,50 @@ describe("AgenC TUI session transcript", () => {
           msg: { type: "warning" as const, payload: { cause, message } },
         })),
       );
-      expect(transcript.messages).toHaveLength(warnings.length);
+      expect(transcript.messages).toHaveLength(warnings.length - 1);
       const allText = JSON.stringify(transcript.messages);
       expect(allText).toContain("MCP server X requires auth");
-      expect(allText).toContain("mid_turn_compact_skipped");
+      expect(allText).toContain("Try /compact");
+      expect(allText).not.toContain("mid_turn_compact_skipped");
       expect(allText).toContain("Dropped @file/path");
       expect(allText).toContain("returned no valid proposal");
-      expect(allText).toContain("no output from the model for 10 minutes");
+      expect(transcript.streamQuietWarning).toBe("no output from the model for 10 minutes");
     });
+
+    test.each([
+      ["skill_settings_need_daemon_restart", "deep-review runs without its model, effort and allowed-tools: the running daemon is older than this TUI. Restart it (agenc daemon restart) to use them."],
+      ["skill_tool_grants_withheld", "Managed policy allows only managed permission rules, so skill deep-review runs without its allowed-tools grants (Write)."],
+      ["durable_resume_skill_settings_dropped", "The resumed turn runs on the session's model, effort and permissions: skill deep-review changed since the turn started."],
+    ] as const)("shows why a skill runs without its settings: %s", (cause, message) => {
+      const transcript = adaptTranscriptEvents([
+        { id: "skill-notice", msg: { type: "warning", payload: { cause, message } } },
+      ]);
+      expect(transcript.messages).toMatchObject([{ type: "system", level: "warning", content: message }]);
+    });
+
+    test("shows that a tool call ran before file history had its state, and no other file-history diagnostic", () => {
+      const message =
+        "File history is behind: the backup before Write did not finish within 5000 ms, so the tool ran without it. " +
+        "Until file history catches up, tool calls do not wait for it and a rewind may not undo their file changes.";
+      const transcript = adaptTranscriptEvents([
+        { id: "fh-1", msg: { type: "warning", payload: { cause: "file_history_degraded", message: "ENOSPC: deferred trackEdit for /w/a.txt" } } },
+        { id: "fh-2", msg: { type: "warning", payload: { cause: "file_history_capture_timeout", message } } },
+        { id: "fh-3", msg: { type: "warning", payload: { cause: "file_history_restore_failed", message: "rewind to m1: Could not restore /w/a.txt (its backup is missing)." } } },
+      ]);
+      expect(transcript.messages).toMatchObject([{ type: "system", level: "warning", content: message }]);
+      expect(transcript.messages).toHaveLength(1);
+    });
+
+    test.each(["permission_mode_queued", "permission_mode_unconfirmed", "permission_mode_sync_failed"])(
+      "shows the operator's permission change status: %s", (cause) => {
+        const message = "Permission change queued after the current turn. Esc can still stop the turn.";
+        const transcript = adaptTranscriptEvents([
+          { id: "start", msg: { type: "turn_started", payload: { turnId: "live" } } },
+          { id: "mode", msg: { type: "warning", payload: { cause, message } } },
+        ]);
+        expect(JSON.stringify(transcript.messages)).toContain(message);
+        expect(transcript.isStreaming).toBe(true);
+      },
+    );
   });
 });

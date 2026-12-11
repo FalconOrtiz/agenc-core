@@ -13,6 +13,9 @@ interface TranscriptV2JsonObject {
 }
 
 export interface PendingEffectReview extends TranscriptV2JsonObject {
+  readonly sessionId?: string;
+  /** False for a descendant's review: its parent can still take prompts. */
+  readonly blocksSession?: boolean;
   readonly callId: string;
   readonly toolName: string;
   readonly description: string;
@@ -20,10 +23,17 @@ export interface PendingEffectReview extends TranscriptV2JsonObject {
 }
 
 export interface SessionTranscriptV2Message extends TranscriptV2JsonObject {
+  /** Runtime user event ID shared with the file checkpoint and history. */
+  readonly canonicalUserMessageId?: string;
   readonly messageId: string;
   readonly commitEventId: string;
   readonly role: "user" | "assistant";
   readonly text: string;
+  /** Original user submission time, when retained by the durable journal. */
+  readonly acceptedAt?: string;
+  /** Display-only delta prefix, never a committed response or model-history item. */
+  readonly partial?: "streaming" | "interrupted";
+  readonly partialTruncated?: boolean;
   /** Full UTF-8 text when the snapshot substitutes a bounded reference. */
   readonly textArtifact?: { readonly id: string; readonly digest: string; readonly size: number; readonly mimeType: "text/plain" };
   readonly turnId?: string;
@@ -35,6 +45,8 @@ export interface SessionTranscriptV2Message extends TranscriptV2JsonObject {
 export interface SessionTranscriptV2ActiveTurn extends TranscriptV2JsonObject {
   readonly turnId: string;
   readonly clientMessageId?: string;
+  /** Display-delta replay watermark, including discarded attempts with no fresh text. */
+  readonly partialSequence?: number;
 }
 
 export interface SessionTranscriptV2TurnResult extends TranscriptV2JsonObject {

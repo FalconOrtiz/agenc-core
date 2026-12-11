@@ -73,6 +73,7 @@ export interface LandlockPlanInput {
   readonly sandboxPolicyCwd: string;
   readonly sessionTempRoot: string;
   readonly allowNetworkForProxy: boolean;
+  readonly allowLocalBinding?: boolean;
   readonly inheritedCwd: boolean;
   readonly extraReadOnlyBindRoots?: readonly string[];
   readonly extraDeviceBindPaths?: readonly string[];
@@ -90,8 +91,50 @@ export type LandlockPlan =
        * a run that creates one fails.
        */
       readonly protectedCreateTargets: readonly string[];
+      /**
+       * Physical writable roots the protected-create monitor scans for a
+       * nested repository created or promoted to a real repository during the
+       * run (the Landlock plan, like the bubblewrap plan, is fixed at launch).
+       */
+      readonly nestedGitScanRoots: readonly string[];
     }
   | { readonly kind: "refused"; readonly reason: string };
+
+/**
+ * The nearest ancestor of `subpath`, strictly between `root` and `subpath`,
+ * that exists as a directory, or null. Such an ancestor is part of the
+ * writable root (it is below the root and not itself a carve-out), so a
+ * read-only carve-out nested inside it cannot be expressed under Landlock.
+ */
+function existingWritableAncestor(root: string, subpath: string): string | null {
+  const normalizedRoot = path.resolve(root);
+  let ancestor = path.dirname(path.resolve(subpath));
+  while (ancestor !== normalizedRoot && ancestor.startsWith(`${normalizedRoot}${path.sep}`)) {
+    try {
+      if (fs.statSync(ancestor).isDirectory()) return ancestor;
+    } catch {
+      // Keep walking up; a missing ancestor is created inside the root.
+    }
+    ancestor = path.dirname(ancestor);
+  }
+  return null;
+}
+
+/**
+ * A watched target spelled under its writable root's physical path. The
+ * created-path monitor walks to a target without following any link, so a
+ * workspace reached through a link is resolved here, once, before the
+ * command starts; a link below the root still fails the command.
+ */
+function physicalTarget(root: string, target: string): string {
+  let physicalRoot: string;
+  try {
+    physicalRoot = fs.realpathSync.native(root);
+  } catch {
+    return path.resolve(target);
+  }
+  return path.join(physicalRoot, path.relative(path.resolve(root), path.resolve(target)));
+}
 
 function underNeverGranted(target: string): boolean {
   return [...NEVER_GRANTED_ROOTS].some(
@@ -115,6 +158,9 @@ function enumeratedRootGrants(): string[] {
 }
 
 export function planLandlockConfinement(input: LandlockPlanInput): LandlockPlan {
+  if (input.allowLocalBinding) {
+    return { kind: "refused", reason: "local binding requires a private network namespace; install bubblewrap" };
+  }
   if (input.allowNetworkForProxy) {
     return {
       kind: "refused",
@@ -174,7 +220,24 @@ export function planLandlockConfinement(input: LandlockPlanInput): LandlockPlan 
             `an allow-list cannot express: ${subpath}`,
         };
       }
-      protectedCreateTargets.push(subpath);
+      // A carve-out that does not exist yet but sits inside an existing
+      // writable directory below the root (a narrowed `.git`: the directory is
+      // writable, only its hooks/config/pointer surface must stay read-only).
+      // Landlock cannot keep a path read-only inside a writable directory, and
+      // watching its creation is weaker than a read-only mount: a confined
+      // command could write `.git/hooks` or redirect `.git/commondir` before
+      // the watcher fires, then execute unconfined. Refuse, exactly as a real
+      // `.git` is refused, so bubblewrap is required.
+      const writableAncestor = existingWritableAncestor(root.root, subpath);
+      if (writableAncestor !== null) {
+        return {
+          kind: "refused",
+          reason:
+            "a writable root carries a read-only carve-out inside an existing " +
+            `writable directory, which an allow-list cannot express: ${writableAncestor}`,
+        };
+      }
+      protectedCreateTargets.push(physicalTarget(root.root, subpath));
     }
     for (const name of root.protectedMetadataNames ?? []) {
       const target = path.join(root.root, name);
@@ -186,7 +249,7 @@ export function planLandlockConfinement(input: LandlockPlanInput): LandlockPlan 
             `an allow-list cannot express: ${target}`,
         };
       }
-      protectedCreateTargets.push(target);
+      protectedCreateTargets.push(physicalTarget(root.root, target));
     }
   }
 
@@ -254,5 +317,6 @@ export function planLandlockConfinement(input: LandlockPlanInput): LandlockPlan 
     readOnly: compact(readOnly),
     readWrite: compact(readWrite),
     protectedCreateTargets: [...new Set(protectedCreateTargets)],
+    nestedGitScanRoots: [...new Set(readWrite)],
   };
 }

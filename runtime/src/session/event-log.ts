@@ -44,7 +44,9 @@ import type {
   TruncationPolicy,
 } from "./turn-context.js";
 import type { RunInstructionEvidence } from "../prompts/instruction-evidence.js";
+import type { SkillInvocationRecord } from "./skill-invocation.js";
 import type {
+  ElicitationClosedEvent,
   McpElicitationCompleteEvent,
   McpElicitationRequestEvent,
   RequestUserInputEvent,
@@ -147,6 +149,7 @@ export interface TurnStartedEvent {
 }
 
 export interface TurnCompleteEvent {
+  readonly usableFinalAnswer?: boolean;
   readonly turnId: string;
   /** Agent-assignment correlation id, when this is a reusable worker turn. */
   readonly taskId?: string;
@@ -360,6 +363,8 @@ export interface CompletionGateEvent {
     | "unavailable_checks"
     | "rounds_exhausted"
     | "no_tool_use"
+    | "literal_file_verified"
+    | "answer_only"
     | "deadline_reserve";
   /** Tool calls that completed between the last injection and this decision. */
   readonly toolCallsSinceInjection: number;
@@ -417,6 +422,10 @@ export interface TokenCountEvent {
    * "priority" or "fast"), which bills at fast-mode rates.
    */
   readonly speed?: "fast";
+  /** What the provider charged for this call in USD (OpenRouter `usage.cost`). */
+  readonly providerCostUsd?: number;
+  /** Accounting annotation only, recorded after a ChatGPT sign-in response. */
+  readonly billingMode?: "plan";
 }
 
 export interface McpToolCallBeginEvent {
@@ -1011,6 +1020,7 @@ export interface CollabWaitingEndEvent {
   readonly senderThreadId: string;
   readonly callId: string;
   readonly timedOut?: boolean;
+  readonly interrupted?: boolean;
   readonly agentStatuses?: ReadonlyArray<CollabAgentStatusEntry>;
   readonly statuses: Readonly<Record<string, AgentStatus>>;
 }
@@ -1089,6 +1099,11 @@ export interface TurnContextItem {
   readonly truncationPolicy?: TruncationPolicy;
   /** Content-free provenance for the exact live instruction envelope. */
   readonly instructionEvidence?: RunInstructionEvidence;
+  /**
+   * The skill the user started this turn with, and what it set: a durable
+   * resume rebuilds the turn from it.
+   */
+  readonly skillInvocation?: SkillInvocationRecord;
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -1200,6 +1215,12 @@ export type EventMsg =
         readonly callId: string;
         readonly toolName: string;
         readonly args: string;
+        /**
+         * How a crash during this call is recovered. The daemon's in-flight
+         * tool index records it; idempotent rows are observer state and
+         * commit without their own fsync.
+         */
+        readonly recoveryCategory?: ToolRecoveryCategory;
       };
     }
   | {
@@ -1274,6 +1295,14 @@ export type EventMsg =
   | {
       readonly type: "mcp_elicitation_complete";
       readonly payload: McpElicitationCompleteEvent;
+    }
+  | {
+      /**
+       * Published live only, never journaled (see Session.publishLiveOnly):
+       * readers accept it so a later release can store it.
+       */
+      readonly type: "elicitation_closed";
+      readonly payload: ElicitationClosedEvent;
     }
   | {
       readonly type: "context_compacted";
@@ -1551,6 +1580,7 @@ export const KNOWN_EVENT_TYPES = Object.freeze(
     "request_user_input",
     "mcp_elicitation_request",
     "mcp_elicitation_complete",
+    "elicitation_closed",
     "context_compacted",
     "subagent_task_admitted",
     "subagent_turn_outcome",
@@ -2034,6 +2064,10 @@ export function usageToTokenCountEvent(usage: LLMUsage): EventMsg {
         : {}),
       ...(usage.webSearchRequests !== undefined
         ? { webSearchRequests: usage.webSearchRequests }
+        : {}),
+      ...(usage.billingMode === "plan" ? { billingMode: "plan" as const } : {}),
+      ...(usage.providerCostUsd !== undefined
+        ? { providerCostUsd: usage.providerCostUsd }
         : {}),
     },
   };

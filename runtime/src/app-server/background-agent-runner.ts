@@ -1,3 +1,4 @@
+import { hasRuntimeHistoryWrapper, userFacingHistoryText } from "../session/user-facing-history-text.js";
 import { setSessionTaskTokenBudget } from "../session/task-budget.js";
 import { TASK_BUDGET_LEVELS, isTaskBudgetLevel, taskBudgetLabel } from "../config/task-budget.js";
 import { promoteOneShotRun, selectRelaxedOneShot } from "../durability/one-shot-durability.js";
@@ -22,19 +23,22 @@ import {
   completedEventReplayRequired,
 } from "./background-agent-runner/completed-event-cache.js";
 import { roughTokenCountEstimation } from "../llm/token-estimation.js";
-import { modelContextWindow } from "../session/turn-context.js";
+import { modelContextWindow, type TurnContext } from "../session/turn-context.js";
+import type { SkillInvocationSettings } from "../session/skill-invocation.js";
 import { readPreparedContextPressure, clearPreparedContextPressure } from "../session/prepared-context-pressure.js";
 import { readCompactionProgress, subscribeToCompactionProgress } from "../services/compact/progress.js";
 import { estimateMessagesTokens } from "../services/compact/_deps/runtime.js";
 import { toAgenCRuntimeMessages } from "../session/runtime-message-conversion.js";
-import { getAutoCompactThresholdForEnvironment } from "../services/compact/thresholds.js";
-import { getEffectiveContextWindowSizeForEnvironment } from "../services/compact/thresholds.js";
+import { getAutoCompactPolicyForEnvironment } from "../services/compact/thresholds.js";
 import {
   bootstrapLocalRuntimeSession,
   type LocalRuntimeBootstrap,
 } from "../bin/bootstrap.js";
 import { ensureAgentControl } from "../bin/delegate-tool.js";
 import { AgentControl } from "../agents/control.js";
+import { liveAgentSession } from "../agents/live-session.js";
+import { subscribeChildEffectReviews } from "../session/child-effect-reviews.js";
+import { PendingEffectReviews } from "../session/pending-effect-reviews.js";
 import { clearSession } from "../commands/clear.js";
 import { runTurn } from "../session/run-turn.js";
 import { llmMessageToResponseItem } from "../session/message-history-conversion.js";
@@ -48,7 +52,6 @@ import type { AgentPath } from "../agents/registry.js";
 import type { ManagedThread } from "../agents/thread-manager.js";
 import { ConversationThreadManager, withoutSyntheticProcessKilledAborts } from "../conversation/thread-manager.js";
 import type { RunAgentProgressEvent } from "../agents/run-agent.js";
-import type { AuthBackend } from "../auth/backend.js";
 import type { LLMContentPart, LLMMessage } from "../llm/types.js";
 import { routerFromRegistry } from "../tools/router.js";
 import { buildLiveToolDispatchOptions } from "../phases/execute-tools.js";
@@ -118,6 +121,7 @@ import {
   readSessionSelection,
   resolveProviderModelSelection,
 } from "../session/provider-model-selection.js";
+import { readSessionCachedLiveModelList } from "../session/cached-live-model-list.js";
 import { applyProviderSwitch } from "../commands/provider.js";
 import { resolveProfile } from "../config/profiles.js";
 import {
@@ -125,10 +129,13 @@ import {
 } from "../budget/effect-settlement-supervisor.js";
 import {
   resolveLiveDurableEffectReview,
+  resolveDurableEffectReview,
   type ResolveDurableEffectReviewOptions,
   type ResolveDurableEffectReviewResult,
 } from "../state/effect-review.js";
 import { openStateDatabases } from "../state/sqlite-driver.js";
+import { listUnresolvedUnknownOutcomeEffects } from "../state/unknown-outcome-gate.js";
+import { StateRunDurabilityRepository } from "../state/run-durability.js";
 import { mergeDaemonClientEnvironment } from "./client-env-snapshot.js";
 import {
   permissionGrantsFromToolPermissionContext,
@@ -167,7 +174,9 @@ import type {
   SessionGoalResult,
   SessionStatusLineExecuteParams,
   SessionStatusLineExecuteResult,
+  ElicitationPendingResult,
 } from "./protocol/index.js";
+import type { ElicitationOccurrence } from "../elicitation/types.js";
 import type { AgenCRealtimeThreadBinding } from "./realtime.js";
 import type { AgenCRealtimeCallClientLike } from "./realtime-transport.js";
 import type {
@@ -176,10 +185,6 @@ import type {
 import type {
   RealtimeStartupContextSessionLike,
 } from "../conversation/realtime/context.js";
-import {
-  createAgenCDaemonRuntimeAuthBackend,
-  type AgenCDaemonRuntimeAuthBackend,
-} from "./provider-key-vending.js";
 import type {
   ExecutionAdmissionKernel,
 } from "../budget/execution-admission-kernel.js";
@@ -322,6 +327,12 @@ import {
   messageContentDisplayText,
 } from "./background-agent-runner/turn-lifecycle.js";
 import {
+  admitSkillInvocation,
+  emitSkillGrantsWithheld,
+  resumeSkillInvocationTurn,
+  SkillInvocationRejectedError,
+} from "./background-agent-runner/skill-invocation.js";
+import {
   replayRecoveredToolCalls,
   hydrateRecoveredSessionHistory,
   resolvePermissionDecisionTimeoutMs,
@@ -426,6 +437,8 @@ export {
 } from "./background-agent-runner/tool-recovery.js";
 
 const DAEMON_USER_STOP_GENERATION: unique symbol = Symbol("agenc.daemon-user-stop-generation");
+/** Providers whose effort levels come with their live model lists (published-model-catalog). */
+const LIVE_EFFORT_LEVEL_PROVIDERS: ReadonlySet<string> = new Set(["venice", "ollama-cloud"]);
 type DaemonHumanSessionSubmitOptions = DaemonSessionSubmitOptions & {
   readonly [DAEMON_USER_STOP_GENERATION]?: number;
 };
@@ -453,7 +466,6 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
   readonly #bootstrap: AgenCBootstrapFunction;
   readonly #requireSandboxReadyAtStartup: boolean;
   readonly #ensureAgentControl: AgenCEnsureAgentControlFunction;
-  #authBackend: AgenCDaemonRuntimeAuthBackend | undefined;
   readonly #env: NodeJS.ProcessEnv | undefined;
   readonly #executionAdmissionKernel: ExecutionAdmissionKernel | undefined;
   readonly #csvAgentJobsRepositories:
@@ -489,7 +501,6 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
     this.#bootstrap = options.bootstrap ?? bootstrapLocalRuntimeSession;
     this.#requireSandboxReadyAtStartup = options.bootstrap === undefined;
     this.#ensureAgentControl = options.ensureAgentControl ?? ensureAgentControl;
-    this.updateAuthBackend(options.authBackend);
     this.#executionAdmissionKernel = options.executionAdmissionKernel;
     this.#csvAgentJobsRepositories = options.csvAgentJobsRepositories;
     this.#env = options.env;
@@ -513,22 +524,9 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
   updateRuntimeConfig(
     options: AgenCDelegateBackgroundAgentRunnerRuntimeConfig,
   ): void {
-    this.updateAuthBackend(options.authBackend);
     this.#realtimeCallClient = options.realtimeCallClient;
     this.#realtimeConnectTransport =
       options.realtimeConnectTransport ?? unavailableRealtimeTransport;
-  }
-
-  updateAuthBackend(authBackend: AuthBackend | undefined): void {
-    if (authBackend === undefined) {
-      this.#authBackend = undefined;
-      return;
-    }
-    if (this.#authBackend === undefined) {
-      this.#authBackend = createAgenCDaemonRuntimeAuthBackend(authBackend);
-      return;
-    }
-    this.#authBackend.replaceBackend(authBackend);
   }
 
   async startAgent(
@@ -571,9 +569,6 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
           this.#bootstrap({
       ...(params.signal !== undefined ? { signal: params.signal } : {}),
       ...(mergedEnv !== undefined ? { env: mergedEnv } : {}),
-      ...(this.#authBackend !== undefined
-        ? { authBackend: this.#authBackend }
-        : {}),
       argv: buildBootstrapArgv(params, this.#argv),
       runtimeOptions,
       ...(params.toolPolicy !== undefined
@@ -774,6 +769,9 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
           );
         }
         preparedFirstInput = prepared.input;
+        // Turn one has its own publication path. Refuse before its initial
+        // user_message is written, just as message.stream does for turn two.
+        await bootstrap.session.assertUserPromptFits?.(preparedFirstInput);
       }
 
       requireCanonicalRuntimeSettingsSupport(active, managedThread.threadId);
@@ -860,6 +858,7 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
         }
         const firstSubmitOptions: DaemonSessionSubmitOptions = {
           [DAEMON_USER_PROMPT_PREPARED]: true as const,
+          ...(params.initialUserPromptText !== undefined ? { userPromptText: params.initialUserPromptText } : {}),
           clientMessageId: `user-initial-${managedThread.threadId}`,
           displayUserMessage:
             params.initialDisplayUserMessage === undefined
@@ -1118,9 +1117,6 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
               this.#bootstrap({
           ...(params.signal !== undefined ? { signal: params.signal } : {}),
           ...(mergedEnv !== undefined ? { env: mergedEnv } : {}),
-          ...(this.#authBackend !== undefined
-            ? { authBackend: this.#authBackend }
-            : {}),
           conversationId: params.agentId,
           runtimeOptions: restoreRuntimeOptions,
           ...(toolPolicy !== undefined
@@ -1396,11 +1392,16 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
         }
         if (active.runtimeSettings !== undefined) {
           const restoredBaseline = active.runtimeSettings;
+          const restoredSession = bootstrap.session;
           const restoreOverrides = runtimeSettingsWithRestoreOverrides(
             restoredBaseline,
             params,
             runtimeWorkspaceRoot(bootstrap),
             bootstrap.configStore.current(),
+            restoredSession.services.providerEnvironment,
+            // A model given with --resume is checked here. This process may
+            // not have read the provider's list: the home's cache may hold it.
+            (provider) => readSessionCachedLiveModelList(restoredSession, provider),
           );
           if (!runtimeSettingsEqual(restoreOverrides, restoredBaseline)) {
             const previousSettings = restoredBaseline;
@@ -1677,7 +1678,6 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
       this.#pendingEvents.delete(agentId);
       this.#assistantTextByAgent.delete(agentId);
     }
-    this.#authBackend?.clearVendedKeysForSession(agentId);
 
     const errors: unknown[] = [];
     try {
@@ -1848,10 +1848,6 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
     active.unsubscribeElicitationEvents?.();
     active.unsubscribePhaseEvents?.();
     active.unsubscribeMcpSurfaceInvalidations?.();
-    // gaphunt3 #48: the agentId is the session/conversationId used as the
-    // vended-key cache key, so evict this session's entries on stop —
-    // otherwise non-expiring keys leak for the daemon's lifetime.
-    this.#authBackend?.clearVendedKeysForSession(agentId);
     if (stopError !== undefined) {
       active.status = "error";
       active.lastActiveAt = this.#now();
@@ -2007,7 +2003,6 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
     active.unsubscribePhaseEvents?.();
     active.unsubscribeMcpSurfaceInvalidations?.();
     this.#abortPendingToolDecisions(agentId);
-    this.#authBackend?.clearVendedKeysForSession(agentId);
     if (shutdownErrors.length > 0) {
       active.status = "error";
       active.lastActiveAt = this.#now();
@@ -2853,6 +2848,28 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
     submission: ActiveMessageSubmission,
     userStopGenerationToRelease: number,
   ): Promise<AgenCBackgroundAgentMessageResult> {
+    // The submission records below open the turn they start: like its steps
+    // they are written but not fsynced. The turn keeps them under its own
+    // scope and flushes them at its end; a message that waits behind another
+    // turn gets the background flush.
+    const releaseSubmissionDurability =
+      active.bootstrap.rolloutStore.deferSyncsForTurn?.();
+    try {
+      return await this.#executeAgentMessageSubmissionInTurnScope(
+        active, agentId, params, submission, userStopGenerationToRelease,
+      );
+    } finally {
+      releaseSubmissionDurability?.("background");
+    }
+  }
+
+  async #executeAgentMessageSubmissionInTurnScope(
+    active: ActiveBackgroundAgent,
+    agentId: string,
+    params: AgenCBackgroundAgentMessageParams,
+    submission: ActiveMessageSubmission,
+    userStopGenerationToRelease: number,
+  ): Promise<AgenCBackgroundAgentMessageResult> {
     let input = messageContentToAgentInput(params.content);
     const prepared = await prepareDaemonUserPrompt({
       session: active.bootstrap.session,
@@ -2869,6 +2886,28 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
       );
     }
     input = prepared.input;
+    // Check the transformed, model-facing content before publishing either
+    // user_message or the durable idempotency marker. A refusal leaves the
+    // client's existing draft/attachment rollback path intact.
+    await consumeDaemonPendingProviderSwitches(active.bootstrap.session, active.bootstrap.configStore);
+    // A skill setting the session cannot honor refuses the message before
+    // anything is published, so the user's draft comes back. The prompt is
+    // then sized for the turn it starts: the skill's model, if it has one.
+    const admittedSkill = params.skillInvocation === undefined
+      ? undefined
+      : await admitDaemonSkillInvocation(
+          active.bootstrap.session,
+          active.bootstrap.configStore,
+          params.skillInvocation,
+        );
+    if (admittedSkill === undefined) {
+      await active.bootstrap.session.assertUserPromptFits?.(input);
+    } else {
+      await active.bootstrap.session.assertUserPromptFits?.(
+        input,
+        admittedSkill.overrides,
+      );
+    }
     commitDurableRunStartupActivation(active, agentId, this.#now());
     active.lastActiveAt = this.#now();
     if (params.displayUserMessage === null) {
@@ -2912,9 +2951,13 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
     const submitOptions: DaemonHumanSessionSubmitOptions = {
       clientMessageId: params.messageId,
       ...(params.exactOutput !== undefined ? { exactOutput: params.exactOutput } : {}),
+      ...(params.skillInvocation !== undefined
+        ? { skillInvocation: params.skillInvocation }
+        : {}),
       [DAEMON_USER_STOP_GENERATION]: userStopGenerationToRelease,
       [DAEMON_LOCAL_MCP_ACCESS]: params.localMcpAccess === true,
       [DAEMON_USER_PROMPT_PREPARED]: true as const,
+      ...(params.userPromptText !== undefined ? { userPromptText: params.userPromptText } : {}),
       displayUserMessage:
         params.displayUserMessage === undefined
           ? messageContentDisplayText(params.originalContent)
@@ -3314,12 +3357,13 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
         contextWindow: rawWindow,
         effectiveContextWindowPercent: liveModelInfo?.effectiveContextWindowPercent ?? 100,
       } });
-      const effectiveWindowTokens = rawWindow > 0
-        ? getEffectiveContextWindowSizeForEnvironment({ options: {
+      const compactionPolicy = rawWindow > 0
+        ? getAutoCompactPolicyForEnvironment({ options: {
           mainLoopModel: model,
           contextWindowTokens: effectiveModelWindow,
         } }, bootstrap.session.services.providerEnvironment ?? {})
         : undefined;
+      const effectiveWindowTokens = compactionPolicy?.effectiveWindowTokens;
       const preparedPressure = readPreparedContextPressure(bootstrap.session);
       const pressure = preparedPressure !== undefined && preparedPressure.model === model && preparedPressure.provider === provider && preparedPressure.effectiveWindowTokens === effectiveWindowTokens
         ? preparedPressure : undefined;
@@ -3342,10 +3386,7 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
         ...(compactionWindow !== undefined ? {
           compactionInputTokens: pressure?.inputTokens ?? fallbackInput,
           compactionWindowTokens: compactionWindow,
-          compactionThresholdTokens: pressure?.autoCompactThresholdTokens ?? getAutoCompactThresholdForEnvironment(
-            { options: { mainLoopModel: model, contextWindowTokens: compactionWindow } },
-            bootstrap.session.services.providerEnvironment ?? {},
-          ),
+          compactionThresholdTokens: pressure?.autoCompactThresholdTokens ?? compactionPolicy?.compactionThresholdTokens,
           compactionReservedOutputTokens: pressure?.reservedOutputTokens ?? 0,
         } : {}),
         messageTokens: finiteNumber(messageTokens),
@@ -3422,6 +3463,10 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
           .filter((s) => s.length > 0)
           .join("");
       }
+      // History holds what the model read. A user item can be a prompt
+      // wrapped in <system-reminder> or a runtime-written message; clients
+      // show these rows as the user's own words.
+      if (item.role === "user" && hasRuntimeHistoryWrapper(text)) text = userFacingHistoryText(text);
       if (text.length > 0) messages.push({ role: item.role, text });
     }
     return { sessionId: params.sessionId, messages };
@@ -3458,15 +3503,91 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
       active.bootstrap.rolloutStore.store?.sessionDir,
       { includeCompleteMessages: params.includeCompleteMessages },
     );
+    const descendantReviews = this.#descendantEffectReviews(active);
+    const reviews = [...(snapshot.pendingEffectReviews ?? []), ...descendantReviews];
+    const withReviews = { ...snapshot, pendingEffectReviews: reviews };
     const state = active.bootstrap.session.state?.unsafePeek?.() as { history?: unknown[] } | undefined;
-    if (!Array.isArray(state?.history)) return snapshot;
+    if (!Array.isArray(state?.history)) return withReviews;
     const activeUserMessageIds = splitActiveHistory(normalizeHistoryMessages(state.history)).activeHistory
       .filter(isSelectableHistoryUserMessage)
       .flatMap((message) => typeof message.runtimeOnly?.responseItemId === "string"
         ? [message.runtimeOnly.responseItemId] : []);
     const pendingId = snapshot.activeTurn?.clientMessageId;
     if (pendingId !== undefined && !activeUserMessageIds.includes(pendingId)) activeUserMessageIds.push(pendingId);
-    return { ...snapshot, activeUserMessageIds };
+    return { ...withReviews, activeUserMessageIds };
+  }
+
+  effectReviewSessionIds(agentId: string): readonly string[] {
+    const active = this.#active.get(agentId);
+    if (active === undefined || !isRunnableActiveAgent(active)) {
+      throw new Error(`AgenC daemon agent not running: ${agentId}`);
+    }
+    const rootId = active.bootstrap.session.conversationId;
+    return [rootId, ...(active.bootstrap.rolloutStore.listThreadSpawnDescendants?.(rootId) ?? [])
+      .map(edge => edge.childThreadId)];
+  }
+
+  #descendantEffectReviews(active: ActiveBackgroundAgent): NonNullable<SessionTranscriptV2Result["pendingEffectReviews"]> {
+    const rootId = active.bootstrap.session.conversationId;
+    const descendants = this.effectReviewSessionIds(active.thread.threadId).filter(id => id !== rootId);
+    if (descendants.length === 0) return [];
+    const agencHome = active.bootstrap.session.services.configStore?.homeContext.path;
+    if (agencHome === undefined) throw new Error("Effect review requires the owning session's configuration home");
+    const driver = openStateDatabases({ cwd: active.bootstrap.workspaceRoot, agencHome });
+    try {
+      const effects = new StateRunDurabilityRepository(driver);
+      return descendants.flatMap(sessionId => {
+        const pending = listUnresolvedUnknownOutcomeEffects(driver, sessionId);
+        if (pending.length === 0) return [];
+        const live = active.control.getLive?.(sessionId);
+        const child = live === undefined ? undefined : liveAgentSession(live);
+        const display = new PendingEffectReviews();
+        for (const item of child?.rolloutStore?.readAll() ?? []) {
+          if (item.type === "event_msg") display.apply(item.payload);
+        }
+        return pending.flatMap(effect => {
+          const durable = effects.getEffectBySessionCall(sessionId, effect.toolCallId);
+          // An executing intent is not yet an unknown outcome requiring review.
+          if (durable !== undefined && durable.reviewStatus !== "pending") return [];
+          const context = display.reviews.find(review => review.callId === effect.toolCallId);
+          return [{ sessionId, callId: effect.toolCallId, toolName: effect.toolName,
+            description: context?.description ?? `Child session ${sessionId}`, blocksSession: false,
+            error: `${context?.error ?? durable?.unknownReason ?? "Unknown outcome"}. From this parent run /resolve ${effect.toolCallId} <confirmed_committed|confirmed_no_effect|remains_unknown> --session ${sessionId}` }];
+        });
+      });
+    } finally { driver.close(); }
+  }
+
+  #publishEffectReviews(active: ActiveBackgroundAgent): void {
+    const snapshot = sessionTranscriptV2FromRollout(active.bootstrap.rolloutStore.readAll(),
+      active.sessionBinding?.sessionId ?? active.thread.threadId, active.thread.threadId);
+    void this.#emitOrBufferEvent(active, {
+      id: active.bootstrap.session.nextInternalSubId(), type: "effect_reviews_snapshot",
+      payload: { reviews: [...(snapshot.pendingEffectReviews ?? []), ...this.#descendantEffectReviews(active)] },
+      statusProjection: "session_only",
+    });
+  }
+
+  #clearReviewedEffectPoison(
+    active: ActiveBackgroundAgent,
+    params: ResolveDurableEffectReviewOptions,
+    outcome: ResolveDurableEffectReviewResult,
+  ): void {
+    if (outcome.kind === "not_found" || !outcome.durable || params.resolution.workflowStatus === "pending") return;
+    const root = active.bootstrap.session;
+    const sessions = new Set([root]);
+    for (const id of this.effectReviewSessionIds(active.thread.threadId)) {
+      if (id === root.conversationId) continue;
+      const live = active.control.getLive?.(id);
+      const child = live === undefined ? undefined : liveAgentSession(live);
+      if (child !== undefined) sessions.add(child);
+    }
+    // A parent fence may already reference the child's effect. The reviewed
+    // canonical run/step authorizes clearing that exact mirror only; a reused
+    // call id in another run or attempt must remain blocked.
+    for (const session of sessions) resolveLiveEffectPoison(session, {
+      callId: params.toolCallId, runId: outcome.runId, stepId: outcome.stepId,
+    });
   }
 
   async resolveLiveEffectReview(
@@ -3477,21 +3598,37 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
     if (active === undefined || !isRunnableActiveAgent(active)) {
       throw new Error(`AgenC daemon agent not running: ${agentId}`);
     }
-    if (active.bootstrap.session.conversationId !== params.sessionId) {
+    if (!this.effectReviewSessionIds(agentId).includes(params.sessionId)) {
       throw new Error(
-        `AgenC daemon agent ${agentId} does not own session ${params.sessionId}`,
+        `AgenC daemon agent ${agentId} does not own session ${params.sessionId}; attach to the owning session and run /resolve ${params.toolCallId} <confirmed_committed|confirmed_no_effect|remains_unknown>`,
       );
     }
-    const session = active.bootstrap.session;
-    const agencHome = session.services.configStore?.homeContext.path;
+    const root = active.bootstrap.session;
+    const live = params.sessionId === root.conversationId ? undefined : active.control.getLive(params.sessionId);
+    const session = params.sessionId === root.conversationId ? root : live === undefined ? undefined : liveAgentSession(live);
+    const agencHome = root.services.configStore?.homeContext.path;
     if (agencHome === undefined) {
       throw new Error("Live effect review requires the owning session's configuration home");
     }
+    // Closed descendants still have reviewable canonical evidence. The offline
+    // path acquires their journal lease and refuses if a writer still owns it.
+    if (session === undefined) {
+      const driver = openStateDatabases({ cwd: active.bootstrap.workspaceRoot, agencHome });
+      try {
+        const result = resolveDurableEffectReview(driver, params);
+        this.#clearReviewedEffectPoison(active, params, result);
+        this.#publishEffectReviews(active);
+        return result;
+      }
+      finally { driver.close(); }
+    }
+    const rolloutStore = session.rolloutStore;
+    if (rolloutStore === null) throw new Error(`Owning session ${params.sessionId} has no live effect journal`);
     return runWithCurrentRuntimeSession(session, () => {
       const driver = openStateDatabases({ cwd: active.bootstrap.workspaceRoot, agencHome });
       try {
         const outcome = resolveLiveDurableEffectReview(driver, params, {
-          readAll: () => active.bootstrap.rolloutStore.readAll(),
+          readAll: () => rolloutStore.readAll(),
           append: (eventId, payload) =>
             session.emit(
               {
@@ -3502,20 +3639,10 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
               { durable: true },
             ),
           project: (event) =>
-            active.bootstrap.rolloutStore.recordEffectEvent(event),
+            rolloutStore.recordEffectEvent(event),
         });
-        if (
-          outcome.kind !== "not_found" &&
-          outcome.durable &&
-          params.resolution.workflowStatus !== "pending"
-        ) {
-          resolveLiveEffectPoison(session, {
-            callId: params.toolCallId,
-            ...(outcome.runId !== undefined ? { runId: outcome.runId } : {}),
-            ...(outcome.stepId !== undefined ? { stepId: outcome.stepId } : {}),
-          });
-        }
-        if (active.deferredDurableResumePendingReview &&
+        this.#clearReviewedEffectPoison(active, params, outcome);
+        if (session === root && active.deferredDurableResumePendingReview &&
           outcome.kind !== "not_found" &&
           !active.bootstrap.rolloutStore.hasPendingEffectReviews?.()) {
           const reapply = active.reapplyRecoveredHistoryAfterReview;
@@ -3531,6 +3658,7 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
             active.releaseDeferredDurableResumeReviewBarrier = undefined;
           }).catch(() => undefined);
         }
+        this.#publishEffectReviews(active);
         return outcome;
       } finally {
         driver.close();
@@ -3795,12 +3923,14 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
     }
     const result = await preview.call(active.bootstrap.session, {
       messageOrdinal: params.messageOrdinal,
+      ...(params.userMessageId !== undefined ? { userMessageId: params.userMessageId } : {}),
     });
     if (result.ok) {
       return {
         sessionId: params.sessionId,
         ok: true,
         canRestoreFiles: result.canRestoreFiles,
+        checkpointAvailable: result.checkpointAvailable,
         filesChanged: [...result.filesChanged],
         insertions: result.insertions,
         deletions: result.deletions,
@@ -3828,6 +3958,7 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
     }
     const result = await rewindFiles.call(active.bootstrap.session, {
       messageOrdinal: params.messageOrdinal,
+      ...(params.userMessageId !== undefined ? { userMessageId: params.userMessageId } : {}),
     });
     if (result.ok) {
       return {
@@ -4491,7 +4622,16 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
           ? previousSettings.reasoningEffort
           : normalizeRuntimeSetting(params.reasoningEffort, RUN_RUNTIME_REASONING_EFFORTS, "reasoning effort");
         if (params.reasoningEffort !== undefined && level !== null) {
-          const effort = resolveReasoningEffort({ provider: previousSettings.provider, model: previousSettings.model });
+          const effortModel = { provider: previousSettings.provider, model: previousSettings.model };
+          let effort = resolveReasoningEffort(effortModel);
+          if (!effort.levels.includes(level) && LIVE_EFFORT_LEVEL_PROVIDERS.has(effortModel.provider)) {
+            // Venice and Ollama Cloud publish a model's levels with their live
+            // lists. When the session could not read the list yet (a slow
+            // network at start), its provider reads it now, before refusing.
+            await session.services.provider?.getExecutionProfile?.({ model: effortModel.model })
+              .catch(() => undefined);
+            effort = resolveReasoningEffort(effortModel);
+          }
           if (!effort.levels.includes(level)) {
             throw new Error("The selected model does not support this reasoning effort");
           }
@@ -4572,10 +4712,12 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
     }
     const changes: string[] = [];
     let applied = false;
+    let keepLiveReasoningEffort = false;
     let preparedReloadSelection:
       ReturnType<typeof resolveProviderModelSelection> | undefined;
     let preparedReloadProviderSwitch: PreparedSessionProviderSwitch | undefined;
     if (params.reload === true) {
+      const configuredEffortBeforeReload = configStore.current().reasoning_effort;
       const preparedConfigReload = await configStore.prepareReload();
       const preparedMcpAuthorityRefresh = prepareMcpAuthorityRefresh(session);
       try {
@@ -4584,6 +4726,11 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
           params.profile !== undefined
             ? resolveProfile(preparedConfig, params.profile)
             : preparedConfig;
+        // A saved swarm toggle must not replace a later /effort choice with
+        // an unchanged startup default. A profile or changed default is an
+        // explicit configuration request and still takes effect.
+        keepLiveReasoningEffort = params.profile === undefined &&
+          configuredEffortBeforeReload === preparedResolved.reasoning_effort;
         if (
           typeof preparedResolved.model === "string" ||
           typeof preparedResolved.model_provider === "string"
@@ -4612,6 +4759,8 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
                 ? { model: reloadModel }
                 : {}),
             },
+            session.services.providerEnvironment,
+            { validateCatalog: false },
           );
           preparedReloadProviderSwitch = await runWithCurrentRuntimeSession(
             session,
@@ -4752,6 +4901,8 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
                   ? { model: requestedModel }
                   : {}),
               },
+              session.services.providerEnvironment,
+              { validateCatalog: false },
             )
           : undefined);
       const targetModel = targetSelection?.model;
@@ -4775,7 +4926,7 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
                 session.prepareProviderSwitch(pendingSelection),
               ),
             )));
-      const nextReasoning = normalizeRuntimeSetting(
+      const nextReasoning = keepLiveReasoningEffort ? null : normalizeRuntimeSetting(
         resolved.reasoning_effort,
         RUN_RUNTIME_REASONING_EFFORTS,
         "reasoning effort",
@@ -5070,6 +5221,28 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
     return { cancelled: true, activeTurnId: expectedTurnId };
   }
 
+  async pendingElicitations(
+    agentId: string,
+  ): Promise<{
+    readonly asOfSequence: ElicitationPendingResult["asOfSequence"];
+    readonly pending: ElicitationPendingResult["pending"];
+  } | null> {
+    const active = this.#active.get(agentId);
+    if (active === undefined || !isRunnableActiveAgent(active)) return null;
+    const session = active.bootstrap.session as {
+      readonly pendingElicitationSnapshot?: () => {
+        readonly asOfSequence: number;
+        readonly pending: readonly ElicitationOccurrence[];
+      };
+    };
+    const snapshot = session.pendingElicitationSnapshot?.();
+    if (snapshot === undefined) return null;
+    return {
+      asOfSequence: snapshot.asOfSequence,
+      pending: snapshot.pending.map((occurrence) => ({ ...occurrence })),
+    };
+  }
+
   async respondToElicitation(
     agentId: string,
     params: AgenCBackgroundAgentElicitationResponseParams,
@@ -5164,7 +5337,11 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
               session.conversationId,
               this.#now(),
             );
-          })).resumed === true;
+          }, (_session, turn) => resumeDaemonSkillInvocationTurn(
+            session,
+            active.bootstrap.configStore,
+            turn,
+          ))).resumed === true;
         } catch {
           // The resume is best-effort and already records its own failure on
           // the conversation thread record.
@@ -5350,6 +5527,9 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
   }
 
   #installSessionEventLogBridge(active: ActiveBackgroundAgent): () => void {
+    const unsubscribeChildReviews = subscribeChildEffectReviews(active.bootstrap.session, () => {
+      this.#publishEffectReviews(active);
+    });
     const unsubscribeCompact = subscribeToCompactionProgress(active.bootstrap.session, (progress) => {
       // Live telemetry travels over the existing opaque notification surface.
       // It is never appended to the canonical run journal or used as authority.
@@ -5376,7 +5556,7 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
         };
       }
     ).eventLog;
-    if (typeof eventLog?.subscribe !== "function") return unsubscribeCompact;
+    if (typeof eventLog?.subscribe !== "function") return () => { unsubscribeCompact(); unsubscribeChildReviews(); };
     active.canonicalEventBridgeInstalled = true;
     const unsubscribeLog = eventLog.subscribe((event) => {
       if (event.msg?.type === "context_compacted" || event.msg?.type === "history_cleared" || event.msg?.type === "history_replaced") {
@@ -5403,7 +5583,7 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
       this.#applyCanonicalEventBookkeeping(active, daemonEvent);
       void this.#emitOrBufferEvent(active, daemonEvent);
     });
-    return () => { unsubscribeLog(); unsubscribeCompact(); };
+    return () => { unsubscribeLog(); unsubscribeCompact(); unsubscribeChildReviews(); };
   }
 
   #applyCanonicalEventBookkeeping(
@@ -5551,10 +5731,6 @@ export class AgenCDelegateBackgroundAgentRunner implements AgenCBackgroundAgentR
         active.unsubscribeElicitationEvents?.();
         active.unsubscribePhaseEvents?.();
         active.unsubscribeMcpSurfaceInvalidations?.();
-        // gaphunt3 #48: the agentId is the session/conversationId used as the
-        // vended-key cache key, so evict this session's entries on terminal
-        // cleanup — otherwise non-expiring keys leak for the daemon's lifetime.
-        this.#authBackend?.clearVendedKeysForSession(agentId);
       })
       .catch(() => {});
   }
@@ -6049,6 +6225,59 @@ function prepareDaemonUserPrompt(params: {
   );
 }
 
+function admitDaemonSkillInvocation(
+  session: LocalRuntimeBootstrap["session"],
+  configStore: LocalRuntimeBootstrap["configStore"],
+  settings: SkillInvocationSettings,
+): ReturnType<typeof admitSkillInvocation> {
+  return runWithCurrentRuntimeSession(session, () =>
+    runWithCanonicalSettingsAuthority(configStore, async () => {
+      try {
+        return await admitSkillInvocation(session, configStore, settings);
+      } catch (error) {
+        if (error instanceof SkillInvocationRejectedError) {
+          throw new AgenCBackgroundAgentMessageError(
+            "INVALID_ARGUMENT",
+            error.message,
+          );
+        }
+        throw error;
+      }
+    }),
+  );
+}
+
+/**
+ * The context of a turn started by invoking a skill. Admission ran when the
+ * message arrived; it runs again here because a provider switch may have been
+ * applied since, and a grant the managed-only policy withholds is reported.
+ */
+async function skillInvocationTurn(
+  session: LocalRuntimeBootstrap["session"],
+  configStore: LocalRuntimeBootstrap["configStore"],
+  settings: SkillInvocationSettings,
+): Promise<TurnContext> {
+  const admitted = await admitDaemonSkillInvocation(session, configStore, settings);
+  emitSkillGrantsWithheld(session, admitted);
+  return session.newSkillInvocationTurn(admitted.overrides);
+}
+
+/**
+ * The context a durable resume continues a skill turn with: the skill's
+ * settings when the skill registry and policy still allow them, otherwise
+ * none (the session's settings, with a warning saying why).
+ */
+function resumeDaemonSkillInvocationTurn(
+  session: LocalRuntimeBootstrap["session"],
+  configStore: LocalRuntimeBootstrap["configStore"],
+  turn: { readonly turnId: string; readonly skillInvocation?: unknown },
+): Promise<TurnContext | undefined> {
+  return runWithCurrentRuntimeSession(session, () =>
+    runWithCanonicalSettingsAuthority(configStore, () =>
+      resumeSkillInvocationTurn(session, configStore, turn)),
+  );
+}
+
 async function consumeDaemonPendingProviderSwitches(
   session: LocalRuntimeBootstrap["session"],
   configStore: LocalRuntimeBootstrap["configStore"],
@@ -6205,13 +6434,16 @@ function installDaemonTurnDriverHooks(
       // mid-turn switches, so omitting this boundary would make the kernel see
       // the staged switch and close this user turn without sampling.
       await consumeDaemonPendingProviderSwitches(session, configStore);
-      const baseCtx = (
-        session as unknown as { newDefaultTurn: () => unknown }
-      ).newDefaultTurn();
-      const ctx = baseCtx;
+      // A turn the user started with a skill runs on the skill's settings;
+      // every other turn, including the next one, on the session's.
+      const ctx = opts?.skillInvocation !== undefined
+        ? await skillInvocationTurn(session, configStore, opts.skillInvocation)
+        : (
+            session as unknown as { newDefaultTurn: () => unknown }
+          ).newDefaultTurn();
       const rootHumanTurnText =
         opts?.source !== "autonomous_tick" && opts?.displayUserMessage !== null
-          ? (opts?.displayUserMessage ?? promptDisplayText)
+          ? (opts?.userPromptText ?? opts?.displayUserMessage ?? promptDisplayText)
           : undefined;
       // displayUserMessage: null suppresses the run-turn user_message
       // emit. On the daemon path, submitAgentMessage above already

@@ -2,9 +2,10 @@
  * agenc-core#2263: the `# Session-specific guidance` block must ride the
  * cached static head, not the volatile tail.
  *
- * The tail is the LAST input item of every request, so it always sits after
- * the history the previous request ended with — the provider's cached prefix
- * stops before it and its bytes are re-read on every call. Guidance is a pure
+ * The tail is the first input item and changes whenever any of its sections
+ * does (the turn's timestamp, permission mode, project instructions), which
+ * rewrites everything after the instructions; the static head is the part
+ * every session shares. Guidance is a pure
  * function of `enabledTools` (and `agentsEnabled`, itself
  * `enabledTools.has("spawn_agent")`), the same input that already decides
  * `# Using your tools` inside the cached head, so nothing about it needs to
@@ -67,7 +68,7 @@ const TOOLS: ReadonlySet<string> = new Set([
 
 const GUIDANCE_HEADING = "# Session-specific guidance";
 
-async function assemble(): Promise<{
+async function assemble(projectInstructions = ""): Promise<{
   readonly staticPrefix: string;
   readonly dynamicSuffix: string;
   readonly text: string;
@@ -80,7 +81,7 @@ async function assemble(): Promise<{
     agentsEnabled: true,
     simpleMode: false,
     permissionContext: null,
-    projectInstructions: "",
+    projectInstructions,
     mcpServers: [],
   });
   const guidance = prompt.sections.find((section) =>
@@ -105,9 +106,13 @@ describe("session guidance rides the cached prefix", () => {
 
   test("no request re-sends guidance outside the cached prefix", async () => {
     const turn1 = await assemble();
-    // A turn boundary: same session, same tools, later wall clock.
+    // The tail carries no wall clock, so a later turn alone leaves it
+    // byte-identical and a resumed request can reuse the whole prefix.
     await new Promise((resolve) => setTimeout(resolve, 5));
-    const turn2 = await assemble();
+    expect((await assemble()).dynamicSuffix).toBe(turn1.dynamicSuffix);
+    // A turn boundary that does change the tail: same session, same tools,
+    // edited project instructions.
+    const turn2 = await assemble("Prefer small commits.");
     expect(turn2.dynamicSuffix).not.toBe(turn1.dynamicSuffix);
 
     const history: LLMMessage[] = [{ role: "user", content: "first" }];
@@ -129,16 +134,16 @@ describe("session guidance rides the cached prefix", () => {
     });
 
     // `instructions` is the cached prefix: guidance belongs there, and it
-    // stays byte-identical while the turn's timestamp moves.
+    // stays byte-identical while the turn's tail changes.
     expect(request1.instructions).toContain(turn1.guidance);
     expect(request2.instructions).toBe(request1.instructions);
 
     for (const request of [request1, request2]) {
       const input = JSON.stringify(request.input);
       expect(input).not.toContain(GUIDANCE_HEADING);
-      // The dynamic tail is still the final item, just smaller.
+      // The dynamic tail is still its own leading item, just smaller.
       expect(
-        JSON.stringify((request.input as unknown[]).at(-1)),
+        JSON.stringify((request.input as unknown[])[0]),
       ).toContain("# Environment");
     }
   });

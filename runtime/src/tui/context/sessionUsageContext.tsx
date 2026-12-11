@@ -1,7 +1,6 @@
 import { createContext, useContext } from "react";
-import type { AdmissionUsageTotals } from "../../budget/admission-types.js";
 
-export type SessionUsageSnapshot = Pick<AdmissionUsageTotals, "costUsd" | "hasUnknownCost" | "costEstimated">;
+export type SessionUsageSnapshot = import("../../session/usage-display.js").DisplayUsage;
 
 export const SessionUsageContext = createContext<SessionUsageSnapshot | null | undefined>(undefined);
 

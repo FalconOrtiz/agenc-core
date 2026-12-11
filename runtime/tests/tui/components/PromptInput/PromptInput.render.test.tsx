@@ -510,7 +510,7 @@ vi.mock("../../../utils/debug.js", () => ({
 }));
 
 vi.mock("../../../utils/directMemberMessage.js", () => ({
-  parseDirectMemberMessage: () => harness.directMessage,
+  parseDirectMemberMessage: vi.fn(() => harness.directMessage),
   sendDirectMemberMessage: vi.fn(() => harness.directMessageResult),
 }));
 
@@ -751,6 +751,7 @@ vi.mock("./PromptInputModeIndicator.js", () => ({
 
 vi.mock("./PromptInputQueuedCommands.js", () => ({
   PromptInputQueuedCommands: () => null,
+  PromptBandQueuedInputs: () => null,
 }));
 
 vi.mock("./PromptInputStashNotice.js", () => ({
@@ -770,7 +771,7 @@ vi.mock("./useSwarmBanner.js", () => ({
 }));
 
 import { createRoot } from "../../ink/root.js";
-import { sendDirectMemberMessage } from "../../../utils/directMemberMessage.js";
+import { parseDirectMemberMessage, sendDirectMemberMessage } from "../../../utils/directMemberMessage.js";
 import { getImageFromClipboard } from "../../../utils/imagePaste.js";
 import { cacheImagePath, storeImage } from "../../../utils/imageStore.js";
 import { logError } from "../../../utils/log.js";
@@ -1059,6 +1060,23 @@ describe("PromptInput render surface", () => {
     }
   });
 
+  test("normalizes CRLF once when storing a multiline paste", async () => {
+    let contents: Record<number, { content: string }> = {};
+    const setPastedContents = vi.fn((next: unknown) => {
+      contents = typeof next === "function" ? next(contents) : next as typeof contents;
+    });
+    const rendered = await renderPromptInput({ input: "", setPastedContents });
+    const first = "alpha".repeat(10);
+    const last = "omega".repeat(10);
+    try {
+      const props = await waitForPromptInputProps();
+      (props.onPaste as (value: string) => void)(`${first}\r\n${last}`);
+      expect(Object.values(contents).map(item => item.content)).toEqual([`${first}\n${last}`]);
+    } finally {
+      await rendered.dispose();
+    }
+  });
+
   test("routes bulk ! input through direct shell before its mode rerender", async () => {
     const onInputChange = vi.fn();
     const onModeChange = vi.fn();
@@ -1188,6 +1206,40 @@ describe("PromptInput render surface", () => {
     } finally {
       await rendered.dispose();
     }
+  });
+
+  test("retains the intercepted submit gesture until a pending paste updates the draft", async () => {
+    const onSubmit = vi.fn(async () => {});
+    const rendered = await renderPromptInput({ input: "", onSubmit });
+    try {
+      const props = await waitForPromptInputProps();
+      (props.onIsPastingChange as (value: boolean) => void)(true);
+      const gesture = harness.keybindingRegistrations.find(item => item.action === "chat:submit")?.handler as () => void;
+      gesture();
+      gesture();
+      expect(onSubmit).not.toHaveBeenCalled();
+      (props.onPaste as (value: string) => void)("fresh draft");
+      (props.onIsPastingChange as (value: boolean) => void)(false);
+      await vi.waitFor(() => expect(onSubmit).toHaveBeenCalledExactlyOnceWith(
+        "fresh draft", expect.anything(), undefined, expect.anything(),
+      ));
+    } finally { await rendered.dispose(); }
+  });
+
+  test("replays pasted backslash plus Enter as a newline gesture", async () => {
+    const onSubmit = vi.fn(async () => {});
+    const onInputChange = vi.fn();
+    const rendered = await renderPromptInput({ input: "", onSubmit, onInputChange });
+    try {
+      const props = await waitForPromptInputProps();
+      (props.onIsPastingChange as (value: boolean) => void)(true);
+      const gesture = harness.keybindingRegistrations.find(item => item.action === "chat:submit")?.handler as () => void;
+      gesture();
+      (props.onPaste as (value: string) => void)("text\\");
+      (props.onIsPastingChange as (value: boolean) => void)(false);
+      await vi.waitFor(() => expect(onInputChange).toHaveBeenLastCalledWith("text\n"));
+      expect(onSubmit).not.toHaveBeenCalled();
+    } finally { await rendered.dispose(); }
   });
 
   test("preserves the live draft cursor across an approval overlay unmount", async () => {
@@ -2044,6 +2096,36 @@ describe("PromptInput render surface", () => {
     }
   });
 
+  test("removes restored pasted text when its placeholder is deleted before the next submit", async () => {
+    const pastedContents = createPastedContentsState({ 1: { id: 1, type: "text", content: "x".repeat(5000) } });
+    const onSubmit = vi.fn(async () => {});
+    const rendered = await renderPromptInput({ input: "[Pasted text #1]", pastedContents: pastedContents.current,
+      setPastedContents: pastedContents.setPastedContents, onSubmit });
+    try {
+      await sleep(25);
+      expect(pastedContents.current[1]?.content).toHaveLength(5000);
+      harness.baseProps = undefined;
+      rendered.root.render(<PromptInput {...(basePromptInputProps({ input: "hello", pastedContents: pastedContents.current,
+        setPastedContents: pastedContents.setPastedContents, onSubmit }) as never)} />);
+      const inputProps = await waitForPromptInputProps();
+      await sleep(25);
+      expect(pastedContents.current).toEqual({});
+      await (inputProps.onSubmit as (input: string) => Promise<void>)("hello");
+      expect(onSubmit).toHaveBeenCalledWith("hello", expect.anything(), undefined,
+        expect.objectContaining({ pastedContentsOverride: {} }));
+    } finally { await rendered.dispose(); }
+  });
+
+  test.each(["!", "!python3 --version"])("returns the normalized shell edit to the text input: %s", async (value) => {
+    const onModeChange = vi.fn();
+    const rendered = await renderPromptInput({ onModeChange });
+    try {
+      const change = harness.baseProps!.onChange as (value: string) => unknown;
+      expect(change(value)).toEqual({ value: value.slice(1), offset: value.length - 1 });
+      expect(onModeChange).toHaveBeenCalledWith("bash");
+    } finally { await rendered.dispose(); }
+  });
+
   test("executes bash-mode input locally and emits transcript events", async () => {
     const emitted: unknown[] = [];
     const setToolJSX = vi.fn();
@@ -2647,6 +2729,41 @@ describe("PromptInput render surface", () => {
     } finally {
       await rendered.dispose();
     }
+  });
+
+  test("expands pasted prompt text before submitting to the viewed agent", async () => {
+    const task = { id: "worker" };
+    harness.activeAgent = { type: "local_agent", task };
+    const onAgentSubmit = vi.fn(async () => {});
+    const pastedContents = createPastedContentsState({ 1: { id: 1, type: "text", content: "first line\nsecond line" } });
+    const rendered = await renderPromptInput({ input: "Please [Pasted text #1 +1 lines]", onAgentSubmit, pastedContents: pastedContents.current, setPastedContents: pastedContents.setPastedContents });
+    try {
+      const props = await waitForPromptInputProps();
+      await (props.onSubmit as (value: string) => Promise<void>)("Please [Pasted text #1 +1 lines]");
+      expect(onAgentSubmit).toHaveBeenCalledWith("Please first line\nsecond line", task, expect.anything());
+    } finally { await rendered.dispose(); }
+  });
+
+  test("recognizes a fully pasted direct message without expanding quoted refs twice", async () => {
+    harness.isAgentSwarmsEnabled = true;
+    harness.directMessageResult = { recipientName: "teammate", success: true };
+    harness.appState.teamContext = { teamName: "alpha", teammates: { teammate: { name: "teammate" } } };
+    vi.mocked(parseDirectMemberMessage)
+      .mockReturnValueOnce(null)
+      .mockReturnValueOnce({ recipientName: "teammate", message: "review literal [Pasted text #5]\nand tests" });
+    const pastedContents = createPastedContentsState({
+      4: { id: 4, type: "text", content: "@teammate review literal [Pasted text #5]\nand tests" },
+      5: { id: 5, type: "text", content: "must not replace quoted ref" },
+    });
+    const onSubmit = vi.fn(async () => {});
+    const rendered = await renderPromptInput({ input: "[Pasted text #4 +1 lines]", onSubmit, pastedContents: pastedContents.current, setPastedContents: pastedContents.setPastedContents });
+    try {
+      const props = await waitForPromptInputProps();
+      await (props.onSubmit as (value: string) => Promise<void>)("[Pasted text #4 +1 lines]");
+      expect(parseDirectMemberMessage).toHaveBeenCalledWith("@teammate review literal [Pasted text #5]\nand tests");
+      expect(sendDirectMemberMessage).toHaveBeenCalledWith("teammate", "review literal [Pasted text #5]\nand tests", expect.anything(), expect.any(Function));
+      expect(onSubmit).not.toHaveBeenCalled();
+    } finally { await rendered.dispose(); }
   });
 
   test("warns for macOS option-key characters with native CSIu terminal guidance", async () => {

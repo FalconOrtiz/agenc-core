@@ -23,6 +23,10 @@ Deep client notes: [`runtime/src/mcp-client/README.md`](../../runtime/src/mcp-cl
 Optional bearer / custom headers apply on network transports. Stdio owns env
 allow-listing, process-group cleanup, and PID-tree teardown.
 
+An `endpoint` must be the server's final URL. The HTTP and SSE transports
+follow a redirect only within the endpoint's own origin; a redirect to another
+host, port or scheme fails the connection, and the error names the target.
+
 ### Config shape
 
 Servers are configured under `mcp_servers` in config (typed as
@@ -86,7 +90,10 @@ AgenC can also expose itself as an MCP server via `[mcp.server]`
 (`enabled`, `transport` = `stdio` | `sse`, optional `host` / `port`). Daemon
 SSE autostart also requires an absolute `workspace`; the path is canonicalized
 and must resolve to a directory before the endpoint starts. Foreground
-`agenc mcp serve` scopes tools to the command's working directory.
+`agenc mcp serve` scopes tools to the command's working directory. The SSE
+transport requires a bearer token on every request and refuses any `Origin`
+that is not listed in `allowed_origins`:
+[SSE bearer token and origins](#sse-bearer-token-and-origins).
 
 ### Plugin-declared servers
 
@@ -177,6 +184,51 @@ a silent logger. Before stderr retention, the manager discarded the launcher's
 refusal text.
 
 ### Tool bridge
+
+#### Approving tools with unknown filesystem writes
+
+Many data-query MCP tools accept only IDs or other scalar arguments. Core cannot
+infer their filesystem write targets from those arguments. Server annotations
+such as `readOnlyHint` are descriptive and never grant filesystem authority.
+
+In an interactive session, Core asks you to approve a tool with unknown write
+targets. Approve only after checking that the tool performs no filesystem
+writes. You can allow the current call, allow that tool for the session, or
+deny. A session grant covers the same installed tool with different scalar
+arguments; replacing the tool requires new consent. The card's session choice
+says so ("every <tool> call, any arguments"): the request carries
+`mcp_no_fs_writes` in its `permissions`, so every client can show what the
+grant covers (`runtime/src/tools/runtimes/mcp-filesystem-approval.ts`).
+Explicit path arguments
+still undergo filesystem checks. The filesystem and network sandbox stays in
+place, including the sandbox around local stdio server processes.
+
+Print mode (`-p`), scheduled runs, and sessions without an approver stop on the
+first such refusal and show the trusted configuration needed. Approval bypass
+alone does not attest that a tool has no filesystem writes. To use audited
+query tools unattended, edit your **user** config at `$AGENC_HOME/config.toml`
+(normally `~/.agenc/config.toml`):
+
+```toml
+[mcp_servers.inventory]
+transport = "stdio"
+command = "inventory-mcp"
+virtual_no_fs_write_tools = ["lookup_product", "get_stock"]
+```
+
+Use the server's raw tool names, merge with any existing list, and retain its
+existing command, arguments, transport, and credentials. Restart the session
+after editing. Managed configuration may also provide this declaration.
+Project, local, plugin, and server-provided settings cannot grant it.
+
+This declaration exempts the named tools from filesystem target inference,
+including path arguments. Never declare shell/code tools or tools with
+caller-selected output files. It does not grant network access, authorize
+other side effects, disable process isolation, or make unknown outcomes safe
+to retry. A whole server can be audited by listing all its query tools;
+there is deliberately no wildcard that would silently trust tools added later.
+
+#### Execution and catalog policy
 
 - Namespaced tool names: `mcp.<serverName>.<toolName>`
 - Permission integration via the same arbiter as built-ins
@@ -471,7 +523,7 @@ must not advertise tools.
 ### CLI
 
 ```bash
-agenc mcp serve [--transport stdio|sse]
+agenc mcp serve [--transport stdio|sse] [--print-token]
 agenc mcp add|list|get|remove|add-json|add-from-agenc-desktop
 agenc mcp reset-project-choices
 agenc mcp doctor
@@ -480,13 +532,26 @@ agenc mcp xaa
 
 `serve` transport defaults and host/port for network modes come from config
 `[mcp.server]` (the CLI rejects inventing `--host`/`--port` flags on the
-command line). Full flag tables: [cli.md](cli.md).
+command line). `serve --print-token` prints the SSE bearer token and exits
+without serving. Full flag tables: [cli.md](cli.md).
 
 ### Sampling & roots
 
 Session-owned managers can route `sampling/createMessage` through the active
 runtime provider. Connections without a runtime session return a graceful
 unavailable result. Host roots are advertised per the MCP connection.
+
+### Elicitation
+
+Session-owned clients advertise form and URL elicitation. The TUI shows a
+form one field at a time and checks each value against the field's schema
+before it moves on. Escape or Ctrl+C cancels the request. If the server
+cancels its request first (`notifications/cancelled`, which the MCP
+TypeScript SDK sends on its own after its default 60 second request timeout),
+or the turn stops, the TUI closes the form at whatever field it shows and the
+prompt takes input again. Attached daemon clients learn this from the
+`elicitation_closed` session event, and a client that was away asks
+`elicitation.pending` when it reconnects ([daemon.md](daemon.md)).
 
 ## Inbound server
 
@@ -499,6 +564,101 @@ Two related layers:
 
 Prefer config `[mcp.server]` and the `agenc mcp` CLI rather than importing
 framework modules from embedders.
+
+### SSE bearer token and origins
+
+The SSE transport listens on a loopback TCP port. A loopback port is not
+private to one user: every local process, of any user, can connect to it. So
+every HTTP request to the transport must carry the server's bearer token:
+
+```text
+Authorization: Bearer <token>
+```
+
+This covers the streamable endpoint (`POST`, `GET` and `DELETE` on `/mcp`) and
+the legacy `/sse` and `/message` routes. A request without the header, or with
+a wrong token, gets `401` with `WWW-Authenticate: Bearer`. That is decided
+before a session is looked up or the request body is read. There is no
+unauthenticated mode, a session id is not a credential, and a token in the
+query string is never read. The stdio transport is unchanged and needs no
+token.
+
+**Where the token comes from.** `AGENC_MCP_SERVER_TOKEN` wins when it is set to
+at least 16 characters; a shorter value is ignored. Otherwise AgenC generates
+one token per AgenC home and keeps it in the native secure storage, the same
+way the gateway keeps its WebChat and hooks tokens. The token is never written
+to `config.toml`, a log, a session file, or a daemon status or reload payload.
+If the native secure storage is unavailable and the variable is not set, the
+SSE server does not start and the error names `AGENC_MCP_SERVER_TOKEN`. The
+daemon treats that like any other MCP server start failure: it does not
+start, and a reload fails and keeps what was running. Set the variable in the
+daemon's environment, or turn `mcp.server` off.
+
+**How to get it.**
+
+- `agenc mcp serve --transport sse` prints it once at start, on stderr, right
+  after the URL line:
+
+  ```text
+  AgenC MCP server listening on http://127.0.0.1:3334/mcp
+  AgenC MCP server token: <token>
+  Clients must send it with every request, for example: Authorization: Bearer <token>
+  ```
+
+- The daemon-autostarted server never prints it, because the daemon's output
+  is a log. Run `agenc mcp serve --print-token`: it prints the token for the
+  same AgenC home on stdout and exits without starting a server. It creates
+  the token when none is stored yet, so a client can be configured before the
+  daemon starts the server. The daemon reads `AGENC_MCP_SERVER_TOKEN` from its
+  own environment when it starts; `--print-token` reads it from the
+  environment it runs in.
+
+```bash
+agenc mcp serve --print-token \
+  | sed 's/^/Authorization: Bearer /' \
+  | curl -sS http://127.0.0.1:3334/mcp \
+      -H @- \
+      -H "Content-Type: application/json" \
+      -H "Accept: application/json, text/event-stream" \
+      -d '{"jsonrpc":"2.0","id":1,"method":"initialize"}'
+```
+
+The example hands curl the header on standard input (`-H @-`) instead of as
+an argument. Keep the token off command lines: on many hosts every local user
+can read another process's arguments, and those users are who the token keeps
+out. Pass it through a pipe, a file only you can read, or the client's own
+configuration.
+
+**Origins.** A request with no `Origin` header is admitted on the token alone;
+that is what non-browser MCP clients send. A request that carries an `Origin`
+header gets `403` unless that exact origin is listed in
+`mcp.server.allowed_origins`. The list is empty by default and `localhost` is
+not special. An entry is written the way the client sends it: a scheme and a
+host with an optional port, for example `http://localhost:5173`, without a
+path, trailing slash or wildcard. A listed origin still needs the token.
+`agenc daemon reload` applies a changed list to the running listener and
+closes its open sessions.
+
+The list is for clients that send an `Origin` header without relying on
+browser CORS, such as a desktop webview or a browser extension. A page in an
+ordinary browser tab cannot call the server even when its origin is listed:
+the transport does not answer CORS preflight requests and sends no CORS
+response headers.
+
+```toml
+[mcp.server]
+enabled = true
+transport = "sse"
+workspace = "/abs/path/to/project"
+allowed_origins = ["http://localhost:5173"]
+```
+
+**Upgrading.** Earlier versions served any local client, and any web page on a
+`localhost` origin, without a credential. Existing SSE clients must now send
+the `Authorization` header: get the token as described above and add the
+header to each client's configuration. A client that sends an `Origin` header
+also needs its origin listed in `allowed_origins`. On a host without native
+secure storage, set `AGENC_MCP_SERVER_TOKEN` before the next start.
 
 The inbound server does not advertise tools: `tools/list` is empty and every
 direct `tools/call` fails closed with `ADMISSION_IDENTITY_REQUIRED` and reason
@@ -541,10 +701,12 @@ there, because the memory scanner reports `unsupported` on win32.
 - Inbound `mcp serve` exposes prompts and resources only. Tools are neither
   advertised nor dispatched, even if a registry or legacy environment override
   is present.
-- SSE remains loopback-only, disabled by default, and has no peer authentication.
-  Prefer stdio when process-level peer isolation is required: any local process
-  or OS user able to reach loopback may otherwise read the configured workspace
-  with the AgenC owner's filesystem authority.
+- SSE remains loopback-only and disabled by default. Every local process and
+  OS user can reach a loopback port, so each request must carry the bearer
+  token ([SSE bearer token and origins](#sse-bearer-token-and-origins)).
+  Whoever holds the token reads the configured workspace's prompts and
+  resources with the AgenC owner's filesystem authority, so treat it like a
+  password. Prefer stdio when process-level peer isolation is required.
 - Prefer supply-chain pins for untrusted third-party servers.
 - Stdio servers run as your user with the configured env — only pass secrets you
   intend the child to see.
@@ -574,6 +736,8 @@ the daemon-owned admission kernel.
 | `MCP error -32000: Connection closed` with no reason | Look for a `; server stderr:` suffix on the same error. On Linux Landlock fallback, workspace-write MCP is often `[sandbox_policy_unexpressible]`. Run `agenc doctor`. |
 | `[sandbox_landlock_fallback]` from `agenc doctor` | Bubblewrap is unusable (commonly Ubuntu AppArmor userns). Install the generated profile or stay on plugin-scoped MCP / `read-only`. See [install.md](../install.md#ubuntu-apparmor-and-bubblewrap). |
 | `[sandbox_required_unavailable]` saying the Linux helper must sit outside the workspace | A bare `agenc` opened `$HOME`. The helper lives under `~/.agenc` and can never leave a home-sized workspace. Open a project directory. See [tools-permissions-sandbox.md](tools-permissions-sandbox.md). |
+| A remote server fails with `Redirect to <url> not followed (redirectPolicy: 'same-origin')` | The server's URL answers with a redirect to another host, port or scheme, which is no longer followed (it was before MCP SDK 1.32). Set `endpoint` to the URL the error names. |
+| A stdio server's connection closes with `ReadBuffer exceeded maximum size of 10485760 bytes` | One message from the server was larger than 10 MiB. That limit applies where the MCP SDK's stdio transport is used: agent-scoped servers, the `agenc mcp` checks and `agenc doctor`. The main session's stdio transport has its own 16 MiB frame limit. Have the server return less in one message. |
 | One plugin server missing, session still starts | A broken plugin source is skipped. A duplicate command/URL is suppressed by an enabled manual server. Check `/plugin` for `mcp-server-suppressed-duplicate`. |
 | `/compact` or auto-compact denied `context_window_exceeded` on the **summary** | Summaries no longer inherit the MCP/builtin factory catalog or Grok native tools. If admission still denies, the transcript + system prompt + reserved output themselves exceed the window. Confirm the live window (not the 128k fallback), shrink `/compact` focus, or compact earlier. `/context` still shows the next-turn catalog size; that is not the summary request. |
 | Mid-turn ends `mid_turn_compact_failed` after adding MCP servers | A large catalog can raise the estimate past the fire threshold and raise provider-reported `promptTokens` past the mid-turn outer gate. The summary request should still pass admission. Check the disable-flag rules and the 2-failure digest guard on [CP-0006](../design/critical-path/0006-compaction-transaction.md), and whether last-sample `promptTokens` disagreed with the compact-module estimate. The event is a `warning` and `stopReason: "compact_failed"`; a keep-alive session stays promptable. See [daemon.md](daemon.md#compact-skip-stays-per-turn). |

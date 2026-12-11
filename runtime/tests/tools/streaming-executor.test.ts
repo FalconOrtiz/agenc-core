@@ -966,6 +966,42 @@ describe("StreamingToolExecutor (I-65 + I-41)", () => {
     expect(seenIds).toEqual(["a", "b", "c"]);
     expect(peak).toBe(1);
   });
+
+  test("records concurrent results in submission order when a later call finishes first", async () => {
+    let active = 0;
+    let peak = 0;
+    const finished: string[] = [];
+    const readTool = testTool({
+      name: "FileRead",
+      isConcurrencySafe: () => true,
+    });
+    const exec = new StreamingToolExecutor({
+      ...mockGuardedDispatch(async (call) => {
+        active += 1;
+        peak = Math.max(peak, active);
+        // The first call is the slowest: it finishes last.
+        await delay(call.id === "a" ? 40 : call.id === "b" ? 20 : 1);
+        active -= 1;
+        finished.push(call.id);
+        return { content: `ok-${call.id}` };
+      }, [readTool]),
+    });
+
+    for (const id of ["a", "b", "c"]) {
+      exec.addTool(makeBlock(id, "FileRead"), makeCall(id, "FileRead"));
+    }
+    exec.dispatchPending();
+    exec.close();
+
+    const seenIds: string[] = [];
+    for await (const result of exec.getRemainingResults()) {
+      seenIds.push(result.toolCall.id);
+    }
+
+    expect(peak).toBe(3);
+    expect(finished).toEqual(["c", "b", "a"]);
+    expect(seenIds).toEqual(["a", "b", "c"]);
+  });
 });
 
 describe("StreamingToolExecutor AgenC behavior (T6)", () => {
@@ -1305,4 +1341,27 @@ describe("StreamingToolExecutor AgenC behavior (T6)", () => {
     expect(results[0]!.status).toBe("synthetic_error");
     expect(results[0]!.content).toContain("user interrupted");
   });
+});
+
+
+test("a bounded follow-up finishes before the next exclusive call and owns its drain deadline", async () => {
+  const order: string[] = [];
+  const tool: Tool = { name: "Write", description: "write", inputSchema: { type: "object" }, execute: async () => ({ content: "ok" }) };
+  const guarded = mockGuardedDispatch(async call => { order.push(call.id); return { content: "edit" }; }, [tool]);
+  const executor = new StreamingToolExecutor({ ...guarded, maxToolDrainMs: 20,
+    afterToolCall: async (call, result) => {
+      if (call.id !== "first") return result;
+      await delay(60);
+      order.push("check");
+      return { content: `${result.content} and check` };
+    },
+  });
+  executor.addTool(makeBlock("first", "Write"), makeCall("first", "Write"));
+  executor.addTool(makeBlock("second", "Write"), makeCall("second", "Write"));
+  executor.close();
+  const results = [];
+  for await (const result of executor.getRemainingResults()) results.push(result);
+  expect(order).toEqual(["first", "check", "second"]);
+  expect(results[0]!.result.content).toBe("edit and check");
+  expect(results[0]!.status).toBe("completed");
 });

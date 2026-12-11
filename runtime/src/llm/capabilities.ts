@@ -1,3 +1,4 @@
+import { isKimiChatModel, isKimiK3Model } from "./registry/kimi-models.js";
 import {
   supportsAnthropicStructuredOutputToolUse,
   supportsOpenAIStructuredOutputs,
@@ -5,12 +6,17 @@ import {
   supportsXaiStructuredOutputs,
   supportsXaiStructuredOutputsWithTools,
 } from "./structured-output.js";
-import { resolveModelCapabilityHints } from "./registry/model-catalog.js";
+import {
+  resolveModelCapabilityHints,
+  resolveRegisteredModelCatalogEntry,
+} from "./registry/model-catalog.js";
 import { supportsGrokServerSideTools } from "./provider-native-search.js";
 import { normalizeProviderIdentity } from "../provider-identity.js";
-import { ollamaCloudModel } from "./registry/ollama-cloud-models.js";
 import { isOpenAiReasoningFamilyModel } from "./registry/openai-reasoning-models.js";
 import { isRegisteredMetaChatModel } from "./registry/meta-models.js";
+import { isOllamaGptOssModel } from "./registry/ollama-gpt-oss.js";
+import { isQwen4MaxModel } from "./registry/qwen-current-models.js";
+import { isQwen4MaxPreviewModel } from "./registry/qwen-token-plan-models.js";
 
 export interface ProviderModelCapabilities {
   readonly provider: string;
@@ -109,6 +115,27 @@ function isVisionishOllamaModel(model: string): boolean {
   return /(?:llava|bakllava|vision|(?:^|[-_.:])vl(?:$|[-_.:])|qwen(?:2\.?5)?-vl|minicpm-v|moondream|llama3(?:\.2)?-vision|gemma3)/i.test(
     model,
   );
+}
+
+/**
+ * Per-model flags read from the registered catalog row, which is the
+ * provider's published live row once discovery has read it (Venice, Ollama
+ * Cloud, OpenRouter) and the bundled snapshot row otherwise.
+ */
+function catalogRow(provider: string, model: string) {
+  return resolveRegisteredModelCatalogEntry({ provider, model });
+}
+
+function catalogThinks(provider: string): (model: string) => boolean {
+  return (model) => catalogRow(provider, model)?.supportsThinking === true;
+}
+
+function catalogSeesImages(provider: string): (model: string) => boolean {
+  return (model) => catalogRow(provider, model)?.inputModalities.includes("image") === true;
+}
+
+function catalogTakesEffort(provider: string): (model: string) => boolean {
+  return (model) => (catalogRow(provider, model)?.supportedReasoningLevels.length ?? 0) > 0;
 }
 
 function resolveCapabilityFlag(value: CapabilityFlagValue, model: string): boolean {
@@ -244,8 +271,24 @@ function isDeepSeekThinkingModel(model: string): boolean {
   );
 }
 
-function isGeminiThinkingModel(model: string): boolean {
+/**
+ * The Gemini models whose stored thinking a model switch may carry over. Only
+ * 2.5 has been verified; the newer models validate thought signatures, so
+ * they stay out until a replay of foreign thinking is proven to be accepted.
+ */
+function geminiAcceptsThinkingHistory(model: string): boolean {
   return matchesModelFamily(model, /(?:^|[/:])gemini-2\.5(?:$|[-_.:])/);
+}
+
+function isGeminiThinkingModel(model: string): boolean {
+  // Gemini 2.5 and every newer chat model thinks (the model pages on
+  // ai.google.dev list Thinking as supported from 2.5 on), as do hosted
+  // Gemma 4 and newer, Robotics-ER 2 and the -latest aliases, which point at current
+  // models.
+  return matchesModelFamily(
+    model,
+    /(?:^|[/:])(?:gemini-(?:2\.5|[3-9]\d*(?:\.\d+)?|[1-9]\d+(?:\.\d+)?)|gemma-(?:[4-9]|[1-9]\d)|gemini-robotics-er-2|gemini-(?:pro|flash|flash-lite)-latest)(?:$|[-_.:])/,
+  );
 }
 
 
@@ -278,17 +321,6 @@ function isZaiGlm53VisionModel(model: string): boolean {
   return matchesModelFamily(model, /(?:^|[/:])glm-5\.3-flashx?$/);
 }
 
-function isKimiGlobalChatModel(model: string): boolean {
-  return matchesModelFamily(
-    model,
-    /(?:^|[/:])kimi-(?:k3|k2\.7-code(?:-highspeed)?|k2\.6)$/,
-  );
-}
-
-function isKimiK3Model(model: string): boolean {
-  return matchesModelFamily(model, /(?:^|[/:])kimi-k3$/);
-}
-
 function isQwen38ThinkingModel(model: string): boolean {
   return matchesModelFamily(
     model,
@@ -297,28 +329,28 @@ function isQwen38ThinkingModel(model: string): boolean {
 }
 
 function isQwenThinkingHistoryModel(model: string): boolean {
-  return matchesModelFamily(
+  return isQwen4MaxModel(model) || matchesModelFamily(
     model,
     /(?:^|[/:])qwen3\.(?:8-(?:max|flash)|7-(?:max|plus|flash)|6-(?:max-preview|plus|flash))(?:$|[-_.:])/,
   );
 }
 
 function isQwenTokenPlanThinkingHistoryModel(model: string): boolean {
-  return matchesModelFamily(
+  return isQwen4MaxModel(model) || isQwen4MaxPreviewModel(model) || matchesModelFamily(
     model,
     /(?:^|[/:])qwen3\.(?:8-(?:max|flash)|7-(?:max|plus)|6-flash)(?:$|[-_.:])/,
   );
 }
 
 function isQwenVisionModel(model: string): boolean {
-  return matchesModelFamily(
+  return isQwen4MaxModel(model) || matchesModelFamily(
     model,
     /(?:^|[/:])qwen3\.(?:8-(?:max|flash)|7-(?:plus|flash)|6-(?:plus|flash))(?:$|[-_.:])/,
   );
 }
 
 function isQwenTokenPlanVisionModel(model: string): boolean {
-  return matchesModelFamily(
+  return isQwen4MaxModel(model) || isQwen4MaxPreviewModel(model) || matchesModelFamily(
     model,
     /(?:^|[/:])qwen3\.(?:8-(?:max|flash)|7-plus|6-flash)(?:$|[-_.:])/,
   );
@@ -390,7 +422,8 @@ const PROVIDER_CAPABILITIES: Readonly<Record<string, ProviderCapabilityDefinitio
     acceptsImageHistory: isVisionishOllamaModel,
     acceptsAudioHistory: false,
     acceptsThinkingHistory: false,
-    acceptsReasoningEffort: false,
+    // gpt-oss takes Ollama's `think` level (registry/ollama-gpt-oss.ts).
+    acceptsReasoningEffort: isOllamaGptOssModel,
   },
   openai: {
     supportsToolUse: true,
@@ -413,8 +446,10 @@ const PROVIDER_CAPABILITIES: Readonly<Record<string, ProviderCapabilityDefinitio
     acceptsReasoningEffort: isOpenAiReasoningFamilyModel,
   },
   openrouter: {
-    // Routed upstreams vary by model/provider and the runtime does not have a
-    // catalog handshake here, so model-switch checks must fail closed.
+    // Image input and effort come from the model's catalog row (hints); a
+    // model no row knows keeps these fail-closed defaults for switch checks.
+    // Thinking follows the row: OpenRouter lists `reasoning` for models that
+    // think, and the chat wire drops another model's reasoning on replay.
     supportsToolUse: true,
     supportsPromptCaching: false,
     supportsContextEdits: false,
@@ -424,11 +459,29 @@ const PROVIDER_CAPABILITIES: Readonly<Record<string, ProviderCapabilityDefinitio
     supportsStructuredOutput: false,
     supportsStructuredOutputWithTools: false,
     supportsProviderNativeWebSearch: false,
-    supportsExtendedThinking: false,
+    supportsExtendedThinking: catalogThinks("openrouter"),
     acceptsImageHistory: false,
     acceptsAudioHistory: false,
-    acceptsThinkingHistory: false,
+    acceptsThinkingHistory: catalogThinks("openrouter"),
     acceptsReasoningEffort: false,
+  },
+  venice: {
+    // Venice publishes each model's capabilities with its live list; the
+    // bundled snapshot answers only until that list has been read.
+    supportsToolUse: true,
+    supportsPromptCaching: false,
+    supportsContextEdits: false,
+    supportsImageInput: catalogSeesImages("venice"),
+    supportsAudioInput: false,
+    supportsAudioOutput: false,
+    supportsStructuredOutput: model => catalogRow("venice", model)?.supportsStructuredOutput === true,
+    supportsStructuredOutputWithTools: false,
+    supportsProviderNativeWebSearch: false,
+    supportsExtendedThinking: catalogThinks("venice"),
+    acceptsImageHistory: catalogSeesImages("venice"),
+    acceptsAudioHistory: false,
+    acceptsThinkingHistory: catalogThinks("venice"),
+    acceptsReasoningEffort: catalogTakesEffort("venice"),
   },
   groq: {
     supportsToolUse: true,
@@ -470,13 +523,25 @@ const PROVIDER_CAPABILITIES: Readonly<Record<string, ProviderCapabilityDefinitio
     acceptsImageHistory: isRegisteredMetaChatModel,
     acceptsReasoningEffort: isRegisteredMetaChatModel,
   },
+  abliteration: {
+    // abliteration.ai lists each model's modalities and features with its
+    // live list; the bundled rows answer until that list has been read. Only
+    // abliterated-model takes images.
+    ...HOSTED_CHAT_COMPATIBLE_CAPABILITIES,
+    supportsImageInput: catalogSeesImages("abliteration"),
+    acceptsImageHistory: catalogSeesImages("abliteration"),
+    supportsExtendedThinking: catalogThinks("abliteration"),
+    acceptsThinkingHistory: catalogThinks("abliteration"),
+    acceptsReasoningEffort: catalogTakesEffort("abliteration"),
+  },
   "ollama-cloud": {
     ...HOSTED_CHAT_COMPATIBLE_CAPABILITIES,
-    supportsImageInput: model => ollamaCloudModel(model)?.vision === true,
-    acceptsImageHistory: model => ollamaCloudModel(model)?.vision === true,
-    supportsExtendedThinking: model => ollamaCloudModel(model)?.thinking === true,
-    acceptsThinkingHistory: model => ollamaCloudModel(model)?.thinking === true,
-    acceptsReasoningEffort: model => (ollamaCloudModel(model)?.efforts.length ?? 0) > 0,
+    supportsToolUse: model => catalogRow("ollama-cloud", model)?.supportsToolUse !== false,
+    supportsImageInput: catalogSeesImages("ollama-cloud"),
+    acceptsImageHistory: catalogSeesImages("ollama-cloud"),
+    supportsExtendedThinking: catalogThinks("ollama-cloud"),
+    acceptsThinkingHistory: catalogThinks("ollama-cloud"),
+    acceptsReasoningEffort: catalogTakesEffort("ollama-cloud"),
   },
   cerebras: {
     ...HOSTED_CHAT_COMPATIBLE_CAPABILITIES,
@@ -504,10 +569,11 @@ const PROVIDER_CAPABILITIES: Readonly<Record<string, ProviderCapabilityDefinitio
   },
   kimi: {
     ...HOSTED_CHAT_COMPATIBLE_CAPABILITIES,
-    supportsImageInput: isKimiGlobalChatModel,
-    supportsExtendedThinking: isKimiGlobalChatModel,
-    acceptsImageHistory: isKimiGlobalChatModel,
-    acceptsThinkingHistory: isKimiGlobalChatModel,
+    supportsPromptCaching: isKimiChatModel,
+    supportsImageInput: isKimiChatModel,
+    supportsExtendedThinking: isKimiChatModel,
+    acceptsImageHistory: isKimiChatModel,
+    acceptsThinkingHistory: isKimiChatModel,
     acceptsReasoningEffort: isKimiK3Model,
   },
   qwen: {
@@ -516,7 +582,7 @@ const PROVIDER_CAPABILITIES: Readonly<Record<string, ProviderCapabilityDefinitio
     supportsExtendedThinking: isQwenThinkingHistoryModel,
     acceptsImageHistory: isQwenVisionModel,
     acceptsThinkingHistory: isQwenThinkingHistoryModel,
-    acceptsReasoningEffort: isQwen38ThinkingModel,
+    acceptsReasoningEffort: model => isQwen4MaxModel(model) || isQwen38ThinkingModel(model),
   },
   "qwen-token-plan": {
     ...HOSTED_CHAT_COMPATIBLE_CAPABILITIES,
@@ -524,7 +590,7 @@ const PROVIDER_CAPABILITIES: Readonly<Record<string, ProviderCapabilityDefinitio
     supportsExtendedThinking: isQwenTokenPlanThinkingHistoryModel,
     acceptsImageHistory: isQwenTokenPlanVisionModel,
     acceptsThinkingHistory: isQwenTokenPlanThinkingHistoryModel,
-    acceptsReasoningEffort: isQwen38ThinkingModel,
+    acceptsReasoningEffort: model => isQwen4MaxModel(model) || isQwen4MaxPreviewModel(model) || isQwen38ThinkingModel(model),
   },
   gemini: {
     supportsToolUse: true,
@@ -542,7 +608,7 @@ const PROVIDER_CAPABILITIES: Readonly<Record<string, ProviderCapabilityDefinitio
     // payloads, but this runtime slice does not yet replay stored `audio_url`
     // history into that wire format.
     acceptsAudioHistory: false,
-    acceptsThinkingHistory: isGeminiThinkingModel,
+    acceptsThinkingHistory: geminiAcceptsThinkingHistory,
     acceptsReasoningEffort: false,
   },
   mistral: HOSTED_CHAT_COMPATIBLE_CAPABILITIES,

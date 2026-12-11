@@ -34,6 +34,8 @@ import {
   type SessionConfiguration,
   type SessionForTurn,
 } from "./turn-context.js";
+import { runtimeSandboxForExec } from "../../src/tools/system/exec-command.js";
+import { attachToolRuntimeContext } from "../../src/tools/runtimes/context.js";
 import type { LLMProvider } from "../llm/types.js";
 import { defaultConfig, type AgenCConfig } from "../../src/config/schema.js";
 import { resolveProfile } from "../../src/config/profiles.js";
@@ -159,7 +161,7 @@ describe("reasoning summary default provenance", () => {
       model: "gpt-6-luna", messages, tools: [], options, reasoningReplayProvider: "openai",
     });
     expect(wire.reasoning).toEqual({
-      effort: "max", ...(summary === "none" ? {} : { summary: "auto" }),
+      effort: "max", ...(summary === "auto" ? { summary: "auto" } : {}),
     });
   });
 });
@@ -879,13 +881,64 @@ describe("configured response detail reaches provider requests", () => {
     }
   });
 
-  test("OpenAI non-native and subscription routes use the fallback exactly once", async () => {
-    for (const route of [{ model: "gpt-4o" }, { model: "gpt-5", chatgptBackend: true }]) {
+  test("OpenAI non-native routes use the fallback exactly once and subscription routes go native", async () => {
+    for (const route of [{ model: "gpt-4o" }, { model: "unlisted-openai-model", chatgptBackend: true }]) {
       const result = await requestFor({ provider: "openai", configured: "low", ...route });
       expect(result.prompt.text).not.toContain("# Response Detail");
       expect(result.wire).not.toHaveProperty("text.verbosity");
       expect(JSON.stringify(result.wire).match(/# Response Detail/gu)).toHaveLength(1);
       expect(JSON.stringify(result.wire)).toContain("Concise: keep every user-facing message short.");
     }
+    // A subscription model with native verbosity gets the field, not the text.
+    const subscription = await requestFor({ provider: "openai", configured: "low", model: "gpt-5", chatgptBackend: true });
+    expect(subscription.wire).toHaveProperty("text.verbosity", "low");
+    expect(JSON.stringify(subscription.wire)).not.toContain("# Response Detail");
   });
+});
+
+
+test("projects the local binding authority onto the real turn consumed by command tools", () => {
+  const config = { ...mkConfig(), agencLinuxSandboxExe: "/bin/true" };
+  for (const allowLocalBinding of [undefined, false, true]) {
+    const sessionConfiguration = sessionConfigurationFromAgenCConfig({
+      config: { ...defaultConfig(), sandbox: { network: { allowLocalBinding } } },
+      workspaceRoot: "/tmp", model: "test-model",
+    });
+    const turn = buildTurnContext({
+      conversationId: "local-binding-config", subId: "local-binding-turn", config,
+      modelInfo: mkModelInfo(), provider: mkProvider(), sessionConfiguration,
+    });
+    expect(turn.sandboxAllowLocalBinding).toBe(allowLocalBinding === true ? true : undefined);
+    expect(turn.config).not.toHaveProperty("sandboxAllowLocalBinding");
+    const args = {};
+    attachToolRuntimeContext(args, {
+      callId: "local-binding-config", toolName: "exec_command",
+      sandboxMode: "workspace_write", requestedSandboxMode: "workspace_write", approvalPolicy: "on_request",
+      invocation: { turn, session: { services: { runtimeOptions: { sessionTempRoot: "/tmp" } } } },
+    } as never);
+    expect(runtimeSandboxForExec(args, "/tmp")?.network?.allowLocalBinding).toBe(allowLocalBinding === true ? true : undefined);
+  }
+});
+
+test("projects persistent sandbox opt-out onto the real turn consumed by command tools", () => {
+  const config = { ...mkConfig(), agencLinuxSandboxExe: "/bin/true" };
+  for (const persistentSession of [undefined, false, true]) {
+    const sessionConfiguration = sessionConfigurationFromAgenCConfig({
+      config: { ...defaultConfig(), sandbox: { persistent_session: persistentSession } },
+      workspaceRoot: "/tmp", model: "test-model",
+    });
+    const turn = buildTurnContext({
+      conversationId: "persistent-config", subId: "persistent-turn", config,
+      modelInfo: mkModelInfo(), provider: mkProvider(), sessionConfiguration,
+    });
+    expect(turn.sandboxPersistentSession).toBe(persistentSession === false ? false : undefined);
+    expect(turn.config).not.toHaveProperty("sandboxPersistentSession");
+    const args = {};
+    attachToolRuntimeContext(args, {
+      callId: "persistent-config", toolName: "exec_command",
+      sandboxMode: "workspace_write", requestedSandboxMode: "workspace_write", approvalPolicy: "on_request",
+      invocation: { turn, session: { services: { runtimeOptions: { sessionTempRoot: "/tmp" } } } },
+    } as never);
+    expect(runtimeSandboxForExec(args, "/tmp")?.persistentSession).toBe(persistentSession === false ? false : undefined);
+  }
 });

@@ -207,10 +207,10 @@ describe('v2 primitives', () => {
     expect(() => kittyLogoPlaceholderRows(0, 10)).toThrow(RangeError)
   })
 
-  it.each([23, 24])('chooses the correct logo size at terminal height %i', async rows => {
+  it.each([19, 20])('chooses the correct logo size at terminal height %i', async rows => {
     const output = await renderToString(<WelcomeColdPanel />, { columns: 120, rows })
-    const expected = rows < 24 ? AGENC_LOGO_MARK_COMPACT_LINES : AGENC_LOGO_MARK_LINES
-    const other = rows < 24 ? AGENC_LOGO_MARK_LINES : AGENC_LOGO_MARK_COMPACT_LINES
+    const expected = rows < 20 ? AGENC_LOGO_MARK_COMPACT_LINES : AGENC_LOGO_MARK_LINES
+    const other = rows < 20 ? AGENC_LOGO_MARK_LINES : AGENC_LOGO_MARK_COMPACT_LINES
     expect(output).toContain(expected[0])
     expect(output).not.toContain(other[0])
   })
@@ -242,8 +242,8 @@ describe('v2 primitives', () => {
   it('drops whole hint segments on a narrow pane instead of cutting mid-word', async () => {
     const output = await renderToString(<WelcomeColdPanel />, { columns: 44, rows: 24 })
 
-    expect(output).toContain(AGENC_LOGO_MARK_COMPACT_LINES[0])
-    expect(output).not.toContain(AGENC_LOGO_MARK_LINES[0])
+    expect(output).toContain(AGENC_LOGO_MARK_LINES[0])
+    expect(output).not.toContain(AGENC_LOGO_MARK_COMPACT_LINES[0])
     // The first segment always survives…
     expect(output).toContain('/ commands')
     // …and narrower panes lose trailing segments whole, with no mid-word
@@ -252,17 +252,17 @@ describe('v2 primitives', () => {
     expect(output).not.toContain('…')
   })
 
-  it('centers the compact mark above the name and the keys at 80 columns', async () => {
+  it('centers the full mark above the name and the keys at 80 columns', async () => {
     const output = await renderToString(<WelcomeColdPanel />, { columns: 80, rows: 30 })
     const lines = output.split(/\r?\n/u)
     const brandRowIndex = lines.findIndex(line =>
-      line.includes(AGENC_LOGO_MARK_COMPACT_LINES[0]),
+      line.includes(AGENC_LOGO_MARK_LINES[0]),
     )
     const nameRowIndex = lines.findIndex(line => line.includes('agenc'))
     const keysRowIndex = lines.findIndex(line => line.includes('/ commands'))
 
     expect(brandRowIndex).toBeGreaterThanOrEqual(0)
-    expect(lines[brandRowIndex]!.indexOf(AGENC_LOGO_MARK_COMPACT_LINES[0])).toBeGreaterThan(20)
+    expect(lines[brandRowIndex]!.indexOf(AGENC_LOGO_MARK_LINES[0])).toBeGreaterThan(20)
     expect(nameRowIndex).toBeGreaterThan(brandRowIndex)
     expect(keysRowIndex).toBeGreaterThan(nameRowIndex)
   })
@@ -315,9 +315,43 @@ describe('v2 primitives', () => {
 
     expect(output).toContain('item-18')
     expect(output).toContain('▌')
-    expect(output).toContain('scroll 16-22/30')
+    // 12 rows: 7 for the popup chrome and column headers, 5 for the list.
+    expect(output).toContain('scroll 17-21/30')
     expect(output).not.toContain('item-00')
     expect(output).not.toContain('item-29')
+  })
+
+  it('keeps the column headers and every windowed row on screen while a long list scrolls', async () => {
+    const rows = Array.from({ length: 30 }, (_, index) => ({
+      status: 'available',
+      name: `item-${String(index).padStart(2, '0')}`,
+    }))
+
+    const output = await renderToString(
+      <MenuModal
+        title="models"
+        count={`${rows.length}`}
+        columns={[12, 12]}
+        headers={['status', 'name']}
+        items={rows}
+        activeIndex={18}
+        footer={[{ keyName: 'enter', label: 'use' }]}
+        renderRow={row => [
+          <Text key="status">{row.status}</Text>,
+          <Text key="name">{row.name}</Text>,
+        ]}
+      />,
+      { columns: 100, rows: 20 },
+    )
+
+    expect(output).toMatch(/status\s+name/)
+    expect(output).toContain('scroll 13-25/30')
+    for (let index = 12; index <= 24; index += 1) {
+      expect(output).toContain(`item-${String(index).padStart(2, '0')}`)
+    }
+    expect(output).not.toContain('item-11')
+    expect(output).not.toContain('item-25')
+    expect(output.trimEnd().split('\n')).toHaveLength(20)
   })
 })
 
@@ -396,6 +430,41 @@ describe('Tool call header arg spacing', () => {
 })
 
 describe('Msg role glyph', () => {
+
+  it('shows a sent prompt with no ❯, its text in the input column', async () => {
+    const output = await renderToString(
+      <Msg role="user">
+        <Text>hi there</Text>
+      </Msg>,
+      { columns: 100, rows: 12 },
+    )
+
+    // Owner request (2026-11-14): a sent message reads like the input box it
+    // came from, without the caret. The empty two-cell glyph slot keeps the
+    // text in the input's column.
+    expect(output).not.toContain('❯')
+    expect(output).toContain('  hi there')
+  })
+
+  it('keeps the ❯ on a labeled user item and on a queued preview', async () => {
+    const labeled = await renderToString(
+      <Msg role="user" label="command">
+        <Text>/review</Text>
+      </Msg>,
+      { columns: 100, rows: 12 },
+    )
+    expect(labeled).toContain('❯ command')
+
+    const queued = await renderToString(
+      <QueuedMessageProvider isFirst>
+        <Msg role="user">
+          <Text>pending body</Text>
+        </Msg>
+      </QueuedMessageProvider>,
+      { columns: 100, rows: 12 },
+    )
+    expect(queued).toContain('❯')
+  })
 
   it('marks an agenc reply with a single ● glyph and hides its label', async () => {
     const output = await renderToString(

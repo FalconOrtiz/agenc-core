@@ -1,3 +1,4 @@
+import { toolStage } from "../tools/stage-timing.js";
 import { oneShotFastModeActive } from "../one-shot-fast-mode.js";
 import { SessionWriteBehindQueue, withSessionWriteBehind } from "./write-behind.js";
 /**
@@ -38,6 +39,7 @@ import { randomUUID } from "node:crypto";
 import { isHiddenGoalContinuation } from "./hidden-goal-history.js";
 import { MAX_RECOVERY_CANONICAL_LINE_BYTES } from "../state/recovery-contract.js";
 import { isKnownEmptyProviderReasoning } from "../llm/types.js";
+import { restoreOmittedBinaryCarriers } from "../llm/content-conversion.js";
 import { persistDisplayAttachments } from "./display-artifact-store.js";
 import { boundDisplayCompletionEvent } from "./display-completion.js";
 import { createLazySavedPluginSecretRedactor } from '../plugins/secret-redaction.js';
@@ -99,7 +101,6 @@ import {
   type CompactionHistoryMarkerV1,
 } from "./compaction-history-marker.js";
 import {
-  MANAGED_OPENROUTER_DEFAULT_MAX_OUTPUT_TOKENS,
   type ProviderEnvironment,
 } from "../llm/provider-options.js";
 import {
@@ -112,7 +113,6 @@ import {
   droppedReasoningEffortNotice,
   reasoningEffortForModel,
 } from "./reasoning-effort-for-model.js";
-import type { AuthBackend, AuthSubscriptionTier } from "../auth/backend.js";
 import type { BudgetTracker } from "../conversation/token-budget.js";
 import { shutdownEffectSettlementSupervisor } from "../budget/effect-settlement-supervisor.js";
 import type { SessionSubmitOptions } from "./autonomous-mode.js";
@@ -124,6 +124,7 @@ import type { UserPromptSubmitHook } from "../hooks/user-prompt-submit.js";
 import type { ToolRegistry } from "./_deps/tool-registry.js";
 import type { PermissionModeRegistry } from "../permissions/permission-mode.js";
 import { getAttachmentTrackingState } from "./attachment-state.js";
+import { capturePromptCacheState, coreCatalogSwitchItem } from "./prompt-cache-state.js";
 import type { QuerySource } from "./_deps/query-source.js";
 import {
   freshDenialTracking,
@@ -191,6 +192,7 @@ import {
   buildPerTurnConfig,
   buildTurnContext,
   newDefaultTurnWithSubId as buildDefaultTurnWithSubId,
+  newSkillInvocationTurnWithSubId as buildSkillInvocationTurnWithSubId,
   newTurnWithSubId as buildTurnWithSubId,
   type Config,
   AuthManager,
@@ -202,6 +204,7 @@ import {
   SessionConfiguration,
   SkillLoadOutcome,
   type Personality,
+  type SkillInvocationTurnOverrides,
   type TurnContext,
 } from "./turn-context.js";
 import type { ExternalInstructionApprovalStore } from "../prompts/secure-instruction-file.js";
@@ -212,7 +215,6 @@ import { runWithCanonicalSettingsAuthority } from "../utils/settings/canonicalAu
 import type { UnifiedExecProcessManagerLike, UnifiedExecOwnerBinding, UnifiedExecOwnerLifetime } from "../unified-exec/types.js";
 import type { CodeModeService } from "../tools/code-mode/types.js";
 import type { ToolLatencyStore } from "../tools/tool-latency-store.js";
-import type { PolicyLimitsService } from "../services/policyLimits/index.js";
 import type { ExecutionAdmissionClient } from "../budget/admission-client.js";
 import type { AgentStatus as RuntimeAgentStatus } from "../agents/status.js";
 import type {
@@ -232,6 +234,8 @@ import type {
 import type { LifecycleHookRegistry } from "../llm/hooks/registry.js";
 import type { HookResultMessage } from "../types/message.js";
 import type {
+  ElicitationClosedEvent,
+  ElicitationOccurrence,
   McpElicitationRequestEvent,
   McpElicitationRequest,
   McpElicitationResponse,
@@ -1022,6 +1026,31 @@ function waitForAbortSignal(signals: readonly (AbortSignal | undefined)[]): {
   return { aborted: false, promise, cleanup };
 }
 
+/**
+ * Waits for a client's answer or the abort waiter, and says whether the abort
+ * came first. The value cannot tell: an answer can be null, and a resolver
+ * told about the abort (`onAbort`) settles because of it.
+ */
+async function answerOrWithdrawal<T>(
+  answer: Promise<T>,
+  abort: Promise<null>,
+  onAbort?: () => void,
+): Promise<{ readonly withdrawn: boolean; readonly value: T | null }> {
+  let first: "answer" | "abort" | undefined;
+  const value = await Promise.race([
+    answer.then((answered) => {
+      first ??= "answer";
+      return answered;
+    }),
+    abort.then(() => {
+      first ??= "abort";
+      onAbort?.();
+      return null;
+    }),
+  ]);
+  return { withdrawn: first === "abort", value };
+}
+
 function mcpElicitationPendingKey(
   serverName: string,
   requestId: McpRequestId,
@@ -1047,8 +1076,11 @@ export interface RolloutRecorder {
 
 /** Runtime provider/model catalog. */
 export interface ModelsManager {
+  getProviderDefaultModel?(provider: string): Promise<string | undefined>;
   getModelInfo(modelSlug: string, config?: unknown): Promise<ModelInfo>;
   getModelInfoForProvider?(provider: string, model: string): Promise<ModelInfo>;
+  /** Completed metadata only; must not initiate or await discovery. */
+  tryGetModelInfoForProvider?(provider: string, model: string): ModelInfo | undefined;
   tryListModels(): ReadonlyArray<ModelInfo> | undefined;
   listModels(
     strategy?: "online_if_uncached",
@@ -1381,8 +1413,6 @@ export interface SessionServices {
   readonly showRawAgentReasoning: boolean;
   readonly execPolicy: ExecPolicyManager;
   readonly authManager: AuthManager;
-  readonly authBackend?: AuthBackend;
-  readonly authSubscriptionTier?: AuthSubscriptionTier;
   readonly modelsManager: ModelsManager;
   readonly toolApprovals: ApprovalStore;
   readonly guardianRejections: Map<string, unknown>;
@@ -1447,8 +1477,21 @@ export interface SessionServices {
    * support live switching bind the preparation resolver at environment ingress.
    */
   readonly providerService?: SessionProviderService;
-  /** Immutable provider-only environment captured for this session. */
+  /**
+   * Immutable provider-only environment captured when this session was
+   * created. It seeds the session's own provider service, whose live
+   * environment (with any key added since) is what model calls and tools
+   * read. Every session a tool can run under sets it when it is created; a
+   * sub-agent gets its own copy of its parent's current one.
+   */
   readonly providerEnvironment?: ProviderEnvironment;
+  /**
+   * Where this session's stored sign-ins live (for example an xAI sign-in
+   * for XSearch or xAI media from a non-Grok session). Set with
+   * `providerEnvironment` when the session is created and handed to its own
+   * provider service; a sub-agent gets its parent's.
+   */
+  readonly credentialHome?: import("../config/home.js").HomeContext;
   /** Read-only projection of `providerService.current().instance`. */
   readonly provider: LLMProvider;
   readonly registry: ToolRegistry;
@@ -1508,7 +1551,6 @@ export interface SessionServices {
   /** External hook effects fail closed unless this session-owned authority permits them. */
   readonly hookExecutionAuthority?: HookExecutionAuthority;
   readonly hooksRuntime?: ConfiguredHooksRuntime;
-  readonly policyLimits?: PolicyLimitsService;
   /**
    * Adaptive per-tool drain-timeout latency store (Goal #4a). In-memory,
    * session-scoped. Optional so minimal/test SessionServices literals need not
@@ -1587,21 +1629,6 @@ function providerSwitchFailureReason(error: unknown, fallback: string): string {
   return error instanceof Error && error.message.length > 0
     ? error.message
     : fallback;
-}
-
-function capManagedOpenRouterModelInfo(modelInfo: ModelInfo): ModelInfo {
-  return {
-    ...modelInfo,
-    maxOutputTokens: MANAGED_OPENROUTER_DEFAULT_MAX_OUTPUT_TOKENS,
-    maxOutputTokensUpperLimit:
-      modelInfo.maxOutputTokensUpperLimit !== undefined
-        ? Math.min(
-            modelInfo.maxOutputTokensUpperLimit,
-            MANAGED_OPENROUTER_DEFAULT_MAX_OUTPUT_TOKENS,
-          )
-        : MANAGED_OPENROUTER_DEFAULT_MAX_OUTPUT_TOKENS,
-    maxOutputTokensCappedDefault: true,
-  };
 }
 
 export const DEFAULT_LEGACY_EVENT_QUEUE_DEPTH = 1024;
@@ -1693,10 +1720,18 @@ export interface SessionRewindConversationToMessageParams {
 
 export interface SessionFileRewindParams {
   readonly messageOrdinal: number;
+  readonly userMessageId?: string;
 }
 
 export type SessionFileRewindErrorCode =
-  "ACTIVE_TURN" | "MESSAGE_NOT_FOUND" | "NO_FILE_HISTORY";
+  | "ACTIVE_TURN"
+  | "MESSAGE_NOT_FOUND"
+  | "NO_FILE_HISTORY"
+  /**
+   * The rewind ran and could not put every file back. It restored what it
+   * could and removed nothing; the message names the files.
+   */
+  | "RESTORE_INCOMPLETE";
 
 export type SessionPreviewFileRewindResult =
   | {
@@ -1704,6 +1739,7 @@ export type SessionPreviewFileRewindResult =
       readonly sessionId: string;
       /** True when restoring files for this message would change disk state. */
       readonly canRestoreFiles: boolean;
+      readonly checkpointAvailable?: boolean;
       readonly filesChanged: readonly string[];
       readonly insertions: number;
       readonly deletions: number;
@@ -1981,6 +2017,7 @@ export function normalizeHistoryMessages(
       toolCalls?: unknown;
       toolCallId?: unknown;
       toolName?: unknown;
+      providerContextHistory?: LLMMessage["providerContextHistory"];
       providerReasoningContent?: unknown;
       providerReasoningProvenance?: {
         provider?: unknown;
@@ -2041,6 +2078,7 @@ export function normalizeHistoryMessages(
         ? { toolName: candidate.toolName }
         : {}),
       ...providerReasoning,
+      ...(candidate.providerContextHistory !== undefined ? { providerContextHistory: structuredClone(candidate.providerContextHistory) } : {}),
       // Preserve response-item identity, the file-history join key, and
       // durable integrity metadata across turn-start and checkpoint copies.
       // The invocation merge boundary is derived from authenticated channel
@@ -2218,6 +2256,7 @@ function toCompactRuntimeMessages(
         : {}),
       ...(message.toolName !== undefined ? { toolName: message.toolName } : {}),
       ...(message.phase !== undefined ? { phase: message.phase } : {}),
+      ...(message.providerContextHistory !== undefined ? { providerContextHistory: structuredClone(message.providerContextHistory) } : {}),
       ...(message.providerReasoningContent !== undefined
         ? { providerReasoningContent: message.providerReasoningContent }
         : {}),
@@ -2794,6 +2833,9 @@ export class Session {
           ? { initialModel: initialSelection.collaborationMode.model }
           : {}),
         environment: opts.services.providerEnvironment ?? {},
+        ...(opts.services.credentialHome !== undefined
+          ? { credentialHome: opts.services.credentialHome }
+          : {}),
       });
     const services = {
       ...opts.services,
@@ -2882,6 +2924,10 @@ export class Session {
         model: liveBinding.model,
       },
       { model_provider: pending.provider, model: pending.model },
+      this.services.providerEnvironment,
+      // Interactive ingress already admits names before staging. Profiles,
+      // recovery and restored settings may carry uncatalogued saved routes.
+      { validateCatalog: false },
     );
     const admittedPending: PendingProviderSwitch = Object.freeze({
       ...pending,
@@ -2902,9 +2948,7 @@ export class Session {
       ),
       provider.binding,
     );
-    const modelInfo = provider.managedDefaultOutputCap
-      ? capManagedOpenRouterModelInfo(rawModelInfo)
-      : rawModelInfo;
+    const modelInfo = rawModelInfo;
     const permissionContext = this.permissionModeRegistry.current();
     const promptContext = buildTurnContext({
       conversationId: this.conversationId,
@@ -3156,6 +3200,7 @@ export class Session {
 
   newDefaultTurnWithSubId(subId: string): TurnContext {
     this.assertProviderSwitchTransactionHealthy();
+    this.adoptCompletedModelMetadata();
     return buildDefaultTurnWithSubId(this, subId);
   }
 
@@ -3163,12 +3208,82 @@ export class Session {
     return this.newDefaultTurnWithSubId(this.nextInternalSubId());
   }
 
+  /**
+   * The context of a turn the user started by invoking a skill: the default
+   * turn with the skill's admitted model, effort and tool grants. The session
+   * keeps its own settings; the next default turn runs on them.
+   */
+  newSkillInvocationTurn(overrides: SkillInvocationTurnOverrides): TurnContext {
+    return this.newSkillInvocationTurnWithSubId(this.nextInternalSubId(), overrides);
+  }
+
+  /** {@link newSkillInvocationTurn} for a known turn id (a durable resume). */
+  newSkillInvocationTurnWithSubId(
+    subId: string,
+    overrides: SkillInvocationTurnOverrides,
+  ): TurnContext {
+    this.assertProviderSwitchTransactionHealthy();
+    this.adoptCompletedModelMetadata();
+    return buildSkillInvocationTurnWithSubId(this, subId, overrides);
+  }
+
+  /**
+   * Metadata of `model` as the live provider binding would serve it, derived
+   * as a provider switch derives it, without switching anything.
+   */
+  async modelInfoForLiveProvider(model: string): Promise<ModelInfo> {
+    const binding = this.providerService.current();
+    return withoutXaiSignInFastTier(
+      await deriveNextModelInfo(
+        this.services.modelsManager,
+        model,
+        binding.provider,
+      ),
+      binding,
+    );
+  }
+
+  /**
+   * Validate daemon input before its transcript and submission identity are
+   * committed, against the turn it starts: a skill turn's own model and
+   * context window when `skillTurn` is given, the session's otherwise.
+   */
+  async assertUserPromptFits(
+    input: string | readonly LLMContentPart[],
+    skillTurn?: SkillInvocationTurnOverrides,
+  ): Promise<void> {
+    const configStore = this.services.configStore;
+    if (configStore === undefined) throw new Error("Prompt admission requires the session's ConfigStore authority");
+    await runWithCurrentRuntimeSession(this, () => runWithCanonicalSettingsAuthority(configStore, async () => {
+      const { assertUserPromptFits } = await import("./run-turn.js");
+      const ctx = skillTurn === undefined
+        ? this.newDefaultTurn()
+        : this.newSkillInvocationTurn(skillTurn);
+      await assertUserPromptFits(this, ctx, input);
+    }));
+  }
+
   newTurnWithSubId(
     subId: string,
     configOverrides?: Partial<Config>,
   ): TurnContext {
     this.assertProviderSwitchTransactionHealthy();
+    this.adoptCompletedModelMetadata();
     return buildTurnWithSubId(this, subId, configOverrides);
+  }
+
+  private adoptCompletedModelMetadata(): void {
+    const manager = this.services.modelsManager;
+    if (manager?.tryGetModelInfoForProvider === undefined) return;
+    const { provider, model } = this.providerBinding;
+    // DeepSeek can start from the catalog while discovery runs in the
+    // background. Replace the root snapshot only when constructing a turn;
+    // contexts already in use retain their original limits.
+    if (provider !== "deepseek") return;
+    const refreshed = manager.tryGetModelInfoForProvider(provider, model);
+    if (refreshed !== undefined) {
+      (this as { modelInfo: ModelInfo }).modelInfo = refreshed;
+    }
   }
 
   private assertProviderSwitchTransactionHealthy(): void {
@@ -3419,6 +3534,8 @@ export class Session {
           prepared.provider.binding.instance,
         );
         previousClient?.resetResponsesContinuation();
+        // The retired provider keeps no connection open and opens none ahead.
+        if (previousClient !== nextClient) previousClient?.releaseTransports();
         nextClient?.bindConversationId(this.conversationId);
         nextClient?.resetResponsesContinuation();
         this.clearOwnedProviderSwitch(pending);
@@ -3877,6 +3994,24 @@ export class Session {
   isRolloutPersistenceSuspended(): boolean {
     return this.rolloutPersistenceSuspendDepth > 0;
   }
+
+  /**
+   * System-shaped text a child received ahead of its inherited messages (a
+   * session memory child's copy of its parent's base instructions). Every
+   * request frames it as a leading system message of the history would be
+   * (run-turn-sampling-request.ts), but it is not history: it is never written
+   * to the rollout, never offered to a compaction, and it outlasts compactions
+   * and turns.
+   */
+  get inheritedSystemHistory(): readonly string[] {
+    return this.inheritedSystemHistoryParts;
+  }
+
+  setInheritedSystemHistory(parts: readonly string[]): void {
+    this.inheritedSystemHistoryParts = [...parts];
+  }
+
+  private inheritedSystemHistoryParts: readonly string[] = [];
 
   async withRolloutPersistenceSuspended<T>(fn: () => Promise<T>): Promise<T> {
     this.writeBehind.finish();
@@ -4519,21 +4654,72 @@ export class Session {
   private attachedFileHistory: import("./file-history.js").FileHistory | null =
     null;
 
+  /**
+   * The sidecar that drives the attached engine. Null when the session was
+   * given the engine alone, or nothing at all.
+   */
+  private attachedFileHistorySidecar:
+    | import("./file-history.js").FileHistorySidecar
+    | null = null;
+
   attachFileHistory(
     fileHistory: import("./file-history.js").FileHistory,
+    sidecar?: import("./file-history.js").FileHistorySidecar,
   ): void {
     this.attachedFileHistory = fileHistory;
+    this.attachedFileHistorySidecar = sidecar ?? null;
   }
 
   /**
-   * Resolve a message ordinal (over selectable user messages in the
-   * active history — same contract as conversation rewind) to the
-   * `userMessageId` stamped by `runTurn`, which keys the file-history
-   * sidecar's barrier snapshot for that message.
+   * Tool dispatch calls this directly before a tool runs, so that file
+   * history records the "before" state of the files the tool is about to
+   * change ahead of the tool's first write. A returned promise must be
+   * awaited before the tool starts; it never rejects. `undefined` means
+   * there is nothing to wait for, and is also the answer when no file
+   * history is attached.
+   */
+  captureFileStateBeforeToolCall(
+    toolName: string,
+    args: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<void> | undefined {
+    const sidecar = this.attachedFileHistorySidecar;
+    // Undefined, not null, on a session a test built without the constructor.
+    if (sidecar === null || sidecar === undefined) return undefined;
+    return sidecar.captureBeforeToolCall(toolName, args, signal);
+  }
+
+  /**
+   * Resolve a durable prompt ID across automatic compaction, or a legacy
+   * active-history ordinal, to the file-history barrier snapshot. Explicit
+   * transcript resets retire older selections; compaction does not.
    */
   private resolveFileRewindTarget(
     messageOrdinal: number,
+    durableUserMessageId?: string,
   ): { found: false } | { found: true; userMessageId: string | null } {
+    if (durableUserMessageId !== undefined) {
+      // Stable IDs never fall back to ordinals: compaction can reassign those.
+      const current = this.snapshotHistoryMessages().some(message =>
+        isSelectableHistoryUserMessage(message) &&
+        (message.runtimeOnly?.userMessageId ?? message.runtimeOnly?.responseItemId) === durableUserMessageId);
+      if (current) return { found: true, userMessageId: durableUserMessageId };
+      const items = this.rolloutStore?.readAll() ?? [];
+      // Automatic compaction is not a transcript reset. Explicit clear/rewind
+      // boundaries do retire prompts and must not resurrect stale selections.
+      let boundary = -1;
+      for (let index = items.length - 1; index >= 0; index--) {
+        const item = items[index]!;
+        if (item.type === "event_msg" &&
+            (item.payload.msg.type === "history_cleared" || item.payload.msg.type === "transcript_epoch")) {
+          boundary = index;
+          break;
+        }
+      }
+      const exists = items.slice(boundary + 1).some(item => item.type === "event_msg" &&
+        item.payload.msg.type === "user_message" && item.payload.id === durableUserMessageId);
+      return exists ? { found: true, userMessageId: durableUserMessageId } : { found: false };
+    }
     const sourceHistory = this.snapshotHistoryMessages();
     const { activeHistory } = splitActiveHistory(sourceHistory);
     const selectedIndex = activeHistoryIndexForOrdinal(
@@ -4557,7 +4743,7 @@ export class Session {
   async previewFileRewind(
     params: SessionFileRewindParams,
   ): Promise<SessionPreviewFileRewindResult> {
-    const target = this.resolveFileRewindTarget(params.messageOrdinal);
+    const target = this.resolveFileRewindTarget(params.messageOrdinal, params.userMessageId);
     if (!target.found) {
       return {
         ok: false,
@@ -4577,6 +4763,7 @@ export class Session {
         ok: true,
         sessionId: this.conversationId,
         canRestoreFiles: false,
+        checkpointAvailable: false,
         filesChanged: [],
         insertions: 0,
         deletions: 0,
@@ -4586,6 +4773,7 @@ export class Session {
       ok: true,
       sessionId: this.conversationId,
       canRestoreFiles: preview.filesChanged.length > 0,
+      checkpointAvailable: true,
       filesChanged: [...preview.filesChanged],
       insertions: preview.insertions,
       deletions: preview.deletions,
@@ -4624,7 +4812,7 @@ export class Session {
       throw error;
     }
     try {
-      const target = this.resolveFileRewindTarget(params.messageOrdinal);
+      const target = this.resolveFileRewindTarget(params.messageOrdinal, params.userMessageId);
       if (!target.found) {
         return {
           ok: false,
@@ -4647,9 +4835,22 @@ export class Session {
           message: "No file history is available for the selected message.",
         };
       }
-      const restoredFiles = await fileHistory.rewindToMessage(
-        target.userMessageId,
-      );
+      const rewind = await fileHistory.rewindWithReport(target.userMessageId);
+      const restoredFiles = rewind.changed;
+      if (rewind.notRestored.length > 0) {
+        // Not a success: the caller would otherwise take the workspace for
+        // the selected point, and the TUI shows a message only on failure.
+        return {
+          ok: false,
+          sessionId: this.conversationId,
+          code: "RESTORE_INCOMPLETE",
+          message:
+            (restoredFiles.length === 0
+              ? "No file was restored. "
+              : `Restored ${restoredFiles.length} file${restoredFiles.length === 1 ? "" : "s"}. `) +
+            `${fileHistory.describeIncompleteRewind(rewind)} Fix the cause and restore again.`,
+        };
+      }
       return {
         ok: true,
         sessionId: this.conversationId,
@@ -4856,7 +5057,12 @@ export class Session {
           : params.compactionResult.transaction.committed.replacement_history;
       const applyProjection = async (): Promise<void> => {
         await this.state.with((sessionState) => {
-          sessionState.history = projectedItems.map(responseItemToLlmMessage);
+          // The kept tail keeps its screenshots in memory where the durable
+          // replacement could only store an omission note.
+          sessionState.history = restoreOmittedBinaryCarriers(
+            projectedItems.map(responseItemToLlmMessage),
+            sessionState.history,
+          );
         });
       };
       if (params.compactionResult.transaction !== undefined) {
@@ -4935,6 +5141,15 @@ export class Session {
     event: Event,
     appendOpts: AppendOptions = {},
   ): { readonly event: Event; publish(): Event } {
+    // Through the class, not the receiver: prepareEmit may be borrowed by a
+    // facade (`Session.prototype.prepareEmit`) that has no private helpers.
+    return toolStage("persistence", () => Session.prototype.prepareEmitTimed.call(this, event, appendOpts));
+  }
+
+  private prepareEmitTimed(
+    event: Event,
+    appendOpts: AppendOptions,
+  ): { readonly event: Event; publish(): Event } {
     if (this.writeBehind.draining) this.writeBehind.drain();
     if (this.canonicalJournalSealed) {
       throw new Error(
@@ -4999,6 +5214,30 @@ export class Session {
         },
       };
     }
+    if (typeof this.rolloutStore?.appendRollout === "function") {
+      // The core catalog switch gets its own line at the first event after it
+      // happens, so a process that dies in the switching turn keeps it.
+      const switched = coreCatalogSwitchItem(this, this.services?.registry);
+      if (switched !== undefined) this.rolloutStore.appendRollout(switched);
+    }
+    if (typeof this.rolloutStore?.appendRollout === "function" &&
+      ["turn_complete", "turn_failed", "turn_aborted"].includes(event.msg.type)) {
+      // Event-only facades also borrow this method. They can persist terminal
+      // events without owning a live provider or prompt projection state.
+      const cacheProvider = this.services?.providerService?.current().instance;
+      if (cacheProvider) {
+        const cache: RolloutItem = { type: "session_state", payload: {
+          promptCache: capturePromptCacheState(this, cacheProvider, this.services.registry),
+        } };
+        // Cache metadata is optional. Oversized state must not prevent a turn
+        // from completing or make its canonical recovery line unreadable.
+        if (Buffer.byteLength(JSON.stringify(cache), "utf8") < MAX_RECOVERY_CANONICAL_LINE_BYTES - 4096) {
+          this.rolloutStore.appendRollout(cache);
+        } else {
+          this.rolloutStore.appendRollout({ type: "session_state", payload: { promptCache: null } });
+        }
+      }
+    }
     // I-27 + M4: allocate identity/sequence first, but do not let a listener
     // observe a durable transition until its rollout append has fsynced.
     const stamped = this.eventLog.stamp(event);
@@ -5043,6 +5282,10 @@ export class Session {
 
   /** Publish an event already stamped and appended by {@link prepareEmit}. */
   publishPreparedEvent(event: Event): Event {
+    return toolStage("ui_fanout", () => Session.prototype.publishPreparedEventTimed.call(this, event));
+  }
+
+  private publishPreparedEventTimed(event: Event): Event {
     if (this.writeBehind.deferring) {
       const captured = structuredClone(event);
       this.writeBehind.defer("event-publication", () => this.publishPreparedEvent(captured));
@@ -6016,25 +6259,24 @@ export class Session {
         return null;
       }
       const resolverAbort = new AbortController();
-      const abortPromise = abortWaiter.promise.then((result) => {
-        resolverAbort.abort("elicitation_cancelled");
-        return result;
-      });
-      this.emit({
-        id: this.nextInternalSubId(),
-        msg: {
-          type: "request_user_input",
-          payload: event,
-        },
-      });
+      const occurrence = this.publishElicitationRequest(
+        { type: "request_user_input", payload: event },
+        { kind: "request_user_input", requestId, turnId },
+      );
+      let outcome: ElicitationClosedEvent["outcome"] = "withdrawn";
       try {
-        return await Promise.race([
+        const settled = await answerOrWithdrawal(
           directResolver.request(event, resolverAbort.signal),
-          abortPromise,
-        ]);
+          abortWaiter.promise,
+          () => resolverAbort.abort("elicitation_cancelled"),
+        );
+        if (!settled.withdrawn) outcome = "answered";
+        return settled.value;
       } finally {
         resolverAbort.abort("elicitation_settled");
         abortWaiter.cleanup();
+        this.pendingElicitationOccurrences.delete(occurrence.eventId);
+        this.emitElicitationClosed(occurrence, outcome);
       }
     }
     let resolveResponse:
@@ -6044,10 +6286,11 @@ export class Session {
         resolveResponse = resolve;
       },
     );
+    const requestEventId = randomUUID();
+    const respond = (response: unknown): void => resolveResponse?.(response as RequestUserInputResponse | null);
+    this.elicitationResponderIds.set(respond, requestEventId);
     await current.turnState.with((ts) => {
-      ts.pendingUserInput.set(requestId, (response) =>
-        resolveResponse?.(response as RequestUserInputResponse | null),
-      );
+      ts.pendingUserInput.set(requestId, respond);
     });
     const abortWaiter = waitForAbortSignal([
       signal,
@@ -6057,35 +6300,48 @@ export class Session {
     const cleanup = async (): Promise<void> => {
       abortWaiter.cleanup();
       await current.turnState.with((ts) => {
-        ts.pendingUserInput.delete(requestId);
+        if (ts.pendingUserInput.get(requestId) === respond) ts.pendingUserInput.delete(requestId);
       });
     };
     if (abortWaiter.aborted) {
       await cleanup();
       return null;
     }
-    this.emit({
-      id: this.nextInternalSubId(),
-      msg: {
-        type: "request_user_input",
-        payload: event,
-      },
-    });
+    const occurrence = this.publishElicitationRequest(
+      { type: "request_user_input", payload: event },
+      { kind: "request_user_input", requestId, turnId },
+      requestEventId,
+    );
+    let outcome: ElicitationClosedEvent["outcome"] = "withdrawn";
     try {
-      return await Promise.race([responsePromise, abortWaiter.promise]);
+      const settled = await answerOrWithdrawal(
+        responsePromise,
+        abortWaiter.promise,
+      );
+      if (!settled.withdrawn) outcome = "answered";
+      return settled.value;
     } finally {
+      this.pendingElicitationOccurrences.delete(occurrence.eventId);
       await cleanup();
+      this.emitElicitationClosed(occurrence, outcome);
     }
   }
 
   async notifyUserInputResponse(
     requestId: string,
     response: RequestUserInputResponse | null,
+    requestEventId?: string,
   ): Promise<boolean> {
     const resolver = await this.withActiveTurnState((ts) => {
       const pending = ts.pendingUserInput.get(requestId);
+      // Validate under the same lock that consumes the resolver. A snapshot
+      // before delivery cannot prevent replacement while a response waits.
+      if (requestEventId !== undefined &&
+          (pending === undefined || this.elicitationResponderIds.get(pending) !== requestEventId)) return undefined;
       if (pending !== undefined) {
         ts.pendingUserInput.delete(requestId);
+        const occurrenceId = this.elicitationResponderIds.get(pending);
+        if (occurrenceId !== undefined) this.pendingElicitationOccurrences.delete(occurrenceId);
       }
       return pending;
     });
@@ -6124,26 +6380,25 @@ export class Session {
         return null;
       }
       const resolverAbort = new AbortController();
-      const abortPromise = abortWaiter.promise.then((result) => {
-        resolverAbort.abort("elicitation_cancelled");
-        return result;
-      });
-      this.emit({
-        id: this.nextInternalSubId(),
-        msg: {
-          type: "mcp_elicitation_request",
-          payload: event,
-        },
-      });
+      const occurrence = this.publishElicitationRequest(
+        { type: "mcp_elicitation_request", payload: event },
+        { kind: "mcp", requestId, serverName, turnId },
+      );
+      let outcome: ElicitationClosedEvent["outcome"] = "withdrawn";
       try {
-        return await Promise.race([
+        const settled = await answerOrWithdrawal(
           directResolver.request(event, resolverAbort.signal),
-          abortPromise,
-        ]);
+          abortWaiter.promise,
+          () => resolverAbort.abort("elicitation_cancelled"),
+        );
+        if (!settled.withdrawn) outcome = "answered";
+        return settled.value;
       } finally {
         resolverAbort.abort("elicitation_settled");
         abortWaiter.cleanup();
         releasePause();
+        this.pendingElicitationOccurrences.delete(occurrence.eventId);
+        this.emitElicitationClosed(occurrence, outcome);
       }
     }
     let resolveResponse:
@@ -6151,10 +6406,11 @@ export class Session {
     const responsePromise = new Promise<McpElicitationResponse>((resolve) => {
       resolveResponse = resolve;
     });
+    const requestEventId = randomUUID();
+    const respond = (response: unknown): void => resolveResponse?.(response as McpElicitationResponse);
+    this.elicitationResponderIds.set(respond, requestEventId);
     await current.turnState.with((ts) => {
-      ts.pendingElicitations.set(key, (response) =>
-        resolveResponse?.(response as McpElicitationResponse),
-      );
+      ts.pendingElicitations.set(key, respond);
     });
     const releasePause = this.beginOutOfBandElicitationPause();
     const abortWaiter = waitForAbortSignal([
@@ -6166,24 +6422,30 @@ export class Session {
       abortWaiter.cleanup();
       releasePause();
       await current.turnState.with((ts) => {
-        ts.pendingElicitations.delete(key);
+        if (ts.pendingElicitations.get(key) === respond) ts.pendingElicitations.delete(key);
       });
     };
     if (abortWaiter.aborted) {
       await cleanup();
       return null;
     }
-    this.emit({
-      id: this.nextInternalSubId(),
-      msg: {
-        type: "mcp_elicitation_request",
-        payload: event,
-      },
-    });
+    const occurrence = this.publishElicitationRequest(
+      { type: "mcp_elicitation_request", payload: event },
+      { kind: "mcp", requestId, serverName, turnId },
+      requestEventId,
+    );
+    let outcome: ElicitationClosedEvent["outcome"] = "withdrawn";
     try {
-      return await Promise.race([responsePromise, abortWaiter.promise]);
+      const settled = await answerOrWithdrawal(
+        responsePromise,
+        abortWaiter.promise,
+      );
+      if (!settled.withdrawn) outcome = "answered";
+      return settled.value;
     } finally {
+      this.pendingElicitationOccurrences.delete(occurrence.eventId);
       await cleanup();
+      this.emitElicitationClosed(occurrence, outcome);
     }
   }
 
@@ -6191,18 +6453,119 @@ export class Session {
     serverName: string,
     requestId: McpRequestId,
     response: McpElicitationResponse,
+    requestEventId?: string,
   ): Promise<boolean> {
     const key = mcpElicitationPendingKey(serverName, requestId);
     const resolver = await this.withActiveTurnState((ts) => {
       const pending = ts.pendingElicitations.get(key);
+      // Validate under the same lock that consumes the resolver. A snapshot
+      // before delivery cannot prevent replacement while a response waits.
+      if (requestEventId !== undefined &&
+          (pending === undefined || this.elicitationResponderIds.get(pending) !== requestEventId)) return undefined;
       if (pending !== undefined) {
         ts.pendingElicitations.delete(key);
+        const occurrenceId = this.elicitationResponderIds.get(pending);
+        if (occurrenceId !== undefined) this.pendingElicitationOccurrences.delete(occurrenceId);
       }
       return pending;
     });
     if (resolver === undefined) return false;
     resolver(response);
     return true;
+  }
+
+  /**
+   * Requests this session published that still wait for an answer, by
+   * occurrence. `elicitation.pending` reports them, so a client that missed a
+   * close (it was detached, or the daemon restarted) can reconcile.
+   */
+  private readonly elicitationResponderIds = new WeakMap<object, string>();
+  private readonly pendingElicitationOccurrences = new Map<string, ElicitationOccurrence>();
+
+  /**
+   * The requests still pending and the event sequence the set is current at:
+   * a request event at or below `asOfSequence` that is not listed is no
+   * longer pending.
+   */
+  pendingElicitationSnapshot(): {
+    readonly asOfSequence: number;
+    readonly pending: readonly ElicitationOccurrence[];
+  } {
+    return {
+      asOfSequence: this.eventLog.lastSeq,
+      pending: [...this.pendingElicitationOccurrences.values()],
+    };
+  }
+
+  /**
+   * Publishes a request event and records it as pending under its
+   * occurrence: the event's own id, or its envelope id when the journal is
+   * suspended and the event gets no id or sequence.
+   */
+  private publishElicitationRequest(
+    msg: Extract<EventMsg, { type: "request_user_input" | "mcp_elicitation_request" }>,
+    address: Omit<ElicitationOccurrence, "eventId" | "sequence">,
+    requestEventId: string = randomUUID(),
+  ): ElicitationOccurrence {
+    // Opaque identities cannot be reallocated when recovery loses a journal
+    // tail. The envelope id preserves this identity in unjournaled fork turns.
+    const prepared = this.prepareEmit({ id: requestEventId, eventId: requestEventId, msg });
+    const published = prepared.event;
+    const occurrence: ElicitationOccurrence = {
+      eventId: published.eventId ?? published.id,
+      ...(published.seq !== undefined ? { sequence: published.seq } : {}),
+      ...address,
+    };
+    this.pendingElicitationOccurrences.set(occurrence.eventId, occurrence);
+    prepared.publish();
+    return occurrence;
+  }
+
+  /**
+   * Tells clients that a request this session published is no longer
+   * pending, so one that still shows it can close it. A daemon client has no
+   * other way to learn that the session stopped waiting.
+   *
+   * Live only, never journaled: AgenC 0.19.25 and older refuse a canonical
+   * journal that holds an event type they do not know, so writing this one
+   * would break a rollback. Readers already accept it (KNOWN_EVENT_TYPES and
+   * the journal schema), so a later release can start storing it.
+   */
+  private emitElicitationClosed(
+    occurrence: ElicitationOccurrence,
+    outcome: ElicitationClosedEvent["outcome"],
+  ): void {
+    const { eventId, sequence, ...address } = occurrence;
+    this.publishLiveOnly({
+      type: "elicitation_closed",
+      payload: {
+        requestEventId: eventId,
+        ...(sequence !== undefined ? { requestEventSeq: sequence } : {}),
+        ...address,
+        outcome,
+      },
+    });
+  }
+
+  /**
+   * Publishes an event to EventLog subscribers (the daemon's client bridge
+   * among them) in order with every other publication, without appending it
+   * to the canonical journal. It gets no sequence, so run.replay never
+   * returns it; daemon clients that attach later still receive it from the
+   * detached-session buffer.
+   */
+  private publishLiveOnly(msg: EventMsg): void {
+    const queue = this.writeBehind;
+    // A failed persistence queue keeps every later publication.
+    if (queue.hasFailed) return;
+    if (queue.draining) queue.drain();
+    const event: Event = { id: this.nextInternalSubId(), msg };
+    const publish = (): void => {
+      this.eventLog.publish(event, (published) => {
+        this.txEvent.send(published);
+      });
+    };
+    if (!queue.defer("event-publication", publish)) queue.observe(publish);
   }
 
   private beginOutOfBandElicitationPause(): () => void {
@@ -6315,6 +6678,13 @@ export class Session {
       await this.shutdownCore();
     } catch (error) {
       shutdownError = error;
+    }
+    // A provider that holds a connection between requests closes it with the
+    // session and opens none ahead afterwards.
+    try {
+      readProviderHttpClient(this.services.providerService?.current().instance)?.releaseTransports();
+    } catch {
+      /* best-effort */
     }
     let resourceReleaseError: unknown;
     try {

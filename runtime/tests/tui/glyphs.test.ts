@@ -12,18 +12,12 @@ describe("AgenC TUI glyph selection", () => {
     expect(selectAgenCTuiGlyphs({}).arrowLeft).not.toBe("<");
     expect(selectAgenCTuiGlyphs({}).arrowRight).not.toBe(">");
     expect(selectAgenCTuiGlyphs({}).pointer).not.toBe(">");
+    expect(selectAgenCTuiGlyphs({}).pointerSmall).toBe("›");
     expect(selectAgenCTuiGlyphs({}).ellipsis).toBe("…");
     expect(selectAgenCTuiGlyphs({}).horizontal).toBe("─");
     expect(selectAgenCTuiGlyphs({}).ideSelection).toBe("⧉");
     expect(selectAgenCTuiGlyphs({}).responseGutter).toBe("└");
-    expect(selectAgenCTuiGlyphs({}).spinnerFrames).toEqual([
-      "·",
-      "✢",
-      "✳",
-      "✶",
-      "✻",
-      "✽",
-    ]);
+    expect(selectAgenCTuiGlyphs({}).spinnerFrames).toEqual(["·", "•", "●", "•"]);
     expect(selectAgenCTuiGlyphs({}).spinnerReducedMotionDot).toBe("●");
     expect(selectAgenCTuiGlyphs({}).thinkingPrefix).toBe("∴");
     expect(selectAgenCTuiGlyphs({}).redactedThinkingPrefix).toBe("✻");
@@ -53,6 +47,7 @@ describe("AgenC TUI glyph selection", () => {
       modalDivider: "-",
       mcpResource: "*",
       pointer: ">",
+      pointerSmall: ">",
       promptBypass: ">",
       responseGutter: "|_",
       redactedThinkingPrefix: "*",

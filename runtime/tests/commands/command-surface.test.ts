@@ -48,10 +48,6 @@ const MINIMAL_NAMES = [
   "hello",
   "status",
   "goal",
-  "login",
-  "logout",
-  "whoami",
-  "subscription",
   "usage",
   "grok-login",
   "grok-logout",
@@ -72,11 +68,11 @@ const MINIMAL_NAMES = [
   "tasks",
   "todos",
   "config",
+  "theme",
   "keybindings",
   "hooks",
   "skills",
   "mcp",
-  "remote",
   "plugins",
   "memory",
   "resume",
@@ -180,9 +176,9 @@ describe("AgenC command surface compatibility", () => {
     expect(names.has("output-style")).toBe(true);
     expect(names.has("style")).toBe(true);
     expect(names.has("claim")).toBe(true);
+    expect(names.has("theme")).toBe(true);
     expect(names.has("files")).toBe(false);
     expect(names.has("reload-plugins")).toBe(false);
-    expect(names.has("theme")).toBe(false);
     expect(names.has("color")).toBe(false);
     expect(names.has("ide")).toBe(false);
     expect(names.has("install-github-app")).toBe(false);
@@ -668,7 +664,7 @@ describe("AgenC command surface compatibility", () => {
 
     expect(outcome.result).toEqual({
       kind: "error",
-      message: "Unknown command: /project-skill",
+      message: "Unknown command: /project-skill. Run /help to see available commands.",
     });
   });
 

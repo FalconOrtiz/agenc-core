@@ -54,6 +54,7 @@ import {
 } from "./configured-hook-sources.js";
 import type { HookRuntimeAuthority } from "./runtime-policy.js";
 import type { HookExecutionAuthority } from "./execution-authority.js";
+import { hookToolInput, toolInputFromHook } from "../tools/system/file-edit-target.js";
 
 export type { ConfiguredHookAuthoritySnapshot } from "./configured-hook-sources.js";
 
@@ -582,9 +583,16 @@ export class ConfiguredHooksRuntime {
         ...toolInvocationHookContext(invocation, this.opts.cwd),
         hook_event_name: "PreToolUse",
         tool_name: toolName,
-        tool_input: args,
+        tool_input: hookToolInput(toolName, args),
         tool_use_id: invocation.callId,
       });
+      const parsed = this.readStructuredOutput(result);
+      if (parsed.preToolUseDenyReason !== undefined) {
+        return {
+          kind: "deny",
+          reason: redactSecrets(parsed.preToolUseDenyReason),
+        };
+      }
       if (result.status === "blocking") {
         const reason = this.exitCodeTwoStderr(
           result,
@@ -596,8 +604,10 @@ export class ConfiguredHooksRuntime {
           : { kind: "deny", reason };
       }
       if (result.status !== "success") return { kind: "continue" };
-      const parsed = this.readStructuredOutput(result);
-      const specific = parsed.output;
+      const specific = parsed.output?.updatedInput === undefined ? parsed.output : {
+        ...parsed.output,
+        updatedInput: toolInputFromHook(toolName, args, parsed.output.updatedInput),
+      };
       const legacyBlockReason = legacyBlockReasonFor(
         specific,
         "PreToolUse",
@@ -610,12 +620,6 @@ export class ConfiguredHooksRuntime {
       if (unsupported !== null) {
         this.recordHookOutputIssue(result, unsupported);
         return { kind: "continue" };
-      }
-      if (specific?.permissionDecision === "deny") {
-        const reason = trimmedReason(specific.permissionDecisionReason);
-        if (reason !== undefined) {
-          return { kind: "deny", reason: redactSecrets(reason) };
-        }
       }
       return preToolUseContinueDecision(hook, specific);
     };
@@ -634,10 +638,10 @@ export class ConfiguredHooksRuntime {
         ...toolInvocationHookContext(invocation, this.opts.cwd),
         hook_event_name: "PostToolUse",
         tool_name: toolName,
-        tool_input: args,
+        tool_input: hookToolInput(toolName, args),
         tool_use_id: invocation.callId,
         tool_response: result,
-        inputs: args,
+        inputs: hookToolInput(toolName, args),
         response: result,
       });
       if (run.status === "blocking") {
@@ -699,7 +703,7 @@ export class ConfiguredHooksRuntime {
         ...toolInvocationHookContext(invocation, this.opts.cwd),
         hook_event_name: "PostToolUseFailure",
         tool_name: toolName,
-        tool_input: args,
+        tool_input: hookToolInput(toolName, args),
         tool_use_id: invocation.callId,
         error: error instanceof Error ? error.message : String(error),
         error_type: error instanceof Error ? error.name : "Error",
@@ -719,7 +723,7 @@ export class ConfiguredHooksRuntime {
         ...permissionDecisionHookInput(input, this.opts.cwd),
         hook_event_name: "PermissionRequest",
         tool_name: toolName,
-        tool_input: args,
+        tool_input: hookToolInput(toolName, args),
       };
       const handlers = this.engine.selectHandlersForMatcherInputs(
         "PermissionRequest",
@@ -1064,7 +1068,7 @@ export class ConfiguredHooksRuntime {
     const parsed = readHookSpecificOutput(run.rawStdout, run.event);
     if (parsed.invalid) {
       this.recordHookOutputIssue(run, parsed.invalid);
-      return { explicit: parsed.explicit, invalid: parsed.invalid };
+      return { ...parsed, output: undefined };
     }
     return parsed;
   }
@@ -1369,12 +1373,6 @@ function unsupportedPreToolUseOutput(
   }
   if (output?.suppressOutput === true) {
     return "PreToolUse hook returned unsupported suppressOutput";
-  }
-  if (
-    output?.permissionDecision === "deny" &&
-    trimmedReason(output.permissionDecisionReason) === undefined
-  ) {
-    return "PreToolUse hook returned permissionDecision:deny without a non-empty permissionDecisionReason";
   }
   if (
     output?.permissionDecision === undefined &&

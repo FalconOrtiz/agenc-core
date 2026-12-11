@@ -22,7 +22,7 @@ const STRONG: ChildModelProfile = Object.freeze({
   quality: Object.freeze({ extraction: 0.98, review: 0.95, coding: 0.95, reasoning: 0.96, research: 0.94, general: 0.95 }),
   latencyMs: 40_000,
 });
-const QWEN = Object.freeze({ "qwen3.8-max": STRONG, "qwen3.8-flash": BALANCED,
+const QWEN = Object.freeze({ "qwen4-max": STRONG, "qwen3.8-max": STRONG, "qwen3.8-flash": BALANCED,
   "qwen3.7-max": STRONG, "qwen3.7-plus": BALANCED, "qwen3.7-flash": BALANCED,
   "qwen3-coder-plus": BALANCED, "qwen3-coder-next": BALANCED });
 const ZAI = Object.freeze({ "glm-5.3": STRONG, "glm-5.3-flash": BALANCED });
@@ -37,6 +37,9 @@ const PROFILES: Readonly<Record<string, Readonly<Record<string, ChildModelProfil
   }),
   openai: Object.freeze({
     "gpt-6-luna": COMPACT, "gpt-6-sol": BALANCED, "gpt-6-astra": STRONG,
+    "gpt-6.2-sol": BALANCED, "gpt-6.2-astra": STRONG,
+    // OpenAI lists GPT-6.1 Terra between Sol and Luna, the tier GPT-5.6 Terra holds.
+    "gpt-6.1-terra": BALANCED,
     "gpt-5.6-luna": COMPACT, "gpt-5.6-terra": BALANCED, "gpt-5.6-sol": STRONG,
     "gpt-5.4-nano": COMPACT, "gpt-5.4-mini": BALANCED,
     "gpt-5.4": BALANCED, "gpt-5.4-pro": STRONG,
@@ -52,13 +55,13 @@ const PROFILES: Readonly<Record<string, Readonly<Record<string, ChildModelProfil
   grok: Object.freeze({ "grok-4.6": BALANCED, "grok-4.7": STRONG, "grok-4-1-fast-reasoning": BALANCED }),
   gemini: Object.freeze({
     "gemini-2.5-flash": COMPACT, "gemini-2.5-pro": BALANCED,
-    "gemini-3-flash-preview": BALANCED, "gemini-3-pro-preview": STRONG,
+    "gemini-3-flash-preview": BALANCED,
     "gemini-3.1-pro-preview": STRONG,
     "gemini-3.8-flash": BALANCED, "gemini-3.7-flash": BALANCED, "gemini-3.6-flash": BALANCED,
     "gemini-3.5-flash": BALANCED, "gemini-3.5-flash-lite": COMPACT, "gemini-3.1-flash-lite": COMPACT,
   }),
   qwen: QWEN,
-  "qwen-token-plan": QWEN,
+  "qwen-token-plan": Object.freeze({ ...QWEN, "qwen4-max-preview": STRONG, "qwen4.0-max-preview": STRONG }),
   kimi: Object.freeze({ "kimi-k3": STRONG, "kimi-k2.7-code": BALANCED }),
   zai: ZAI,
   "zai-coding-plan": ZAI,
@@ -67,6 +70,8 @@ const PROFILES: Readonly<Record<string, Readonly<Record<string, ChildModelProfil
   groq: Object.freeze({ "llama-3.3-70b-versatile": BALANCED, "llama-3.1-8b-instant": COMPACT }),
   cerebras: Object.freeze({ "gpt-oss-120b": BALANCED, "qwen-3.8-27b": BALANCED, "gemma-4-31b": BALANCED }),
   meta: Object.freeze({ "muse-wonder-1.0": STRONG,
+    // Execution and routing work; hard coding remains with Spark or Wonder.
+    "muse-ember-1.0": COMPACT,
     "muse-spark-1.3": STRONG, "muse-spark-1.3-contributor": BALANCED,
     "muse-spark-1.2": BALANCED, "muse-spark-1.2-contributor": BALANCED }),
 });

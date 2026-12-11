@@ -8,6 +8,10 @@ import type { PermissionResult } from "../../permissions/types.js";
 import { asRecord } from "../../utils/record.js";
 import { validationErrorToolResult } from "../results.js";
 import type { Tool } from "../types.js";
+import {
+  ASK_USER_QUESTION_DISPLAY_KEY,
+  buildAskUserQuestionDisplay,
+} from "./display.js";
 
 export const ASK_USER_QUESTION_TOOL_NAME = "AskUserQuestion";
 const CALL_ID_ARG = "__callId";
@@ -260,6 +264,16 @@ export function clearAskUserQuestionResponsesForTest(): void {
   answeredInputs.clear();
 }
 
+/**
+ * Result metadata (never sent to a model) that tells every client what to
+ * show the user in place of the model-facing result text.
+ */
+function displayMetadata(
+  input: Parameters<typeof buildAskUserQuestionDisplay>[0],
+): Record<string, unknown> {
+  return { [ASK_USER_QUESTION_DISPLAY_KEY]: buildAskUserQuestionDisplay(input) };
+}
+
 function consumeAnsweredInput(
   args: Record<string, unknown>,
 ): AskUserQuestionInput | null {
@@ -303,18 +317,10 @@ function specialPlanInterviewAction(
 const DESCRIPTION =
   "Asks the user multiple choice questions to gather information, clarify ambiguity, understand preferences, make decisions, or offer choices.";
 
-const PROMPT = `Use this tool when you need to ask the user questions during execution. This allows you to:
-1. Gather user preferences or requirements
-2. Clarify ambiguous instructions
-3. Get decisions on implementation choices as you work
-4. Offer choices to the user about what direction to take.
-
-Usage notes:
-- Users will always be able to select "Other" to provide custom text input.
-- Use multiSelect: true to allow multiple answers to be selected for a question.
-- If you recommend a specific option, make that the first option in the list and add "(Recommended)" at the end of the label.
-- In plan mode, use this tool to clarify requirements or choose between approaches before finalizing your plan.
-- Do not use this tool to ask if the plan is ready or whether you should proceed. Use ExitPlanMode for plan approval.`;
+const PROMPT = `Use it for a decision, a preference or a missing requirement you cannot settle yourself.
+- The user can always answer Other with free text; multiSelect: true accepts several answers.
+- Put a recommended option first and end its label with "(Recommended)".
+- In plan mode, use it to settle requirements or choose an approach before finishing the plan. Do not use it to ask whether the plan is ready or whether to proceed: ExitPlanMode asks for plan approval.`;
 
 const inputSchema = {
   type: "object",
@@ -409,6 +415,7 @@ export function createAskUserQuestionTool(): Tool {
               questions: answered.questions,
               planInterviewAction: specialAction,
             },
+            metadata: displayMetadata({ outcome: "chat_about_this" }),
           };
         }
         if (specialAction === "skip_plan_interview") {
@@ -419,6 +426,7 @@ export function createAskUserQuestionTool(): Tool {
               questions: answered.questions,
               planInterviewAction: specialAction,
             },
+            metadata: displayMetadata({ outcome: "skip_plan_interview" }),
           };
         }
       }
@@ -434,6 +442,7 @@ export function createAskUserQuestionTool(): Tool {
               questions: answered.questions,
               skipped: true,
             },
+            metadata: displayMetadata({ outcome: "skipped" }),
           };
         }
         return validationErrorToolResult(
@@ -454,6 +463,12 @@ export function createAskUserQuestionTool(): Tool {
             ? { annotations: answered.annotations }
             : {}),
         },
+        metadata: displayMetadata({
+          outcome: "answered",
+          questions: answered.questions,
+          answers,
+          annotations: answered.annotations,
+        }),
       };
     },
   };

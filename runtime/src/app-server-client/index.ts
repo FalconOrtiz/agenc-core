@@ -1,3 +1,4 @@
+import { leanDefaultReasoningEffort } from "../session/light-request/effort.js";
 /**
  * Thin daemon-client helpers for CLI surfaces.
  *
@@ -5,6 +6,8 @@
  * daemon request setup and the minimal TUI session shell outside `bin/agenc.ts`.
  */
 
+import { readLocalByokCredential } from "../auth/native-credentials.js";
+import { sessionDurableMemoryDirectories } from "../services/extractMemories/memory-paths.js";
 import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
 import { resolve as resolvePath } from "node:path";
@@ -12,6 +15,7 @@ import { cwd as processCwd } from "node:process";
 import {
   collectDaemonClientEnvOverrides,
   createAgenCJsonLineDaemonClient,
+  createAgenCJsonLineDaemonRequestClient,
   createConnectedAgenCJsonLineDaemonTuiClient,
   defaultEnsureDaemonReady,
   resolveAgenCAgentAttachCwd,
@@ -93,6 +97,8 @@ export interface AgenCDaemonPromptAgentOptions {
   readonly initialContent?: string | readonly MessageContentBlock[];
   readonly deferInitialTurn?: boolean;
   readonly initialDisplayUserMessage?: string | null;
+  /** Expanded human input for first-turn decisions, before skill/hook transforms. */
+  readonly initialUserPromptText?: string;
   readonly metadata?: JsonObject;
   /** See `AgentCreateParams.permissionMode`. Forwarded verbatim. */
   readonly permissionMode?:
@@ -108,6 +114,8 @@ export interface StopAgenCDaemonPromptAgentOptions {
   readonly agentId: string;
   readonly env?: NodeJS.ProcessEnv;
   readonly reason: string;
+  readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
 }
 
 export interface ResumeAgenCDaemonPromptAgentOptions {
@@ -190,6 +198,9 @@ export async function startAgenCDaemonPromptAgent(
     ...(options.deferInitialTurn !== undefined
       ? { deferInitialTurn: options.deferInitialTurn }
       : {}),
+    ...(options.initialUserPromptText !== undefined
+      ? { initialUserPromptText: options.initialUserPromptText }
+      : {}),
     ...(options.initialDisplayUserMessage !== undefined
       ? { initialDisplayUserMessage: options.initialDisplayUserMessage }
       : {}),
@@ -250,11 +261,11 @@ export async function stopAgenCDaemonPromptAgent(
   options: StopAgenCDaemonPromptAgentOptions,
 ): Promise<void> {
   const env = options.env ?? process.env;
-  const client = createAgenCJsonLineDaemonClient({ env });
-  await client.stopAgent({
+  const client = createAgenCJsonLineDaemonRequestClient({ env, timeoutMs: options.timeoutMs });
+  await client.request("agent.stop", {
     agentId: options.agentId,
     reason: options.reason,
-  });
+  }, { signal: options.signal });
 }
 
 export async function listAgenCDaemonAgents(
@@ -332,6 +343,8 @@ export interface AgenCDaemonOnlyTuiContextOptions {
   /** Immutable daemon-owned role authority, separate from execution cwd. */
   readonly roleWorkspace?: Pick<AgentRoleWorkspace, "id" | "cwd">;
   readonly model?: string;
+  /** User-typed --model value, separate from a restored selection. */
+  readonly explicitModel?: string;
   readonly provider?: string;
   readonly profile?: string;
   readonly configPath?: string;
@@ -793,6 +806,14 @@ async function createBoundAgenCDaemonOnlyTuiContext(
   const profileName = resolvedStartupProfileName(cli, configEnv);
   const startup = resolveCanonicalStartupSelection({
     config: effectiveConfig,
+    env: providerEnvironment,
+    metadata: {
+      catalogHome: configStore.homeContext.path,
+      readSavedApiKey: provider => readLocalByokCredential(configStore.homeContext, provider)?.apiKey,
+    },
+    ...(options.explicitModel !== undefined
+      ? { explicitModel: options.explicitModel }
+      : {}),
     ...(profileName !== undefined ? { profileName } : {}),
   });
   const skillsServices = createLocalSkillsServices({
@@ -843,6 +864,7 @@ async function createBoundAgenCDaemonOnlyTuiContext(
         workspaceRoot: options.cwd,
         provider: selectedProvider,
         model: selectedModel,
+        defaultReasoningEffort: leanDefaultReasoningEffort({ services: { runtimeOptions, configStore } }, selectedProvider),
       }),
       // The bridge exposes provider identity, not an in-process LLMProvider.
       provider: { slug: selectedProvider },
@@ -857,8 +879,10 @@ async function createBoundAgenCDaemonOnlyTuiContext(
       // execution policy must follow the attached worktree/session cwd.
       cwd: options.cwd,
       env,
+      sessionMemoryRoots: cwd => sessionDurableMemoryDirectories({ configStore, providerEnvironment: env, runtimeOptions }, cwd)?.roots ?? [],
       sessionTempRoot: runtimeOptions.sessionTempRoot,
       allowGpu: effectiveConfig.sandbox?.allow_gpu === true,
+      allowLocalBinding: effectiveConfig.sandbox?.network?.allowLocalBinding === true,
       persistentSession: effectiveConfig.sandbox?.persistent_session !== false,
     });
     const activeSandboxExecutionBroker = sandboxExecutionBroker;

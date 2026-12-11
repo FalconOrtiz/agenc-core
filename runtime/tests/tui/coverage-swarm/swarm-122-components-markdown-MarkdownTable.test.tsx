@@ -40,7 +40,7 @@ describe('MarkdownTable coverage swarm row 122', () => {
     }
   })
 
-  test('renders a compact table with centered headers and aligned data cells', async () => {
+  test('renders a compact table whose headers follow their column alignment', async () => {
     const output = await renderTable(
       [
         '| Agent | Status | Score |',
@@ -51,9 +51,12 @@ describe('MarkdownTable coverage swarm row 122', () => {
       80,
     )
 
-    expect(output).toContain('┌')
-    expect(output).toContain('┘')
+    expect(output).toContain('╭')
+    expect(output).toContain('╯')
+    expect(output).not.toContain('┌')
     expect(output).toMatch(/│ Agent\s+│\s+Status\s+│ Score │/)
+    // One rule under the header and none between the body rows.
+    expect(output.split('\n').filter(line => line.includes('┼'))).toHaveLength(1)
     expect(output).toMatch(/│ Alpha\s+│\s+ready\s+│\s+7 │/)
     expect(output).toMatch(/│ Empty\s+│\s+│\s+1024 │/)
   })
@@ -70,7 +73,7 @@ describe('MarkdownTable coverage swarm row 122', () => {
     )
     const lines = nonEmptyLines(output)
 
-    expect(output).toContain('┌')
+    expect(output).toContain('╭')
     expect(output).toContain('Alpha wraps')
     expect(output).toContain('several compact')
     expect(output).toMatch(/│\s+7 │/)
@@ -78,7 +81,7 @@ describe('MarkdownTable coverage swarm row 122', () => {
     expect(lines.every(line => line.length <= 34)).toBe(true)
   })
 
-  test('hard-wraps long words in horizontal layout when minimum widths exceed the terminal', async () => {
+  test('shows key and value lines instead of splitting words when the columns are too narrow', async () => {
     const output = await renderTable(
       [
         '| Key | Value |',
@@ -89,13 +92,30 @@ describe('MarkdownTable coverage swarm row 122', () => {
     )
     const lines = nonEmptyLines(output)
 
-    expect(output).toContain('┌')
-    expect(output).toContain('abc')
-    expect(output).toContain('def')
-    expect(output).toContain('uvw')
-    expect(output).toContain('xyz')
-    expect(lines.every(line => line.length <= 17)).toBe(true)
-    expect(output).not.toContain('Key:')
+    // Two columns of six cells do not fit in 17: the words stay whole.
+    expect(output).not.toContain('╭')
+    expect(lines).toEqual(['Key: abcdef', 'Value: uvwxyz'])
+  })
+
+  test('breaks only a run that is longer than a short word inside its cell', async () => {
+    const output = await renderTable(
+      [
+        '| Key | Value |',
+        '| :--- | :--- |',
+        '| name | https://example.com/a/very/long/address/that/has/no/space |',
+      ].join('\n'),
+      40,
+    )
+    const lines = nonEmptyLines(output)
+
+    expect(output).toContain('╭')
+    expect(output).toMatch(/│ name\s+│/)
+    expect(lines.every(line => line.length <= 40)).toBe(true)
+    const address = lines
+      .filter(line => line.startsWith('│'))
+      .map(line => line.split('│')[2]!.trim())
+      .join('')
+    expect(address).toBe('Valuehttps://example.com/a/very/long/address/that/has/no/space')
   })
 
   test('uses ascii borders when ascii glyph mode is requested', async () => {
@@ -113,7 +133,7 @@ describe('MarkdownTable coverage swarm row 122', () => {
     expect(output).toContain('+')
     expect(output).toContain('|')
     expect(output).toContain('-')
-    expect(output).not.toContain('┌')
+    expect(output).not.toContain('╭')
     expect(output).not.toContain('│')
   })
 
@@ -134,6 +154,6 @@ describe('MarkdownTable coverage swarm row 122', () => {
     expect(output).toContain('Name: Beta')
     expect(output).toContain('Value: done')
     expect(lines).toContain('─'.repeat(9))
-    expect(output).not.toContain('┌')
+    expect(output).not.toMatch(/[╭┌]/)
   })
 })

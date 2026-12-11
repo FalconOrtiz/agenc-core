@@ -1,3 +1,4 @@
+import { toolStage } from "./stage-timing.js";
 /**
  * Tool execution — the central gate between the model's tool_use
  * blocks and the actual `Tool.execute()` call.
@@ -22,7 +23,9 @@
  *      rule `deny` / `ask`.
  *   5. Compatibility approval-modal fallback (only when the evaluator path is
  *      unavailable).
- *   6. Execute under timeout + abort race (I-9 / I-21).
+ *   6. Execute under timeout + abort race (I-9 / I-21). Directly before,
+ *      the session's file history may hold the call back until it has
+ *      recorded the state of the files the call is about to change.
  *   7. PostToolUse hooks; emit the six hook-attachment kinds on the
  *      live path (`hook_cancelled`, `hook_blocking_error`,
  *      `hook_additional_context`, `hook_stopped_continuation`,
@@ -59,6 +62,7 @@
  * @module
  */
 
+import { MIN_TOOL_RESULT_BYTES, resolveOffloadThresholdBytes } from "./result-visibility.js";
 import { attachExecOwnerBinding } from "../unified-exec/process-ownership.js";
 import { invocationForArgs, stringifyToolArgsWithBigInt } from "./execution-invocation.js";
 import { beginExecutingToolCall } from "../session/executing-tool-calls.js";
@@ -104,9 +108,9 @@ import {
   signSessionId,
 } from "./system/filesystem.js";
 import {
-  runPostToolUseFailureHooks,
-  runPostToolUseHooks,
-  runPreToolUseHooks,
+  runPostToolUseFailureHooks as untimed_runPostToolUseFailureHooks,
+  runPostToolUseHooks as untimed_runPostToolUseHooks,
+  runPreToolUseHooks as untimed_runPreToolUseHooks,
   type HookAttachmentKind,
   type HookPermissionResult,
   type HookTimingRecord,
@@ -129,6 +133,10 @@ import { approvalResponseKey } from "../permissions/approval-response-key.js";
 // it bricks the whole tools/ test surface. The canonical strings are
 // authored once here and mirrored by the UI surface (T7 wires the
 // real messages.ts import when the runtime graph lands).
+const runPostToolUseFailureHooks: typeof untimed_runPostToolUseFailureHooks = (...args) => toolStage("hooks", () => untimed_runPostToolUseFailureHooks(...args));
+const runPostToolUseHooks: typeof untimed_runPostToolUseHooks = (...args) => toolStage("hooks", () => untimed_runPostToolUseHooks(...args));
+const runPreToolUseHooks: typeof untimed_runPreToolUseHooks = (...args) => toolStage("hooks", () => untimed_runPreToolUseHooks(...args));
+
 const INTERRUPT_MESSAGE_FOR_TOOL_USE =
   "[Request interrupted by user for tool use]";
 const CANCEL_MESSAGE =
@@ -173,7 +181,7 @@ import {
   DEFAULT_BYTES_PER_TOKEN,
   detectContentType,
 } from "../llm/token-estimation.js";
-import { enforceRuntimeSandboxAttempt } from "./runtimes/sandboxing.js";
+import { enforceRuntimeSandboxAttempt, remoteControlWriteRefusal } from "./runtimes/sandboxing.js";
 import {
   createTransactionGuardContext,
   evaluateToolInvocationTransactionGuard,
@@ -210,7 +218,7 @@ export const DEFAULT_MAX_TOOL_RESULT_BYTES = 400_000;
  * window we never starve tools below ~16 KB (~4-8K tokens), so small
  * configs can still read meaningful output.
  */
-export const MIN_TOOL_RESULT_BYTES = 16_000;
+export { MIN_TOOL_RESULT_BYTES, resolveOffloadThresholdBytes } from "./result-visibility.js";
 
 /**
  * Fraction of the model's context window a single tool result may
@@ -247,22 +255,6 @@ export const LARGE_CONTEXT_WINDOW_TOKENS = 200_000;
  * while still carrying the path plus actionable head and tail slices.
  */
 const OFFLOAD_REFERENCE_MAX_BYTES = 4_000;
-
-/**
- * Optional inline-size threshold for the offload, in bytes
- * (`AGENC_TOOL_RESULT_OFFLOAD_BYTES`). When set and lower than the
- * model-aware cap, results above it are offloaded even though they would
- * have fit inline: the full output is persisted either way, so the only
- * effect is how much of the context window one tool result may occupy.
- * Unset or invalid keeps today's behavior (offload only above the cap).
- */
-export function resolveOffloadThresholdBytes(): number | undefined {
-  const raw = process.env.AGENC_TOOL_RESULT_OFFLOAD_BYTES;
-  if (raw === undefined || raw.trim() === "") return undefined;
-  const parsed = Number(raw);
-  if (!Number.isSafeInteger(parsed) || parsed <= 0) return undefined;
-  return parsed;
-}
 
 function resolveSingleResultWindowFraction(): number {
   const raw = process.env.AGENC_MAX_TOOL_RESULT_WINDOW_FRACTION;
@@ -529,14 +521,14 @@ function buildOffloadReferenceMessage(args: {
   // the truncation marker ("narrow the query"/"offset+limit"/"search").
   const header =
     `[full output (~${formatFileSize(originalBytes)} / ~${originalTokens} tokens) ` +
-    `saved to ${filepath} — read that file (or a byte/line range with ` +
+    `saved to ${filepath}: read that file (or a byte/line range with ` +
     `offset+limit) to see more, or narrow your query / run a more specific ` +
     `search. Head and tail preview follows:]\n`;
   // The tail routinely carries the verdict — a test run's summary line, an
   // exit status, the actual error — so the preview keeps BOTH ends and
   // marks the omitted middle, instead of hoping the head was the useful
   // part.
-  const middle = `\n[… middle omitted — full output at ${filepath}]\n`;
+  const middle = `\n[… middle omitted: full output at ${filepath}]\n`;
   const headerBytes = Buffer.byteLength(header, "utf8");
   const middleBytes = Buffer.byteLength(middle, "utf8");
   const room = Math.max(0, maxBytes - headerBytes - middleBytes);
@@ -1033,6 +1025,13 @@ export function validateToolPreflight(
         });
       }
       options.onValidatedArgs?.();
+      const ownerRefusal = remoteControlWriteRefusal(tool, args, readToolRuntimeContext(args));
+      if (ownerRefusal !== undefined) {
+        return {
+          ...validationErrorToolResult(`tool:${tool.name}:remote_control_owner_only`, `<tool_use_error>${ownerRefusal}</tool_use_error>`),
+          metadata: { preflightCode: "remote_control_owner_only" },
+        };
+      }
       const failure = tool.preflight?.(args);
       if (failure !== undefined && failure !== null) {
         message = failure.message;
@@ -1317,6 +1316,46 @@ function noteUnproductiveCall(
   // never reaches this.
   if (outcome === "stop") PREVENT_CONTINUATION_OUTPUTS.add(advised);
   return advised;
+}
+
+/**
+ * Ask the session to record the state of the files this call is about to
+ * change, before the tool can write to them. Duck-typed, because a caller
+ * may pass a session shim that has no such method. Returns a promise only
+ * when there is something to wait for, so every other call starts its tool
+ * without an extra await. File history must never fail a tool call: a throw
+ * or a rejection counts as "nothing to wait for".
+ */
+function startFileStateCapture(
+  session: ToolInvocation["session"],
+  toolName: string,
+  args: Record<string, unknown>,
+  signal: AbortSignal | undefined,
+): Promise<void> | undefined {
+  const capturing = session as unknown as {
+    readonly captureFileStateBeforeToolCall?: (
+      toolName: string,
+      args: Record<string, unknown>,
+      signal?: AbortSignal,
+    ) => unknown;
+  };
+  if (typeof capturing.captureFileStateBeforeToolCall !== "function") {
+    return undefined;
+  }
+  try {
+    const pending = capturing.captureFileStateBeforeToolCall(
+      toolName,
+      args,
+      signal,
+    );
+    if (!(pending instanceof Promise)) return undefined;
+    return pending.then(
+      () => undefined,
+      () => undefined,
+    );
+  } catch {
+    return undefined;
+  }
 }
 
 export async function runToolUse(
@@ -2279,7 +2318,7 @@ export async function runToolUse(
     const finishExecuting = beginExecutingToolCall(invocation.session, invocation.callId, effectiveSignal);
     let result: Awaited<ReturnType<typeof tool.execute>>;
     try {
-      result = await tool.execute(argsForTool);
+      result = await toolStage("execution", () => tool.execute(argsForTool));
     } finally {
       finishExecuting();
     }
@@ -2301,6 +2340,17 @@ export async function runToolUse(
   let dispatch: ToolDispatchResult;
   let rawExecutionSettled = false;
   try {
+    // File history records what the tool is about to change before the tool
+    // can write. This comes after the mode-change subscription, so a switch
+    // to plan mode during the wait still aborts the call, and inside this
+    // try, so the catch below cleans up when the wait ends in an abort.
+    const fileStateCapture = startFileStateCapture(
+      invocation.session,
+      tool.name,
+      inputForTool,
+      effectiveSignal,
+    );
+    if (fileStateCapture !== undefined) await fileStateCapture;
     const rawDispatch = await withTimeoutAndAbort(executePhysical, {
       timeoutMs,
       toolName: tool.name,
@@ -2310,7 +2360,7 @@ export async function runToolUse(
         : {}),
     });
     rawExecutionSettled = true;
-    dispatch = await finishPhysicalSuccess(rawDispatch, effectiveSignal);
+    dispatch = await toolStage("result_sealing", () => finishPhysicalSuccess(rawDispatch, effectiveSignal));
     cleanupModeSub();
   } catch (err) {
     const pending = readPendingPhysicalSettlement<ToolDispatchResult>(err);

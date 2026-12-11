@@ -1,3 +1,4 @@
+import { ToolArgumentProgress } from "./tool-argument-progress.js";
 import { oneShotFastModeActive } from "../../../one-shot-fast-mode.js";
 import { deepSeekReasoningOnlyReplayProvenance } from "../../deepseek-reasoning-only-replay.js";
 import { openAiModelRequiresResponses, openAiModelRequiresBufferedResponse } from "../../registry/openai-current-models.js";
@@ -9,12 +10,13 @@ import { openAiModelRequiresResponses, openAiModelRequiresBufferedResponse } fro
  * @module
  */
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { normalizePromptCacheKey } from "../../prompt-cache-key.js";
 import type {
   LLMChatOptions,
   LLMMessage,
   LLMProvider,
+  LLMProviderStartupPrewarmParams,
   LLMResponse,
   LLMStoredResponse,
   LLMStoredResponseDeleteResult,
@@ -24,6 +26,7 @@ import type {
 } from "../../types.js";
 import { validateToolCallDetailed } from "../../types.js";
 import {
+  LLMCapabilityError,
   LLMAuthenticationError,
   LLMContextWindowExceededError,
   LLMInvalidResponseError,
@@ -41,11 +44,14 @@ import {
   markLLMPreGenerationRejection,
 } from "../../errors.js";
 import { isProviderFundsFailure } from "../../funds.js";
-import { resolveQwenCurrentModel } from "../../registry/qwen-current-models.js";
+import { transportFailureOf } from "../../transport-failure.js";
+import { isQwen4MaxModel, QWEN4_MAX_MODEL, resolveQwenCurrentModel, type QwenCurrentModel } from "../../registry/qwen-current-models.js";
+import { isQwen4MaxPreviewModel, QWEN4_MAX_PREVIEW_MODEL, resolveQwenTokenPlanHostedModel } from "../../registry/qwen-token-plan-models.js";
 import { ProviderHttpClient } from "../../client.js";
 import {
   ProviderHttpError,
   isInitialProviderHttpRejection,
+  type ProviderHttpStreamChunk,
   type ProviderHttpStreamResponse,
 } from "../../client-session.js";
 import { isFallbackTriggeredError } from "../../../recovery/api-errors.js";
@@ -61,10 +67,19 @@ import {
   type ChatCompletionsMaxTokenField,
   type ChatCompletionsRequestMetadata,
 } from "../../wire/chat-completions.js";
-import { chatCompletionsCapabilityHintsForProvider } from "../../wire/capability-gating.js";
+import {
+  chatCompletionsCapabilityHintsForProvider,
+  type ChatCompletionsCapabilityHints,
+} from "../../wire/capability-gating.js";
 import { sharedPrefixTailEnabled } from "../../wire/shared-prefix-tail.js";
-import { decodeMcpToolNameFromWire } from "../../wire/mcp-tool-naming.js";
+import { createProviderToolNameWireLookup, decodeMcpToolNameFromWire } from "../../wire/mcp-tool-naming.js";
 import { parseProviderJson } from "../../wire/parse-json.js";
+import {
+  functionCallFromCustomToolCall,
+  functionCallsFromCustomToolCalls,
+  itemIdRecord,
+  openAiModelTakesCustomTools,
+} from "../../wire/responses-openai-freeform.js";
 import {
   coerceUsage,
   assistantTextFromContentBlocks,
@@ -73,6 +88,9 @@ import {
   serializeProviderToolArguments,
 } from "../../wire/shared.js";
 import { ThinkTagStreamFilter } from "../../wire/think-tags.js";
+import { DeepSeekWebStream } from "../../wire/deepseek-web-tools.js";
+import { supportsDeepSeekAppTools } from "../deepseek/app-tools.js";
+import { ReasoningDetailsAccumulator } from "../../wire/reasoning-details.js";
 import {
   advertisedResponsesToolNames,
   buildOpenAIResponsesRequest,
@@ -81,7 +99,8 @@ import {
   parseOpenAIResponsesUsage,
   type OpenAIResponsesRequestOptions,
 } from "../../wire/responses-openai.js";
-import { metaModelUsesResponsesApi } from "../../registry/meta-models.js";
+import { isRegisteredMetaChatModel, metaModelUsesResponsesApi } from "../../registry/meta-models.js";
+import { transportSilenceFetch } from "../../transport-silence.js";
 import { resolveReasoningEffort } from "../../reasoning-effort.js";
 import { ResponsesFunctionCallItemIds } from "../../wire/responses-function-call-ids.js";
 import { assertKimiRequestPayloadSize } from "../../wire/kimi-contract.js";
@@ -89,7 +108,10 @@ import {
   assertProviderStructuredOutputCompatibility,
 } from "../../provider-capabilities.js";
 import type { OpenAIProviderConfig } from "./types.js";
-import { OpenAIAuthSession } from "./auth.js";
+import type { ResponsesWebSocketSession, ResponsesWebSocketTurn } from "./responses-websocket.js";
+import { currentSessionWriteBehind } from "../../../session/write-behind.js";
+import { resolveStreamIdleTimeoutMs } from "../../stream-watchdog.js";
+import { OpenAIAuthSession, openAiAuthRetryAttemptOf } from "./auth.js";
 import { parseSSEFrames, type SSEFrame } from "../../_deps/sse.js";
 import {
   evaluateProviderFallback,
@@ -109,9 +131,25 @@ import {
 } from "../../registry/provider-info.js";
 import { getSelectedProviderEnvironment } from "../../../utils/model/providers.js";
 import { isEnvDefinedFalsy } from "../../../utils/envBoolean.js";
+import {
+  openRouterRoutingErrorMessage,
+  readOpenRouterRoutingRefusal,
+} from "../openrouter/data-policy.js";
 const OPENAI_RESPONSES_INVALID_FUNCTION_CALL_MESSAGE =
   "OpenAI Responses stream emitted invalid function_call";
 const OPENAI_STREAM_FAILED_MESSAGE = "OpenAI stream failed";
+/** Connect timeout of a WebSocket tried by default against a local endpoint. */
+const PROBE_WEBSOCKET_CONNECT_TIMEOUT_MS = 3_000;
+
+/** api.openai.com and its regional hosts, and the ChatGPT backend's host. */
+function isOpenAiHost(baseURL: string): boolean {
+  try {
+    const host = new URL(baseURL).hostname.toLowerCase();
+    return host === "api.openai.com" || host.endsWith(".api.openai.com") || host === "chatgpt.com";
+  } catch {
+    return false;
+  }
+}
 const OPENAI_STREAM_RATE_LIMIT_CODES: ReadonlySet<string> = new Set([
   "rate_limit_exceeded",
   "rate_limit",
@@ -356,7 +394,7 @@ function requiresStrictChatCompletionsSse(providerName: string): boolean {
  * refusal carries application/json and arrives parsed. Read that text as
  * JSON before looking for the provider code.
  */
-function readZaiErrorBody(body: unknown): unknown {
+function readJsonErrorBody(body: unknown): unknown {
   if (typeof body !== "string" || !body.trimStart().startsWith("{")) {
     return body;
   }
@@ -372,7 +410,107 @@ function isZaiInsufficientBalanceFailure(args: {
   readonly body: unknown;
 }): boolean {
   return isZaiProviderName(args.providerName) &&
-    readNestedProviderCode(readZaiErrorBody(args.body)) === "1113";
+    readNestedProviderCode(readJsonErrorBody(args.body)) === "1113";
+}
+
+/** abliteration.ai's error bodies carry `request_id` beside the code. */
+function readNestedRequestId(value: unknown, depth = 0): string | undefined {
+  if (depth > 5 || value === null || typeof value !== "object") return undefined;
+  const record = value as Record<string, unknown>;
+  if (typeof record.request_id === "string" && record.request_id.trim().length > 0) {
+    return record.request_id.trim().slice(0, 128);
+  }
+  return readNestedRequestId(record.error, depth + 1);
+}
+
+/**
+ * abliteration.ai refuses a request a project policy blocks with 403
+ * `policy_violation`, and ends a streamed reply it withholds with the same
+ * code in an error frame. The same input is blocked again, so this is neither
+ * a key problem nor worth a retry. 503 `policy_evaluation_unavailable` means a
+ * blocking policy could not be evaluated in time; that one may be retried.
+ * https://docs.abliteration.ai/api/errors
+ */
+function abliterationPolicyFailure(args: {
+  readonly providerName: string;
+  readonly body: unknown;
+  readonly status?: number;
+}): Error | undefined {
+  if (args.providerName !== "abliteration") return undefined;
+  const body = readJsonErrorBody(args.body);
+  const code = readNestedProviderCode(body);
+  if (code !== "policy_violation" && code !== "policy_evaluation_unavailable") return undefined;
+  const requestId = readNestedRequestId(body);
+  const reference = requestId === undefined ? "" : ` Request ID: ${requestId}.`;
+  if (code === "policy_evaluation_unavailable") {
+    return new LLMServerError(
+      args.providerName,
+      503,
+      `abliteration.ai could not evaluate a policy in time and withheld the reply. A retry may succeed.${reference}`,
+    );
+  }
+  return new LLMProviderError(
+    args.providerName,
+    "abliteration.ai blocked this request with a policy (policy_violation). " +
+      `Sending the same input again is blocked again. Change the request or the project's policies.${reference}`,
+    args.status ?? 403,
+  );
+}
+
+/** Printable ASCII, which every fetch implementation accepts as a header value. */
+const HEADER_SAFE_PROMPT_CACHE_KEY = /^[\x21-\x7e]{1,256}$/u;
+
+/**
+ * The prepared body's `prompt_cache_key`, repeated in each header the provider
+ * reads it from (`promptCacheKeyHeaders`). Without such a header, or without a
+ * key in the body, the request headers stay as they are.
+ */
+function withPromptCacheKeyHeaders(
+  headers: Readonly<Record<string, string>> | undefined,
+  hints: ChatCompletionsCapabilityHints,
+  request: Readonly<Record<string, unknown>>,
+): Readonly<Record<string, string>> | undefined {
+  const names = hints.promptCacheKeyHeaders ?? [];
+  const key = request.prompt_cache_key;
+  if (names.length === 0 || typeof key !== "string" || !HEADER_SAFE_PROMPT_CACHE_KEY.test(key)) {
+    return headers;
+  }
+  return { ...headers, ...Object.fromEntries(names.map(name => [name, key])) };
+}
+
+/**
+ * The ChatGPT subscription backend keeps a conversation's requests on the host
+ * that holds its cached prefix by the `session_id` request header. The body's
+ * `prompt_cache_key` does not do that there: measured 2026-11-11 on
+ * gpt-6.1-sol with a byte-identical request prefix, 18 of 18 follow-up calls
+ * read no cached tokens without the header and 7 of 36 with it.
+ * `conversation_id` had no effect. Only this backend gets the header; the
+ * platform API and every other Responses destination are unchanged.
+ */
+function withChatGptSessionHeader(
+  headers: Readonly<Record<string, string>> | undefined,
+  chatgptBackend: boolean,
+  request: Readonly<Record<string, unknown>>,
+): Readonly<Record<string, string>> | undefined {
+  const key = request.prompt_cache_key;
+  if (!chatgptBackend || typeof key !== "string" || !HEADER_SAFE_PROMPT_CACHE_KEY.test(key)) {
+    return headers;
+  }
+  return { session_id: key, ...headers };
+}
+
+/**
+ * The QwenCloud Token Plan quota refusal (HTTP 429 insufficient_quota) blocks
+ * every call until the plan's quota returns (token-plan-faq). Say so instead of
+ * the generic billing sentence, and never retry it as throttling.
+ */
+function fundsErrorMessage(providerName: string, status: number | undefined): string | undefined {
+  if (providerName !== "qwen-token-plan" || status !== 429) return undefined;
+  return [
+    "QwenCloud Token Plan reports that the plan quota is used up (HTTP 429 insufficient_quota).",
+    "This is not a transient rate limit, so it is not retried.",
+    "It clears at the monthly quota reset, or after a quota pack, more seats or a plan upgrade.",
+  ].join(" ");
 }
 
 function zaiInsufficientBalanceErrorMessage(): string {
@@ -420,7 +558,7 @@ function readZaiPlanRefusal(args: {
   readonly body: unknown;
 }): ZaiPlanRefusal | undefined {
   if (!isZaiProviderName(args.providerName)) return undefined;
-  const body = readZaiErrorBody(args.body);
+  const body = readJsonErrorBody(args.body);
   const code = readNestedProviderCode(body);
   if (code === undefined || !ZAI_PLAN_REFUSAL_CODES.has(code)) return undefined;
   const detail = readNestedProviderMessage(body)
@@ -650,10 +788,18 @@ function mapOpenAIHttpFailureToError(args: {
       args.status,
     );
   }
+  const routingRefusal = readOpenRouterRoutingRefusal(args);
+  if (routingRefusal !== undefined) {
+    return new LLMProviderError(
+      args.providerName,
+      openRouterRoutingErrorMessage(routingRefusal),
+      args.status,
+    );
+  }
   if (isProviderFundsFailure(args.providerName, {
     status: args.status, body: args.body, message: args.message,
   })) {
-    const error = new LLMFundsError(args.providerName, args.status);
+    const error = new LLMFundsError(args.providerName, args.status, fundsErrorMessage(args.providerName, args.status));
     const retryAfterMs = args.retryAfterMs ?? readRetryAfterMs(args.body);
     if (retryAfterMs !== undefined) Object.assign(error, { retryAfterMs });
     return error;
@@ -665,6 +811,8 @@ function mapOpenAIHttpFailureToError(args: {
       zaiInsufficientBalanceErrorMessage(),
     );
   }
+  const policyFailure = abliterationPolicyFailure(args);
+  if (policyFailure !== undefined) return policyFailure;
   const zaiPlanRefusal = readZaiPlanRefusal(args);
   if (zaiPlanRefusal !== undefined) {
     return new LLMFundsError(
@@ -762,23 +910,29 @@ function mapOpenAIStreamError(args: {
   if (isProviderFundsFailure(args.providerName, {
     status, body: args.errorBody, message,
   })) {
-    const error = new LLMFundsError(args.providerName, status);
+    const error = new LLMFundsError(args.providerName, status, fundsErrorMessage(args.providerName, status));
     const retryAfterMs = readRetryAfterMs(args.errorBody);
     if (retryAfterMs !== undefined) Object.assign(error, { retryAfterMs });
     return error;
   }
-  // HTTP 200 can carry a statusless overload in Responses SSE. Only this
-  // structured code, before any output, enters the existing reconnect ladder.
+  // A policy that withholds a streamed reply ends it with an error frame.
+  const policyFailure = abliterationPolicyFailure({
+    providerName: args.providerName, body: args.errorBody, ...(status !== undefined ? { status } : {}),
+  });
+  if (policyFailure !== undefined) return policyFailure;
+  // HTTP 200 can carry a statusless server failure in Responses SSE. These
+  // structured codes, before any output, enter the existing reconnect ladder.
   // The earlier `error` event can carry a directive omitted by response.failed.
   if (args.providerName === "openai" && args.responsesAttempt !== undefined &&
-    readNestedProviderCode(args.errorBody) === "server_is_overloaded") {
+    ["server_is_overloaded", "server_error"].includes(readNestedProviderCode(args.errorBody) ?? "")) {
     if (args.responsesAttempt.retryDenied || forbidsStreamRetry(args.errorBody)) {
       return new LLMStreamRetryDeniedError(args.providerName, message, "provider_directive");
     }
     if (args.responsesAttempt.hasOutput) {
       return new LLMStreamRetryDeniedError(args.providerName, message, "partial_output");
     }
-    if (status === undefined) return new LLMServerError(args.providerName, 503, message);
+    if (status === undefined) return new LLMServerError(args.providerName,
+      readNestedProviderCode(args.errorBody) === "server_error" ? 500 : 503, message);
     if (status >= 400 && status < 500 && status !== 429) {
       const failure = mapOpenAIHttpFailureToError({
         providerName: args.providerName, message, status, body: args.errorBody,
@@ -928,10 +1082,25 @@ export class OpenAIProvider implements LLMProvider {
    * dispatch; cleared once a request fits above the warning fraction again.
    */
   private lastSqueezeWarningOutputTokens: number | undefined;
+  /**
+   * The session's socket for streamed Responses calls, created when the
+   * session starts (`prewarmStartup`) or on the first such call that travels
+   * over WebSocket. Its module (and the `ws` package) loads only then.
+   */
+  private webSocket: {
+    readonly module: typeof import("./responses-websocket.js");
+    readonly session: ResponsesWebSocketSession;
+  } | undefined;
+  /** WebSocket transport notices already given to this session. */
+  private readonly webSocketNotices = new Set<string>();
+  private webSocketDisposed = false;
+  /** Set when the owner released the socket; a new session start clears it. */
+  private webSocketReleased = false;
 
   constructor(config: OpenAIProviderConfig) {
     this.config = resolveOpenAIProviderConfig(config);
     this.name = this.config.providerName;
+    if (this.name === "openai") this.prewarmStartup = (params) => this.preconnectAtStartup(params);
     this.auth = new OpenAIAuthSession(this.config);
     this.client = new ProviderHttpClient({
       providerName: this.name,
@@ -945,6 +1114,7 @@ export class OpenAIProvider implements LLMProvider {
       emitWarning: this.config.emitWarning,
       onCapabilityDrift: this.config.onCapabilityDrift,
     });
+    if (this.name === "openai") this.client.registerTransportRelease(() => this.releaseWebSocket());
   }
 
   private evaluateConfiguredFallback(
@@ -993,6 +1163,49 @@ export class OpenAIProvider implements LLMProvider {
     return true;
   }
 
+  validateRequest(messages: readonly LLMMessage[], options: LLMChatOptions): void {
+    const model = options.model?.trim() || this.config.model;
+    const tools = options.tools ?? this.config.tools ?? [];
+    const responsesApi = this.usesResponsesApi(model, tools, options);
+    assertProviderStructuredOutputCompatibility({
+      providerName: this.name,
+      model,
+      structuredOutput: options.structuredOutput,
+      toolsRequested: tools.length > 0,
+      api: responsesApi ? "responses" : "chat_completions",
+    });
+    const toolChoicePolicy = responsesApi
+      ? this.responsesContractOptions(model).toolChoicePolicy
+      : this.chatCapabilityHints(model).toolChoicePolicy;
+    // Validate only the catalog the wire will advertise, without projecting
+    // the conversation a second time for ordinary text requests.
+    if (!(toolChoicePolicy === "auto_only" && options.toolChoice === "none")) {
+      createProviderToolNameWireLookup(tools.map((tool) => tool.function.name));
+    }
+    if (responsesApi) return;
+    const hints = this.chatCapabilityHints(model);
+    const exceedsToolLimit = hints.maxToolDefinitions !== undefined && tools.length > hints.maxToolDefinitions;
+    const hasUnsupportedImage = hints.acceptsDirectImageInput === false && messages.some((message) =>
+      message.role !== "tool" && Array.isArray(message.content) &&
+      message.content.some((part) => part.type === "image_url"));
+    // The matrix also has local image, payload-size, and tool-count gates.
+    // Reuse their exact wire projection only on those affected requests;
+    // ordinary text calls do not need another prompt serialization.
+    if (!hints.imageInputContract && !exceedsToolLimit && !hasUnsupportedImage && options.deepSeekAppTools !== true) return;
+    try {
+      buildChatCompletionsRequest({ model, messages, tools, options,
+        maxTokens: this.resolveRequestMaxTokens(options),
+        maxTokenField: this.resolveChatCompletionsMaxTokenField(model),
+        providerCapabilityHints: hints,
+        sharedPrefixTail: sessionSharedPrefixTail() });
+    } catch (error) {
+      if (error instanceof TypeError || error instanceof RangeError) {
+        throw new LLMCapabilityError(this.name, "request_features", error.message);
+      }
+      throw error;
+    }
+  }
+
   async chat(
     messages: LLMMessage[],
     options?: LLMChatOptions,
@@ -1003,7 +1216,7 @@ export class OpenAIProvider implements LLMProvider {
     // Qwen's older open-source thinking deployments and Omni routes require
     // SSE. Preserve the public chat() contract by buffering our existing
     // stream parser, including tool arguments, reasoning provenance and usage.
-    if (this.name === "qwen" && resolveQwenCurrentModel(model)?.bufferedChat === true) {
+    if (this.qwenDeploymentContract(model)?.bufferedChat === true) {
       return this.chatStream(messages, () => {}, options);
     }
     const requestTools = options?.tools
@@ -1022,6 +1235,7 @@ export class OpenAIProvider implements LLMProvider {
           });
           const session = this.client.createTurnSession({
             wireApi: "responses",
+            ...this.transportOptions(model),
           });
           const reasoningReplay = this.reasoningReplayOptions(model, options);
           const functionCallItemId = this.functionCallItemIdOptions();
@@ -1040,7 +1254,7 @@ export class OpenAIProvider implements LLMProvider {
           });
           const response = await session.requestJson<Record<string, unknown>>({
             api: "responses",
-            headers,
+            headers: withChatGptSessionHeader(headers, this.isChatGptBackend(), request),
             path: this.resolvePath("/responses"),
             method: "POST",
             body: request,
@@ -1056,7 +1270,7 @@ export class OpenAIProvider implements LLMProvider {
           });
           this.functionCallItemIds.rememberAll(
             this.name,
-            response.data.output,
+            Array.isArray(response.data.output) ? response.data.output.map(itemIdRecord) : response.data.output,
           );
           return parseOpenAIResponsesResponse(
             model,
@@ -1077,6 +1291,7 @@ export class OpenAIProvider implements LLMProvider {
 
         const session = this.client.createTurnSession({
           wireApi: "chat_completions",
+          ...this.transportOptions(model),
         });
         assertProviderStructuredOutputCompatibility({
           providerName: this.name,
@@ -1094,7 +1309,7 @@ export class OpenAIProvider implements LLMProvider {
         const providerCapabilityHints = this.chatCapabilityHints(model);
         const response = await session.requestJson<Record<string, unknown>>({
           api: "chat_completions",
-          headers,
+          headers: withPromptCacheKeyHeaders(headers, providerCapabilityHints, request),
           path: this.resolvePath("/chat/completions"),
           method: "POST",
           body: request,
@@ -1117,8 +1332,8 @@ export class OpenAIProvider implements LLMProvider {
           maxTokenField: this.resolveChatCompletionsMaxTokenField(model),
           providerCapabilityHints,
           toolCallIdNamespace: headers?.["Idempotency-Key"],
-        });
-      }, { singleWireAttempt: options?.singleWireAttempt, signal: options?.signal });
+        }, { responseHeaders: response.headers });
+      }, { singleWireAttempt: options?.singleWireAttempt, openAiAuthRetryAttempt: openAiAuthRetryAttemptOf(options), signal: options?.signal });
     } catch (error) {
       if (isFallbackTriggeredError(error)) {
         throw error;
@@ -1184,7 +1399,7 @@ export class OpenAIProvider implements LLMProvider {
           timeoutMs,
           headers,
         );
-      }, { singleWireAttempt: options?.singleWireAttempt, signal: options?.signal });
+      }, { singleWireAttempt: options?.singleWireAttempt, openAiAuthRetryAttempt: openAiAuthRetryAttemptOf(options), signal: options?.signal });
     } catch (error) {
       // Structured provider failures are already classified; their prose is
       // not evidence of a second, transport-level failure.
@@ -1258,7 +1473,7 @@ export class OpenAIProvider implements LLMProvider {
 
   async getExecutionProfile(options?: LLMChatOptions) {
     const model = options?.model?.trim() || this.config.model;
-    const qwenModel = this.name === "qwen" ? resolveQwenCurrentModel(model) : undefined;
+    const qwenModel = this.qwenDeploymentContract(model);
     // An answer-only cap plus an independent thinking budget can produce more
     // billable output than the single reservation. Keep uncapped sessions
     // usable, but do not promise a total ceiling to hard-budget admission.
@@ -1268,7 +1483,9 @@ export class OpenAIProvider implements LLMProvider {
       provider: this.name,
       model,
       usageReporting: "authoritative" as const,
-      supportsMaxOutputTokens: this.config.chatgptBackend !== true && !separateThinkingLimit,
+      // App tools cap each inference step, not the sum of an entire server round.
+      supportsMaxOutputTokens: this.config.chatgptBackend !== true && !separateThinkingLimit &&
+        !(options?.deepSeekAppTools === true && supportsDeepSeekAppTools(this.name, model)),
       // The ChatGPT backend rejects max_output_tokens, but the model still
       // cannot answer past its documented maximum, which bounds hard budgets.
       ...(this.config.chatgptBackend === true && !separateThinkingLimit
@@ -1281,7 +1498,7 @@ export class OpenAIProvider implements LLMProvider {
         !(this.name === "meta" && metaModelUsesResponsesApi(model))
         ? {
             contextSafetyBufferTokens:
-              CHAT_COMPLETIONS_CONTEXT_SAFETY_BUFFER_TOKENS,
+              this.contextSafetyBufferTokens(this.resolveContextWindowTokens(options)),
           }
         : {}),
       ...(this.config.contextWindowTokens !== undefined
@@ -1351,8 +1568,22 @@ export class OpenAIProvider implements LLMProvider {
     };
   }
 
+  /**
+   * The registered QwenCloud deployment contract for this model: the PAYG
+   * catalog on `qwen`, the hosted deployments and plan-only preview on the
+   * Token Plan, nothing elsewhere.
+   */
+  private qwenDeploymentContract(model: string): QwenCurrentModel | undefined {
+    if (this.name === "qwen" && isQwen4MaxPreviewModel(model)) {
+      throw new Error("Qwen4 Max Preview is available through Token Plan only; select qwen-token-plan");
+    }
+    if (this.name === "qwen") return resolveQwenCurrentModel(model);
+    if (this.name === "qwen-token-plan") return resolveQwenTokenPlanHostedModel(model);
+    return undefined;
+  }
+
   private resolveChatCompletionsMaxTokenField(model: string): ChatCompletionsMaxTokenField {
-    const qwenModel = this.name === "qwen" ? resolveQwenCurrentModel(model) : undefined;
+    const qwenModel = this.qwenDeploymentContract(model);
     if (qwenModel !== undefined && !qwenModel.totalOutputCap) return "max_tokens";
     if (
       this.name === "meta" ||
@@ -1372,10 +1603,25 @@ export class OpenAIProvider implements LLMProvider {
   private resolveRequestMaxTokens(
     options: LLMChatOptions | undefined,
   ): number | undefined {
-    return (
+    const requested = (
       normalizePositiveInteger(options?.maxOutputTokens) ??
       normalizePositiveInteger(this.config.maxTokens)
     );
+    if (this.name === "qwen-token-plan" && isQwen4MaxPreviewModel(options?.model?.trim() || this.config.model)) {
+      // Unlike older Qwen, thinking shares this cap. The 32k chat fallback
+      // can exhaust the whole answer budget before xhigh finishes thinking.
+      const ceiling = QWEN4_MAX_PREVIEW_MODEL.maxOutputTokens;
+      return Math.min(requested ?? ceiling, ceiling);
+    }
+    if (
+      (this.name === "qwen" || this.name === "qwen-token-plan") &&
+      isQwen4MaxModel(options?.model?.trim() || this.config.model)
+    ) {
+      // Thinking and the answer share this cap (default thinking budget 131,072).
+      const ceiling = QWEN4_MAX_MODEL.maxOutputTokens;
+      return Math.min(requested ?? ceiling, ceiling);
+    }
+    return requested;
   }
 
   private resolveContextWindowTokens(
@@ -1408,6 +1654,16 @@ export class OpenAIProvider implements LLMProvider {
     });
   }
 
+  private contextSafetyBufferTokens(contextWindowTokens: number | undefined): number {
+    // Small routed models cannot spend a fixed 1024 tokens on padding as well
+    // as admission's minimum reply reservation. Keep the existing buffer for
+    // normal windows and scale it to 5% for small OpenRouter contexts.
+    return this.name === "openrouter" && this.config.managedRequestId !== true &&
+        contextWindowTokens !== undefined
+      ? Math.min(CHAT_COMPLETIONS_CONTEXT_SAFETY_BUFFER_TOKENS, Math.max(1, Math.floor(contextWindowTokens * 0.05)))
+      : CHAT_COMPLETIONS_CONTEXT_SAFETY_BUFFER_TOKENS;
+  }
+
   private fitRequestWithinContextWindow(
     request: Record<string, unknown>,
     metadata: ChatCompletionsRequestMetadata,
@@ -1419,10 +1675,11 @@ export class OpenAIProvider implements LLMProvider {
     }
     const maxTokenField = metadata.maxTokenField;
     if (maxTokenField === undefined) return metadata;
+    const safetyBufferTokens = this.contextSafetyBufferTokens(contextWindowTokens);
     const availableOutputTokens = Math.floor(
       contextWindowTokens -
         metadata.estimatedPromptTokens -
-        CHAT_COMPLETIONS_CONTEXT_SAFETY_BUFFER_TOKENS,
+        safetyBufferTokens,
     );
     if (metadata.maxTokens <= availableOutputTokens) {
       // Nothing left for this method to shrink. That is not the same as no
@@ -1456,7 +1713,7 @@ export class OpenAIProvider implements LLMProvider {
     const requestedTokens = metadata.estimatedPromptTokens + metadata.maxTokens;
     throw new LLMContextWindowExceededError(
       this.name,
-      `estimated prompt (${metadata.estimatedPromptTokens}) plus reserved output (${metadata.maxTokens}) exceeds context window (${contextWindowTokens}) after ${CHAT_COMPLETIONS_CONTEXT_SAFETY_BUFFER_TOKENS} token safety buffer`,
+      `estimated prompt (${metadata.estimatedPromptTokens}) plus reserved output (${metadata.maxTokens}) exceeds context window (${contextWindowTokens}) after ${safetyBufferTokens} token safety buffer`,
       {
         effectiveTokens: requestedTokens,
         maxTokens: contextWindowTokens,
@@ -1497,7 +1754,7 @@ export class OpenAIProvider implements LLMProvider {
       message:
         `${this.name} reduced the output reservation to ${availableOutputTokens} of the requested ${requested} tokens (${percent}%): ` +
         `the estimated prompt (${metadata.estimatedPromptTokens}) leaves that much of the ${contextWindowTokens} token context window ` +
-        `after the ${CHAT_COMPLETIONS_CONTEXT_SAFETY_BUFFER_TOKENS} token safety buffer; the prompt is approaching the context window`,
+        `after the ${this.contextSafetyBufferTokens(contextWindowTokens)} token safety buffer; the prompt is approaching the context window`,
     });
   }
 
@@ -1505,7 +1762,7 @@ export class OpenAIProvider implements LLMProvider {
     reasoningOnlyReplay: boolean;
     value: ReturnType<typeof chatCompletionsCapabilityHintsForProvider> } | undefined;
 
-  private chatCapabilityHints(model: string): ReturnType<typeof chatCompletionsCapabilityHintsForProvider> {
+  protected chatCapabilityHints(model: string): ReturnType<typeof chatCompletionsCapabilityHintsForProvider> {
     const managed = this.config.managedRequestId;
     const reasoningOnlyReplay = deepSeekReasoningOnlyReplayProvenance(this.name, model) !== undefined;
     const memo = this.fastCapabilityMemo;
@@ -1542,7 +1799,7 @@ export class OpenAIProvider implements LLMProvider {
     for (const [key, value] of Object.entries(this.config.extraBody ?? {})) {
       request[key] = value;
     }
-    const qwenModel = this.name === "qwen" ? resolveQwenCurrentModel(args.model) : undefined;
+    const qwenModel = this.qwenDeploymentContract(args.model);
     if (qwenModel?.model.startsWith("qwen") && !qwenModel.totalOutputCap &&
       qwenModel.thinking !== "none" && request.enable_thinking !== false &&
       request.thinking_budget === undefined && typeof request.max_tokens === "number") {
@@ -1554,13 +1811,11 @@ export class OpenAIProvider implements LLMProvider {
       request.prompt_cache_key = normalizePromptCacheKey(request.prompt_cache_key);
     }
     if (oneShotFastModeActive()) return request;
-    let metadata = collectChatCompletionsRequestMetadata(request);
     const accountedInputTokens = normalizePositiveInteger(
       args.options?.accountedInputTokens,
     );
-    if (accountedInputTokens !== undefined) {
-      metadata = { ...metadata, estimatedPromptTokens: accountedInputTokens };
-    }
+    // The admitted input count replaces the wire estimate, so it is not built.
+    let metadata = collectChatCompletionsRequestMetadata(request, accountedInputTokens);
     metadata = this.fitRequestWithinContextWindow(
       request,
       metadata,
@@ -1606,10 +1861,13 @@ export class OpenAIProvider implements LLMProvider {
   }
 
   /**
-   * Request rules a Responses destination other than OpenAI documents. Meta
-   * accepts only `tool_choice: "auto"`, requires intermediate assistant text
-   * replayed before a function call to be tagged as commentary, and takes
-   * only its documented effort values.
+   * Request rules of a Responses destination. OpenAI's platform API converts
+   * a function tool sent without `strict` to strict mode, which requires
+   * every property, so tools with optional fields declare `strict: false`
+   * (https://developers.openai.com/api/docs/guides/function-calling#strict-mode).
+   * Meta accepts only `tool_choice: "auto"`, requires intermediate assistant
+   * text replayed before a function call to be tagged as commentary, and
+   * takes only its documented effort values.
    * https://dev.meta.ai/docs/tool-calling
    * https://dev.meta.ai/docs/protocols/responses
    */
@@ -1617,8 +1875,22 @@ export class OpenAIProvider implements LLMProvider {
     model: string,
   ): Pick<
     OpenAIResponsesRequestOptions,
-    "toolChoicePolicy" | "assistantCommentaryPhase" | "reasoningEffortAllowedValues"
+    | "toolChoicePolicy"
+    | "assistantCommentaryPhase"
+    | "reasoningEffortAllowedValues"
+    | "declareNonStrictTools"
+    | "appendOnlyContext"
+    | "freeformApplyPatch"
   > {
+    if (this.name === "openai") {
+      // OpenAI's own models only (GPT-5 and later take custom tools).
+      const freeform = this.config.responsesToolFormat === "freeform" && openAiModelTakesCustomTools(model)
+        ? { freeformApplyPatch: true as const } : {};
+      // The ChatGPT backend is not verified for the other fields and keeps
+      // its request shape.
+      return this.isChatGptBackend() ? freeform
+        : { declareNonStrictTools: true, appendOnlyContext: true, ...freeform };
+    }
     if (this.name !== "meta") return {};
     const effort = resolveReasoningEffort({ provider: this.name, model });
     return {
@@ -1632,6 +1904,18 @@ export class OpenAIProvider implements LLMProvider {
    * History function calls go back with the item ids this provider issued
    * for them (recorded as responses arrive), or with none.
    */
+  exportFunctionCallItemIds(): readonly (readonly [string, string])[] {
+    return this.functionCallItemIds.snapshotFor(this.name);
+  }
+
+  get functionCallItemIdsScope(): string {
+    return createHash("sha256").update(`${this.name}\n${this.config.baseURL}`).digest("hex");
+  }
+
+  restoreFunctionCallItemIds(entries: unknown): void {
+    this.functionCallItemIds.restoreFor(this.name, entries);
+  }
+
   private functionCallItemIdOptions(): {
     readonly functionCallItemId: (callId: string) => string | undefined;
   } {
@@ -1671,6 +1955,228 @@ export class OpenAIProvider implements LLMProvider {
     return undefined;
   }
 
+  /** Close the socket between uses; see `ResponsesWebSocketSession.standDown`. */
+  private releaseWebSocket(): void {
+    this.webSocketReleased = true;
+    this.webSocket?.session.standDown();
+  }
+
+  /** Release the session's socket, if it opened one. */
+  dispose(): void {
+    this.webSocketDisposed = true;
+    this.webSocket?.session.dispose();
+  }
+
+  /**
+   * How a streamed Responses call travels. Only the `openai` provider has the
+   * choice: a configured transport wins, and without one the calls of a Light
+   * session go over the session's WebSocket and every other call over HTTP.
+   * The default never applies where the socket would leave the path HTTP
+   * takes or reach a service not known to have the mode: an injected fetch
+   * or a remote host that is not OpenAI's. A local endpoint (a proxy or
+   * recorder in front of OpenAI, a local server) gets one quiet try. With an
+   * HTTP proxy for the endpoint, which the socket does not use, the session
+   * setup configures `http` (see `resolveProviderRuntimeRequest`).
+   */
+  private responsesTransportFor(lightSession: boolean): "http" | "websocket" {
+    if (this.name !== "openai") return "http";
+    if (this.config.responsesTransport !== undefined) return this.config.responsesTransport;
+    if (!lightSession || this.config.fetchImpl !== undefined) return "http";
+    return this.isChatGptBackend() || isOpenAiHost(this.config.baseURL) || isLocalBaseURL(this.config.baseURL)
+      ? "websocket" : "http";
+  }
+
+  /**
+   * True when the socket is tried by default against a local endpoint.
+   * Nobody asked for a WebSocket there, so one failed start settles it and
+   * the session says nothing.
+   */
+  private webSocketIsProbe(): boolean {
+    return this.config.responsesTransport === undefined && !this.isChatGptBackend() &&
+      !isOpenAiHost(this.config.baseURL);
+  }
+
+  private async ensureWebSocket(): Promise<NonNullable<OpenAIProvider["webSocket"]>> {
+    if (this.webSocket === undefined) {
+      const module = await import("./responses-websocket.js");
+      const probe = this.webSocketIsProbe();
+      this.webSocket ??= {
+        module,
+        session: new module.ResponsesWebSocketSession({
+          providerName: this.name,
+          captureAuthFailures: this.config.authMode === "oauth" && this.isChatGptBackend(),
+          ...(probe ? { failuresBeforeHttpOnly: 1, connectTimeoutMs: PROBE_WEBSOCKET_CONNECT_TIMEOUT_MS } : {}),
+        }),
+      };
+      if (this.webSocketDisposed) this.webSocket.session.dispose();
+    }
+    return this.webSocket;
+  }
+
+  /**
+   * Session start: open the Responses socket now, so the first model call
+   * does not wait for the connect, and have it reopened when it is lost
+   * between calls. Nothing is sent on it. No socket for another provider,
+   * for the `http` transport, or for a session that is not Light unless the
+   * WebSocket transport was configured. Returns no handle: the first turn
+   * uses this provider as usual and finds the socket open or opening.
+   * Only the `openai` provider has the hook (set in the constructor, bound:
+   * the session calls it detached), so no other provider built on this
+   * adapter gains a startup step.
+   */
+  readonly prewarmStartup?: (params: LLMProviderStartupPrewarmParams) => void;
+
+  private preconnectAtStartup(params: LLMProviderStartupPrewarmParams): void {
+    if (this.responsesTransportFor(params.lightSession === true) !== "websocket") return;
+    const model = this.config.model;
+    if (openAiModelRequiresBufferedResponse(model) ||
+      !this.usesResponsesApi(model, this.config.tools ?? [], undefined)) {
+      return;
+    }
+    this.webSocketReleased = false;
+    void this.preconnectWebSocket(params.conversationId).catch(() => undefined);
+  }
+
+  private async preconnectWebSocket(conversationId: string): Promise<void> {
+    const { session } = await this.ensureWebSocket();
+    // Released while the socket module loaded: the owner is gone.
+    if (this.webSocketReleased) return;
+    // The ChatGPT backend's upgrade carries the session header its requests carry.
+    const key = conversationId.trim();
+    const headers = withChatGptSessionHeader(
+      undefined,
+      this.isChatGptBackend(),
+      key.length > 0 ? { prompt_cache_key: normalizePromptCacheKey(key) } : {},
+    );
+    const outcome = await session.preconnect(() =>
+      this.auth.withAuthorizedOperation(() =>
+        this.client.createTurnSession({ wireApi: "responses" }).resolveWebSocketTarget({
+          api: "responses",
+          path: this.resolvePath("/responses"),
+          headers,
+        })));
+    if (outcome === "failed" && !this.webSocketDisposed) {
+      this.config.emitDiagnostic?.({
+        cause: "openai_websocket_preconnect_failed",
+        message: JSON.stringify({ provider: this.name, ...session.stats }),
+      });
+    }
+  }
+
+  /**
+   * Start a streamed Responses call on the session's socket (the WebSocket
+   * transport of the `openai` provider). Returns nothing when the
+   * call goes over HTTP instead, with the same body: the transport is off,
+   * the socket is carrying another response, or it could not connect or
+   * start this one. An `error` frame before the first response event is a
+   * refusal, so nothing was generated and HTTP is still the only attempt
+   * that can generate. A socket that died after the frame was sent may have
+   * run the request, so a single-attempt call reports that instead.
+   */
+  private async beginWebSocketResponse(
+    request: Record<string, unknown>,
+    headers: Readonly<Record<string, string>> | undefined,
+    timeoutMs: number | undefined,
+    options: LLMChatOptions | undefined,
+  ): Promise<ResponsesWebSocketTurn | undefined> {
+    if (this.responsesTransportFor(options?.lightSession === true) !== "websocket") return undefined;
+    // A header that belongs to one request (the managed idempotency key)
+    // cannot ride a socket whose upgrade request was sent earlier.
+    if (headers !== undefined && Object.keys(headers).length > 0) return undefined;
+    const { module, session } = await this.ensureWebSocket();
+    if (!session.available) return undefined;
+    const writeBehind = currentSessionWriteBehind();
+    writeBehind?.assertHealthy();
+    let turn: ResponsesWebSocketTurn;
+    try {
+      turn = await session.begin({
+        target: () => this.client.createTurnSession({ wireApi: "responses" }).resolveWebSocketTarget({
+          api: "responses",
+          path: this.resolvePath("/responses"),
+          headers: withChatGptSessionHeader(headers, this.isChatGptBackend(), request),
+        }),
+        body: request,
+        signal: options?.signal,
+        idleTimeoutMs: normalizeTimeoutMs(timeoutMs) ?? resolveStreamIdleTimeoutMs(),
+      });
+    } catch (error) {
+      if (!(error instanceof module.ResponsesWebSocketFallback)) {
+        writeBehind?.finish();
+        throw error;
+      }
+      if (this.name === "openai" && this.config.authMode === "oauth" && this.isChatGptBackend() &&
+          (error.statusCode === 401 || (error.refused && inferErrorStatus(error.errorFrame) === 401))) {
+        writeBehind?.finish();
+        // The upgrade authenticated the entire socket with the rejected token.
+        // The next admitted attempt must connect with the recovered credential.
+        session.standDown();
+        const failure = Object.assign(new Error(
+          readNestedProviderMessage(error.errorFrame) ?? error.message,
+        ), { status: 401, body: error.errorFrame });
+        throw markLLMPreGenerationRejection(failure, this.name);
+      }
+      if (error.refused && error.errorFrame !== undefined && forbidsStreamRetry(error.errorFrame)) {
+        // The service refused the request and forbade a retry. Resubmitting
+        // over HTTP would be that retry: hand the frame to the event loop,
+        // which ends the call as it does for the same event over SSE.
+        writeBehind?.finish();
+        const frame = error.errorFrame;
+        return {
+          incremental: false,
+          events: async function* () {
+            yield { data: frame };
+          },
+          cancel: () => undefined,
+        };
+      }
+      this.reportWebSocketFallback(session, error.message);
+      if (error.afterSend && !error.refused && options?.singleWireAttempt === true) {
+        writeBehind?.finish();
+        throw new LLMStreamTruncatedError(
+          this.name,
+          "WebSocket closed before the response started",
+        );
+      }
+      return undefined;
+    }
+    // As after an accepted HTTP request: the previous tool step is complete.
+    if (!(oneShotFastModeActive() && writeBehind?.oneShotBuffering)) {
+      try {
+        writeBehind?.finish();
+      } catch (error) {
+        // Nobody will read this response: stop it, as the HTTP path cancels its body.
+        turn.cancel();
+        throw error;
+      }
+    }
+    return turn;
+  }
+
+  /**
+   * Every call that left the socket for HTTP is a diagnostic. The two lasting
+   * changes are told once each: the session staying on HTTP, and the session
+   * sending the full input after a refused continuation.
+   */
+  private reportWebSocketFallback(session: ResponsesWebSocketSession, reason: string): void {
+    this.config.emitDiagnostic?.({
+      cause: "openai_websocket_fallback",
+      message: JSON.stringify({ provider: this.name, reason, ...session.stats }),
+    });
+    const notices: Array<[boolean, string, string]> = [
+      [session.httpOnlyForSession, "openai_websocket_unavailable",
+        `${this.name} WebSocket transport could not start twice in a row (${reason}); this session continues over HTTP`],
+      [session.fullInputOnly, "openai_websocket_full_input",
+        `${this.name} refused a continuation over the WebSocket; this session now sends the full input on every call`],
+    ];
+    for (const [active, cause, message] of notices) {
+      if (!active || this.webSocketNotices.has(cause)) continue;
+      // A default try against another host that has no WebSocket mode is not news.
+      if (cause === "openai_websocket_unavailable" && this.webSocketIsProbe()) continue;
+      this.webSocketNotices.add(cause);
+      this.config.emitWarning?.({ cause, message });
+    }
+  }
+
   private async streamResponses(
     messages: LLMMessage[],
     onChunk: StreamProgressCallback,
@@ -1704,21 +2210,29 @@ export class OpenAIProvider implements LLMProvider {
     };
     let consecutiveFallbackFailures = 0;
     responseStreamAttempts: while (true) {
-      let response: ProviderHttpStreamResponse;
+      let response: ProviderHttpStreamResponse | undefined;
+      let events: AsyncIterable<OpenAISseEvent>;
       try {
-        response = await this.requestStream({
-          api: "responses",
-          headers,
-          path: this.resolvePath("/responses"),
-          body: request,
-          timeoutMs,
-          signal: options?.signal,
-          providerFallback: this.providerFallbackForModel(
-            model,
-            options?.singleWireAttempt,
-          ),
-          singleWireAttempt: options?.singleWireAttempt,
-        });
+        const webSocketTurn = await this.beginWebSocketResponse(request, headers, timeoutMs, options);
+        if (webSocketTurn !== undefined) {
+          // Socket frames are the SSE events, so one loop reads both.
+          events = webSocketTurn.events();
+        } else {
+          response = await this.requestStream({
+            api: "responses",
+            headers: withChatGptSessionHeader(headers, this.isChatGptBackend(), request),
+            path: this.resolvePath("/responses"),
+            body: request,
+            timeoutMs,
+            signal: options?.signal,
+            providerFallback: this.providerFallbackForModel(
+              model,
+              options?.singleWireAttempt,
+            ),
+            singleWireAttempt: options?.singleWireAttempt,
+          });
+          events = this.readSseEvents(response);
+        }
       } catch (error) {
         if (isFallbackTriggeredError(error)) throw error;
         const fallbackDecision = this.evaluateConfiguredFallback(
@@ -1751,13 +2265,13 @@ export class OpenAIProvider implements LLMProvider {
       const streamedReasoningItems: Record<string, unknown>[] = [];
       let completedResponse: Record<string, unknown> | null = null;
       let hasResponseOutput = false;
-      let retryDenied = response.headers.get("x-retry-metadata") === "NO_MORE_RETRY";
+      let retryDenied = response?.headers.get("x-retry-metadata") === "NO_MORE_RETRY";
       let overloadEvent: Record<string, unknown> | undefined;
 
       let reportedUsage: LLMResponse["usage"] | undefined;
       let reportedModel = model;
       try {
-        for await (const event of this.readSseEvents(response)) {
+        for await (const event of events) {
           const eventType = event.event ?? String(event.data.type ?? "");
           const responseSnapshot = event.data.response;
           if ((eventType === "response.failed" || eventType === "response.completed" ||
@@ -1775,10 +2289,11 @@ export class OpenAIProvider implements LLMProvider {
           // any earlier deltas. Treat every nonempty output snapshot as partial.
           hasResponseOutput ||= eventType.startsWith("response.output_") ||
             eventType.startsWith("response.function_call") || eventType.startsWith("response.reasoning") ||
+            eventType.startsWith("response.custom_tool_call") ||
             (Array.isArray(snapshotOutput) && snapshotOutput.length > 0);
           if (eventType === "error" && this.name === "openai") {
             retryDenied ||= forbidsStreamRetry(event.data);
-            if (readNestedProviderCode(event.data) === "server_is_overloaded") {
+            if (["server_is_overloaded", "server_error"].includes(readNestedProviderCode(event.data) ?? "")) {
               overloadEvent = event.data;
               const status = inferErrorStatus(event.data);
               const terminalClientStatus = status !== undefined && status >= 400 && status < 500 && status !== 429;
@@ -1810,10 +2325,14 @@ export class OpenAIProvider implements LLMProvider {
           }
 
           if (eventType === "response.output_item.done") {
-            const item =
+            // A freeform (custom) apply_patch call is read as the function call AgenC runs.
+            const issuedItem =
               event.data.item && typeof event.data.item === "object"
                 ? (event.data.item as Record<string, unknown>)
                 : undefined;
+            const item = issuedItem !== undefined
+              ? functionCallFromCustomToolCall(issuedItem, requestOptions.freeformApplyPatch)
+              : undefined;
             if (
               item?.type === "reasoning" &&
               requestOptions.reasoningReplayProvider !== undefined
@@ -1825,7 +2344,7 @@ export class OpenAIProvider implements LLMProvider {
               // Wait for the terminal status before validating or publishing it.
               streamedFunctionItems.push(item);
               // Keep the issued item id for the call's next appearance in history.
-              this.functionCallItemIds.remember(this.name, item);
+              this.functionCallItemIds.remember(this.name, itemIdRecord(issuedItem));
               const id = String(item.call_id ?? item.id ?? "").trim();
               const name = String(item.name ?? "").trim();
               const args = String(item.arguments ?? "");
@@ -2000,9 +2519,10 @@ export class OpenAIProvider implements LLMProvider {
           onChunk({ content: "", done: false, toolCalls: [toolCall] });
         }
       }
-      const terminalOutput = Array.isArray(completedResponse.output)
+      const issuedOutput = Array.isArray(completedResponse.output)
         ? completedResponse.output as Record<string, unknown>[] : [];
-      this.functionCallItemIds.rememberAll(this.name, terminalOutput);
+      this.functionCallItemIds.rememberAll(this.name, issuedOutput.map(itemIdRecord));
+      const terminalOutput = functionCallsFromCustomToolCalls(issuedOutput, requestOptions.freeformApplyPatch);
       // Some Responses backends omit streamed items in the terminal payload.
       // Preserve their identities for recovery as well as completed calls.
       const responseWithStreamedCalls = {
@@ -2101,7 +2621,7 @@ export class OpenAIProvider implements LLMProvider {
       try {
         response = await this.requestStream({
           api: "chat_completions",
-          headers,
+          headers: withPromptCacheKeyHeaders(headers, streamCapabilityHints, request),
           path: this.resolvePath("/chat/completions"),
           body: request,
           timeoutMs,
@@ -2155,11 +2675,27 @@ export class OpenAIProvider implements LLMProvider {
       let unterminatedFragmentNamesToolCalls = false;
       const rawFinishReasons = new Set<string>();
       let usage: Record<string, unknown> = {};
+      let sawTerminalUsage = false;
+      let recoveredReadFailure = false;
       let servedServiceTier: unknown;
+      // Gateway reasoning items (OpenRouter, Venice) and Venice's per-call charge.
+      const reasoningDetails = streamCapabilityHints.replaysReasoningDetails === true
+        ? new ReasoningDetailsAccumulator()
+        : undefined;
+      const deepSeekWeb = options?.deepSeekAppTools === true && supportsDeepSeekAppTools(this.name, requestModel)
+        ? new DeepSeekWebStream() : undefined;
+      let deepSeekWebError: Error | undefined;
+      let topLevelCost: unknown;
       const toolCallAccumulator = new Map<
         number,
         { id: string; name: string; arguments: string }
       >();
+      const toolArgumentProgress = new Map<number, ToolArgumentProgress>();
+      // Provider index -> accumulator slot. MiniMax models on Ollama Cloud
+      // stream parallel calls that all carry index 0 and distinct ids; a new
+      // id at an index already holding a call starts a new call.
+      const toolCallSlotByIndex = new Map<number, number>();
+      let nextToolCallSlot = 0;
 
       for await (const event of this.readSseEvents(
         response,
@@ -2167,6 +2703,18 @@ export class OpenAIProvider implements LLMProvider {
         (fragment) => {
           endedWithUnterminatedEvent = true;
           unterminatedFragmentNamesToolCalls = fragment.includes('"tool_calls"');
+        },
+        (error) => {
+          // A completed generation survives a lost connection just as it
+          // survives clean EOF. Cancellation and non-transport failures still
+          // win, and the normal terminal/tool validation below still runs.
+          const transportFailure = transportFailureOf(error);
+          const recoverableReadFailure = transportFailure?.category === "connection_lost" ||
+            (transportFailure === undefined && errorCode(error) === "UND_ERR_RES_CONTENT_LENGTH_MISMATCH");
+          if (!sawFinishReason || options?.signal?.aborted || isAbortLikeError(error) ||
+              !recoverableReadFailure) return false;
+          recoveredReadFailure = true;
+          return true;
         },
       )) {
         const chunk = event.data;
@@ -2176,6 +2724,17 @@ export class OpenAIProvider implements LLMProvider {
             errorBody: chunk.error,
             fallbackMessage: OPENAI_STREAM_FAILED_MESSAGE,
           });
+          if (deepSeekWeb !== undefined && chunk.usage && typeof chunk.usage === "object") {
+            // The App service bills completed inference/tool steps even if the round fails.
+            // Return a partial response so admission and token_count settle before the error surfaces.
+            usage = chunk.usage as Record<string, unknown>;
+            sawTerminalUsage = true;
+            sawFinishReason = true;
+            rawFinishReasons.add("error");
+            finishReason = "error";
+            deepSeekWebError = streamError;
+            break;
+          }
           if (!isProviderFundsFailure(this.name, streamError) &&
             content.length === 0 && toolCallAccumulator.size === 0) {
             const fallbackDecision = this.evaluateConfiguredFallback(
@@ -2216,10 +2775,19 @@ export class OpenAIProvider implements LLMProvider {
         if (typeof chunk.service_tier === "string") {
           servedServiceTier = chunk.service_tier;
         }
+        if (streamCapabilityHints.reportsTopLevelCost === true &&
+            chunk.cost !== null && typeof chunk.cost === "object") {
+          topLevelCost = chunk.cost;
+        }
 
         const choices = Array.isArray(chunk.choices)
           ? (chunk.choices as Array<Record<string, unknown>>)
           : [];
+        const hasTerminalChoice = sawFinishReason ||
+          choices.some(choice => typeof choice.finish_reason === "string");
+        if (chunk.usage && typeof chunk.usage === "object") {
+          sawTerminalUsage = hasTerminalChoice;
+        }
         if (this.name === "kimi") {
           const nestedUsage = choices.find((choice) =>
             choice.usage &&
@@ -2234,6 +2802,7 @@ export class OpenAIProvider implements LLMProvider {
               ...usage,
               ...(nestedUsage as Record<string, unknown>),
             };
+            sawTerminalUsage = hasTerminalChoice;
           }
         }
         for (const choice of choices) {
@@ -2241,6 +2810,11 @@ export class OpenAIProvider implements LLMProvider {
             choice.delta && typeof choice.delta === "object"
               ? (choice.delta as Record<string, unknown>)
               : {};
+          const serverProgress = deepSeekWeb?.push(choice, delta);
+          if (serverProgress !== undefined) onChunk({ content: serverProgress, done: false });
+          else if (deepSeekWeb !== undefined && choice.server_tool_event !== undefined) {
+            onChunk({ content: "", done: false, bufferedContentProgress: true });
+          }
           const contentDelta = typeof delta.content === "string" ? delta.content
             : streamCapabilityHints.usesThinkingContentBlocks === true && Array.isArray(delta.content)
               ? assistantTextFromContentBlocks(delta.content) : "";
@@ -2294,14 +2868,35 @@ export class OpenAIProvider implements LLMProvider {
             });
           }
 
+          reasoningDetails?.push(delta.reasoning_details);
+
           const deltaToolCalls = Array.isArray(delta.tool_calls)
             ? (delta.tool_calls as Array<Record<string, unknown>>)
             : [];
           for (const toolCall of deltaToolCalls) {
-            const index =
+            const incomingId =
+              typeof toolCall.id === "string" && toolCall.id.length > 0
+                ? toolCall.id
+                : undefined;
+            let index =
               typeof toolCall.index === "number"
-                ? toolCall.index
-                : toolCallAccumulator.size;
+                ? toolCallSlotByIndex.get(toolCall.index)
+                : undefined;
+            if (
+              index !== undefined &&
+              incomingId !== undefined &&
+              (toolCallAccumulator.get(index)?.id ?? "") !== "" &&
+              toolCallAccumulator.get(index)?.id !== incomingId
+            ) {
+              index = undefined;
+            }
+            if (index === undefined) {
+              index = nextToolCallSlot;
+              nextToolCallSlot += 1;
+              if (typeof toolCall.index === "number") {
+                toolCallSlotByIndex.set(toolCall.index, index);
+              }
+            }
             const fn =
               toolCall.function && typeof toolCall.function === "object"
                 ? (toolCall.function as Record<string, unknown>)
@@ -2325,6 +2920,9 @@ export class OpenAIProvider implements LLMProvider {
                 fn.arguments,
               );
               if (argumentDelta.length > 0) {
+                const progress = toolArgumentProgress.get(index) ?? new ToolArgumentProgress();
+                progress.push(argumentDelta, this.name);
+                toolArgumentProgress.set(index, progress);
                 existing.arguments += argumentDelta;
                 bufferedToolProgress ||= argumentDelta.trim().length > 0;
               }
@@ -2371,19 +2969,17 @@ export class OpenAIProvider implements LLMProvider {
       const missingStrictTerminal =
         requiresStrictChatCompletionsSse(this.name) &&
         !sawFinishReason &&
-        !sawDone &&
-        toolCallAccumulator.size === 0 &&
-        !unterminatedFragmentNamesToolCalls;
+        !sawDone;
       const missingCompatibleTerminal =
         !requiresStrictChatCompletionsSse(this.name) &&
         streamCapabilityHints.acceptsCleanEofAsTerminal !== true &&
         !sawFinishReason &&
-        !sawDone &&
-        !unterminatedFragmentNamesToolCalls;
+        !sawDone;
       if (missingStrictTerminal || missingCompatibleTerminal) {
-        // Strict providers: the connection ended before either terminal
-        // signal and before any tool call fragment. Compatible providers:
-        // EOF without finish_reason or [DONE] is the same cut-stream case.
+        // EOF before either terminal signal is a cut stream, including
+        // buffered tool fragments. Chat-completions calls are not published
+        // until validation below, so incomplete arguments cannot execute.
+        // An explicit terminal with invalid contents still fails validation.
         throw new LLMStreamTruncatedError(
           this.name,
           missingCompatibleTerminalMessage(
@@ -2514,6 +3110,12 @@ export class OpenAIProvider implements LLMProvider {
                         "reasoning_content"]: reasoningContent,
                       }
                     : {}),
+                  ...(deepSeekWeb?.messageFields() ?? {}),
+                  ...(deepSeekWeb !== undefined && finishReason === "content_filter"
+                    ? { content: "", reasoning_content: "", annotations: [] } : {}),
+                  ...(reasoningDetails !== undefined && reasoningDetails.size > 0
+                    ? { reasoning_details: reasoningDetails.items() }
+                    : {}),
                   ...(toolCalls.length > 0
                     ? {
                       tool_calls: toolCalls.map((toolCall) => ({
@@ -2546,12 +3148,13 @@ export class OpenAIProvider implements LLMProvider {
               },
             ],
             usage,
+            ...(topLevelCost !== undefined ? { cost: topLevelCost } : {}),
             ...(servedServiceTier !== undefined
               ? { service_tier: servedServiceTier }
               : {}),
           },
           requestOptions,
-          { discardedReasoningContent, conflictingReasoningModel },
+          { discardedReasoningContent, conflictingReasoningModel, responseHeaders: response.headers },
         ),
       );
       onChunk({
@@ -2562,8 +3165,14 @@ export class OpenAIProvider implements LLMProvider {
           : {}),
       });
       const finalFields = {
+        ...(deepSeekWebError !== undefined ? { error: deepSeekWebError } : {}),
+        // Interim counters are useful observations, but a reset can lose the
+        // final usage trailer. Never settle the reservation from those counts.
+        ...(recoveredReadFailure && !sawTerminalUsage ? { usage: {
+          ...parsed.usage, availability: "unknown" as const, provenance: "synthetic" as const,
+        } } : {}),
         ...(toolCallRecovery === undefined ? {} : { toolCallRecovery }),
-        ...(reasoningContent.length > 0
+        ...(reasoningContent.length > 0 && !(deepSeekWeb !== undefined && finishReason === "content_filter")
           ? {
             thinking: Object.freeze([
               Object.freeze({
@@ -2583,21 +3192,56 @@ export class OpenAIProvider implements LLMProvider {
     response: ProviderHttpStreamResponse,
     onDone?: () => void,
     onUnterminatedEnd?: (fragment: string) => void,
+    recoverReadFailure?: (error: unknown) => boolean,
   ): AsyncGenerator<OpenAISseEvent> {
     const decoder = new TextDecoder();
     let buffer = "";
-    for await (const chunk of response) {
-      buffer += decoder.decode(chunk.value, { stream: true });
-      const parsed = parseSSEFrames(buffer, this.name);
-      buffer = parsed.remaining;
-      const batch = decodeOpenAISseEventBatch(
-        parsed.frames,
-        this.name,
-      );
-      for (const event of batch.events) yield event;
-      if (batch.done) {
-        onDone?.();
-        return;
+    const iterator = response[Symbol.asyncIterator]();
+    let iteratorSettled = false;
+    let primaryFailure = false;
+    try {
+      for (;;) {
+        let next: IteratorResult<ProviderHttpStreamChunk>;
+        try {
+          next = await iterator.next();
+        } catch (error) {
+          // Like for-await, a rejected next() does not close the iterator.
+          // The transport owns cleanup of its failed read.
+          iteratorSettled = true;
+          // Catch only the wire read: parser, provider-event and consumer
+          // callback errors must never become successful completions.
+          if (recoverReadFailure?.(error) === true) break;
+          throw error;
+        }
+        if (next.done) {
+          iteratorSettled = true;
+          break;
+        }
+        buffer += decoder.decode(next.value.value, { stream: true });
+        const parsed = parseSSEFrames(buffer, this.name);
+        buffer = parsed.remaining;
+        const batch = decodeOpenAISseEventBatch(
+          parsed.frames,
+          this.name,
+        );
+        for (const event of batch.events) yield event;
+        if (batch.done) {
+          onDone?.();
+          return;
+        }
+      }
+    } catch (error) {
+      primaryFailure = true;
+      throw error;
+    } finally {
+      if (!iteratorSettled) {
+        if (primaryFailure) {
+          // AsyncIteratorClose must not replace a parser failure with a
+          // secondary close failure. Early successful exit still reports it.
+          try { await iterator.return?.(); } catch { /* Preserve the primary error. */ }
+        } else {
+          await iterator.return?.();
+        }
       }
     }
 
@@ -2654,8 +3298,26 @@ export class OpenAIProvider implements LLMProvider {
     // Keep the raw transport error for existing auth/fallback classification.
     if (isInitialProviderHttpRejection(error) && !this.config.managedRequestId) {
       markLLMInitialHttpRejection(error, this.name, error.status, singleWireAttempt);
+      // OpenRouter refused while routing, before it chose an endpoint (no
+      // endpoint meets the data or parameter policy): nothing ran, so admission can
+      // release the reservation at zero instead of holding it as unknown.
+      if (singleWireAttempt === true && readOpenRouterRoutingRefusal({
+        providerName: this.name,
+        status: error.status,
+        message: error.message,
+        body: error.body,
+      }) !== undefined) {
+        markLLMPreGenerationRejection(error, this.name);
+      }
     }
     return error;
+  }
+
+  /** Select by the effective request model, leaving other providers untouched. */
+  private transportOptions(model: unknown): { readonly fetchImpl?: typeof fetch } {
+    return this.name === "meta" && typeof model === "string" && isRegisteredMetaChatModel(model)
+      ? { fetchImpl: transportSilenceFetch(this.config.fetchImpl) }
+      : {};
   }
 
   private async requestStream(args: {
@@ -2670,6 +3332,7 @@ export class OpenAIProvider implements LLMProvider {
   }): Promise<ProviderHttpStreamResponse> {
     const session = this.client.createTurnSession({
       wireApi: args.api,
+      ...this.transportOptions(args.body.model),
     });
     return await session.requestStream({
       api: args.api,
