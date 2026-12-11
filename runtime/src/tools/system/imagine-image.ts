@@ -35,6 +35,7 @@ import {
   sessionApiKeyRoute,
   sessionXaiRoute,
   type ToolCallAuthority,
+  type ToolCallSession,
   toolCallSession,
   withToolCallTransport,
 } from "./session-provider-authority.js";
@@ -550,7 +551,9 @@ function resolveImageBackend(
   opts: ImagineImageToolOptions,
   args?: Readonly<Record<string, unknown>>,
 ): BackendResolution {
-  const call = toolCallSession(readInvokingSession(args), opts.getSession);
+  const call = toolCallSession<ToolCallSession>(
+    readInvokingSession(args), opts.getSession,
+  );
   const session = call.session;
   const authority = resolveToolCallAuthority(
     "ImagineImage", call, { env: opts.env, home: opts.home }, true,
@@ -754,7 +757,7 @@ function useManagedImages(opts: ImagineImageToolOptions, args: Record<string, un
   // An explicit native image model remains on its existing credential route.
   if (args.model !== undefined) return false;
   const services = opts.getSession()?.services;
-  return readProviderIdentity(services?.provider as never) === "agenc" ||
+  return (readProviderIdentity(services?.provider as never) as string | null) === "agenc" ||
     (services?.authBackend?.getImageGenerationAccess !== undefined && "error" in resolveImageBackend(opts));
 }
 
@@ -1476,8 +1479,6 @@ export function createImagineImageTool(opts: ImagineImageToolOptions): Tool {
     recoveryCategory: "side-effecting",
     admissionEstimate: (args) => {
       if (useManagedImages(opts, args)) return { maxInputTokens: 0, maxOutputTokens: 0, maxCostUsd: 0 };
-      const resolution = resolveImageBackend(opts);
-      const model = stringValue(args.model) ?? "glm-image";
       const resolution = resolveImageBackend(opts, args);
       const gateway = "backend" in resolution &&
         (resolution.backend.kind === "openrouter" || resolution.backend.kind === "venice")
