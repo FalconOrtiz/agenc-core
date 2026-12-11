@@ -26,10 +26,13 @@ For example, a Meta Muse Spark or OpenAI model can invoke `XSearch`,
 through an independently authenticated direct-xAI Grok backend;
 `ImagineVideo` similarly uses xAI Imagine. `ImagineImage` can use Meta Muse
 Image, QwenCloud image models, Z.AI GLM-Image, or xAI Imagine with each
-backend's separate credential. A matching Meta, QwenCloud, Z.AI Pay-As-You-Go, or direct
-Grok session may reuse only its own native authority. The reasoning session's
-API key and base URL are never borrowed for a different provider's backend;
-Z.AI Coding Plan credentials remain chat-only.
+backend's separate credential. A matching Meta, QwenCloud, Z.AI Pay-As-You-Go,
+OpenAI or MiniMax session on an API key, or a direct Grok session, may reuse
+only its own native authority: its own key or sign-in with its own base URL
+and auth selection. The reasoning session's API key and base URL are never
+borrowed for a different provider's backend, and a sub-agent's tool call uses
+the sub-agent's authority, never its parent's; Z.AI Coding Plan credentials
+remain chat-only.
 
 This does not turn provider-native server tools into generic wire features.
 Native `x_search`, for example, is still sent only on the internal compatible
@@ -165,15 +168,15 @@ the host default runs. Out-of-enum values are not translated.
 
 ### Meta Muse request controls
 
-Meta Muse Spark chat models forward `reasoning_effort` only for `minimal`,
+Meta Muse Spark and Ember chat models forward `reasoning_effort` only for `minimal`,
 `low`, `medium`, `high`, and `xhigh`, plus `max` on standard-tier
-`muse-spark-1.3`; `none` is stripped because the Model API rejects it. Muse
+`muse-spark-1.3` and Muse Ember (`muse-ember-1.0`); `none` is stripped because the Model API rejects it. Muse
 Wonder runs on the Responses API and sends `reasoning.effort` for `minimal`
 through `max`, again without `none`. On both surfaces Meta accepts only
 `tool_choice: "auto"`: required and named choices are normalized to `auto`,
 while `none` removes tools from the request. Caller-supplied stop sequences are
-stripped because Meta rejects the `stop` field. Muse Spark requests use
-`max_completion_tokens` and Muse Wonder requests use `max_output_tokens`. Both
+stripped because Meta rejects the `stop` field. Muse Spark and Ember requests use
+`max_completion_tokens` and Muse Wonder requests use `max_output_tokens`. All three
 support image input, JSON-schema structured output, and parallel function
 calls. Those function calls can target the same backend-qualified AgenC tool
 catalog as calls from other cloud providers.

@@ -1,6 +1,8 @@
 import { readCompactionTransactionAdapter } from "./transaction-adapter.js";
 export { readCompactionTransactionAdapter } from "./transaction-adapter.js";
 import { resolveReasoningEffort } from "../../llm/reasoning-effort.js";
+import { chatCompletionsCapabilityHintsForProvider } from "../../llm/wire/capability-gating.js";
+import { supportsThinkingOffRecovery } from "../../session/reasoning-recovery-capability.js";
 import { randomUUID } from "node:crypto";
 import { performance } from "node:perf_hooks";
 
@@ -17,7 +19,8 @@ import {
 } from "../../llm/token-accounting.js";
 import {
   DEFAULT_CONTEXT_IMAGE_BUDGET_BYTES,
-  boundContextImageBytes,
+  DEEPSEEK_CONTEXT_IMAGE_BUDGET_BYTES,
+  boundContextImagesForProvider,
   resolveContextImageBudgetBytes,
 } from "../../session/query-image-budget.js";
 import {
@@ -34,6 +37,7 @@ import {
 import type { BaseHookInput } from "../../entrypoints/sdk/coreTypes.js";
 import {
   accountCompactionCall,
+  compactionProviderOutputReserve,
   buildCompactionMapReducePlan,
   canonicalCompactionSourceMessages,
   compactionSourceRefAlias,
@@ -46,6 +50,7 @@ import {
   compactionOutputTokenUpperBound,
   compactionWallTimeExceeded,
 } from "./transaction-limits.js";
+import { buildPrefixCompactionCall, readCompactionQueryPrefix, clearCompactionQueryPrefix, type PrefixCompactionCall } from "./query-prefix.js";
 import { getCompactionSystemPrompt } from "./prompt.js";
 import { estimateMessagesTokens } from "./_deps/runtime.js";
 import { createCompactionProgress, type CompactionProgressReporter } from "./progress.js";
@@ -53,6 +58,7 @@ import {
   canonicalizeJson,
   createCompactionSummaryV1,
   digestWithDomain,
+  digestSourceWithDomain,
   parseCompactionBodyV1,
   sha256Hex,
   validateCompactionProvenance,
@@ -105,7 +111,12 @@ import {
 import type { CompactContext, CompactionResult, RuntimeMessage } from "./types.js";
 import { COMPACTION_HISTORY_MARKER_VERSION } from "../../session/compaction-history-marker.js";
 import { bindExecutionAdmissionJournal } from "../../session/execution-admission-journal.js";
-import { resolveMainLoopReasoningEffort } from "../../session/session-reasoning-effort.js";
+import {
+  resolveMainLoopReasoningEffort,
+  resolveSessionReasoningEffort,
+} from "../../session/session-reasoning-effort.js";
+import { skillInvocationRequestModel } from "../../session/skill-invocation.js";
+import type { ReasoningEffort } from "../../session/turn-context.js";
 import { runWithCanonicalSettingsAuthority } from "../../utils/settings/canonicalAuthority.js";
 import {
   compactActiveHistoryEntries,
@@ -113,9 +124,9 @@ import {
 } from "./payload-manifest.js";
 import { redactDurableSecrets } from "../../session/provider-replay-redaction.js";
 import { redactSecretsInValue } from "../../secrets/sanitizer.js";
-import { durableRedactionDropsProviderReplay } from "../../session/message-history-conversion.js";
+import { durableProviderReplay } from "../../session/message-history-conversion.js";
 import type { ProviderReasoningReplay } from "../../llm/types.js";
-import { omitAlteredBinaryCarriers } from "../../llm/content-conversion.js";
+import { omitAlteredBinaryCarriers, validatedBinaryCarrierBody } from "../../llm/content-conversion.js";
 
 const COMPACTION_UNKNOWN_MODEL = "unknown";
 const COMPACTION_DETAIL_DIGEST_DOMAIN = "agenc.compaction-failure.v1\0";
@@ -182,9 +193,41 @@ async function acquireCompactionTransactionLease(
 }
 
 
+interface SummaryRecovery {
+  calls: number;
+  inputTokens: number;
+  readonly startedAt: number;
+  correction?: { readonly key: string; readonly error: string };
+  readonly responses: Map<string, { readonly content: string; readonly outputTokenUpperBound: number }>;
+}
+
 export async function compactConversationTransactionally(
   context: CompactContext,
   options: TransactionalCompactionOptions,
+): Promise<CompactionResult> {
+  const recovery: SummaryRecovery = {
+    calls: 0, inputTokens: 0, startedAt: performance.now(), responses: new Map(),
+  };
+  try {
+    const result = await compactConversationAttempt(context, options, recovery);
+    if (context.admissionSession) clearCompactionQueryPrefix(context.admissionSession);
+    return result;
+  } catch (error) {
+    if (!(error instanceof CompactionSummaryRejectedError) || error.reason !== "output_schema_invalid" ||
+      recovery.correction === undefined || context.abortController?.signal.aborted === true) throw error;
+    // A second wire attempt needs its own admission reservation. End the
+    // failed transaction before retrying, preserving the frozen DAG and the
+    // unchanged source. Both attempts share parent admission and hard budgets.
+    const result = await compactConversationAttempt(context, options, recovery);
+    if (context.admissionSession) clearCompactionQueryPrefix(context.admissionSession);
+    return result;
+  }
+}
+
+async function compactConversationAttempt(
+  context: CompactContext,
+  options: TransactionalCompactionOptions,
+  recovery: SummaryRecovery,
 ): Promise<CompactionResult> {
   const adapter = readCompactionTransactionAdapter(context);
   if (adapter === undefined) {
@@ -211,7 +254,7 @@ export async function compactConversationTransactionally(
     await lease.release();
     throw error;
   }
-  const deadline = createCompactionDeadline(admissionScope.context);
+  const deadline = createCompactionDeadline(admissionScope.context, recovery.startedAt);
   try {
     return await compactConversationTransactionBody(
       deadline.context,
@@ -220,6 +263,7 @@ export async function compactConversationTransactionally(
       adapter,
       attemptId,
       progress,
+      recovery,
     );
   } catch (error) {
     progress.fail(error);
@@ -268,7 +312,7 @@ function createCompactionAdmissionScope(
     throw error;
   }
   return {
-    context: { ...context, admissionSession: childSession },
+    context: { ...context, queryPrefix: context.queryPrefix ?? readCompactionQueryPrefix(session), admissionSession: childSession },
     unbind: () => {
       try {
         unbind();
@@ -286,6 +330,7 @@ async function compactConversationTransactionBody(
   adapter: CompactionTransactionAdapter,
   attemptId: string,
   progress: CompactionProgressReporter,
+  recovery: SummaryRecovery,
 ): Promise<CompactionResult> {
   deadline.assertActive();
   const provider = context.provider;
@@ -369,7 +414,12 @@ async function compactConversationTransactionBody(
   // Automatic summaries have their own bounded reasoning and output budget.
   // Inheriting MAX can consume the entire reserve without emitting a summary.
   // Keep the agent's effort and its next-request output reserve unchanged.
-  const reasoningEffort = resolveSummaryReasoningEffort(session, options.automatic);
+  const reasoningEffort = resolveSummaryReasoningEffort(
+    session,
+    options.automatic,
+    context.turn,
+    model,
+  );
   const summaryOutputReserve = options.automatic
     ? Math.min(MAX_COMPACTION_INTERMEDIATE_TOKENS,
         Math.max(1, Math.floor((context.options?.contextWindowTokens ?? 128_000) / 4)))
@@ -427,7 +477,7 @@ async function compactConversationTransactionBody(
   const authoritativeKeep = prepared.messages.filter(
     (_, index) => !selectedIndexes.has(index),
   );
-  const plan = buildCompactionMapReducePlan(selected.messages, {
+  let plan = buildCompactionMapReducePlan(selected.messages, {
     context: {
       ...context,
       options: { ...context.options, maxOutputTokens: summaryOutputReserve },
@@ -438,7 +488,24 @@ async function compactConversationTransactionBody(
     providerName,
     model,
     messageSourceRefs: selected.sourceRefs,
+    includeReasoningAllowance: options.summarizer === undefined,
   });
+  deadline.assertActive();
+  let prefixCall = options.summarizer === undefined ? buildPrefixCompactionCall({
+    prefix: context.queryPrefix ?? readCompactionQueryPrefix(session), provider: providerName, model,
+    completeSource: options.completeSourceMessages, selectedSource: selected.messages, plan,
+    policy: policyMaterial.final,
+  }) : undefined;
+  if (prefixCall) {
+    const accounting = await deadline.wait(countPrefixCompactionCall({
+      context, prefixCall, providerName, model, reasoningEffort,
+      contextWindowTokens: plan.context_window_tokens, outputReserveTokens: plan.output_reserve_tokens,
+    }));
+    if (accounting) {
+      plan = { ...plan, planned_input_tokens: accounting.inputTokens,
+        calls: [{ ...plan.calls[0]!, input_token_upper_bound: accounting.inputTokens }] };
+    } else prefixCall = undefined;
+  }
   deadline.assertActive();
   const rawBoundaryMarker = options.createBoundaryMarker();
   const attachments =
@@ -490,7 +557,7 @@ async function compactConversationTransactionBody(
       }),
       providerName,
       model,
-      imageBudgetBytes: shrinkAccountingImageBudgetBytes(session),
+      imageBudgetBytes: shrinkAccountingImageBudgetBytes(session, providerName),
     }));
     deadline.assertActive();
   }
@@ -534,6 +601,7 @@ async function compactConversationTransactionBody(
       context,
       ...(options.summarizer !== undefined ? { summarizer: options.summarizer } : {}),
       plan,
+      prefixCall,
       attemptId,
       policyDigest,
       accountingRef,
@@ -542,8 +610,9 @@ async function compactConversationTransactionBody(
       providerName,
       model,
       reasoningEffort,
-      startedAt,
+      startedAt: recovery.startedAt,
       progress,
+      recovery,
     }));
     deadline.assertActive();
     progress.send("validate", 85);
@@ -596,7 +665,7 @@ async function compactConversationTransactionBody(
       model,
       accountingRef,
       automatic: options.automatic,
-      imageBudgetBytes: shrinkAccountingImageBudgetBytes(session),
+      imageBudgetBytes: shrinkAccountingImageBudgetBytes(session, providerName),
     }));
     deadline.assertActive();
     const replacementHistory = replacementRuntime.map(toProjectionMessage);
@@ -623,6 +692,11 @@ async function compactConversationTransactionBody(
       committed = adapter.commit(commitInput);
     } catch (error) {
       if (error instanceof CompactionTransactionError) throw error;
+      // The commit record reached the rollout, but its fsync or the state
+      // database did not confirm it: the attempt is committed and the session
+      // is rebuilt from it. A failure record after it would give the attempt a
+      // second terminal record, and the rollout could not be opened again.
+      if (error instanceof CompactionReconstructionRequiredError) throw error;
       // Name the cause and the commit's size facts in the message itself:
       // the warning that reaches the rollout, the TUI, and stderr carries
       // the message, and a disk-full write must be distinguishable from a
@@ -676,6 +750,7 @@ async function compactConversationTransactionBody(
       configuration_digest: configurationDigest,
       committed,
     };
+    clearCompactionQueryPrefix(session);
     progress.send("complete", 100, { afterTokens: shrink.candidate.inputTokens });
     return {
       ...candidateResult,
@@ -747,6 +822,9 @@ async function compactConversationTransactionBody(
     ) {
       throw new CompactionSummaryRejectedError(reason, error.message, { cause: error });
     }
+    if (!(error instanceof CompactionTransactionError) && !(error instanceof CompactionCannotReduceError)) {
+      throw new CompactionTransactionError(reason, errorDetail(error), { cause: error });
+    }
     throw error;
   }
 }
@@ -809,25 +887,77 @@ function readCompactionPermissionMode(
 }
 
 /**
- * Resolve under the session's own settings authority, which Session.runTurn binds.
- * A compaction can run outside a turn with no authority bound (the daemon's
- * manual compaction), so it binds the session's here.
- * Automatic summaries cap that resolved level without changing session settings.
+ * The effort summary calls send. It is resolved under the session's own
+ * settings authority, which Session.runTurn binds; a compaction can run
+ * outside a turn with no authority bound (the daemon's manual compaction), so
+ * it binds the session's here.
+ *
+ * 1. A compaction inside a skill turn whose summaries go to the turn's own
+ *    model sends the turn's effort (the skill's level or its model's
+ *    default), checked against that model.
+ * 2. Every other compaction, a model downshift's on another model included,
+ *    selects as it always has: the session's level, which automatic summaries
+ *    cap without changing session settings.
+ * 3. When that selection fails or names a level the summaries' model does not
+ *    take (`none` included, and any level for a model that names none), the
+ *    summaries send `low` if that model takes it, otherwise no level at all
+ *    (the model's default).
  */
 function resolveSummaryReasoningEffort(
   session: NonNullable<CompactContext["admissionSession"]>,
   automatic: boolean,
+  turn: CompactContext["turn"],
+  model: string,
 ): LLMChatOptions["reasoningEffort"] {
-  const resolve = () =>
+  const configStore = session.services.configStore;
+  const withSettings = <T>(resolve: () => T): T =>
+    configStore === undefined
+      ? resolve()
+      : runWithCanonicalSettingsAuthority(configStore, resolve);
+  const provider = session.services.provider.name;
+  const skillTurnModel = turn?.skillInvocation === undefined
+    ? undefined
+    : skillInvocationRequestModel(session, turn) ?? session.config?.model ?? turn.modelInfo.slug;
+  const onSkillTurnModel = turn !== undefined && skillTurnModel === model;
+  // The levels of the summaries' model, from its own metadata: an empty list
+  // says nothing, and the model's effort contract does.
+  const listed = onSkillTurnModel
+    ? turn.modelInfo.supportedReasoningLevels
+    : session.modelInfo.slug === model
+      ? session.modelInfo.supportedReasoningLevels
+      : undefined;
+  const levels: ReadonlyArray<string> = listed !== undefined && listed.length > 0
+    ? listed
+    : resolveReasoningEffort({ provider, model }).levels;
+  let selected: LLMChatOptions["reasoningEffort"];
+  try {
+    selected = onSkillTurnModel
+      ? skillTurnSummaryEffort(
+          withSettings(() => resolveMainLoopReasoningEffort(session, turn)),
+          levels,
+          automatic,
+        )
+      : sessionSummaryEffort(session, automatic, withSettings);
+  } catch {
+    return levels.includes("low") ? "low" : undefined;
+  }
+  return modelTakesEffort(selected, levels, provider, model)
+    ? selected
+    : levels.includes("low") ? "low" : undefined;
+}
+
+/** The session's level for a summary, capped for automatic summaries. */
+function sessionSummaryEffort(
+  session: NonNullable<CompactContext["admissionSession"]>,
+  automatic: boolean,
+  withSettings: <T>(resolve: () => T) => T,
+): LLMChatOptions["reasoningEffort"] {
+  const effort = withSettings(() =>
     resolveMainLoopReasoningEffort(session, {
       reasoningEffort:
         session.sessionConfiguration?.collaborationMode.reasoningEffort,
       modelInfo: session.modelInfo,
-    });
-  const configStore = session.services.configStore;
-  const effort = configStore === undefined
-    ? resolve()
-    : runWithCanonicalSettingsAuthority(configStore, resolve);
+    }));
   if (!automatic || effort === undefined || effort === "none" ||
       effort === "minimal" || effort === "low") return effort;
   const contract = resolveReasoningEffort({
@@ -840,6 +970,50 @@ function resolveSummaryReasoningEffort(
   if (levels.includes("medium")) return "medium";
   if (levels.includes("high")) return "high";
   return effort;
+}
+
+/** A skill turn's effort for a summary on its own model, capped for automatic summaries. */
+function skillTurnSummaryEffort(
+  effort: LLMChatOptions["reasoningEffort"],
+  levels: ReadonlyArray<string>,
+  automatic: boolean,
+): LLMChatOptions["reasoningEffort"] {
+  const accepted = effort === undefined || effort === "none" ||
+    levels.length === 0 || levels.includes(effort);
+  if (!automatic) return accepted ? effort : undefined;
+  if (accepted && (effort === undefined || effort === "none" ||
+      effort === "minimal" || effort === "low")) return effort;
+  if (levels.includes("low")) return "low";
+  if (levels.includes("medium")) return "medium";
+  if (levels.includes("high")) return "high";
+  return accepted ? effort : undefined;
+}
+
+/**
+ * Whether the summaries' model takes `effort`: no level always; `none` when
+ * its provider sends the opt-out to that model literally; any other level
+ * only when the model names it, so a model that names no levels (a thinking
+ * budget model) gets none.
+ */
+function modelTakesEffort(
+  effort: LLMChatOptions["reasoningEffort"],
+  levels: ReadonlyArray<string>,
+  provider: string,
+  model: string,
+): boolean {
+  if (effort === undefined) return true;
+  if (effort === "none") {
+    try {
+      return resolveSessionReasoningEffort(
+        "none",
+        levels as ReadonlyArray<ReasoningEffort>,
+        { provider, model },
+      ) === "none";
+    } catch {
+      return false;
+    }
+  }
+  return levels.includes(effort);
 }
 
 function mergeCompactionFocus(
@@ -946,6 +1120,7 @@ async function runSummaryTree(params: {
   readonly context: CompactContext;
   readonly summarizer?: CompactionLocalSummarizer;
   readonly plan: CompactionMapReducePlan;
+  readonly prefixCall?: PrefixCompactionCall;
   readonly attemptId: string;
   readonly policyDigest: string;
   readonly accountingRef: string;
@@ -956,6 +1131,7 @@ async function runSummaryTree(params: {
   readonly reasoningEffort: LLMChatOptions["reasoningEffort"];
   readonly startedAt: number;
   readonly progress: CompactionProgressReporter;
+  readonly recovery: SummaryRecovery;
 }): Promise<{
   readonly finalSummary: CompactionSummaryV1;
   readonly summaryDag: CompactionSummaryDagV1;
@@ -964,7 +1140,6 @@ async function runSummaryTree(params: {
   const allowedChildren = new Map<string, ReadonlySet<string>>();
   let totals = { bytes: 0, nodes: 0, workUnits: 0 };
   let callCount = 0;
-  let inputTokens = 0;
   const call = async (
     stage: CompactionStage,
     messages: readonly LLMMessage[],
@@ -1001,11 +1176,18 @@ async function runSummaryTree(params: {
         "compaction exceeded its wall-clock budget",
       );
     }
+    const key = digestSourceWithDomain(`compaction-summary-retry:${stage}:`, messages);
+    const cached = params.recovery.responses.get(key);
+    const localSummarizer = params.summarizer ?? (cached === undefined ? undefined : () => cached.content);
+    if (params.recovery.correction?.key === key) {
+      messages = [...messages.slice(0, -1), { ...messages.at(-1)!, content: `${messages.at(-1)!.content}\n${params.recovery.correction.error}` }];
+    }
     let response: { readonly content: string; readonly finishReason: string };
     let outputTokenUpperBound: number;
     params.progress.summary(callCount - 1, params.plan.planned_provider_calls, 0, params.plan.output_reserve_tokens, true);
-    if (params.summarizer !== undefined) {
-      // Emergency ladder tier (#2497): the summary is produced locally and
+    if (localSummarizer !== undefined) {
+      // Emergency ladder tier or a validated node from the failed attempt:
+      // the summary is produced locally and
       // nothing reaches a provider. The step still passes through execution
       // admission, reserved as an explicitly unpriced zero-token call and
       // reconciled at zero, so the canonical scanner sees the same
@@ -1035,7 +1217,7 @@ async function runSummaryTree(params: {
       const reservationId = lease.reservation.reservationId;
       let content: string;
       try {
-        content = params.summarizer({
+        content = localSummarizer({
           stage,
           messages,
           allowedSourceRefIds: sourceRefs.map((_, index) => compactionSourceRefAlias(index)),
@@ -1051,8 +1233,14 @@ async function runSummaryTree(params: {
       });
       client.reconcile(reservationId, { inputTokens: 0, outputTokens: 0, costUsd: 0 });
       response = { content, finishReason: "stop" };
-      outputTokenUpperBound = conservativeOutputTokenEstimate(content);
+      outputTokenUpperBound = cached?.outputTokenUpperBound ?? conservativeOutputTokenEstimate(content);
     } else {
+      params.recovery.calls += 1;
+      if (params.recovery.calls > MAX_COMPACTION_PROVIDER_CALLS) {
+        throw new CompactionTransactionError(
+          "plan_limit_exceeded", "summary retry exceeded the aggregate provider call limit",
+        );
+      }
       accountCompactionCall({
         messages,
         systemPrompt: params.policyMaterial[stage],
@@ -1062,6 +1250,7 @@ async function runSummaryTree(params: {
         outputReserveTokens: params.plan.output_reserve_tokens,
       });
       const invocation = await invokeCompactionProvider({
+        prefixCall: params.recovery.correction?.key === key ? undefined : params.prefixCall,
         context: params.context,
         messages,
         systemPrompt: params.policyMaterial[stage],
@@ -1072,15 +1261,15 @@ async function runSummaryTree(params: {
         attemptId: params.attemptId,
         contextWindowTokens: params.plan.context_window_tokens,
         outputReserveTokens: params.plan.output_reserve_tokens,
-        remainingInputTokens: MAX_COMPACTION_TOTAL_INPUT_TOKENS - inputTokens,
+        remainingInputTokens: MAX_COMPACTION_TOTAL_INPUT_TOKENS - params.recovery.inputTokens,
         onSummaryTokens: (received) => params.progress.summary(callCount - 1,
           params.plan.planned_provider_calls, received, params.plan.output_reserve_tokens),
       });
-      inputTokens = safeBudgetSum(
-        inputTokens,
+      params.recovery.inputTokens = safeBudgetSum(
+        params.recovery.inputTokens,
         invocation.accounting.inputTokens,
       );
-      if (inputTokens > MAX_COMPACTION_TOTAL_INPUT_TOKENS) {
+      if (params.recovery.inputTokens > MAX_COMPACTION_TOTAL_INPUT_TOKENS) {
         throw new CompactionTransactionError(
           "token_budget_exceeded",
           "exact provider token counts exceeded the aggregate compaction budget",
@@ -1116,7 +1305,15 @@ async function runSummaryTree(params: {
     }
     const allowedIds = new Set(sourceRefs.map((ref) => ref.ref_id));
     const aliases = new Map(sourceRefs.map((ref, index) => [compactionSourceRefAlias(index), ref.ref_id]));
-    const wireBody = parseCompactionBodyV1(response.content, new Set(aliases.keys())).body;
+    let wireBody;
+    try {
+      wireBody = parseCompactionBodyV1(response.content, new Set(aliases.keys())).body;
+    } catch (error) {
+      if (error instanceof CompactionTransactionError && error.reason === "output_schema_invalid" && localSummarizer === undefined) {
+        params.recovery.correction = { key, error: error.message };
+      }
+      throw error;
+    }
     const bindRecords = (records: typeof wireBody.facts) => records.map((record) => ({
       ...record,
       source_ref_ids: record.source_ref_ids.map((id) => aliases.get(id)!),
@@ -1135,6 +1332,7 @@ async function runSummaryTree(params: {
     if (validated.body.tool_pairs.length > 0) {
       assertExactToolPairs(validated.body.tool_pairs, expectedToolPairs);
     }
+    if (localSummarizer === undefined) params.recovery.responses.set(key, { content: response.content, outputTokenUpperBound });
     const body = { ...validated.body, tool_pairs: expectedToolPairs };
     totals = accumulateCompactionOutputBudget(totals, validated.budget);
     const summary = createCompactionSummaryV1({
@@ -1393,9 +1591,79 @@ function assertExactToolPairs(
   }
 }
 
+type CompactionInvocationOptions = {
+  readonly context: CompactContext;
+  readonly prefixCall?: PrefixCompactionCall;
+  readonly systemPrompt: string;
+  readonly providerName: string;
+  readonly model: string;
+  readonly reasoningEffort: LLMChatOptions["reasoningEffort"];
+  readonly contextWindowTokens: number;
+  readonly outputReserveTokens: number;
+};
+
+function compactionProviderOptions(params: CompactionInvocationOptions): LLMChatOptions {
+  const signal = params.context.abortController?.signal;
+  const modelInfo = params.context.turn?.modelInfo ?? params.context.admissionSession!.modelInfo;
+  const providerOutputReserve = compactionProviderOutputReserve(
+    params.outputReserveTokens, params.providerName, params.model, params.contextWindowTokens,
+    modelInfo?.slug === params.model ? modelInfo : undefined,
+  );
+  const options: LLMChatOptions = {
+    model: params.model,
+    systemPrompt: params.systemPrompt,
+    ...params.prefixCall?.options,
+    maxOutputTokens: providerOutputReserve,
+    contextWindowTokens: params.contextWindowTokens,
+    reasoningEffort: params.reasoningEffort,
+    // A summary is a transcription task. Where the route can answer without
+    // thinking, it does: thinking shares the output limit with the answer, and
+    // a summary cut off by its own reasoning is a failed attempt.
+    ...(supportsThinkingOffRecovery(params.providerName, params.model)
+      ? { disableThinkingForRecovery: true as const }
+      : {}),
+    // Preserve an explicitly counted client catalog only for prefix reuse.
+    // The allowlist excludes constructor-injected tools; no tool executor
+    // exists in this path, and tool-call responses are rejected below.
+    tools: params.prefixCall?.options.tools ?? [],
+    toolRouting: { allowedToolNames: params.prefixCall?.options.tools?.map(tool => tool.function.name) ?? [] },
+    ...(params.prefixCall && chatCompletionsCapabilityHintsForProvider(params.providerName, params.model).toolChoicePolicy !== "auto_only"
+      ? { toolChoice: "none" as const } : {}),
+    ...(signal !== undefined ? { signal } : {}),
+  };
+  return options;
+}
+
+function compactionAccountingRequest(params: CompactionInvocationOptions, messages: readonly LLMMessage[], options: LLMChatOptions) {
+  return createTokenAccountingRequest({
+    provider: params.providerName, model: params.model, messages: [...messages], options,
+    contextWindowTokens: params.contextWindowTokens, reservedOutputTokens: options.maxOutputTokens,
+    ...(params.prefixCall ? { calibrationScope: params.context.admissionSession?.conversationId,
+      endpointIdentity: readProviderFactoryOptions(params.context.provider!).baseURL } : {}),
+  });
+}
+
+async function countPrefixCompactionCall(params: Omit<CompactionInvocationOptions, "systemPrompt"> & { readonly prefixCall: PrefixCompactionCall }): Promise<TokenAccountingResult | undefined> {
+  const invocation = { ...params, systemPrompt: "" };
+  const options = compactionProviderOptions(invocation);
+  try {
+    const accounting = await tokenAccountingService.count(compactionAccountingRequest(invocation, params.prefixCall.messages, options), {
+      capability: params.context.provider?.tokenCountCapability, signal: params.context.abortController?.signal,
+    });
+    if (!accounting.admissible || accounting.totalTokens > params.contextWindowTokens ||
+        accounting.inputTokens > MAX_COMPACTION_TOTAL_INPUT_TOKENS) return undefined;
+    return accounting;
+  } catch {
+    params.context.abortController?.signal.throwIfAborted();
+    // Reuse is optional; the original bounded plan still has its own checks.
+    return undefined;
+  }
+}
+
 async function invokeCompactionProvider(params: {
   readonly context: CompactContext;
   readonly messages: readonly LLMMessage[];
+  readonly prefixCall?: PrefixCompactionCall;
   readonly systemPrompt: string;
   readonly providerName: string;
   readonly model: string;
@@ -1410,29 +1678,9 @@ async function invokeCompactionProvider(params: {
   const provider = params.context.provider!;
   const session = params.context.admissionSession!;
   const signal = params.context.abortController?.signal;
-  const options: LLMChatOptions = {
-    model: params.model,
-    systemPrompt: params.systemPrompt,
-    maxOutputTokens: params.outputReserveTokens,
-    contextWindowTokens: params.contextWindowTokens,
-    reasoningEffort: params.reasoningEffort,
-    // Compaction is a constrained summarization call, not an agent turn. Keep
-    // it explicitly tool-free so constructor-scoped client tools and
-    // provider-native server tools cannot be added after preflight token
-    // accounting. Besides being unnecessary here, an injected tool catalog
-    // can add thousands of unreserved prompt tokens at the provider wire.
-    tools: [],
-    toolRouting: { allowedToolNames: [] },
-    ...(signal !== undefined ? { signal } : {}),
-  };
-  const request = createTokenAccountingRequest({
-    provider: params.providerName,
-    model: params.model,
-    messages: [...params.messages],
-    options,
-    contextWindowTokens: params.contextWindowTokens,
-    reservedOutputTokens: params.outputReserveTokens,
-  });
+  const options = compactionProviderOptions(params);
+  const messages = params.prefixCall?.messages ?? params.messages;
+  const request = compactionAccountingRequest(params, messages, options);
   const exactAccounting = requireAdmissibleTokenAccounting(
     await tokenAccountingService.count(request, {
       capability: provider.tokenCountCapability,
@@ -1453,7 +1701,7 @@ async function invokeCompactionProvider(params: {
   const response = await runAdmittedModelCall({
     session,
     provider,
-    messages: [...params.messages],
+    messages: [...messages],
     options,
     stepId: `compact:${params.attemptId}:${params.callCount}`,
     sessionId: session.conversationId,
@@ -1462,13 +1710,16 @@ async function invokeCompactionProvider(params: {
     ...(signal !== undefined ? { signal } : {}),
     invoke: async (admittedOptions) => {
       let summaryBytes = 0;
-      const candidate = await provider.chatStream([...params.messages], (chunk) => {
+      const candidate = await provider.chatStream([...messages], (chunk) => {
         const bytes = Buffer.byteLength(chunk.content ?? "", "utf8");
         summaryBytes = chunk.resetBuffer === true ? bytes : summaryBytes + bytes;
         // Display-only conservative text-token estimate. The completed response
         // still passes the original native/output accounting and every bound.
         params.onSummaryTokens(Math.ceil(summaryBytes / 2));
       }, admittedOptions);
+      if (candidate.toolCalls.length > 0) throw new CompactionTransactionError(
+        "provider_non_stop", "compaction provider returned tool calls; none were executed",
+      );
       const outputAccounting = await countCompactionProviderOutput({
         context: params.context,
         providerName: params.providerName,
@@ -1476,17 +1727,15 @@ async function invokeCompactionProvider(params: {
         content: candidate.content,
         signal: admittedOptions.signal,
       });
-      // `coerceUsage` normalises an ABSENT usage object AND a partial one
-      // (prompt-only or total-only) to completionTokens 0, and marks the partial
-      // case `availability: "reported"`. So neither the value nor `availability`
-      // can distinguish "the provider counted zero output tokens" from "the
-      // provider never counted the output at all". Trusting the coerced 0
-      // BYPASSED this bound whenever usage was unknown or partial; a response
-      // carrying a valid completion count was always bounded correctly. A
-      // non-empty body cannot have cost zero
-      // completion tokens, so a non-positive count against real content is not a
-      // count: fall back to the estimate, which is what this bound exists to apply.
-      const reportedCompletion = candidate.usage?.completionTokens;
+      // Inclusive completion usage can contain hidden reasoning. Count the
+      // answer itself on those routes. With thinking disabled, a positive
+      // completion count is the answer count; absent or coerced zero usage
+      // still falls back to the bounded content estimate. Keep the independent
+      // native under-report check against total completion usage on every route.
+      const totalReportedCompletion = candidate.usage?.completionTokens;
+      const reportedCompletion = options.disableThinkingForRecovery === true
+        ? candidate.usage?.completionTokens
+        : undefined;
       const reported =
         reportedCompletion !== undefined && reportedCompletion > 0
           ? reportedCompletion
@@ -1496,8 +1745,8 @@ async function invokeCompactionProvider(params: {
         : Math.max(reported ?? 0, outputAccounting.tokens);
       if (
         outputAccounting.exact &&
-        reported !== undefined &&
-        outputAccounting.tokens > reported
+        totalReportedCompletion !== undefined && totalReportedCompletion > 0 &&
+        outputAccounting.tokens > totalReportedCompletion
       ) {
         throw new CompactionTransactionError(
           "output_limit_exceeded",
@@ -1592,16 +1841,21 @@ async function countCompactionProviderOutput(params: {
  * compact at all (Terminal-Bench `layout-config-recreation__Hrx5oPp`:
  * "inline image sources exceed the 65447-byte remaining request budget" on
  * every ladder tier). The operator's budget is the measurement budget; a
- * disabled (`0`) or cap-sized value measures with the default so the
- * measurement itself can never exceed the accounting cap.
+ * disabled (`0`) or over-cap value measures with 6 MiB. Native DeepSeek has
+ * a separate 24 MiB image allowance; other providers reserve half the
+ * aggregate accounting cap for the rest of the request.
  */
 export function shrinkAccountingImageBudgetBytes(
   session: NonNullable<CompactContext["admissionSession"]>,
+  provider = session.services.provider?.name,
 ): number {
   const configured = resolveContextImageBudgetBytes(
     session.services.userShell?.childEnvironment ?? process.env,
+    provider,
   );
-  if (configured <= 0 || configured > MAX_TOKEN_ACCOUNTING_REQUEST_BYTES / 2) {
+  const maximum = provider?.trim().toLowerCase() === "deepseek"
+    ? DEEPSEEK_CONTEXT_IMAGE_BUDGET_BYTES : MAX_TOKEN_ACCOUNTING_REQUEST_BYTES / 2;
+  if (configured <= 0 || configured > maximum) {
     return DEFAULT_CONTEXT_IMAGE_BUDGET_BYTES;
   }
   return configured;
@@ -1659,9 +1913,13 @@ function createShrinkCounter(params: {
       model: params.model,
       ...(calibrationScope ? { calibrationScope } : {}),
       ...(endpointIdentity !== undefined ? { endpointIdentity } : {}),
-      messages: boundContextImageBytes(
+      // Only an evicted image's note depends on what requests showed; the
+      // measurement counts the longer one on both sides, as before.
+      messages: boundContextImagesForProvider(
         messages.map(toLlmMessage),
         params.imageBudgetBytes,
+        params.providerName,
+        () => true,
       ).messages,
       options: baseOptions,
       contextWindowTokens: contextWindow,
@@ -1793,11 +2051,17 @@ function toProjectionMessage(message: RuntimeMessage): CompactionProjectionMessa
     ...(message.toolCalls !== undefined ? { toolCalls: message.toolCalls } : {}),
     ...(message.toolCallId !== undefined ? { toolCallId: message.toolCallId } : {}),
     ...(message.toolName !== undefined ? { toolName: message.toolName } : {}),
-    ...(message.uuid !== undefined ? { id: message.uuid } : {}),
+    // Projection UUIDs identify envelopes, not user submissions. Preserve the
+    // durable identity when present and never mint a user ID for a runtime nudge.
+    ...((message.runtimeOnly?.responseItemId ?? message.runtimeOnly?.userMessageId ??
+      (normalizedRole === "user" ? undefined : message.uuid)) !== undefined
+      ? { id: message.runtimeOnly?.responseItemId ?? message.runtimeOnly?.userMessageId ?? message.uuid }
+      : {}),
     ...(message.phase !== undefined ? { phase: message.phase } : {}),
     ...(message.runtimeOnly?.toolResultIsError === true
       ? { toolResultIsError: true as const }
       : {}),
+    ...(message.providerContextHistory !== undefined ? { providerContextHistory: structuredClone(message.providerContextHistory) } : {}),
     ...(typeof message.providerReasoningContent === "string" &&
     (message.providerReasoningContent.length > 0 ||
       (normalizedRole === "assistant" && (message.toolCalls?.length ?? 0) > 0 &&
@@ -1860,6 +2124,7 @@ function toLlmMessage(message: RuntimeMessage): LLMMessage {
       : {}),
     ...(projected.toolCallId !== undefined ? { toolCallId: projected.toolCallId } : {}),
     ...(projected.toolName !== undefined ? { toolName: projected.toolName } : {}),
+    ...(projected.providerContextHistory !== undefined ? { providerContextHistory: structuredClone(projected.providerContextHistory) } : {}),
     ...(projected.providerReasoning !== undefined
       ? {
           providerReasoningContent: projected.providerReasoning.content,
@@ -1950,7 +2215,7 @@ function createAuthoritativeSelectionMapper(
     const { content, omitted } = omitAlteredBinaryCarriers(
       message.content,
       message.content,
-      (body) => redactSecretsInValue(body) !== body,
+      (body, part) => validatedBinaryCarrierBody(redactSecretsInValue(part)) !== body,
     );
     return omitted
       ? ({ ...message, content } as RuntimeMessage)
@@ -1981,13 +2246,23 @@ function createAuthoritativeSelectionMapper(
             model: provenance.model.trim().toLowerCase(),
           }
         : { version: 1, content };
-    if (!durableRedactionDropsProviderReplay(replay)) return withoutMedia(message);
+    const durable = durableProviderReplay(replay);
+    if (durable === replay) return withoutMedia(message);
     const {
       providerReasoningContent: _droppedContent,
       providerReasoningProvenance: _droppedProvenance,
       ...withoutReplay
     } = message;
-    return withoutMedia(withoutReplay as RuntimeMessage);
+    if (durable === undefined) return withoutMedia(withoutReplay as RuntimeMessage);
+    // A signed Gemini replay is kept without text and arguments; project the
+    // live message onto that same durable form.
+    return withoutMedia({
+      ...withoutReplay,
+      providerReasoningContent: durable.content,
+      ...(durable.version === 2
+        ? { providerReasoningProvenance: { provider: durable.provider, model: durable.model } }
+        : {}),
+    } as RuntimeMessage);
   };
   const key = (message: RuntimeMessage): string => {
     const role =
@@ -2150,9 +2425,8 @@ function classifyFailure(
   if (context.abortController?.signal.aborted === true) return "aborted";
   if (error instanceof AdmissionDeniedError) return "provider_rate_limited";
   if (error instanceof Error) {
-    if (error.name === "AbortError") return "aborted";
     const message = error.message.toLowerCase();
-    if (message.includes("timeout")) return "provider_timeout";
+    if (message.includes("timeout") || message.includes("timed out")) return "provider_timeout";
     if (message.includes("rate") || message.includes("429")) {
       return "provider_rate_limited";
     }
@@ -2206,7 +2480,7 @@ function safeBudgetSum(left: number, right: number): number {
   return sum;
 }
 
-function createCompactionDeadline(context: CompactContext): CompactionDeadline {
+function createCompactionDeadline(context: CompactContext, startedAt: number): CompactionDeadline {
   const controller = new AbortController();
   const upstream = context.abortController?.signal;
   const pendingWork = new Set<Promise<unknown>>();
@@ -2240,7 +2514,7 @@ function createCompactionDeadline(context: CompactContext): CompactionDeadline {
         `compaction exceeded its ${MAX_COMPACTION_WALL_MS} ms wall-clock deadline`,
       ),
     );
-  }, MAX_COMPACTION_WALL_MS);
+  }, Math.max(0, MAX_COMPACTION_WALL_MS - (performance.now() - startedAt)));
   timer.unref();
 
   const assertActive = (): void => {

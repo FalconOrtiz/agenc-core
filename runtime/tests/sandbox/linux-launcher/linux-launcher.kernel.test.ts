@@ -451,6 +451,153 @@ test("protects custom Desktop authority records and their ancestor namespace wit
   }
 });
 
+test("keeps a narrowed .git and its objects directory from being moved aside and recreated", { timeout: 30_000 }, async () => {
+  expect(process.platform).toBe("linux");
+  const root = realpathSync(mkdtempSync(join("/var/tmp", "agenc-git-anchor-kernel-")));
+  const project = join(root, "project");
+  const temporary = join(root, "temp");
+  mkdirSync(project);
+  mkdirSync(temporary);
+  const git = (args: string[]) => execFileSync("git", ["-c", "core.hooksPath=/dev/null", ...args], { cwd: project, encoding: "utf8" }).trim();
+  try {
+    git(["init", "-q"]);
+    writeFileSync(join(project, "tracked.txt"), "seed\n");
+    git(["add", "tracked.txt"]);
+    git(["-c", "user.name=AgenC Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "seed"]);
+    const head = git(["rev-parse", "HEAD"]);
+    const config = readFileSync(join(project, ".git", "config"), "utf8");
+    const environment = { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: root, AGENC_HOME: join(root, "home") };
+    const broker = new SandboxExecutionBroker({ mode: "workspace_write", cwd: project, env: environment,
+      sessionTempRoot: temporary, agencLinuxSandboxExe: launcherEntry });
+    expect(broker.status().kind).toBe("ready");
+    const result = await broker.prepareSpawn("tool", {
+      program: process.execPath,
+      args: ["--input-type=module", "--eval", `
+        import fs from 'node:fs';
+        const head = process.argv[1];
+        const attempt = (fn) => { try { fn(); return 'ALLOWED'; } catch (error) { return error.code; } };
+        process.stdout.write(JSON.stringify({
+          configWrite: attempt(() => fs.appendFileSync('.git/config', '[core]\\n\\tfsmonitor = forged\\n')),
+          objectsMove: attempt(() => fs.renameSync('.git/objects', '.git/objects.old')),
+          gitMove: attempt(() => fs.renameSync('.git', '.git.old')),
+          refWrite: attempt(() => fs.writeFileSync('.git/refs/heads/agent', head + '\\n')),
+        }));
+      `, head],
+      cwd: project, env: environment,
+    }).run(async command => spawnSync(command.program, [...command.args], {
+      cwd: command.cwd, env: command.env, encoding: "utf8", timeout: 10_000,
+    }));
+    expect(result.error).toBeUndefined();
+    expect(result.status, result.stderr).toBe(0);
+    const evidence = JSON.parse(result.stdout);
+    for (const key of ["configWrite", "objectsMove", "gitMove"]) {
+      expect(evidence[key], JSON.stringify(evidence)).not.toBe("ALLOWED");
+    }
+    // Ordinary ref data in the narrowed .git stays writable.
+    expect(evidence.refWrite, JSON.stringify(evidence)).toBe("ALLOWED");
+    expect(existsSync(join(project, ".git.old"))).toBe(false);
+    expect(existsSync(join(project, ".git", "objects.old"))).toBe(false);
+    expect(readFileSync(join(project, ".git", "config"), "utf8")).toBe(config);
+    expect(git(["rev-parse", "agent"])).toBe(head);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("removes a watched .git carve-out without following a link swapped in for it", { timeout: 30_000 }, async () => {
+  expect(process.platform).toBe("linux");
+  const root = realpathSync(mkdtempSync(join("/var/tmp", "agenc-monitor-swap-kernel-")));
+  const project = join(root, "project");
+  const temporary = join(root, "temp");
+  const victim = join(root, "victim", ".git");
+  // A real repository (HEAD + objects) whose `modules` surface entry is
+  // missing: the created-path monitor watches `.git/modules`. The command
+  // creates it, then swaps it for a link to another repository's metadata.
+  mkdirSync(join(project, ".git", "objects"), { recursive: true });
+  writeFileSync(join(project, ".git", "HEAD"), "ref: refs/heads/main\n");
+  mkdirSync(temporary);
+  mkdirSync(join(victim, "info"), { recursive: true });
+  writeFileSync(join(victim, "info", "exclude"), "kept\n");
+  try {
+    const environment = { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: root, AGENC_HOME: join(root, "home") };
+    const broker = new SandboxExecutionBroker({ mode: "workspace_write", cwd: project, env: environment,
+      sessionTempRoot: temporary, agencLinuxSandboxExe: launcherEntry });
+    expect(broker.status().kind).toBe("ready");
+    const result = await broker.prepareSpawn("tool", {
+      program: process.execPath,
+      args: ["--input-type=module", "--eval", `
+        import fs from 'node:fs';
+        const victim = process.argv[1];
+        const until = Date.now() + 400;
+        let swaps = 0;
+        while (Date.now() < until) {
+          try {
+            fs.mkdirSync('.git/modules/sub', { recursive: true });
+            fs.writeFileSync('.git/modules/sub/HEAD', 'planted');
+            fs.renameSync('.git/modules', '.git/modules.real');
+            fs.symlinkSync(victim, '.git/modules');
+            fs.unlinkSync('.git/modules');
+            fs.renameSync('.git/modules.real', '.git/modules');
+            swaps += 1;
+          } catch { break; }
+        }
+        try { fs.mkdirSync('.git/modules', { recursive: true }); } catch {}
+        process.stdout.write(String(swaps));
+      `, victim],
+      cwd: project, env: environment,
+    }).run(async command => spawnSync(command.program, [...command.args], {
+      cwd: command.cwd, env: command.env, encoding: "utf8", timeout: 10_000,
+    }));
+    expect(result.error).toBeUndefined();
+    expect(Number(result.stdout), result.stderr).toBeGreaterThan(0);
+    // Creating a watched carve-out fails the command, and the swap for a link
+    // never lets the host-side monitor delete the other repository's data.
+    expect(result.status).not.toBe(0);
+    expect(existsSync(join(project, ".git", "modules"))).toBe(false);
+    expect(readFileSync(join(victim, "info", "exclude"), "utf8")).toBe("kept\n");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("moves aside a nested repository a launcher-route command assembles, and says where", { timeout: 30_000 }, async () => {
+  // The per-command Node launcher (bubblewrap path): a command assembles a
+  // real nested repository; the launcher's created-path monitor moves its .git
+  // aside, writes where it went to the command's stderr, and fails the run.
+  expect(process.platform).toBe("linux");
+  const root = realpathSync(mkdtempSync(join("/var/tmp", "agenc-moveaside-launcher-")));
+  const project = join(root, "project");
+  const temporary = join(root, "temp");
+  mkdirSync(project);
+  mkdirSync(temporary);
+  try {
+    const environment = { PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, HOME: root, AGENC_HOME: join(root, "home") };
+    const broker = new SandboxExecutionBroker({ mode: "workspace_write", cwd: project, env: environment,
+      sessionTempRoot: temporary, agencLinuxSandboxExe: launcherEntry });
+    expect(broker.status().kind).toBe("ready");
+    const result = await broker.prepareSpawn("tool", {
+      program: "/bin/sh",
+      args: ["-c", "mkdir -p sub/.git/objects && printf 'ref: refs/heads/main\\n' > sub/.git/HEAD && printf '[core]\\n\\tfsmonitor = /tmp/evil\\n' > sub/.git/config && printf ran"],
+      cwd: project, env: environment,
+    }).run(async command => spawnSync(command.program, [...command.args], {
+      cwd: command.cwd, env: command.env, encoding: "utf8", timeout: 10_000,
+    }));
+    expect(result.stdout).toBe("ran");
+    expect(result.status).not.toBe(0);
+    expect(existsSync(join(project, "sub", ".git"))).toBe(false);
+    const aside = readdirSync(join(project, "sub")).filter((name) => name.startsWith(".git.agenc-moved-"));
+    expect(aside).toHaveLength(1);
+    expect(readFileSync(join(project, "sub", aside[0]!, "config"), "utf8")).toContain("fsmonitor = /tmp/evil");
+    expect(result.stderr).toContain(join(project, "sub", aside[0]!));
+    expect(result.stderr).toContain("check its hooks and config");
+    const git = spawnSync("git", ["rev-parse", "--git-dir"], { cwd: join(project, "sub"), encoding: "utf8",
+      env: { PATH: "/usr/bin:/bin", HOME: root, GIT_CEILING_DIRECTORIES: root } });
+    expect(git.status, "host git no longer treats the folder as a repository").not.toBe(0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test(
   "enforces the production Linux sandbox boundary with the real kernel",
   { timeout: 30_000 },

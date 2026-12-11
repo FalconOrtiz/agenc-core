@@ -16,7 +16,9 @@
  * @module
  */
 
+import type { UpdateRelaunchRequest } from "../tui/update-relaunch-state.js";
 import type { Session } from "../session/session.js";
+import type { SetToolJSXFn } from "../tools/Tool.js";
 import type { ConfigStore } from "../config/store.js";
 import type { AdmissionUsageSummary } from "../budget/admission-types.js";
 
@@ -36,7 +38,7 @@ export interface SlashCommandAppStateBridge {
   /** Update the live TUI app state for commands that refresh runtime surfaces. */
   readonly setAppState?: (updater: (prev: unknown) => unknown) => void;
   /** Render or clear a TUI-local JSX command surface. */
-  readonly setToolJSX?: (jsx: unknown) => void;
+  readonly setToolJSX?: SetToolJSXFn;
   /** Base tool list available to TUI-local command surfaces. */
   readonly tools?: readonly unknown[];
   /**
@@ -55,6 +57,13 @@ export interface SlashCommandAppStateBridge {
    * conversation to a prior prompt. Absent in headless contexts.
    */
   readonly requestShowMessageSelector?: () => void;
+  /**
+   * Exit and come back on a newly installed AgenC in this conversation (the
+   * update menu). Absent where the TUI cannot relaunch itself.
+   */
+  readonly requestUpdateRelaunch?: (request: UpdateRelaunchRequest) => void;
+  /** Whether a turn, tool, shell or local agent is running right now. */
+  readonly isSessionBusy?: () => boolean;
 }
 
 /**

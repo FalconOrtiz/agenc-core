@@ -33,7 +33,8 @@ import {
 import type { ProviderReasoningProvenance } from "../types.js";
 import { isQwenFlashNextModel } from "../registry/qwen-flash-next.js";
 import { isQwenCoder30BModel } from "../registry/qwen-coder-30b.js";
-import { resolveQwenCurrentModel } from "../registry/qwen-current-models.js";
+import { isQwen4MaxModel, QWEN4_MAX_EFFORT_ALIASES, resolveQwenCurrentModel } from "../registry/qwen-current-models.js";
+import { isQwen4MaxPreviewModel, resolveQwenTokenPlanHostedModel } from "../registry/qwen-token-plan-models.js";
 import { isAgenCDeepSeekModel, AGENC_DEEPSEEK_V41_MODEL } from "../registry/agenc-deepseek.js";
 import { isNativeDeepSeekModel } from "../registry/deepseek-models.js";
 import { gatewayFamilyDefaultEffort, gatewayModelFamily } from "../model-family.js";
@@ -54,6 +55,8 @@ export interface ChatCompletionsCapabilityHints {
    * accept flag alone would forward values the destination rejects.
    */
   readonly reasoningEffortAllowedValues?: ReadonlySet<string>;
+  /** Documented effort aliases, applied before the allowed-value check. */
+  readonly reasoningEffortAliases?: Readonly<Partial<Record<string, string>>>;
   /**
    * Effort sent when the session sets none. A DeepSeek model runs at high on
    * DeepSeek's own API by default; gateways default it differently (Ollama
@@ -110,9 +113,12 @@ export interface ChatCompletionsCapabilityHints {
    * end of the conversation (Claude through OpenRouter). `system_prompt` marks
    * the system prompt, so its tokens and the tools are read from cache on
    * every later call (Gemini through OpenRouter; in live probes a marker on
-   * the newest message was not reused by the next request).
+   * the newest message was not reused by the next request). `rolling` marks
+   * the system prompt and the newest message, so each call reads the previous
+   * call's whole prefix and writes only the new tail (QwenCloud models that
+   * have no implicit cache).
    */
-  readonly promptCacheControl?: "top_level" | "system_prompt";
+  readonly promptCacheControl?: "top_level" | "system_prompt" | "rolling";
   readonly acceptsImplicitCacheTtl?: boolean;
   /** Explain encoded function aliases when instructions use canonical names. */
   readonly includeToolNameAliases?: boolean;
@@ -460,10 +466,21 @@ export function chatCompletionsCapabilityHintsForProvider(
     );
   const isQwenCloud = (slug === "qwen" || slug === "qwen-token-plan") &&
     !isQwenCoder30BModel(model);
-  const qwenCurrentModel = slug === "qwen" ? resolveQwenCurrentModel(model) : undefined;
+  const qwenCurrentModel = slug === "qwen"
+    ? resolveQwenCurrentModel(model)
+    : slug === "qwen-token-plan" ? resolveQwenTokenPlanHostedModel(model) : undefined;
   const isQwenDirectKimi = slug === "qwen" && normalizedModel === "kimi/kimi-k3";
   const isQwenFlashNext = slug === "qwen" && isQwenFlashNextModel(model);
+  // Qwen3.6 has no implicit cache; only explicit cache_control markers cache
+  // (alibabacloud.com/help/en/model-studio/context-cache). On the Token Plan
+  // a rolling marker cached 81% of qwen3.6-flash agent-loop input against
+  // 0% without markers (live, 2026-10-31). Qwen3.7/3.8 cache implicitly.
+  const usesRollingCacheMarkers = slug === "qwen-token-plan" &&
+    /(?:^|[/:])qwen3\.6-(?:flash|plus)(?:$|[-_.:])/i.test(model ?? "");
+  const isQwen4Max = isQwenCloud && isQwen4MaxModel(model);
   const preservesThinkingHistory =
+    isQwen4Max ||
+    (slug === "qwen-token-plan" && isQwen4MaxPreviewModel(model)) ||
     (slug === "qwen" &&
       /(?:^|[/:])qwen3\.(?:7-(?:max|plus|flash)|6-(?:max-preview|plus|flash))(?:$|[-_.:])/i.test(
         model ?? "",
@@ -688,8 +705,22 @@ export function chatCompletionsCapabilityHintsForProvider(
     ...(reasoningEffortAllowedValues !== undefined
       ? { reasoningEffortAllowedValues }
       : {}),
+    ...(slug === "qwen-token-plan" && isQwen4MaxPreviewModel(model)
+      ? { reasoningEffortAliases: { minimal: "low" } }
+      : isQwen4Max
+      ? { reasoningEffortAliases: QWEN4_MAX_EFFORT_ALIASES }
+      : {}),
     ...(slug === "meta" || isZai
       ? { toolChoicePolicy: "auto_only" as const }
+      : {}),
+    // Meta caches a prompt prefix on the backend that served it and routes
+    // requests that share a `prompt_cache_key` together. Without the key the
+    // calls of one session land on different backends: measured on Muse Spark
+    // 1.3 and Muse Ember with a byte-identical prefix, every other call had
+    // no cached tokens. Chat Completions accepts the field like Responses does.
+    // https://dev.meta.ai/docs/prompt-caching
+    ...(slug === "meta"
+      ? { promptCacheKeyFields: ["prompt_cache_key"] as const }
       : {}),
     ...(isKimi
       ? {
@@ -758,6 +789,7 @@ export function chatCompletionsCapabilityHintsForProvider(
     ...(isQwenCloud
       ? {
           replaysReasoningContent: true,
+          ...(usesRollingCacheMarkers ? { promptCacheControl: "rolling" as const } : {}),
           ...(preservesThinkingHistory
             ? { preservesThinkingHistory: true }
             : {}),
