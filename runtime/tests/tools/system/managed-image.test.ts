@@ -96,7 +96,7 @@ it("reuses the scoped durable invocation UUID after an unknown result and tool r
   expect(reconstructed.auth.generateImage.mock.calls[0]![0].requestId).toBe(firstId);
   expect((await reconstructed.tool.execute(trustedArgs())).isError).not.toBe(true);
   expect(reconstructed.auth.generateImage.mock.calls.at(-1)![0].requestId).toBe(firstId);
-  expect(firstId).toMatch(/^[\da-f]{8}-[\da-f]{4}-5[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/);
+  expect(firstId).toMatch(/^[\da-f]{8}-[\da-f]{4}-8[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/);
   expect(reconstructed.tool.recoveryCategory).toBe("side-effecting");
   for (const args of [trustedArgs("another-session"), trustedArgs(undefined, "another-turn"), trustedArgs(undefined, undefined, "another-call")]) {
     await reconstructed.tool.execute(args);

@@ -3479,6 +3479,51 @@ function reportStartupSessionRestoreSummary(
   );
 }
 
+async function rollbackRecoveredPublication(
+  run: RecoveredAgentRun,
+  runtimeRestore: StartupRuntimeRestore,
+  restoredSessionId: string | undefined,
+  sessionManager: AgenCDaemonSessionManager,
+  agentManager: AgenCDaemonAgentManager,
+  runner: AgenCBackgroundAgentRunner,
+): Promise<unknown[]> {
+  const cleanupErrors: unknown[] = [];
+  if (runtimeRestore.restoreAttemptId !== undefined) {
+    try {
+      await agentManager.rollbackRestoredAgentRecord(
+        run.id,
+        runtimeRestore.restoreAttemptId,
+      );
+    } catch (cleanupError) {
+      cleanupErrors.push(cleanupError);
+    }
+    try {
+      if (runner.rollbackRestoredAgent === undefined) {
+        throw new Error(
+          "restored runtime has no pre-publication rollback support",
+        );
+      }
+      await runner.rollbackRestoredAgent(
+        run.id,
+        runtimeRestore.restoreAttemptId,
+      );
+    } catch (cleanupError) {
+      cleanupErrors.push(cleanupError);
+    }
+  }
+  if (restoredSessionId !== undefined) {
+    try {
+      await sessionManager.terminateSession({
+        sessionId: restoredSessionId,
+        reason: "startup_restore_publication_failed",
+      });
+    } catch (cleanupError) {
+      cleanupErrors.push(cleanupError);
+    }
+  }
+  return cleanupErrors;
+}
+
 async function publishRecoveredAgentRun(
   sessionManager: AgenCDaemonSessionManager,
   agentManager: AgenCDaemonAgentManager,
@@ -3532,40 +3577,14 @@ async function publishRecoveredAgentRun(
         : {}),
     });
   } catch (error) {
-    const cleanupErrors: unknown[] = [];
-    if (runtimeRestore.restoreAttemptId !== undefined) {
-      try {
-        await agentManager.rollbackRestoredAgentRecord(
-          run.id,
-          runtimeRestore.restoreAttemptId,
-        );
-      } catch (cleanupError) {
-        cleanupErrors.push(cleanupError);
-      }
-      try {
-        if (runner.rollbackRestoredAgent === undefined) {
-          throw new Error(
-            "restored runtime has no pre-publication rollback support",
-          );
-        }
-        await runner.rollbackRestoredAgent(
-          run.id,
-          runtimeRestore.restoreAttemptId,
-        );
-      } catch (cleanupError) {
-        cleanupErrors.push(cleanupError);
-      }
-    }
-    if (restoredSessionId !== undefined) {
-      try {
-        await sessionManager.terminateSession({
-          sessionId: restoredSessionId,
-          reason: "startup_restore_publication_failed",
-        });
-      } catch (cleanupError) {
-        cleanupErrors.push(cleanupError);
-      }
-    }
+    const cleanupErrors = await rollbackRecoveredPublication(
+      run,
+      runtimeRestore,
+      restoredSessionId,
+      sessionManager,
+      agentManager,
+      runner,
+    );
     throw new StartupSessionPublicationError(run.id, error, cleanupErrors);
   }
 }
